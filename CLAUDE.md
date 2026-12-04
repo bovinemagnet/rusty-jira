@@ -8,7 +8,7 @@ AGENTS.md (imported above) holds the mission, engineering rules, security constr
 
 ## Commands
 
-Rust workspace (edition 2024, stable toolchain from `rust-toolchain.toml`). Package names are `rusty-jira-<crate dir>`; the binary is `rusty-jira`.
+Rust workspace (edition 2024, Rust 1.100.0 pinned in `rust-toolchain.toml`). Package names are `rusty-jira-<crate dir>`; the binary is `rusty-jira`.
 
 ```sh
 cargo run -p rusty-jira-desktop                      # launch GPUI app (boots into seeded Demo workspace)
@@ -32,13 +32,14 @@ Where this differs from the planned layering in AGENTS.md, treat it as current s
 - **`application::WorkspaceService`** (`crates/application/src/service.rs`) is the single façade the UI calls. It depends directly on concrete adapters (`SqliteStorage`, `JiraCloudClient`, `SearchService`, `SyncCoordinator`, `RovoMcpAdapter`) and holds the active session (`site`, `identity`, `Arc<dyn JiraGateway>`, offline/demo flags) behind a `tokio::sync::RwLock`. Connecting with a personal token swaps the gateway; sign-out purges credentials and the tenant's cache.
 - **Demo mode**: `WorkspaceService::bootstrap` always registers a demo tenant backed by `DemoJiraGateway` (`application/src/demo.rs`, an in-memory seeded `JiraGateway`) and restores a real Jira site only if credentials exist in the OS keyring. Synthetic demo data is what screenshots and manual smoke tests should use.
 - **`desktop/src/main.rs`** is a thin composition root: builds the multi-thread Tokio runtime, opens `SqliteStorage` at `<data_local_dir>/rusty-jira/cache.db`, creates `OsKeyringStore`, `block_on`s `WorkspaceService::bootstrap`, then starts GPUI and opens `WorkspaceView` inside a `gpui_component::Root`.
-- **UI async handoff** (ADR-006): `WorkspaceView` (`crates/ui/src/workspace.rs`, the bulk of the UI) holds a Tokio `Handle`. Pattern: `self.tokio.spawn(service call)` → `cx.spawn_in(window, …)` awaits the `JoinHandle` → `this.update_in(…)` applies the result. List, detail and search requests bump a `Generation` counter first and drop results whose generation no longer matches; follow this for any new cancellable request.
-- **Keyboard actions**: declared with `actions!` and bound in `crates/ui/src/actions.rs` (`secondary-*` = Cmd/Ctrl) under the `Workspace` and `IssueList` key contexts. New shortcuts go there and need a handler in `WorkspaceView`.
+- **UI async handoff** (ADR-006): `WorkspaceView` (`crates/ui/src/workspace.rs`, the bulk of the UI) holds a Tokio `Handle`. Pattern: `self.tokio.spawn(service call)` → `cx.spawn_in(window, …)` awaits the `JoinHandle` → `this.update_in(…)` applies the result. List, detail and search requests bump a `Generation` counter first and drop results whose generation no longer matches; follow this for any new cancellable request. Inside `update_in`, unwrap the joined result with `task_output`, which clears the busy state and records an error when a task fails and ignores tasks cancelled on purpose; superseded reads (never writes) are aborted via `supersede_read` slots.
+- **Keyboard actions**: declared with `actions!` and bound in `crates/ui/src/actions.rs` (`secondary-*` = Cmd/Ctrl) under the `Workspace` key context (plus `left`/`right` under `HierarchyTree`); the `IssueList` context on the issue list has no bindings. New shortcuts go there and need a handler in `WorkspaceView`.
 - **Storage**: `crates/storage/src/lib.rs` is one `SqliteStorage` type with all repositories. Every query is scoped by `TenantKey` (account + site). The only migration, `migrations/0001_initial.sql`, is embedded with `include_str!` and re-executed idempotently on each open (recorded in `schema_migrations`); WAL is enabled for file databases. Use `SqliteStorage::open_in_memory()` in tests.
 - **ADF**: `crates/adf` keeps the original JSON for lossless round-trips, separate from the safe render model (`ui/src/adf_view.rs`) and plain-text extraction used for FTS. The round-trip fixture is `fixtures/adf/rich_architecture_ticket.json`.
 - **MCP**: `mcp-client` always compiles and implements `SemanticSearchPort`; the `rmcp` dependency is behind the `mcp` feature (`cargo run -p rusty-jira-desktop --features mcp`). The adapter is disabled unless enabled in config, and even with the feature on, `semantic_search` is still a stub that returns `Unauthorized` (no OAuth session yet). See ADR-007/ADR-009.
 
 ## Testing conventions
 
+- **Changes must be TDD** (see AGENTS.md "Testing and quality gates"): write a failing test first, confirm it fails for the expected reason, then implement until it passes. Bug fixes start with a regression test that reproduces the defect. Startup and UI wiring (key bindings, actions, component initialisation) must be covered headlessly so failures show up in `cargo test`, not at launch.
 - Unit tests are inline `#[cfg(test)]` modules in each crate's `lib.rs`.
 - HTTP behaviour is tested with `wiremock` (`jira-cloud` unit tests and `application/tests/integration_e2e.rs`); credentials are tested with `InMemoryCredentialStore`; storage is tested against in-memory SQLite.

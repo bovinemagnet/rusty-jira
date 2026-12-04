@@ -123,6 +123,14 @@ cargo test --workspace --locked
 
 Test optional features separately when they are mutually exclusive. Document GPUI platform prerequisites and test UI-independent crates headlessly.
 
+All changes must follow test-driven development (TDD):
+
+1. Write a test that captures the new behaviour or reproduces the defect, and run it to confirm it fails for the expected reason.
+2. Make the smallest change that makes the test pass.
+3. Refactor with the test suite green.
+
+This applies to bug fixes, new features and changes to existing behaviour, including UI wiring such as key bindings and actions: test it headlessly (for example with GPUI test support, or by extracting a pure function) rather than relying on a manual launch. If a change genuinely cannot be test-driven, state why in the report and describe the manual verification performed.
+
 - Unit tests for domain invariants, query handling, DTO mapping and ADF round trips.
 - Mock HTTP tests for pagination, authentication failures, rate limits, transitions, partial responses and ambiguous writes.
 - SQLite integration tests using isolated temporary databases, including migrations, FTS consistency, site isolation and synchronization restart.
@@ -137,7 +145,7 @@ Benchmark responsive typing and navigation, virtualized large lists, bounded cac
 1. Inspect existing files, git status, applicable nested AGENTS.md files and relevant requirements before editing.
 2. Identify the smallest coherent change and preserve unrelated user work.
 3. Verify APIs against pinned dependencies, official docs or source. Record substantive design changes in docs/adr/.
-4. Implement real behavior with appropriate error handling and tests; do not present placeholders as completed features.
+4. Implement test-first: write a failing test, then the real behavior with appropriate error handling until it passes; do not present placeholders as completed features.
 5. Run relevant checks, review the diff for secrets and unintended changes, and update documentation.
 6. Report what changed, tests and outcomes, remaining risks and decisions needing review.
 
