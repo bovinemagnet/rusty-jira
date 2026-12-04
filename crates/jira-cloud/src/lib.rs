@@ -51,6 +51,18 @@ impl std::fmt::Debug for JiraAuth {
     }
 }
 
+/// Upper bound on pages fetched for one offset-paginated collection (changelog,
+/// assignable users), so a misbehaving server cannot keep the client looping.
+const MAX_COLLECTION_PAGES: usize = 20;
+/// Page size requested for the changelog (advanced by items actually received).
+const COLLECTION_PAGE_SIZE: u32 = 100;
+/// Page size for assignable-user search: the documented default. The window advances
+/// by the requested size, so it must not exceed what Jira honours.
+const ASSIGNABLE_USERS_PAGE_SIZE: u32 = 50;
+
+/// Production Atlassian API gateway used for OAuth 2.0 (3LO) requests.
+pub const ATLASSIAN_API_GATEWAY: &str = "https://api.atlassian.com";
+
 #[derive(Debug, Clone)]
 pub struct JiraCloudConfig {
     pub site_id: SiteId,
@@ -67,7 +79,13 @@ impl JiraCloudConfig {
         let mut parsed = Url::parse(raw_site_url.trim())
             .map_err(|e| JiraError::InvalidConfiguration(format!("invalid site URL: {e}")))?;
 
-        let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+        // Match on the parsed host: `host_str()` renders IPv6 as "[::1]", never "::1".
+        let is_loopback = match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
         if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
             return Err(JiraError::InvalidConfiguration(
                 "Jira site URL must use HTTPS".to_owned(),
@@ -95,6 +113,16 @@ impl JiraCloudConfig {
 
     /// Builds a validated config for OAuth 2.0 (3LO) Atlassian Cloud API gateway.
     pub fn for_oauth_cloud_id(site_id: SiteId, cloud_id: &str) -> Result<Self, JiraError> {
+        Self::for_oauth_cloud_id_at(site_id, ATLASSIAN_API_GATEWAY, cloud_id)
+    }
+
+    /// Like [`Self::for_oauth_cloud_id`] but against an explicit API gateway origin.
+    /// Production code passes [`ATLASSIAN_API_GATEWAY`]; tests pass a local mock server.
+    pub fn for_oauth_cloud_id_at(
+        site_id: SiteId,
+        gateway_base: &str,
+        cloud_id: &str,
+    ) -> Result<Self, JiraError> {
         let clean_id = cloud_id.trim();
         if clean_id.is_empty()
             || !clean_id
@@ -105,10 +133,8 @@ impl JiraCloudConfig {
                 "invalid Atlassian cloudId".to_owned(),
             ));
         }
-        Self::for_site(
-            site_id,
-            &format!("https://api.atlassian.com/ex/jira/{clean_id}/rest/api/3"),
-        )
+        let base = gateway_base.trim().trim_end_matches('/');
+        Self::for_site(site_id, &format!("{base}/ex/jira/{clean_id}/rest/api/3"))
     }
 }
 
@@ -311,10 +337,7 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn versions(&self, project_key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
-        let path = format!(
-            "project/{}/versions",
-            url_encode_segment(project_key.as_str())
-        );
+        let path = format!("project/{}/versions", path_segment(project_key.as_str())?);
         let dtos: Vec<ProjectVersionDto> = self
             .send_read::<(), _>(Method::GET, &path, &[], None)
             .await?;
@@ -365,15 +388,16 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError> {
-        let path = format!("issue/{}", url_encode_segment(id_or_key));
+        let path = format!("issue/{}", path_segment(id_or_key)?);
+        let query = [("fields", issue_detail_fields_param())];
         let dto: IssueDto = self
-            .send_read::<(), _>(Method::GET, &path, &[], None)
+            .send_read::<(), _>(Method::GET, &path, &query, None)
             .await?;
         Ok(map_issue_dto(&self.config.site_id, dto))
     }
 
     async fn edit_meta(&self, id_or_key: &str) -> Result<EditMeta, JiraError> {
-        let path = format!("issue/{}/editmeta", url_encode_segment(id_or_key));
+        let path = format!("issue/{}/editmeta", path_segment(id_or_key)?);
         let dto: EditMetaDto = self
             .send_read::<(), _>(Method::GET, &path, &[], None)
             .await?;
@@ -408,7 +432,7 @@ impl JiraGateway for JiraCloudClient {
         }
 
         if !fields.is_empty() {
-            let path = format!("issue/{}", url_encode_segment(id_or_key));
+            let path = format!("issue/{}", path_segment(id_or_key)?);
             let body = json!({ "fields": Value::Object(fields) });
             self.send_mutation(Method::PUT, &path, &body).await?;
         }
@@ -425,7 +449,7 @@ impl JiraGateway for JiraCloudClient {
         id_or_key: &str,
         account_id: Option<&UserAccountId>,
     ) -> Result<(), JiraError> {
-        let path = format!("issue/{}/assignee", url_encode_segment(id_or_key));
+        let path = format!("issue/{}/assignee", path_segment(id_or_key)?);
         let body = json!({
             "accountId": account_id.map(|a| a.as_str())
         });
@@ -434,7 +458,7 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn transitions(&self, id_or_key: &str) -> Result<Vec<Transition>, JiraError> {
-        let path = format!("issue/{}/transitions", url_encode_segment(id_or_key));
+        let path = format!("issue/{}/transitions", path_segment(id_or_key)?);
         let query = [("expand", "transitions.fields".to_owned())];
         let dto: TransitionsResponseDto = self
             .send_read::<(), _>(Method::GET, &path, &query, None)
@@ -461,7 +485,7 @@ impl JiraGateway for JiraCloudClient {
         id_or_key: &str,
         request: TransitionRequest,
     ) -> Result<(), JiraError> {
-        let path = format!("issue/{}/transitions", url_encode_segment(id_or_key));
+        let path = format!("issue/{}/transitions", path_segment(id_or_key)?);
         let mut body = Map::new();
         body.insert(
             "transition".into(),
@@ -484,7 +508,7 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn comments(&self, id_or_key: &str, page: PageRequest) -> Result<CommentPage, JiraError> {
-        let path = format!("issue/{}/comment", url_encode_segment(id_or_key));
+        let path = format!("issue/{}/comment", path_segment(id_or_key)?);
         let query = [
             ("startAt", page.start_at.to_string()),
             ("maxResults", page.max_results.to_string()),
@@ -508,7 +532,7 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn add_comment(&self, id_or_key: &str, body_adf: Value) -> Result<Comment, JiraError> {
-        let path = format!("issue/{}/comment", url_encode_segment(id_or_key));
+        let path = format!("issue/{}/comment", path_segment(id_or_key)?);
         let payload = json!({ "body": body_adf });
         let resp = self.send_mutation(Method::POST, &path, &payload).await?;
         let dto: CommentDto = resp.json().await.map_err(|e| JiraError::Transient {
@@ -519,12 +543,27 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError> {
-        let path = format!("issue/{}/changelog", url_encode_segment(id_or_key));
-        let dto: ChangelogPageDto = self
-            .send_read::<(), _>(Method::GET, &path, &[], None)
-            .await?;
-        Ok(dto
-            .values
+        let path = format!("issue/{}/changelog", path_segment(id_or_key)?);
+        // Offset pagination (`startAt`/`maxResults`/`isLast`), bounded by page count.
+        let mut entries = Vec::new();
+        let mut start_at: usize = 0;
+        for _ in 0..MAX_COLLECTION_PAGES {
+            let query = [
+                ("startAt", start_at.to_string()),
+                ("maxResults", COLLECTION_PAGE_SIZE.to_string()),
+            ];
+            let page: ChangelogPageDto = self
+                .send_read::<(), _>(Method::GET, &path, &query, None)
+                .await?;
+            let received = page.values.len();
+            entries.extend(page.values);
+            // A missing `isLast` is treated as final rather than guessed at.
+            if received == 0 || page.is_last.unwrap_or(true) {
+                break;
+            }
+            start_at += received;
+        }
+        Ok(entries
             .into_iter()
             .map(|e| HistoryEntry {
                 id: e.id,
@@ -552,14 +591,34 @@ impl JiraGateway for JiraCloudClient {
         project_key: &ProjectKey,
         query: Option<&str>,
     ) -> Result<Vec<UserRef>, JiraError> {
-        let mut params = vec![("project", project_key.as_str().to_owned())];
-        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            params.push(("query", q.to_owned()));
+        // The endpoint returns a plain array and filters *after* fetching each window,
+        // so a short page does not mean the end: advance by the requested page size and
+        // stop on an empty page (or the page bound).
+        let mut users: Vec<UserRef> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for page_index in 0..MAX_COLLECTION_PAGES {
+            let start_at = page_index as u64 * u64::from(ASSIGNABLE_USERS_PAGE_SIZE);
+            let mut params = vec![
+                ("project", project_key.as_str().to_owned()),
+                ("startAt", start_at.to_string()),
+                ("maxResults", ASSIGNABLE_USERS_PAGE_SIZE.to_string()),
+            ];
+            if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+                params.push(("query", q.to_owned()));
+            }
+            let dtos: Vec<UserDto> = self
+                .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
+                .await?;
+            if dtos.is_empty() {
+                break;
+            }
+            for user in dtos.into_iter().map(UserRef::from) {
+                if seen.insert(user.account_id.clone()) {
+                    users.push(user);
+                }
+            }
         }
-        let dtos: Vec<UserDto> = self
-            .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
-            .await?;
-        Ok(dtos.into_iter().map(UserRef::from).collect())
+        Ok(users)
     }
 
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
@@ -642,7 +701,7 @@ fn map_http_error(
             let retry_after_secs = headers
                 .get(RETRY_AFTER)
                 .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
+                .and_then(|s| parse_retry_after(s, chrono::Utc::now()));
             JiraError::RateLimited { retry_after_secs }
         }
         s if s.is_server_error() => JiraError::Transient {
@@ -654,6 +713,20 @@ fn map_http_error(
             message: msg,
         },
     }
+}
+
+/// Parses `Retry-After` as delay-seconds or as an HTTP-date (RFC 7231 IMF-fixdate,
+/// e.g. `Sun, 06 Nov 1994 08:49:37 GMT`), returning whole seconds from `now`.
+/// Dates in the past yield zero; unparseable values yield `None`.
+fn parse_retry_after(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let raw = raw.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let delta_ms = (at.with_timezone(&chrono::Utc) - now).num_milliseconds();
+    // Round up so the client never retries before the server asked.
+    Some(u64::try_from(delta_ms).map_or(0, |ms| ms.div_ceil(1000)))
 }
 
 fn compute_backoff(err: &JiraError, attempt: u32) -> Duration {
@@ -668,14 +741,29 @@ fn compute_backoff(err: &JiraError, attempt: u32) -> Duration {
     Duration::from_millis((base_ms + jitter).min(5_000))
 }
 
+/// Validates and percent-encodes a dynamic path segment (issue key/id, project key).
+///
+/// `.` and `..` are rejected outright: URL parsers normalise them (even when written
+/// as `%2E%2E`), which would silently retarget the request at a parent resource.
+fn path_segment(segment: &str) -> Result<String, JiraError> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Err(JiraError::Validation {
+            message: format!("invalid identifier {segment:?} for a Jira URL path segment"),
+            field_errors: Default::default(),
+        });
+    }
+    Ok(url_encode_segment(segment))
+}
+
 fn url_encode_segment(segment: &str) -> String {
+    // Percent-encode the UTF-8 bytes (RFC 3986), not the Unicode code point.
     segment
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c.to_string()
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                char::from(b).to_string()
             } else {
-                format!("%{:02X}", c as u32)
+                format!("%{b:02X}")
             }
         })
         .collect()
@@ -855,5 +943,1513 @@ mod tests {
         assert!(JiraCloudConfig::for_site(SiteId::new("s"), "http://acme.atlassian.net").is_err());
         assert!(JiraCloudConfig::for_site(SiteId::new("s"), "https://acme.atlassian.net").is_ok());
         assert!(JiraCloudConfig::for_oauth_cloud_id(SiteId::new("s"), "abc-123").is_ok());
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    use std::time::Instant;
+    use wiremock::matchers::{body_json, header, query_param_is_missing};
+
+    fn client_with(uri: &str, tweak: impl FnOnce(&mut JiraCloudConfig)) -> JiraCloudClient {
+        let mut cfg = JiraCloudConfig::for_site(SiteId::new("test-site"), uri).expect("valid cfg");
+        tweak(&mut cfg);
+        JiraCloudClient::new(
+            cfg,
+            JiraAuth::PersonalBasic {
+                email: "dev@example.com".into(),
+                token: SecretToken::new("secret-token"),
+            },
+        )
+        .expect("client")
+    }
+
+    fn issue_json(id: &str, key: &str, summary: &str) -> Value {
+        json!({
+            "id": id,
+            "key": key,
+            "fields": {
+                "summary": summary,
+                "project": { "id": "100", "key": "ARCH" },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": "Task", "subtask": false }
+            }
+        })
+    }
+
+    async fn request_count(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap_or_default().len()
+    }
+
+    async fn request_bodies(server: &MockServer) -> Vec<Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    // ---------------------------------------------------------------------
+    // Enhanced JQL search pagination (ADR-002)
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn search_forwards_opaque_token_and_limits_requested_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "nextPageToken": "opaque/token==2" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue_json("10002", "ARCH-2", "Second page")],
+                "isLast": true
+            })))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue_json("10001", "ARCH-1", "First page")],
+                "nextPageToken": "opaque/token==2",
+                "isLast": false
+            })))
+            .with_priority(2)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let first = client
+            .search(IssueQuery::for_jql("project = ARCH"))
+            .await
+            .expect("first page");
+        assert_eq!(first.issues[0].key.as_str(), "ARCH-1");
+        assert!(!first.is_last);
+        assert_eq!(first.source, DataSource::LiveServer);
+
+        let mut next = IssueQuery::for_jql("project = ARCH");
+        next.next_page_token = first.next_page_token.clone();
+        let second = client.search(next).await.expect("second page");
+        assert_eq!(second.issues[0].key.as_str(), "ARCH-2");
+        assert!(second.is_last);
+        assert!(second.next_page_token.is_none());
+
+        let bodies = request_bodies(&server).await;
+        assert_eq!(bodies.len(), 2);
+        let expected_fields = json!(IssueQuery::for_jql("x").fields);
+        for body in &bodies {
+            assert_eq!(body["jql"], "project = ARCH");
+            assert_eq!(body["maxResults"], 50);
+            assert_eq!(
+                body["fields"], expected_fields,
+                "only the needed fields are requested"
+            );
+        }
+        assert!(bodies[0].get("nextPageToken").is_none());
+        assert_eq!(bodies[1]["nextPageToken"], "opaque/token==2");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn issue_requests_only_the_fields_the_mapping_reads() {
+        let server = MockServer::start().await;
+        let expected = "summary,description,project,status,issuetype,priority,assignee,\
+reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*navigable";
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .and(query_param("fields", expected))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(
+                "1",
+                "ARCH-1",
+                "Restricted",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(ResponseTemplate::new(418))
+            .mount(&server)
+            .await;
+
+        let issue = test_client(&server.uri())
+            .issue("ARCH-1")
+            .await
+            .expect("fields restriction must be sent");
+        assert_eq!(issue.summary, "Restricted");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn search_infers_last_page_when_is_last_is_absent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue_json("10001", "ARCH-1", "Only page")]
+            })))
+            .mount(&server)
+            .await;
+
+        let page = test_client(&server.uri())
+            .search(IssueQuery::for_jql("project = ARCH"))
+            .await
+            .expect("search ok");
+        assert_eq!(page.issues.len(), 1);
+        assert!(page.is_last);
+        assert!(page.next_page_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_handles_empty_and_bare_responses() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let page = test_client(&server.uri())
+            .search(IssueQuery::for_jql("project = EMPTY"))
+            .await
+            .expect("empty search ok");
+        assert!(page.issues.is_empty());
+        assert!(page.is_last);
+        assert!(page.next_page_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_omits_fields_when_none_requested_and_sends_reconcile_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "issues": [] })))
+            .mount(&server)
+            .await;
+
+        let mut query = IssueQuery::for_jql("project = ARCH");
+        query.fields.clear();
+        query.max_results = 10;
+        query.reconcile_issues = vec![IssueId::new("10001")];
+        test_client(&server.uri())
+            .search(query)
+            .await
+            .expect("search ok");
+
+        let bodies = request_bodies(&server).await;
+        assert!(bodies[0].get("fields").is_none());
+        assert_eq!(bodies[0]["maxResults"], 10);
+        assert_eq!(bodies[0]["reconcileIssues"], json!(["10001"]));
+    }
+
+    // ---------------------------------------------------------------------
+    // Offset pagination for projects and comments
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn projects_paginate_with_offsets_and_optional_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "50"))
+            .and(query_param("maxResults", "25"))
+            .and(query_param_is_missing("query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{ "id": "1", "key": "ARCH", "name": "Architecture" }],
+                "startAt": 50,
+                "total": 51,
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("query", "arch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let page = client
+            .projects(PageRequest {
+                start_at: 50,
+                max_results: 25,
+                query: Some("   ".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("projects ok");
+        assert_eq!(page.start_at, 50);
+        assert_eq!(page.total, Some(51));
+        assert!(page.is_last);
+        assert_eq!(page.projects[0].key.as_str(), "ARCH");
+        assert!(!page.projects[0].is_favourite);
+
+        let filtered = client
+            .projects(PageRequest {
+                query: Some("arch".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered ok");
+        assert!(filtered.projects.is_empty());
+        assert_eq!(filtered.total, None);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn comments_page_reports_is_last_from_offsets() {
+        let server = MockServer::start().await;
+        let comment = |id: &str| {
+            json!({
+                "id": id,
+                "author": { "accountId": "acc-1", "displayName": "Ada Example" },
+                "body": { "version": 1, "type": "doc", "content": [] },
+                "created": "2026-01-02T03:04:05.000+0000",
+                "updated": "2026-01-02T03:04:05.000+0000"
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [comment("1"), comment("2")],
+                "startAt": 0, "total": 3, "maxResults": 2
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [comment("3")],
+                "startAt": 2, "total": 3, "maxResults": 2
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let first = client
+            .comments(
+                "ARCH-1",
+                PageRequest {
+                    max_results: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first comments page");
+        assert_eq!(first.comments.len(), 2);
+        assert_eq!(first.total, 3);
+        assert!(!first.is_last);
+        assert_eq!(first.comments[0].author.display_name, "Ada Example");
+
+        let second = client
+            .comments(
+                "ARCH-1",
+                PageRequest {
+                    start_at: 2,
+                    max_results: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("second comments page");
+        assert_eq!(second.comments.len(), 1);
+        assert!(second.is_last);
+    }
+
+    // ---------------------------------------------------------------------
+    // Error mapping and retry policy
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn auth_permission_and_missing_errors_are_distinct_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errorMessages": ["Client must be authenticated"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/SEC-1"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/GONE-1"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        match client.myself().await {
+            Err(JiraError::Unauthorized(msg)) => assert_eq!(msg, "Client must be authenticated"),
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+        match client.issue("SEC-1").await {
+            Err(JiraError::Forbidden(msg)) => assert_eq!(msg, "HTTP 403"),
+            other => panic!("expected Forbidden, got {other:?}"),
+        }
+        match client.issue("GONE-1").await {
+            Err(JiraError::NotFound(msg)) => assert!(msg.contains("issue/GONE-1")),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn rate_limited_read_gives_up_after_bounded_retries() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .myself()
+            .await
+            .expect_err("still rate limited");
+        assert!(matches!(
+            err,
+            JiraError::RateLimited {
+                retry_after_secs: Some(0)
+            }
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn retry_after_header_delays_the_next_attempt() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-1",
+                "displayName": "Ada Example"
+            })))
+            .mount(&server)
+            .await;
+
+        let started = Instant::now();
+        let me = test_client(&server.uri())
+            .myself()
+            .await
+            .expect("recovered");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "Retry-After of 1s must be respected"
+        );
+        assert!(me.active, "missing `active` defaults to true");
+    }
+
+    #[tokio::test]
+    async fn transient_server_errors_on_reads_are_retried_then_surface() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-2"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue_json(
+                "2",
+                "ARCH-2",
+                "Recovered",
+            )))
+            .mount(&server)
+            .await;
+
+        let client = client_with(&server.uri(), |c| c.max_read_retries = 1);
+        let err = client.issue("ARCH-1").await.expect_err("exhausted");
+        assert!(matches!(
+            err,
+            JiraError::Transient {
+                status: Some(503),
+                ..
+            }
+        ));
+        let recovered = client.issue("ARCH-2").await.expect("recovered after 502");
+        assert_eq!(recovered.summary, "Recovered");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_success_body_is_transient_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy</html>"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .myself()
+            .await
+            .expect_err("bad body");
+        assert!(matches!(err, JiraError::Transient { status: None, .. }));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn mutations_are_never_retried_on_server_errors_or_rate_limits() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/transitions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let edit = client
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    summary: Some("New".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            edit,
+            Err(JiraError::Transient {
+                status: Some(503),
+                ..
+            })
+        ));
+
+        let transition = client
+            .transition(
+                "ARCH-1",
+                TransitionRequest {
+                    transition_id: TransitionId::new("21"),
+                    fields: BTreeMap::new(),
+                    comment_adf: None,
+                },
+            )
+            .await;
+        assert!(matches!(transition, Err(JiraError::RateLimited { .. })));
+
+        let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
+        assert!(matches!(
+            comment,
+            Err(JiraError::Transient {
+                status: Some(500),
+                ..
+            })
+        ));
+
+        let created = client
+            .create_issue(CreateIssueRequest {
+                project_key: ProjectKey::new("ARCH"),
+                issue_type_name: "Task".into(),
+                summary: "Created".into(),
+                description_adf: None,
+                priority_name: None,
+                labels: Vec::new(),
+                fields: BTreeMap::new(),
+            })
+            .await;
+        assert!(created.is_err());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn mutation_timeout_is_ambiguous_and_sent_only_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_delay(Duration::from_secs(2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_with(&server.uri(), |c| {
+            c.request_timeout = Duration::from_millis(200);
+        });
+        let edit = client
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    summary: Some("New".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(edit, Err(JiraError::AmbiguousMutation(_))));
+        let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
+        assert!(matches!(comment, Err(JiraError::AmbiguousMutation(_))));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn read_timeout_is_transient_and_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = client_with(&server.uri(), |c| {
+            c.request_timeout = Duration::from_millis(200);
+            c.max_read_retries = 1;
+        });
+        let err = client.myself().await.expect_err("timed out");
+        assert!(matches!(err, JiraError::Transient { status: None, .. }));
+        server.verify().await;
+    }
+
+    #[test]
+    fn backoff_honours_retry_after_with_cap_and_bounds_exponential_delay() {
+        let rl = |secs| JiraError::RateLimited {
+            retry_after_secs: Some(secs),
+        };
+        assert_eq!(compute_backoff(&rl(7), 1), Duration::from_secs(7));
+        assert_eq!(compute_backoff(&rl(600), 1), Duration::from_secs(30));
+
+        let transient = JiraError::Transient {
+            status: Some(503),
+            message: "x".into(),
+        };
+        let first = compute_backoff(&transient, 1);
+        assert!(first >= Duration::from_millis(400) && first <= Duration::from_millis(550));
+        for attempt in 1..=20 {
+            assert!(compute_backoff(&transient, attempt) <= Duration::from_secs(5));
+        }
+        let no_header = compute_backoff(
+            &JiraError::RateLimited {
+                retry_after_secs: None,
+            },
+            2,
+        );
+        assert!(no_header >= Duration::from_millis(800));
+    }
+
+    #[test]
+    fn retry_after_http_date_is_honoured_relative_to_now_and_capped() {
+        let rate_limited = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(value).expect("header"));
+            map_http_error(StatusCode::TOO_MANY_REQUESTS, &headers, "", "myself")
+        };
+
+        // A date in the past means "retry now".
+        let past = rate_limited("Sun, 06 Nov 1994 08:49:37 GMT");
+        assert!(matches!(
+            past,
+            JiraError::RateLimited {
+                retry_after_secs: Some(0)
+            }
+        ));
+        assert_eq!(compute_backoff(&past, 1), Duration::ZERO);
+
+        // A far-future date is honoured but capped at 30 seconds.
+        let future = rate_limited("Wed, 01 Jan 2098 00:00:00 GMT");
+        assert!(matches!(
+            future,
+            JiraError::RateLimited {
+                retry_after_secs: Some(s)
+            } if s > 30
+        ));
+        assert_eq!(compute_backoff(&future, 1), Duration::from_secs(30));
+
+        // Garbage is ignored rather than trusted.
+        assert!(matches!(
+            rate_limited("soon"),
+            JiraError::RateLimited {
+                retry_after_secs: None
+            }
+        ));
+    }
+
+    #[test]
+    fn retry_after_http_date_is_converted_to_whole_seconds_from_now() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+            .expect("now")
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            parse_retry_after("Fri, 04 Dec 2026 10:00:07 GMT", now),
+            Some(7)
+        );
+        assert_eq!(parse_retry_after("12", now), Some(12));
+        assert_eq!(
+            parse_retry_after("Fri, 04 Dec 2026 09:59:00 GMT", now),
+            Some(0)
+        );
+        assert_eq!(parse_retry_after("-5", now), None);
+    }
+
+    #[tokio::test]
+    async fn concurrency_is_bounded_by_configured_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "accountId": "acc-1", "displayName": "Ada" }))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+
+        let client = client_with(&server.uri(), |c| c.max_concurrency = 1);
+        let started = Instant::now();
+        let (a, b) = tokio::join!(client.myself(), client.myself());
+        assert!(a.is_ok() && b.is_ok());
+        assert!(
+            started.elapsed() >= Duration::from_millis(600),
+            "requests must be serialised when max_concurrency = 1"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Transitions, editmeta and edits
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn transition_posts_to_transitions_endpoint_with_fields_and_comment() {
+        let server = MockServer::start().await;
+        let comment_adf = json!({ "version": 1, "type": "doc", "content": [] });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/transitions"))
+            .and(body_json(json!({
+                "transition": { "id": "31" },
+                "fields": { "resolution": { "name": "Done" } },
+                "update": { "comment": [{ "add": { "body": comment_adf.clone() } }] }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        test_client(&server.uri())
+            .transition(
+                "ARCH-1",
+                TransitionRequest {
+                    transition_id: TransitionId::new("31"),
+                    fields: BTreeMap::from([("resolution".into(), json!({ "name": "Done" }))]),
+                    comment_adf: Some(comment_adf),
+                },
+            )
+            .await
+            .expect("transition ok");
+        // Only the transitions endpoint was used; status was never PUT as a field.
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 1);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn edit_meta_maps_allowed_values_and_missing_metadata() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fields": {
+                    "summary": { "name": "Summary", "required": true, "schema": { "type": "string" } },
+                    "priority": {
+                        "name": "Priority",
+                        "allowedValues": [{ "name": "High" }, { "value": "Option A" }, { "id": "99" }]
+                    },
+                    "customfield_10050": { "futureAttribute": { "nested": true } }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let meta = test_client(&server.uri())
+            .edit_meta("ARCH-1")
+            .await
+            .expect("editmeta ok");
+        let summary = &meta.fields["summary"];
+        assert!(summary.required);
+        assert_eq!(summary.schema_type.as_deref(), Some("string"));
+        assert_eq!(
+            meta.fields["priority"].allowed_values,
+            vec!["High".to_owned(), "Option A".to_owned()]
+        );
+        let custom = &meta.fields["customfield_10050"];
+        assert_eq!(custom.name, "customfield_10050");
+        assert!(!custom.required);
+        assert!(custom.schema_type.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_puts_changed_fields_then_assigns_by_account_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .and(body_json(json!({
+                "fields": {
+                    "summary": "Refined",
+                    "priority": { "name": "High" },
+                    "labels": ["backend"],
+                    "customfield_10020": 5
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1/assignee"))
+            .and(body_json(json!({ "accountId": "acc-7" })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        test_client(&server.uri())
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    summary: Some("Refined".into()),
+                    priority_name: Some("High".into()),
+                    labels: Some(vec!["backend".into()]),
+                    assignee_account_id: Some(Some(UserAccountId::new("acc-7"))),
+                    custom_fields: BTreeMap::from([("customfield_10020".into(), json!(5))]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update ok");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn unassign_sends_null_account_id_and_empty_patch_sends_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1/assignee"))
+            .and(body_json(json!({ "accountId": null })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        client
+            .update("ARCH-1", IssuePatch::default())
+            .await
+            .expect("empty patch ok");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "an empty patch must not reach Jira"
+        );
+        client.assign("ARCH-1", None).await.expect("unassign ok");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn create_issue_posts_then_fetches_authoritative_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(json!({
+                "fields": {
+                    "project": { "key": "ARCH" },
+                    "issuetype": { "name": "Task" },
+                    "summary": "Created"
+                }
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "9", "key": "ARCH-9" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-9"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_json("9", "ARCH-9", "Created")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let request = CreateIssueRequest {
+            project_key: ProjectKey::new("ARCH"),
+            issue_type_name: "Task".into(),
+            summary: "Created".into(),
+            description_adf: None,
+            priority_name: None,
+            labels: Vec::new(),
+            fields: BTreeMap::new(),
+        };
+        let created = test_client(&server.uri())
+            .create_issue(request)
+            .await
+            .expect("create ok");
+        assert_eq!(created.key.as_str(), "ARCH-9");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn create_issue_without_key_in_response_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "9" })))
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .create_issue(CreateIssueRequest {
+                project_key: ProjectKey::new("ARCH"),
+                issue_type_name: "Task".into(),
+                summary: "Created".into(),
+                description_adf: None,
+                priority_name: None,
+                labels: Vec::new(),
+                fields: BTreeMap::new(),
+            })
+            .await
+            .expect_err("missing key");
+        assert!(matches!(err, JiraError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn parse_jql_aggregates_errors_from_all_queries() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/jql/parse"))
+            .and(body_json(json!({ "queries": ["project = "] })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "queries": [{ "errors": ["Expecting a value"] }, {}]
+            })))
+            .mount(&server)
+            .await;
+
+        let result = test_client(&server.uri())
+            .parse_jql("project = ")
+            .await
+            .expect("parse ok");
+        assert!(!result.valid);
+        assert_eq!(result.errors, vec!["Expecting a value".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn assignable_users_and_versions_pass_scope_and_parse_defensively() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("project", "ARCH"))
+            .and(query_param("query", "ada"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "accountId": "acc-1",
+                "displayName": "Ada Example",
+                "avatarUrls": { "48x48": "https://example.invalid/a.png" }
+            }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/ARCH/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "id": "1", "name": "1.0", "releaseDate": "2026-03-01", "released": true },
+                { "id": "2", "name": "2.0", "releaseDate": "not-a-date", "startDate": null }
+            ])))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let users = client
+            .assignable_users(&ProjectKey::new("ARCH"), Some("ada"))
+            .await
+            .expect("users ok");
+        assert_eq!(users[0].account_id.as_str(), "acc-1");
+        assert_eq!(
+            users[0].avatar_url.as_deref(),
+            Some("https://example.invalid/a.png")
+        );
+
+        let versions = client
+            .versions(&ProjectKey::new("ARCH"))
+            .await
+            .expect("versions ok");
+        assert_eq!(
+            versions[0].release_date,
+            chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        );
+        assert!(versions[0].released);
+        assert!(versions[1].release_date.is_none());
+        assert!(!versions[1].archived);
+    }
+
+    fn changelog_entry(id: &str) -> Value {
+        json!({
+            "id": id,
+            "author": { "accountId": "acc-1", "displayName": "Ada Example" },
+            "created": "2026-01-02T03:04:05.000+0000",
+            "items": [{ "field": "status", "fromString": "To Do", "toString": "Done" }]
+        })
+    }
+
+    #[tokio::test]
+    async fn changelog_follows_offset_pages_until_is_last() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/changelog"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("1"), changelog_entry("2")],
+                "startAt": 0, "maxResults": 2, "total": 3, "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/changelog"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("3")],
+                "startAt": 2, "maxResults": 2, "total": 3, "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let history = test_client(&server.uri())
+            .changelog("ARCH-1")
+            .await
+            .expect("changelog");
+        let ids: Vec<&str> = history.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2", "3"]);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn changelog_pagination_is_bounded_and_stops_on_empty_pages() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/LOOP-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("x")],
+                "isLast": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/EMPTY-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [],
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let looping = client.changelog("LOOP-1").await.expect("bounded");
+        assert_eq!(looping.len(), MAX_COLLECTION_PAGES);
+        assert!(client.changelog("EMPTY-1").await.expect("empty").is_empty());
+        assert_eq!(request_count(&server).await, MAX_COLLECTION_PAGES + 1);
+    }
+
+    #[tokio::test]
+    async fn assignable_users_page_past_short_pages_until_an_empty_page() {
+        let server = MockServer::start().await;
+        let user = |id: &str| json!({ "accountId": id, "displayName": id });
+        // The endpoint filters after fetching, so a short page does not mean the end.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("project", "ARCH"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([user("acc-1")])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("startAt", "50"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([user("acc-2"), user("acc-1")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("startAt", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let users = test_client(&server.uri())
+            .assignable_users(&ProjectKey::new("ARCH"), None)
+            .await
+            .expect("users");
+        let ids: Vec<&str> = users.iter().map(|u| u.account_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["acc-1", "acc-2"],
+            "pages are joined and de-duplicated"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn assignable_user_pagination_is_bounded() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "accountId": "same", "displayName": "Same" }
+            ])))
+            .mount(&server)
+            .await;
+
+        let users = test_client(&server.uri())
+            .assignable_users(&ProjectKey::new("ARCH"), None)
+            .await
+            .expect("bounded");
+        assert_eq!(users.len(), 1);
+        assert_eq!(request_count(&server).await, MAX_COLLECTION_PAGES);
+    }
+
+    // ---------------------------------------------------------------------
+    // Defensive DTO mapping
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn issue_mapping_tolerates_missing_null_and_unfamiliar_fields() {
+        let dto: IssueDto = serde_json::from_value(json!({
+            "id": "10001",
+            "key": "ARCH-7",
+            "fields": {
+                "description": null,
+                "priority": null,
+                "assignee": null,
+                "status": { "unexpected": "shape" },
+                "labels": "not-an-array",
+                "customfield_1": null,
+                "customfield_2": { "value": "kept" },
+                "someFutureField": [1, 2, 3]
+            },
+            "unexpectedTopLevel": true
+        }))
+        .expect("dto");
+        let issue = map_issue_dto(&SiteId::new("s"), dto);
+        assert_eq!(issue.summary, "");
+        assert_eq!(issue.project_key.as_str(), "ARCH");
+        assert_eq!(issue.status.category, StatusCategory::Unknown);
+        assert_eq!(issue.issue_type.name, "Task");
+        assert!(issue.priority.is_none());
+        assert!(issue.description_adf.is_none());
+        assert!(issue.assignee.is_none());
+        assert!(issue.labels.is_empty());
+        assert_eq!(issue.comment_count, 0);
+        assert!(!issue.custom_fields.contains_key("customfield_1"));
+        assert_eq!(issue.custom_fields["customfield_2"]["value"], "kept");
+        assert!(!issue.custom_fields.contains_key("someFutureField"));
+
+        let bare: IssueDto =
+            serde_json::from_value(json!({ "id": "1", "key": "OPS-1" })).expect("bare dto");
+        let bare_issue = map_issue_dto(&SiteId::new("s"), bare);
+        assert_eq!(bare_issue.project_key.as_str(), "OPS");
+        assert_eq!(bare_issue.updated_at, bare_issue.created_at);
+    }
+
+    #[test]
+    fn issue_mapping_reads_full_payload() {
+        let dto: IssueDto = serde_json::from_value(json!({
+            "id": "10001",
+            "key": "ARCH-7",
+            "fields": {
+                "summary": "Full",
+                "priority": { "id": "2", "name": "High", "iconUrl": "https://example.invalid/p.svg" },
+                "assignee": { "accountId": "acc-1", "displayName": "Ada Example" },
+                "labels": ["a", 5, "b"],
+                "fixVersions": [{ "name": "1.0" }, { "id": "no-name" }],
+                "parent": { "key": "ARCH-1" },
+                "duedate": "2026-05-01",
+                "created": "2026-01-02T03:04:05.000+0000",
+                "updated": "2026-01-03T03:04:05.000+1000",
+                "comment": { "total": 4 },
+                "issuelinks": [
+                    {
+                        "id": "l1",
+                        "type": { "inward": "is blocked by", "outward": "blocks" },
+                        "outwardIssue": { "key": "ARCH-8", "fields": { "summary": "Next", "status": { "name": "To Do" } } }
+                    },
+                    {
+                        "id": "l2",
+                        "type": { "inward": "is blocked by", "outward": "blocks" },
+                        "inwardIssue": { "key": "ARCH-6" }
+                    },
+                    { "id": "l3", "type": {} }
+                ]
+            }
+        }))
+        .expect("dto");
+        let issue = map_issue_dto(&SiteId::new("s"), dto);
+        let priority = issue.priority.expect("priority");
+        assert_eq!(priority.name, "High");
+        assert_eq!(
+            issue.assignee.map(|a| a.account_id),
+            Some(UserAccountId::new("acc-1"))
+        );
+        assert_eq!(issue.labels, vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(issue.fix_versions, vec!["1.0".to_owned()]);
+        assert_eq!(issue.parent_key, Some(IssueKey::new("ARCH-1")));
+        assert_eq!(issue.comment_count, 4);
+        assert_eq!(
+            issue.updated_at.to_rfc3339(),
+            "2026-01-02T17:04:05+00:00",
+            "offsets without a colon are normalised to UTC"
+        );
+        assert_eq!(issue.links.len(), 2);
+        assert_eq!(issue.links[0].relation, "blocks");
+        assert_eq!(issue.links[0].target_key.as_str(), "ARCH-8");
+        assert_eq!(issue.links[0].target_status.as_deref(), Some("To Do"));
+        assert_eq!(issue.links[1].relation, "is blocked by");
+        assert_eq!(issue.links[1].target_summary, "");
+    }
+
+    #[test]
+    fn comment_without_author_or_body_maps_to_safe_placeholders() {
+        let dto: CommentDto = serde_json::from_value(json!({ "id": "c1" })).expect("dto");
+        let comment = map_comment_dto(&IssueId::new("10001"), dto);
+        assert_eq!(comment.author.display_name, "Unknown user");
+        assert_eq!(comment.body_adf["type"], "doc");
+        assert_eq!(comment.issue_id.as_str(), "10001");
+    }
+
+    #[test]
+    fn parses_jira_datetime_variants() {
+        let expected = "2026-12-04T10:15:30+00:00";
+        assert_eq!(
+            parse_jira_datetime("2026-12-04T10:15:30.000+0000").to_rfc3339(),
+            expected
+        );
+        assert_eq!(
+            parse_jira_datetime("2026-12-04T10:15:30Z").to_rfc3339(),
+            expected
+        );
+        // Garbage must not panic; it falls back to "now".
+        let _ = parse_jira_datetime("garbage");
+    }
+
+    // ---------------------------------------------------------------------
+    // Authentication, redirects and URL safety
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn sends_basic_auth_for_personal_tokens_and_bearer_for_oauth() {
+        let server = MockServer::start().await;
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode("dev@example.com:secret-token");
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .and(header("Authorization", format!("Basic {basic}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-basic", "displayName": "Basic"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .and(header("Authorization", "Bearer oauth-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-oauth", "displayName": "OAuth"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let basic_me = test_client(&server.uri()).myself().await.expect("basic");
+        assert_eq!(basic_me.account_id.as_str(), "acc-basic");
+
+        let cfg = JiraCloudConfig::for_site(SiteId::new("s"), &server.uri()).expect("cfg");
+        let oauth = JiraCloudClient::new(
+            cfg,
+            JiraAuth::OAuthBearer {
+                access_token: SecretToken::new("oauth-access"),
+            },
+        )
+        .expect("client");
+        let oauth_me = oauth.myself().await.expect("oauth");
+        assert_eq!(oauth_me.account_id.as_str(), "acc-oauth");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn redirects_never_reach_another_origin_for_reads_or_writes() {
+        let jira = MockServer::start().await;
+        let other_origin = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(301).insert_header(
+                "Location",
+                format!("{}/rest/api/3/myself", other_origin.uri()).as_str(),
+            ))
+            .mount(&jira)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("{}/rest/api/3/issue/ARCH-1", other_origin.uri()).as_str(),
+            ))
+            .mount(&jira)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&other_origin)
+            .await;
+
+        let client = test_client(&jira.uri());
+        assert!(matches!(
+            client.myself().await,
+            Err(JiraError::InvalidConfiguration(_))
+        ));
+        let write = client
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    summary: Some("x".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(write, Err(JiraError::InvalidConfiguration(_))));
+        other_origin.verify().await;
+    }
+
+    #[test]
+    fn site_url_validation_requires_https_and_normalises_rest_base() {
+        let base = |raw: &str| {
+            JiraCloudConfig::for_site(SiteId::new("s"), raw).map(|c| c.rest_base_url.to_string())
+        };
+        assert_eq!(
+            base("https://example.atlassian.net/").expect("ok"),
+            "https://example.atlassian.net/rest/api/3"
+        );
+        assert_eq!(
+            base("  https://example.atlassian.net/rest/api/3/?x=1#frag ").expect("ok"),
+            "https://example.atlassian.net/rest/api/3"
+        );
+        assert!(base("http://127.0.0.1:8080").is_ok());
+        assert!(base("http://localhost:8080").is_ok());
+        for rejected in [
+            "http://[::2]:8080",
+            "http://127.0.0.1.example.com",
+            "http://example.atlassian.net",
+            "http://localhost.example.com",
+            "ftp://example.atlassian.net",
+            "example.atlassian.net",
+            "",
+        ] {
+            assert!(
+                matches!(base(rejected), Err(JiraError::InvalidConfiguration(_))),
+                "{rejected:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_loopback_is_accepted_over_plain_http() {
+        let cfg = JiraCloudConfig::for_site(SiteId::new("s"), "http://[::1]:8080")
+            .expect("IPv6 loopback must be accepted like 127.0.0.1");
+        assert_eq!(cfg.rest_base_url.as_str(), "http://[::1]:8080/rest/api/3");
+    }
+
+    #[test]
+    fn oauth_gateway_origin_can_be_overridden_but_is_still_validated() {
+        let cfg = JiraCloudConfig::for_oauth_cloud_id_at(
+            SiteId::new("s"),
+            "http://127.0.0.1:9999/",
+            "abc-123",
+        )
+        .expect("loopback gateway for tests");
+        assert_eq!(
+            cfg.rest_base_url.as_str(),
+            "http://127.0.0.1:9999/ex/jira/abc-123/rest/api/3"
+        );
+        assert!(
+            JiraCloudConfig::for_oauth_cloud_id_at(
+                SiteId::new("s"),
+                "http://gateway.example.com",
+                "abc-123"
+            )
+            .is_err(),
+            "non-loopback gateways still require HTTPS"
+        );
+        assert_eq!(ATLASSIAN_API_GATEWAY, "https://api.atlassian.com");
+    }
+
+    #[test]
+    fn oauth_cloud_id_is_validated_before_building_gateway_url() {
+        let cfg = JiraCloudConfig::for_oauth_cloud_id(SiteId::new("s"), " abc-123 ").expect("ok");
+        assert_eq!(
+            cfg.rest_base_url.as_str(),
+            "https://api.atlassian.com/ex/jira/abc-123/rest/api/3"
+        );
+        for rejected in [
+            "", "   ", "../evil", "abc/def", "abc?x=1", "abc#frag", "a b",
+        ] {
+            assert!(
+                JiraCloudConfig::for_oauth_cloud_id(SiteId::new("s"), rejected).is_err(),
+                "{rejected:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_debug_output_never_contains_secrets() {
+        let basic = JiraAuth::PersonalBasic {
+            email: "dev@example.com".into(),
+            token: SecretToken::new("ATATT3x-basic-secret"),
+        };
+        let bearer = JiraAuth::OAuthBearer {
+            access_token: SecretToken::new("bearer-secret"),
+        };
+        let rendered = format!("{basic:?} {bearer:?}");
+        assert!(!rendered.contains("basic-secret"));
+        assert!(!rendered.contains("bearer-secret"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn url_segments_are_percent_encoded_as_utf8() {
+        assert_eq!(url_encode_segment("ARCH-124"), "ARCH-124");
+        assert_eq!(url_encode_segment("a b/c?d#e%"), "a%20b%2Fc%3Fd%23e%25");
+        assert_eq!(url_encode_segment("é"), "%C3%A9");
+        assert_eq!(url_encode_segment("日"), "%E6%97%A5");
+    }
+
+    #[tokio::test]
+    async fn dot_segments_are_rejected_before_any_request_is_sent() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        for segment in [".", ".."] {
+            let results = [
+                client.issue(segment).await.map(|_| ()),
+                client.edit_meta(segment).await.map(|_| ()),
+                client.transitions(segment).await.map(|_| ()),
+                client.changelog(segment).await.map(|_| ()),
+                client.assign(segment, None).await,
+                client.versions(&ProjectKey::new(segment)).await.map(|_| ()),
+            ];
+            for result in results {
+                assert!(
+                    matches!(result, Err(JiraError::Validation { .. })),
+                    "{segment:?}: {result:?}"
+                );
+            }
+        }
+        assert_eq!(
+            request_count(&server).await,
+            0,
+            "dot segments must never reach Jira (they would collapse the path)"
+        );
+        // Dots inside a longer segment remain valid.
+        assert_eq!(url_encode_segment("a..b"), "a..b");
+    }
+
+    #[tokio::test]
+    async fn dynamic_path_segments_cannot_escape_their_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let _ = test_client(&server.uri())
+            .issue("ARCH-1/../../myself?x=1")
+            .await;
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url.path(),
+            "/rest/api/3/issue/ARCH-1%2F..%2F..%2Fmyself%3Fx%3D1"
+        );
+        // Only the client's own `fields` parameter may appear; `?x=1` must not escape.
+        let keys: Vec<String> = requests[0]
+            .url
+            .query_pairs()
+            .map(|(k, _)| k.into_owned())
+            .collect();
+        assert_eq!(keys, vec!["fields".to_owned()]);
     }
 }

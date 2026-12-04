@@ -716,3 +716,393 @@ pub struct JqlParseResult {
     pub valid: bool,
     pub errors: Vec<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_issue() -> Issue {
+        let at = DateTime::parse_from_rfc3339("2026-01-15T09:30:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        Issue {
+            site_id: SiteId::new("site-1"),
+            id: IssueId::new("10001"),
+            key: IssueKey::new("ARCH-124"),
+            project_id: ProjectId::new("10000"),
+            project_key: ProjectKey::new("ARCH"),
+            summary: "Outbox relay design".into(),
+            description_adf: Some(serde_json::json!({"type": "doc", "version": 1, "content": []})),
+            status: Status {
+                id: StatusId::new("3"),
+                name: "In Progress".into(),
+                category: StatusCategory::InProgress,
+            },
+            issue_type: IssueType {
+                id: "10001".into(),
+                name: "Story".into(),
+                subtask: false,
+            },
+            priority: Some(Priority {
+                id: "2".into(),
+                name: "High".into(),
+                icon_url: None,
+            }),
+            assignee: None,
+            reporter: None,
+            labels: vec!["backend".into()],
+            fix_versions: vec!["1.0".into()],
+            parent_key: None,
+            due_date: None,
+            created_at: at,
+            updated_at: at,
+            fetched_at: at,
+            custom_fields: BTreeMap::new(),
+            links: Vec::new(),
+            comment_count: 0,
+            capabilities: IssueCapabilities::default(),
+        }
+    }
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
+    }
+
+    fn version(
+        released: bool,
+        archived: bool,
+        overdue: bool,
+        release: Option<NaiveDate>,
+    ) -> ProjectVersion {
+        ProjectVersion {
+            id: "10100".into(),
+            project_key: ProjectKey::new("ARCH"),
+            name: "1.0".into(),
+            description: None,
+            archived,
+            released,
+            start_date: None,
+            release_date: release,
+            overdue,
+        }
+    }
+
+    #[test]
+    fn account_site_tenant_key_uses_account_and_site_ids() {
+        let site = AccountSite {
+            account_id: AccountId::new("acc-1"),
+            site_id: SiteId::new("site-1"),
+            display_name: "Example".into(),
+            base_url: "https://example.atlassian.net".into(),
+            cloud_id: None,
+            auth_mode: AuthMode::Demo,
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        };
+        assert_eq!(site.tenant_key(), TenantKey::new("acc-1", "site-1"));
+    }
+
+    #[test]
+    fn cache_defaults_match_policy() {
+        assert_eq!(CachePolicy::default(), CachePolicy::FullSelectedProjects);
+        let cfg = CacheConfig::default();
+        assert_eq!(cfg.policy, CachePolicy::FullSelectedProjects);
+        assert!(cfg.allow_offline_reads);
+        assert_eq!(cfg.max_age_hours, 72);
+        assert_eq!(cfg.active_refresh_secs, 60);
+        assert_eq!(cfg.background_sync_secs, 300);
+    }
+
+    #[test]
+    fn status_category_maps_jira_keys_case_insensitively() {
+        assert_eq!(StatusCategory::from_jira_key("new"), StatusCategory::ToDo);
+        assert_eq!(StatusCategory::from_jira_key("To Do"), StatusCategory::ToDo);
+        assert_eq!(
+            StatusCategory::from_jira_key("INDETERMINATE"),
+            StatusCategory::InProgress
+        );
+        assert_eq!(StatusCategory::from_jira_key("Done"), StatusCategory::Done);
+        assert_eq!(
+            StatusCategory::from_jira_key("complete"),
+            StatusCategory::Done
+        );
+        assert_eq!(StatusCategory::from_jira_key(""), StatusCategory::Unknown);
+        assert_eq!(
+            StatusCategory::from_jira_key("undefined"),
+            StatusCategory::Unknown
+        );
+        assert_eq!(StatusCategory::Unknown.label(), "Other");
+        assert_eq!(StatusCategory::InProgress.label(), "In Progress");
+    }
+
+    #[test]
+    fn issue_browser_url_tolerates_trailing_slashes() {
+        let issue = sample_issue();
+        assert_eq!(
+            issue.browser_url("https://example.atlassian.net/"),
+            "https://example.atlassian.net/browse/ARCH-124"
+        );
+        assert_eq!(
+            issue.browser_url("https://example.atlassian.net"),
+            "https://example.atlassian.net/browse/ARCH-124"
+        );
+    }
+
+    #[test]
+    fn issue_deserialises_without_fix_versions_field() {
+        let mut value = serde_json::to_value(sample_issue()).expect("serialise");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("fix_versions");
+        let issue: Issue = serde_json::from_value(value).expect("deserialise");
+        assert!(issue.fix_versions.is_empty());
+    }
+
+    #[test]
+    fn default_issue_patch_is_empty_with_no_changed_fields() {
+        let patch = IssuePatch::default();
+        assert!(patch.is_empty());
+        assert!(patch.changed_fields().is_empty());
+    }
+
+    #[test]
+    fn issue_patch_changed_fields_lists_every_set_field() {
+        let mut patch = IssuePatch {
+            summary: Some("New".into()),
+            description_adf: Some(serde_json::json!({"type": "doc"})),
+            priority_name: Some("Low".into()),
+            labels: Some(Vec::new()),
+            assignee_account_id: Some(None),
+            custom_fields: BTreeMap::new(),
+        };
+        patch
+            .custom_fields
+            .insert("customfield_10010".into(), serde_json::json!(5));
+        assert!(!patch.is_empty());
+        assert_eq!(
+            patch.changed_fields(),
+            vec![
+                "summary",
+                "description",
+                "priority",
+                "labels",
+                "assignee",
+                "customfield_10010"
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_patch_unassign_is_a_change() {
+        let patch = IssuePatch {
+            assignee_account_id: Some(None),
+            ..IssuePatch::default()
+        };
+        assert!(!patch.is_empty());
+        assert_eq!(patch.changed_fields(), vec!["assignee"]);
+    }
+
+    #[test]
+    fn issue_patch_diff_of_unchanged_values_is_empty() {
+        let issue = sample_issue();
+        let patch = IssuePatch::diff(
+            &issue,
+            &issue.summary,
+            Some("High"),
+            &issue.labels,
+            issue.description_adf.clone(),
+        );
+        assert!(patch.is_empty(), "unexpected patch: {patch:?}");
+    }
+
+    #[test]
+    fn issue_patch_diff_contains_only_changed_fields() {
+        let issue = sample_issue();
+        let new_desc = serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Edited"}]}
+        ]});
+        let patch = IssuePatch::diff(
+            &issue,
+            "Outbox relay design v2",
+            Some("High"),
+            &issue.labels,
+            Some(new_desc.clone()),
+        );
+        assert_eq!(patch.summary.as_deref(), Some("Outbox relay design v2"));
+        assert_eq!(patch.description_adf, Some(new_desc));
+        assert!(patch.priority_name.is_none());
+        assert!(patch.labels.is_none());
+        assert_eq!(patch.changed_fields(), vec!["summary", "description"]);
+    }
+
+    #[test]
+    fn issue_patch_diff_detects_priority_and_label_changes() {
+        let issue = sample_issue();
+        let labels = vec!["backend".to_owned(), "urgent".to_owned()];
+        let patch = IssuePatch::diff(
+            &issue,
+            &issue.summary,
+            Some("Low"),
+            &labels,
+            issue.description_adf.clone(),
+        );
+        assert_eq!(patch.priority_name.as_deref(), Some("Low"));
+        assert_eq!(patch.labels, Some(labels));
+    }
+
+    #[test]
+    fn issue_patch_diff_does_not_express_clearing_priority_or_description() {
+        // Current contract: `diff` can only set values, it never emits a clear.
+        let issue = sample_issue();
+        let patch = IssuePatch::diff(&issue, &issue.summary, None, &issue.labels, None);
+        assert!(patch.is_empty());
+    }
+
+    #[test]
+    fn transition_required_fields_filters_optional_fields() {
+        let field = |key: &str, required: bool| FieldMeta {
+            key: key.into(),
+            name: key.into(),
+            required,
+            schema_type: None,
+            allowed_values: Vec::new(),
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert("resolution".into(), field("resolution", true));
+        fields.insert("comment".into(), field("comment", false));
+        let transition = Transition {
+            id: TransitionId::new("31"),
+            name: "Done".into(),
+            to_status: Status {
+                id: StatusId::new("10002"),
+                name: "Done".into(),
+                category: StatusCategory::Done,
+            },
+            has_screen: true,
+            fields,
+        };
+        let required: Vec<&str> = transition
+            .required_fields()
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect();
+        assert_eq!(required, vec!["resolution"]);
+    }
+
+    #[test]
+    fn issue_query_for_jql_uses_first_page_defaults() {
+        let q = IssueQuery::for_jql("project = \"ARCH\"");
+        assert_eq!(q.jql, "project = \"ARCH\"");
+        assert!(q.next_page_token.is_none());
+        assert_eq!(q.max_results, 50);
+        assert!(q.reconcile_issues.is_empty());
+        for f in [
+            "summary",
+            "description",
+            "status",
+            "updated",
+            "comment",
+            "fixVersions",
+        ] {
+            assert!(q.fields.iter().any(|x| x == f), "missing field {f}");
+        }
+    }
+
+    #[test]
+    fn page_request_default_is_first_page_of_fifty() {
+        let p = PageRequest::default();
+        assert_eq!(p.start_at, 0);
+        assert_eq!(p.max_results, 50);
+        assert!(p.cursor.is_none());
+        assert!(p.query.is_none());
+    }
+
+    #[test]
+    fn version_state_precedence_archived_released_overdue() {
+        let today = date(2026, 6, 1);
+        let past = Some(date(2026, 5, 1));
+        assert_eq!(
+            version(true, true, true, past).state(today),
+            VersionState::Archived
+        );
+        assert_eq!(
+            version(true, false, true, past).state(today),
+            VersionState::Released
+        );
+        assert_eq!(
+            version(false, false, true, None).state(today),
+            VersionState::Overdue
+        );
+        assert_eq!(
+            version(false, false, false, past).state(today),
+            VersionState::Overdue
+        );
+        assert_eq!(
+            version(false, false, false, Some(today)).state(today),
+            VersionState::Unreleased
+        );
+        assert_eq!(
+            version(false, false, false, None).state(today),
+            VersionState::Unreleased
+        );
+    }
+
+    #[test]
+    fn version_timing_label_boundaries() {
+        let today = date(2026, 6, 10);
+        let label = |rd: Option<NaiveDate>| version(false, false, false, rd).timing_label(today);
+        assert_eq!(label(Some(date(2026, 6, 15))), "in 5 days");
+        assert_eq!(label(Some(date(2026, 6, 12))), "in 2 days");
+        assert_eq!(label(Some(date(2026, 6, 11))), "tomorrow");
+        assert_eq!(label(Some(today)), "today");
+        assert_eq!(label(Some(date(2026, 6, 9))), "1 day overdue");
+        assert_eq!(label(Some(date(2026, 6, 1))), "9 days overdue");
+        assert_eq!(label(None), "no release date");
+        assert_eq!(
+            version(true, false, false, Some(date(2026, 6, 1))).timing_label(today),
+            "released"
+        );
+        assert_eq!(
+            version(false, true, false, None).timing_label(today),
+            "released"
+        );
+    }
+
+    #[test]
+    fn version_browser_url_tolerates_trailing_slashes() {
+        let v = version(false, false, false, None);
+        assert_eq!(
+            v.browser_url("https://example.atlassian.net//"),
+            "https://example.atlassian.net/projects/ARCH/versions/10100"
+        );
+    }
+
+    #[test]
+    fn search_field_kind_round_trips_and_defaults_unknown_to_description() {
+        for kind in [
+            SearchFieldKind::Key,
+            SearchFieldKind::Summary,
+            SearchFieldKind::Description,
+            SearchFieldKind::Comment,
+        ] {
+            assert_eq!(SearchFieldKind::parse(kind.as_str()), kind);
+        }
+        assert_eq!(
+            SearchFieldKind::parse("worklog"),
+            SearchFieldKind::Description
+        );
+        assert_eq!(SearchFieldKind::parse("KEY"), SearchFieldKind::Description);
+    }
+
+    #[test]
+    fn workspace_preferences_default() {
+        let prefs = WorkspacePreferences::default();
+        assert_eq!(prefs.density, ListDensity::Compact);
+        assert_eq!(prefs.theme, ThemePreference::Dark);
+        assert!(!prefs.sidebar_collapsed);
+        assert!(prefs.open_tab_keys.is_empty());
+        assert!(prefs.active_tab_key.is_none());
+        assert!(prefs.selected_project_key.is_none());
+    }
+}

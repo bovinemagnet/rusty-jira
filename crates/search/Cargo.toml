@@ -10,8 +10,11 @@ rusty-jira-domain.workspace = true
 rusty-jira-storage.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 proptest.workspace = true
 rusty-jira-adf.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

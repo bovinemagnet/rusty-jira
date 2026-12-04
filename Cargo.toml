@@ -73,6 +73,12 @@ wiremock = "0.6"
 [profile.dev]
 debug = "line-tables-only"
 
+# Panics stay `unwind`: the UI turns a panicked background task into a `JoinError` and an error
+# message rather than aborting.
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

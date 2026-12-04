@@ -2,6 +2,7 @@
 //! implementing the exact logical-pixel geometry table from
 //! docs/design/2026-12-04-workspace-ui-design.md §2.5.
 
+use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, issue_type_icon, stroke_icon};
 use crate::tokens::{Palette, status_pill_colors, user_avatar_bg, user_initials};
 use chrono::{DateTime, Utc};
@@ -314,6 +315,7 @@ pub fn render_hierarchy_panes<V: 'static>(
     on_expand_all: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> (AnyElement, AnyElement) {
+    let mono = mono_font(cx);
     let filter_q = tree_filter_text.trim().to_lowercase();
     let epics = collect_epics(&state.issues);
     let no_epic = collect_no_epic_issues(&state.issues);
@@ -364,6 +366,7 @@ pub fn render_hierarchy_panes<V: 'static>(
             Some(is_open),
             pal,
             dark,
+            &mono,
             cx.listener(move |this, _, window, cx| {
                 tog_epic_cb(ek_tog.clone(), this, window, cx);
                 sel_epic_cb(ek.clone(), this, window, cx);
@@ -393,6 +396,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     if has_subs { Some(kid_open) } else { None },
                     pal,
                     dark,
+                    &mono,
                     cx.listener(move |this, _, window, cx| {
                         if has_subs {
                             tog_child_cb(kk_tog.clone(), this, window, cx);
@@ -417,6 +421,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                             None,
                             pal,
                             dark,
+                            &mono,
                             cx.listener(move |this, _, window, cx| {
                                 sel_sub_cb(sk.clone(), this, window, cx);
                             }),
@@ -481,6 +486,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     None,
                     pal,
                     dark,
+                    &mono,
                     cx.listener(move |this, _, window, cx| {
                         sel_cb(ik.clone(), this, window, cx);
                     }),
@@ -792,7 +798,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                                         )
                                         .child(
                                             div()
-                                                .font_family("monospace")
+                                                .font_family(mono.clone())
                                                 .child(epic.key.as_str().to_owned()),
                                         ),
                                 )
@@ -823,7 +829,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                 let av_bg = issue
                     .assignee
                     .as_ref()
-                    .map(|a| user_avatar_bg(&a.display_name))
+                    .map(|a| user_avatar_bg(&a.display_name, pal.dark))
                     .unwrap_or(pal.border);
                 let k_click = issue.key.clone();
                 let sel_cb = on_select_node.clone();
@@ -869,10 +875,11 @@ pub fn render_hierarchy_panes<V: 'static>(
                                             &issue.issue_type.name,
                                             issue.issue_type.subtask,
                                             13.0,
+                                            pal.dark,
                                         ))
                                         .child(
                                             div()
-                                                .font_family("monospace")
+                                                .font_family(mono.clone())
                                                 .text_size(px(11.0))
                                                 .text_color(if is_sel {
                                                     pal.accent
@@ -1046,10 +1053,10 @@ pub fn render_hierarchy_panes<V: 'static>(
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(issue_type_icon("Epic", false, 16.0))
+                                .child(issue_type_icon("Epic", false, 16.0, pal.dark))
                                 .child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(mono.clone())
                                         .text_size(px(12.0))
                                         .text_color(pal.text_secondary)
                                         .child(epic.key.as_str().to_owned()),
@@ -1167,7 +1174,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                                         .text_color(pal.text_muted)
                                         .child(
                                             div()
-                                                .font_family("monospace")
+                                                .font_family(mono.clone())
                                                 .text_color(pal.accent)
                                                 .child(selected_issue.key.as_str().to_owned()),
                                         )
@@ -1196,8 +1203,13 @@ pub fn render_hierarchy_panes<V: 'static>(
                                         .gap_4()
                                         .mt_1()
                                         .text_size(px(12.0))
-                                        .child(dep_list_column("Blocked by", &blocked_by_list, pal))
-                                        .child(dep_list_column("Blocks", &blocks_list, pal)),
+                                        .child(dep_list_column(
+                                            "Blocked by",
+                                            &blocked_by_list,
+                                            pal,
+                                            &mono,
+                                        ))
+                                        .child(dep_list_column("Blocks", &blocks_list, pal, &mono)),
                                 ),
                         )
                         .child(
@@ -1241,6 +1253,7 @@ fn tree_row(
     expanded: Option<bool>,
     pal: &Palette,
     dark: bool,
+    mono: &SharedString,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let sc = status_pill_colors(issue.status.category, dark);
@@ -1279,10 +1292,11 @@ fn tree_row(
             &issue.issue_type.name,
             issue.issue_type.subtask,
             14.0,
+            pal.dark,
         ))
         .child(
             div()
-                .font_family("monospace")
+                .font_family(mono.clone())
                 .text_size(px(11.5))
                 .text_color(if selected { pal.accent } else { pal.text_muted })
                 .flex_shrink_0()
@@ -1317,7 +1331,12 @@ fn tree_row(
         .into_any_element()
 }
 
-fn dep_list_column(title: &str, items: &[(&IssueKey, &str, bool)], pal: &Palette) -> AnyElement {
+fn dep_list_column(
+    title: &str,
+    items: &[(&IssueKey, &str, bool)],
+    pal: &Palette,
+    mono: &SharedString,
+) -> AnyElement {
     let mut col = div()
         .flex()
         .flex_row()
@@ -1348,7 +1367,7 @@ fn dep_list_column(title: &str, items: &[(&IssueKey, &str, bool)], pal: &Palette
                     .border_color(pal.border)
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(mono.clone())
                             .text_size(px(11.5))
                             .text_color(pal.warning_text)
                             .child(key.as_str().to_owned()),

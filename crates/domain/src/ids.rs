@@ -109,4 +109,102 @@ mod tests {
         assert!(!is_valid_issue_key("-12"));
         assert!(!is_valid_issue_key("ARCH-12a"));
     }
+
+    #[test]
+    fn issue_key_validation_trims_surrounding_whitespace() {
+        assert!(is_valid_issue_key("  ARCH-124\t"));
+        assert!(is_valid_issue_key("\nARCH-1\n"));
+    }
+
+    #[test]
+    fn issue_key_validation_rejects_malformed_inputs() {
+        for input in [
+            "",
+            "   ",
+            "-",
+            "ARCH-1-2",
+            "ARCH--1",
+            "AR CH-1",
+            "ARCH- 1",
+            "ARCH-+1",
+            "ARCH-1.0",
+            "_ARCH-1",
+            "ARCH.X-1",
+            "ÄRCH-1",
+            "ARCH-١٢",
+            "ARCH 124",
+            "project = ARCH",
+        ] {
+            assert!(!is_valid_issue_key(input), "{input:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn issue_key_validation_is_case_insensitive_for_project_part() {
+        // Quick lookup accepts lower-case typing; the server canonicalises the key.
+        assert!(is_valid_issue_key("arch-124"));
+        assert!(is_valid_issue_key("Arch-7"));
+    }
+
+    #[test]
+    fn opaque_ids_preserve_value_and_display_verbatim() {
+        let key = IssueKey::new("ARCH-124");
+        assert_eq!(key.as_str(), "ARCH-124");
+        assert_eq!(key.to_string(), "ARCH-124");
+        assert_eq!(IssueKey::from("ARCH-124"), key);
+        assert_eq!(IssueKey::from(String::from("ARCH-124")), key);
+        // No normalisation: identifiers are compared exactly.
+        assert_ne!(IssueKey::new("arch-124"), key);
+        assert_ne!(IssueKey::new(" ARCH-124"), key);
+    }
+
+    #[test]
+    fn opaque_ids_serialise_transparently_as_plain_strings() {
+        let id = AccountId::new("557058:abc-123");
+        let json = serde_json::to_string(&id).expect("serialise");
+        assert_eq!(json, "\"557058:abc-123\"");
+        let back: AccountId = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back, id);
+        assert!(serde_json::from_str::<AccountId>("42").is_err());
+        assert!(serde_json::from_str::<AccountId>("{\"0\":\"x\"}").is_err());
+    }
+
+    #[test]
+    fn tenant_key_requires_both_account_and_site_to_match() {
+        use std::collections::HashSet;
+
+        let a_s1 = TenantKey::new("acc-a", "site-1");
+        let a_s2 = TenantKey::new("acc-a", "site-2");
+        let b_s1 = TenantKey::new("acc-b", "site-1");
+        assert_eq!(a_s1, TenantKey::new("acc-a", "site-1"));
+        assert_ne!(a_s1, a_s2);
+        assert_ne!(a_s1, b_s1);
+
+        let set: HashSet<TenantKey> = [a_s1.clone(), a_s2, b_s1, a_s1].into_iter().collect();
+        assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn tenant_key_does_not_confuse_account_and_site_positions() {
+        assert_ne!(TenantKey::new("x", "y"), TenantKey::new("y", "x"));
+    }
+
+    #[test]
+    fn generation_bump_is_monotonic_and_returns_new_value() {
+        let mut generation = Generation::default();
+        assert_eq!(generation, Generation(0));
+        let first = generation.bump();
+        assert_eq!(first, Generation(1));
+        assert_eq!(generation, first);
+        let second = generation.bump();
+        assert!(second > first);
+        // A stale response tagged with `first` no longer matches the current generation.
+        assert_ne!(first, generation);
+    }
+
+    #[test]
+    fn generation_bump_wraps_without_panicking() {
+        let mut generation = Generation(u64::MAX);
+        assert_eq!(generation.bump(), Generation(0));
+    }
 }

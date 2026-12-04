@@ -76,9 +76,9 @@ Expected: the window opens in the Demo workspace. Note the existing panes, the q
     - one `pub const` per spec §1.1 token as a `u32` hex (`ACCENT: u32 = 0xF08A4B`, …) for use with `gpui::rgb`
   - Version-state pills are added in Task 3.4.
 
-- [ ] **Step 1: Write `rusty.json`, `theme.rs` and `tokens.rs` with the values from spec §1.1 and §1.2**
+- [ ] **Step 1: Write `rusty.json`, `theme.rs` and `tokens.rs` with the values from spec §1.1 and §1.3**
 
-For icons, use the nearest `gpui_component::IconName` variant. List the variants in `gpui-component-0.9.0/src/icon.rs`, and record any shape that differs from spec §1.2 in a doc comment on `type_style`.
+For icons, use the nearest `gpui_component::IconName` variant. List the variants in `gpui-component-0.9.0/src/icon.rs`, and record any shape that differs from spec §1.3 in a doc comment on `type_style`.
 
 - [ ] **Step 2: Verify**
 

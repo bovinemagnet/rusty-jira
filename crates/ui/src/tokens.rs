@@ -5,9 +5,11 @@ use chrono::{DateTime, Utc};
 use gpui::{Hsla, Rgba, rgb, rgba};
 use rusty_jira_domain::*;
 
-/// Exact colour tokens from Workspace UI Design Spec §1.1 (dark-first with light fallback).
-#[derive(Debug, Clone, Copy)]
+/// Colour tokens from Workspace UI Design Spec §1.1 (dark) and §1.2 (light).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
+    /// Whether these are the dark-theme tokens; selects the matching semantic maps (§1.3).
+    pub dark: bool,
     pub bg_window: Rgba,
     pub bg_chrome: Rgba,
     pub bg_list: Rgba,
@@ -55,6 +57,7 @@ impl Palette {
     /// Exact dark-theme tokens from §1.1.
     pub fn dark() -> Self {
         Self {
+            dark: true,
             bg_window: rgb(0x0F1012),
             bg_chrome: rgb(0x121316),
             bg_list: rgb(0x15171A),
@@ -99,9 +102,12 @@ impl Palette {
         }
     }
 
-    /// Companion light theme preserving the same rust accent and contrast ratios.
+    /// Light-theme tokens from §1.2: the same roles as §1.1, tuned so every rendered text pair
+    /// reaches 4.5:1 and every meaningful graphic 3:1. The rust accent is a deeper shade so it
+    /// works as issue-key text on `bg.selected` and under white button labels.
     pub fn light() -> Self {
         Self {
+            dark: false,
             bg_window: rgb(0xF6F7F9),
             bg_chrome: rgb(0xEFF1F4),
             bg_list: rgb(0xFFFFFF),
@@ -123,7 +129,7 @@ impl Palette {
             text_secondary: rgb(0x3B434E),
             text_muted: rgb(0x57606A),
             text_caption: rgb(0x636C76),
-            accent: rgb(0xD96B27),
+            accent: rgb(0xAD4E1A),
             accent_on: rgb(0xFFFFFF),
             warning: rgb(0xC96C1D),
             warning_text: rgb(0x8C450A),
@@ -135,11 +141,11 @@ impl Palette {
             info: rgb(0x286AD4),
             info_text: rgb(0x1C4E9E),
             info_bg: rgb(0xE7F0FD),
-            danger: rgb(0xCF3B2E),
+            danger: rgb(0xBA2E22),
             match_bg: rgb(0xFCE5CF),
             match_text: rgb(0x6A3007),
             overlay_backdrop: Hsla::from(rgba(0x0F121866)),
-            graph_tree_line: rgb(0x9AA2AE),
+            graph_tree_line: rgb(0x808894),
             epic_bg: rgb(0xF3EEFB),
             epic_border: rgb(0xC7B2E8),
             epic_text: rgb(0x6941B0),
@@ -158,7 +164,7 @@ pub struct PillColors {
     pub bg: Rgba,
 }
 
-/// §1.2 Semantic map for StatusCategory (status colour follows category; label is actual status name).
+/// §1.3 Semantic map for StatusCategory (status colour follows category; label is actual status name).
 pub fn status_pill_colors(category: StatusCategory, dark: bool) -> PillColors {
     if dark {
         match category {
@@ -199,7 +205,7 @@ pub fn status_pill_colors(category: StatusCategory, dark: bool) -> PillColors {
     }
 }
 
-/// §1.2 Semantic map for ProjectVersion state.
+/// §1.3 Semantic map for ProjectVersion state.
 pub fn version_state_colors(state: VersionState, dark: bool) -> PillColors {
     if dark {
         match state {
@@ -250,54 +256,86 @@ pub fn version_state_colors(state: VersionState, dark: bool) -> PillColors {
     }
 }
 
-/// §1.2 Semantic colour for issue type.
-pub fn issue_type_color(type_name: &str, subtask: bool) -> Rgba {
-    if subtask {
-        return rgb(0x8B949E);
-    }
-    match type_name.to_ascii_lowercase().as_str() {
-        "epic" => rgb(0xB48EF0),
-        "story" => rgb(0x4CB57A),
-        "task" => rgb(0x5A9BF6),
-        "bug" => rgb(0xF06A5A),
-        _ => rgb(0x8B949E),
-    }
-}
-
-/// §1.2 Semantic colour for priority.
-pub fn priority_color(priority_name: &str) -> Rgba {
-    match priority_name.to_ascii_lowercase().as_str() {
-        "highest" | "blocker" | "critical" => rgb(0xF06A5A),
-        "high" | "major" => rgb(0xF0954A),
-        "medium" => rgb(0xD9B24A),
-        _ => rgb(0x6EA8FE),
+/// §1.3 Semantic colour for issue type (stroke icons, 3:1 on list, inspector and card surfaces).
+pub fn issue_type_color(type_name: &str, subtask: bool, dark: bool) -> Rgba {
+    let kind = if subtask {
+        "sub-task".to_owned()
+    } else {
+        type_name.to_ascii_lowercase()
+    };
+    match (kind.as_str(), dark) {
+        ("epic", true) => rgb(0xB48EF0),
+        ("story", true) => rgb(0x4CB57A),
+        ("task", true) => rgb(0x5A9BF6),
+        ("bug", true) => rgb(0xF06A5A),
+        (_, true) => rgb(0x8B949E),
+        ("epic", false) => rgb(0x8250DF),
+        ("story", false) => rgb(0x2B8A56),
+        ("task", false) => rgb(0x286AD4),
+        ("bug", false) => rgb(0xBA2E22),
+        (_, false) => rgb(0x6E7781),
     }
 }
 
-/// Deterministic project initial tile colours (warm rust, slate blue, forest green, plum).
-pub fn project_tile_colors(key: &str) -> (Rgba, Rgba) {
+/// §1.3 Semantic colour for priority (stroke icons, 3:1 on list, inspector and card surfaces).
+pub fn priority_color(priority_name: &str, dark: bool) -> Rgba {
+    let level = match priority_name.to_ascii_lowercase().as_str() {
+        "highest" | "blocker" | "critical" => 0,
+        "high" | "major" => 1,
+        "medium" => 2,
+        _ => 3,
+    };
+    match (level, dark) {
+        (0, true) => rgb(0xF06A5A),
+        (1, true) => rgb(0xF0954A),
+        (2, true) => rgb(0xD9B24A),
+        (_, true) => rgb(0x6EA8FE),
+        (0, false) => rgb(0xBA2E22),
+        (1, false) => rgb(0xC96C1D),
+        (2, false) => rgb(0x9A6700),
+        (_, false) => rgb(0x3B78E7),
+    }
+}
+
+/// Deterministic project initial tile colours (warm rust, slate blue, forest green, plum),
+/// returned as `(background, initial)`.
+pub fn project_tile_colors(key: &str, dark: bool) -> (Rgba, Rgba) {
     let hash = key.bytes().fold(0usize, |acc, b| {
         acc.wrapping_mul(31).wrapping_add(b as usize)
     });
-    match hash % 4 {
-        0 => (rgb(0x3A2A1E), rgb(0xF3B48A)),
-        1 => (rgb(0x1D2B3F), rgb(0x9EC5FF)),
-        2 => (rgb(0x1E2E25), rgb(0x8FD8AE)),
-        _ => (rgb(0x2E2240), rgb(0xD9B8FA)),
+    match (hash % 4, dark) {
+        (0, true) => (rgb(0x3A2A1E), rgb(0xF3B48A)),
+        (1, true) => (rgb(0x1D2B3F), rgb(0x9EC5FF)),
+        (2, true) => (rgb(0x1E2E25), rgb(0x8FD8AE)),
+        (_, true) => (rgb(0x2E2240), rgb(0xD9B8FA)),
+        (0, false) => (rgb(0xFBE3D3), rgb(0x8A3A0E)),
+        (1, false) => (rgb(0xDDE9FC), rgb(0x1C4E9E)),
+        (2, false) => (rgb(0xDDF2E5), rgb(0x1B633C)),
+        (_, false) => (rgb(0xEDE3FA), rgb(0x5B2E9E)),
     }
 }
 
-/// Deterministic avatar pill background for assignee/user display names.
-pub fn user_avatar_bg(name: &str) -> Rgba {
+/// Deterministic avatar background for user display names; initials use `text.primary` or
+/// `text.strong` on it.
+pub fn user_avatar_bg(name: &str, dark: bool) -> Rgba {
     let hash = name.bytes().fold(0usize, |acc, b| {
         acc.wrapping_mul(33).wrapping_add(b as usize)
     });
-    match hash % 4 {
-        0 => rgb(0x2B3A55),
-        1 => rgb(0x2D4236),
-        2 => rgb(0x3B2D4D),
-        _ => rgb(0x4A3524),
+    match (hash % 4, dark) {
+        (0, true) => rgb(0x2B3A55),
+        (1, true) => rgb(0x2D4236),
+        (2, true) => rgb(0x3B2D4D),
+        (_, true) => rgb(0x4A3524),
+        (0, false) => rgb(0xD6E2F5),
+        (1, false) => rgb(0xD5EBDD),
+        (2, false) => rgb(0xE4D9F3),
+        (_, false) => rgb(0xF3DDCB),
     }
+}
+
+/// Text colour for inline `code` spans in rendered ADF, drawn on `bg.hover`.
+pub fn code_text_color(dark: bool) -> Rgba {
+    if dark { rgb(0xE9C9A8) } else { rgb(0x8A3A0E) }
 }
 
 pub fn user_initials(name: &str) -> String {
@@ -380,7 +418,7 @@ pub fn host_from_url(base_url: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::Duration;
 
@@ -408,5 +446,423 @@ mod tests {
             format_loaded_summary(50, Some(128), true),
             "50 of 128 loaded"
         );
+    }
+
+    /// WCAG 2.x relative luminance of an opaque sRGB colour.
+    fn relative_luminance(colour: Rgba) -> f32 {
+        let linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(colour.r) + 0.7152 * linear(colour.g) + 0.0722 * linear(colour.b)
+    }
+
+    /// WCAG 2.x contrast ratio between two opaque colours, from 1.0 to 21.0.
+    pub(crate) fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_reference_values() {
+        assert!((contrast_ratio(rgb(0x000000), rgb(0xFFFFFF)) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(rgb(0x777777), rgb(0xFFFFFF)) - 4.48).abs() < 0.01);
+        assert!((contrast_ratio(rgb(0xFFFFFF), rgb(0xFFFFFF)) - 1.0).abs() < 0.001);
+    }
+
+    /// WCAG 1.4.3 minimum for normal-size text. Only the 21 px issue summary counts as large
+    /// text, and it uses `text.strong`, which clears 4.5:1 anyway, so one minimum covers all.
+    const TEXT: f32 = 4.5;
+    /// WCAG 1.4.11 minimum for meaningful graphics: status dots, icons, focus ring, selection bar.
+    const GRAPHIC: f32 = 3.0;
+
+    /// A foreground drawn on a background in the running UI, with the minimum it must reach.
+    struct Pair {
+        name: String,
+        fg: Rgba,
+        bg: Rgba,
+        min: f32,
+    }
+
+    fn pair(name: impl Into<String>, fg: Rgba, bg: Rgba, min: f32) -> Pair {
+        Pair {
+            name: name.into(),
+            fg,
+            bg,
+            min,
+        }
+    }
+
+    /// Surfaces that carry body text: panes, chrome, raised cards, inputs and row states.
+    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 9] {
+        [
+            ("bg.chrome", p.bg_chrome),
+            ("bg.list", p.bg_list),
+            ("bg.inspector", p.bg_inspector),
+            ("bg.raised", p.bg_raised),
+            ("bg.input", p.bg_input),
+            ("bg.selected", p.bg_selected),
+            ("bg.hover", p.bg_hover),
+            ("bg.tab_bar", p.bg_tab_bar),
+            ("bg.status_bar", p.bg_status_bar),
+        ]
+    }
+
+    /// Surfaces an issue-type or priority icon is drawn on (list rows, inspector, cards).
+    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 5] {
+        [
+            ("bg.list", p.bg_list),
+            ("bg.selected", p.bg_selected),
+            ("bg.inspector", p.bg_inspector),
+            ("bg.raised", p.bg_raised),
+            ("bg.chrome", p.bg_chrome),
+        ]
+    }
+
+    /// Palette token pairs that are actually rendered together (§1.1, §1.2).
+    fn token_pairs(p: &Palette) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        for (surface, bg) in text_surfaces(p) {
+            for (token, fg) in [
+                ("text.primary", p.text_primary),
+                ("text.strong", p.text_strong),
+                ("text.secondary", p.text_secondary),
+                ("text.muted", p.text_muted),
+                ("text.caption", p.text_caption),
+            ] {
+                pairs.push(pair(format!("{token} on {surface}"), fg, bg, TEXT));
+            }
+        }
+        // Issue keys, links and the active pane title are drawn in the accent at 12–13 px.
+        for (surface, bg) in [
+            ("bg.list", p.bg_list),
+            ("bg.selected", p.bg_selected),
+            ("bg.inspector", p.bg_inspector),
+            ("bg.raised", p.bg_raised),
+            ("bg.input", p.bg_input),
+        ] {
+            pairs.push(pair(
+                format!("accent text on {surface}"),
+                p.accent,
+                bg,
+                TEXT,
+            ));
+            // Selection bar, focus ring and selected outlines.
+            pairs.push(pair(
+                format!("accent ring on {surface}"),
+                p.accent,
+                bg,
+                GRAPHIC,
+            ));
+        }
+        pairs.push(pair("accent.on on accent", p.accent_on, p.accent, TEXT));
+        pairs.push(pair(
+            "text.secondary on bg.kbd",
+            p.text_secondary,
+            p.bg_kbd,
+            TEXT,
+        ));
+        // Status bar, settings coverage, release timing and inline messages.
+        for (surface, bg) in [
+            ("bg.status_bar", p.bg_status_bar),
+            ("bg.list", p.bg_list),
+            ("bg.selected", p.bg_selected),
+            ("bg.inspector", p.bg_inspector),
+            ("bg.raised", p.bg_raised),
+            ("bg.input", p.bg_input),
+        ] {
+            for (token, fg) in [
+                ("info.text", p.info_text),
+                ("success.text", p.success_text),
+                ("warning.text", p.warning_text),
+                ("danger", p.danger),
+            ] {
+                pairs.push(pair(format!("{token} on {surface}"), fg, bg, TEXT));
+            }
+            for (token, fg) in [
+                ("success", p.success),
+                ("info", p.info),
+                ("warning", p.warning),
+                ("danger", p.danger),
+            ] {
+                pairs.push(pair(format!("{token} dot on {surface}"), fg, bg, GRAPHIC));
+            }
+        }
+        pairs.push(pair(
+            "warning.text on warning.bg",
+            p.warning_text,
+            p.warning_bg,
+            TEXT,
+        ));
+        pairs.push(pair(
+            "success.text on success.bg",
+            p.success_text,
+            p.success_bg,
+            TEXT,
+        ));
+        pairs.push(pair("info.text on info.bg", p.info_text, p.info_bg, TEXT));
+        pairs.push(pair(
+            "match.text on match.bg",
+            p.match_text,
+            p.match_bg,
+            TEXT,
+        ));
+        pairs.push(pair("epic.text on epic.bg", p.epic_text, p.epic_bg, TEXT));
+        // Hierarchy graph: structure lines and blocking arrows.
+        pairs.push(pair(
+            "graph tree line on bg.graph",
+            p.graph_tree_line,
+            p.bg_graph,
+            GRAPHIC,
+        ));
+        pairs.push(pair(
+            "warning arrow on bg.graph",
+            p.warning,
+            p.bg_graph,
+            GRAPHIC,
+        ));
+        pairs
+    }
+
+    /// Semantic-map pairs (§1.3) resolved for the palette's mode.
+    fn semantic_map_pairs(p: &Palette) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        let pills = [
+            (
+                "status ToDo",
+                status_pill_colors(StatusCategory::ToDo, p.dark),
+            ),
+            (
+                "status InProgress",
+                status_pill_colors(StatusCategory::InProgress, p.dark),
+            ),
+            (
+                "status Done",
+                status_pill_colors(StatusCategory::Done, p.dark),
+            ),
+            (
+                "version Unreleased",
+                version_state_colors(VersionState::Unreleased, p.dark),
+            ),
+            (
+                "version Overdue",
+                version_state_colors(VersionState::Overdue, p.dark),
+            ),
+            (
+                "version Released",
+                version_state_colors(VersionState::Released, p.dark),
+            ),
+            (
+                "version Archived",
+                version_state_colors(VersionState::Archived, p.dark),
+            ),
+        ];
+        for (name, pill) in pills {
+            pairs.push(pair(
+                format!("{name} text on pill"),
+                pill.text,
+                pill.bg,
+                TEXT,
+            ));
+            pairs.push(pair(
+                format!("{name} dot on pill"),
+                pill.dot,
+                pill.bg,
+                GRAPHIC,
+            ));
+            // Quick lookup, content search, hierarchy cards and release rows draw the status
+            // label and dot straight on the row, without the pill background.
+            for (surface, bg) in [
+                ("bg.list", p.bg_list),
+                ("bg.selected", p.bg_selected),
+                ("bg.inspector", p.bg_inspector),
+                ("bg.raised", p.bg_raised),
+                ("bg.input", p.bg_input),
+                ("bg.graph", p.bg_graph),
+            ] {
+                pairs.push(pair(
+                    format!("{name} text on {surface}"),
+                    pill.text,
+                    bg,
+                    TEXT,
+                ));
+                pairs.push(pair(
+                    format!("{name} dot on {surface}"),
+                    pill.dot,
+                    bg,
+                    GRAPHIC,
+                ));
+            }
+        }
+        for (surface, bg) in icon_surfaces(p) {
+            for (type_name, subtask) in [
+                ("Epic", false),
+                ("Story", false),
+                ("Task", false),
+                ("Bug", false),
+                ("Sub-task", true),
+            ] {
+                let colour = issue_type_color(type_name, subtask, p.dark);
+                pairs.push(pair(
+                    format!("{type_name} icon on {surface}"),
+                    colour,
+                    bg,
+                    GRAPHIC,
+                ));
+            }
+            for priority in ["Highest", "High", "Medium", "Low"] {
+                let colour = priority_color(priority, p.dark);
+                pairs.push(pair(
+                    format!("{priority} priority on {surface}"),
+                    colour,
+                    bg,
+                    GRAPHIC,
+                ));
+            }
+        }
+        for key in ["ARCH", "PLAT", "WEB", "OPS", "DATA", "MOB", "SEC", "API"] {
+            let (bg, fg) = project_tile_colors(key, p.dark);
+            pairs.push(pair(format!("{key} tile initial"), fg, bg, TEXT));
+        }
+        for name in [
+            "Ada Byron",
+            "Grace Hopper",
+            "Alan Turing",
+            "Edsger Dijkstra",
+            "Barbara Liskov",
+        ] {
+            let bg = user_avatar_bg(name, p.dark);
+            pairs.push(pair(
+                format!("text.primary on {name} avatar"),
+                p.text_primary,
+                bg,
+                TEXT,
+            ));
+            pairs.push(pair(
+                format!("text.strong on {name} avatar"),
+                p.text_strong,
+                bg,
+                TEXT,
+            ));
+        }
+        pairs.push(pair(
+            "ADF code on bg.hover",
+            code_text_color(p.dark),
+            p.bg_hover,
+            TEXT,
+        ));
+        pairs
+    }
+
+    /// Every pair below its minimum, formatted with the measured ratio.
+    fn failures(pairs: &[Pair]) -> Vec<String> {
+        pairs
+            .iter()
+            .filter_map(|pair| {
+                let ratio = contrast_ratio(pair.fg, pair.bg);
+                (ratio < pair.min).then(|| format!("{}: {ratio:.2} < {}", pair.name, pair.min))
+            })
+            .collect()
+    }
+
+    /// Pairs in the frozen dark palette (§1.1) that miss their minimum. They are reported for a
+    /// design decision rather than fixed here, because the dark tokens are exact spec values.
+    const KNOWN_DARK_SHORTFALLS: &[&str] = &[
+        // `#4A5059` on `#111214` measures 2.31:1.
+        "graph tree line on bg.graph",
+    ];
+
+    #[test]
+    fn light_palette_meets_contrast_minimums() {
+        let failed = failures(&token_pairs(&Palette::light()));
+        assert!(
+            failed.is_empty(),
+            "light palette contrast failures:\n{}",
+            failed.join("\n")
+        );
+    }
+
+    #[test]
+    fn dark_palette_meets_contrast_minimums_apart_from_reported_shortfalls() {
+        let failed = failures(&token_pairs(&Palette::dark()));
+        let unexpected: Vec<_> = failed
+            .iter()
+            .filter(|f| {
+                !KNOWN_DARK_SHORTFALLS
+                    .iter()
+                    .any(|known| f.starts_with(known))
+            })
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "dark palette contrast failures:\n{failed:#?}"
+        );
+    }
+
+    #[test]
+    fn light_semantic_maps_meet_contrast_minimums() {
+        let failed = failures(&semantic_map_pairs(&Palette::light()));
+        assert!(
+            failed.is_empty(),
+            "light semantic map failures:\n{}",
+            failed.join("\n")
+        );
+    }
+
+    #[test]
+    fn dark_semantic_maps_meet_contrast_minimums() {
+        let failed = failures(&semantic_map_pairs(&Palette::dark()));
+        assert!(
+            failed.is_empty(),
+            "dark semantic map failures:\n{}",
+            failed.join("\n")
+        );
+    }
+
+    /// A tinted chip follows its theme's polarity: dark text on a pale chip in the light theme,
+    /// pale text on a dark chip in the dark theme. A map that ignores the mode fails this even
+    /// when its own pair happens to contrast well.
+    #[test]
+    fn tinted_chips_follow_the_theme_polarity() {
+        for p in [Palette::dark(), Palette::light()] {
+            let page_is_dark = relative_luminance(p.bg_list) < relative_luminance(p.text_primary);
+            let mut chips: Vec<(String, Rgba, Rgba)> = Vec::new();
+            for key in ["ARCH", "PLAT", "WEB", "OPS"] {
+                let (bg, fg) = project_tile_colors(key, p.dark);
+                chips.push((format!("{key} tile"), fg, bg));
+            }
+            for name in [
+                "Ada Byron",
+                "Grace Hopper",
+                "Alan Turing",
+                "Edsger Dijkstra",
+            ] {
+                chips.push((
+                    format!("{name} avatar"),
+                    p.text_primary,
+                    user_avatar_bg(name, p.dark),
+                ));
+            }
+            for category in [
+                StatusCategory::ToDo,
+                StatusCategory::InProgress,
+                StatusCategory::Done,
+            ] {
+                let pill = status_pill_colors(category, p.dark);
+                chips.push((format!("{category:?} pill"), pill.text, pill.bg));
+            }
+            for (name, fg, bg) in chips {
+                let chip_is_dark = relative_luminance(bg) < relative_luminance(fg);
+                assert_eq!(
+                    chip_is_dark,
+                    page_is_dark,
+                    "{name} should match the {} theme",
+                    if p.dark { "dark" } else { "light" }
+                );
+            }
+        }
     }
 }

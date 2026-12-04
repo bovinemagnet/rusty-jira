@@ -117,3 +117,103 @@ impl JiraError {
         matches!(self, Self::RateLimited { .. } | Self::Transient { .. })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rate_limits_and_transient_failures_are_retryable_reads() {
+        assert!(
+            JiraError::RateLimited {
+                retry_after_secs: Some(3)
+            }
+            .is_retryable_read()
+        );
+        assert!(
+            JiraError::Transient {
+                status: Some(503),
+                message: "unavailable".into()
+            }
+            .is_retryable_read()
+        );
+        for err in [
+            JiraError::Unauthorized("x".into()),
+            JiraError::Forbidden("x".into()),
+            JiraError::NotFound("x".into()),
+            JiraError::AmbiguousMutation("x".into()),
+            JiraError::Conflict {
+                message: "x".into(),
+                fields: Vec::new(),
+            },
+            JiraError::Cancelled,
+            JiraError::Storage("x".into()),
+        ] {
+            assert!(!err.is_retryable_read(), "{err:?} must not be retried");
+        }
+    }
+
+    #[test]
+    fn actionable_message_lists_validation_field_errors() {
+        let mut field_errors = BTreeMap::new();
+        field_errors.insert("summary".to_owned(), "required".to_owned());
+        field_errors.insert("priority".to_owned(), "invalid".to_owned());
+        let msg = JiraError::Validation {
+            message: "bad input".into(),
+            field_errors,
+        }
+        .actionable_message();
+        assert_eq!(
+            msg,
+            "Validation failed (bad input): priority: invalid; summary: required"
+        );
+
+        let plain = JiraError::Validation {
+            message: "bad input".into(),
+            field_errors: BTreeMap::new(),
+        }
+        .actionable_message();
+        assert_eq!(plain, "Jira rejected the input: bad input");
+    }
+
+    #[test]
+    fn actionable_message_distinguishes_rate_limit_and_transient_variants() {
+        assert_eq!(
+            JiraError::RateLimited {
+                retry_after_secs: Some(7)
+            }
+            .actionable_message(),
+            "Jira rate limit reached. Retrying in 7s."
+        );
+        assert!(
+            JiraError::RateLimited {
+                retry_after_secs: None
+            }
+            .actionable_message()
+            .contains("Backing off")
+        );
+        assert!(
+            JiraError::Transient {
+                status: Some(502),
+                message: "bad gateway".into()
+            }
+            .actionable_message()
+            .contains("HTTP 502")
+        );
+        assert!(
+            JiraError::Transient {
+                status: None,
+                message: "reset".into()
+            }
+            .actionable_message()
+            .starts_with("Network error")
+        );
+    }
+
+    #[test]
+    fn ambiguous_mutation_message_asks_for_refresh_before_retry() {
+        let msg = JiraError::AmbiguousMutation("timeout".into()).actionable_message();
+        assert!(msg.contains("Refresh"));
+        assert!(msg.contains("before retrying"));
+    }
+}

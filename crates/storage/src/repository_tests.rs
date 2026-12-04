@@ -1,0 +1,1653 @@
+//! Repository, tenant-isolation and FTS5 consistency tests for `SqliteStorage`.
+
+use super::*;
+use rusty_jira_adf::AdfDocument;
+
+fn ts(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .expect("valid timestamp")
+        .with_timezone(&Utc)
+}
+
+fn site(acc: &str, site_id: &str) -> AccountSite {
+    AccountSite {
+        account_id: AccountId::new(acc),
+        site_id: SiteId::new(site_id),
+        display_name: format!("{acc}@{site_id}"),
+        base_url: "https://example.atlassian.net".into(),
+        cloud_id: None,
+        auth_mode: AuthMode::Demo,
+        cache_config: CacheConfig::default(),
+        created_at: ts("2026-01-01T00:00:00Z"),
+    }
+}
+
+fn tenant(storage: &SqliteStorage, acc: &str, site_id: &str) -> TenantKey {
+    let s = site(acc, site_id);
+    storage.upsert_account_site(&s).expect("register site");
+    s.tenant_key()
+}
+
+fn user(id: &str, name: &str) -> UserRef {
+    UserRef {
+        account_id: UserAccountId::new(id),
+        display_name: name.into(),
+        email_address: None,
+        avatar_url: None,
+    }
+}
+
+fn issue(id: &str, key: &str, project: &str, summary: &str, desc: Option<&str>) -> Issue {
+    let at = ts("2026-02-01T10:00:00Z");
+    Issue {
+        site_id: SiteId::new("ignored"),
+        id: IssueId::new(id),
+        key: IssueKey::new(key),
+        project_id: ProjectId::new(format!("p-{project}")),
+        project_key: ProjectKey::new(project),
+        summary: summary.into(),
+        description_adf: desc.map(|d| AdfDocument::from_plain_text(d).into_value()),
+        status: Status {
+            id: StatusId::new("1"),
+            name: "Open".into(),
+            category: StatusCategory::ToDo,
+        },
+        issue_type: IssueType {
+            id: "10001".into(),
+            name: "Task".into(),
+            subtask: false,
+        },
+        priority: None,
+        assignee: None,
+        reporter: None,
+        labels: Vec::new(),
+        fix_versions: Vec::new(),
+        parent_key: None,
+        due_date: None,
+        created_at: at,
+        updated_at: at,
+        fetched_at: at,
+        custom_fields: BTreeMap::new(),
+        links: Vec::new(),
+        comment_count: 0,
+        capabilities: IssueCapabilities::default(),
+    }
+}
+
+fn comment(id: &str, issue_id: &str, text: &str, author: &str, created: &str) -> Comment {
+    Comment {
+        id: CommentId::new(id),
+        issue_id: IssueId::new(issue_id),
+        author: user(&format!("u-{author}"), author),
+        body_adf: AdfDocument::from_plain_text(text).into_value(),
+        created_at: ts(created),
+        updated_at: ts(created),
+        fetched_at: ts(created),
+    }
+}
+
+const FULL: CachePolicy = CachePolicy::FullSelectedProjects;
+
+fn upsert(storage: &SqliteStorage, t: &TenantKey, issues: &[Issue]) {
+    storage
+        .upsert_issues(t, FULL, issues)
+        .expect("upsert issues");
+}
+
+fn hits(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<RawSearchMatch> {
+    storage
+        .search_fts(t, expr, &SearchFilter::default(), 100)
+        .expect("fts query")
+}
+
+fn hit_keys(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<String> {
+    let mut keys: Vec<String> = hits(storage, t, expr)
+        .into_iter()
+        .map(|m| m.issue_key.as_str().to_owned())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Verifies the external-content FTS5 index exactly matches `search_documents`.
+fn assert_fts_consistent(storage: &SqliteStorage) {
+    let conn = storage.lock_conn().expect("lock");
+    conn.execute(
+        "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )
+    .expect("FTS5 index must match search_documents");
+}
+
+fn count(storage: &SqliteStorage, sql: &str, t: &TenantKey) -> i64 {
+    let conn = storage.lock_conn().expect("lock");
+    conn.query_row(
+        sql,
+        params![t.account_id.as_str(), t.site_id.as_str()],
+        |r| r.get(0),
+    )
+    .expect("count query")
+}
+
+fn doc_count(storage: &SqliteStorage, t: &TenantKey) -> i64 {
+    count(
+        storage,
+        "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2",
+        t,
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Migrations
+// -----------------------------------------------------------------------------
+
+#[test]
+fn reopening_file_database_reapplies_migration_idempotently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("cache.db");
+
+    {
+        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let t = tenant(&storage, "acc", "site");
+        upsert(
+            &storage,
+            &t,
+            &[issue(
+                "1",
+                "ARCH-1",
+                "ARCH",
+                "Persisted ticket",
+                Some("body"),
+            )],
+        );
+    }
+
+    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let t = site("acc", "site").tenant_key();
+    let found = storage
+        .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        .expect("read");
+    assert_eq!(
+        found.map(|i| i.summary),
+        Some("Persisted ticket".to_owned())
+    );
+    assert_eq!(hit_keys(&storage, &t, "\"Persisted\""), vec!["ARCH-1"]);
+
+    let conn = storage.lock_conn().expect("lock");
+    let versions: Vec<i64> = conn
+        .prepare("SELECT version FROM schema_migrations")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(versions, vec![1]);
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .expect("journal mode");
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    let fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .expect("fk pragma");
+    assert_eq!(fk, 1);
+}
+
+#[test]
+fn issues_require_a_registered_tenant() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let unregistered = TenantKey::new("ghost", "nowhere");
+    let result = storage.upsert_issues(
+        &unregistered,
+        FULL,
+        &[issue("1", "ARCH-1", "ARCH", "Orphan", None)],
+    );
+    assert!(matches!(result, Err(JiraError::Storage(_))));
+    assert!(
+        storage
+            .list_issues(&unregistered, None, None, 10, 0)
+            .expect("list")
+            .is_empty()
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Tenant isolation
+// -----------------------------------------------------------------------------
+
+struct Seeded {
+    tenant: TenantKey,
+    word: &'static str,
+}
+
+fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static str) -> Seeded {
+    let t = tenant(storage, acc, site_id);
+    // Identical IDs and keys across tenants: only the tenant partition differs.
+    let mut i = issue(
+        "100",
+        "ARCH-1",
+        "ARCH",
+        &format!("{word} summary"),
+        Some(word),
+    );
+    i.assignee = Some(user("u-shared", "Shared User"));
+    upsert(storage, &t, std::slice::from_ref(&i));
+    storage
+        .upsert_projects(
+            &t,
+            FULL,
+            &[Project {
+                id: ProjectId::new("p-ARCH"),
+                key: ProjectKey::new("ARCH"),
+                name: format!("{word} project"),
+                project_type_key: None,
+                style: None,
+                avatar_url: None,
+                is_favourite: false,
+            }],
+        )
+        .expect("projects");
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[comment(
+                "c-1",
+                "100",
+                &format!("{word}comment"),
+                word,
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+    storage
+        .upsert_sync_state(
+            &t,
+            &SyncState {
+                scope: "project:ARCH".into(),
+                watermark: Some(ts("2026-02-03T00:00:00Z")),
+                last_completed_at: Some(ts("2026-02-03T00:00:00Z")),
+                indexed_issues: 1,
+                indexed_comments: 1,
+                comments_complete: true,
+                last_error: Some(word.into()),
+            },
+        )
+        .expect("sync state");
+    storage
+        .save_view(
+            &t,
+            &SavedView {
+                id: SavedViewId::new("v-1"),
+                name: format!("{word} view"),
+                jql: "project = ARCH".into(),
+                project_key: None,
+                columns: vec!["key".into()],
+                group_by: None,
+                created_at: ts("2026-02-01T00:00:00Z"),
+            },
+        )
+        .expect("view");
+    storage
+        .save_draft(
+            &t,
+            FULL,
+            &Draft {
+                id: DraftId::new("d-1"),
+                issue_id: i.id.clone(),
+                issue_key: i.key.clone(),
+                kind: DraftKind::Comment,
+                payload_json: format!("{{\"text\":\"{word}\"}}"),
+                updated_at: ts("2026-02-01T00:00:00Z"),
+            },
+        )
+        .expect("draft");
+    let prefs = WorkspacePreferences {
+        selected_project_key: Some(ProjectKey::new(word)),
+        ..WorkspacePreferences::default()
+    };
+    storage.save_preferences(&t, &prefs).expect("prefs");
+    storage.record_recent_issue(&t, FULL, &i).expect("recent");
+    assert!(
+        storage
+            .toggle_favourite_issue(&t, &i.key)
+            .expect("favourite")
+    );
+    Seeded { tenant: t, word }
+}
+
+fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str]) {
+    let t = &s.tenant;
+    let key = IssueKey::new("ARCH-1");
+    let id = IssueId::new("100");
+    let summary = format!("{} summary", s.word);
+
+    let by_key = storage
+        .get_issue_by_key(t, &key)
+        .expect("by key")
+        .expect("present");
+    assert_eq!(by_key.summary, summary);
+    let by_id = storage
+        .get_issue_by_id(t, &id)
+        .expect("by id")
+        .expect("present");
+    assert_eq!(by_id.summary, summary);
+    let listed = storage
+        .list_issues(
+            t,
+            Some(&ProjectKey::new("ARCH")),
+            Some(&UserAccountId::new("u-shared")),
+            10,
+            0,
+        )
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].summary, summary);
+    let quick = storage.quick_lookup_issues(t, "ARCH", 10).expect("quick");
+    assert_eq!(quick.len(), 1);
+    assert_eq!(quick[0].summary, summary);
+
+    let projects = storage.list_projects(t).expect("projects");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, format!("{} project", s.word));
+
+    let comments = storage.list_comments(t, &id).expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].author.display_name, s.word);
+
+    let state = storage
+        .get_sync_state(t, "project:ARCH")
+        .expect("state")
+        .expect("present");
+    assert_eq!(state.last_error.as_deref(), Some(s.word));
+    let coverage = storage.index_coverage(t, FULL).expect("coverage");
+    assert_eq!(coverage.indexed_issues, 1);
+    assert_eq!(coverage.indexed_comments, 1);
+
+    let views = storage.list_saved_views(t).expect("views");
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, format!("{} view", s.word));
+    let drafts = storage.list_drafts_for_issue(t, &id).expect("drafts");
+    assert_eq!(drafts.len(), 1);
+    assert!(drafts[0].payload_json.contains(s.word));
+    let prefs = storage.load_preferences(t).expect("prefs");
+    assert_eq!(prefs.selected_project_key, Some(ProjectKey::new(s.word)));
+    assert_eq!(storage.list_recent_issues(t, 10).expect("recent").len(), 1);
+    assert_eq!(storage.list_favourite_issues(t).expect("favs"), vec![key]);
+
+    assert_eq!(
+        hit_keys(storage, t, &format!("\"{}\"", s.word)),
+        vec!["ARCH-1"]
+    );
+    assert_eq!(
+        storage
+            .search_literal(
+                t,
+                &format!("{}comment", s.word),
+                &SearchFilter::default(),
+                10
+            )
+            .expect("literal")
+            .len(),
+        1
+    );
+    for other in others {
+        assert!(
+            hits(storage, t, &format!("\"{other}\"")).is_empty(),
+            "{other} leaked"
+        );
+        assert!(
+            storage
+                .search_literal(t, other, &SearchFilter::default(), 10)
+                .expect("literal")
+                .is_empty(),
+            "{other} leaked via literal search"
+        );
+    }
+}
+
+#[test]
+fn every_repository_is_partitioned_by_account_and_site() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha");
+    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
+    let b1 = seed_tenant(&storage, "acc-b", "site-1", "charlie");
+
+    assert_sees_only_own_data(&storage, &a1, &["bravo", "charlie"]);
+    assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
+    assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]);
+    assert_fts_consistent(&storage);
+
+    // Mutations in one tenant never touch another tenant's identical IDs.
+    let evicted = storage
+        .reconcile_project_membership(&a1.tenant, &ProjectKey::new("ARCH"), &HashSet::new())
+        .expect("reconcile");
+    assert_eq!(evicted, 1);
+    storage
+        .set_project_favourite(&a1.tenant, &ProjectKey::new("ARCH"), true)
+        .expect("favourite project");
+    storage
+        .delete_saved_view(&a1.tenant, &SavedViewId::new("v-1"))
+        .expect("delete view");
+    storage
+        .delete_draft(&a1.tenant, &DraftId::new("d-1"))
+        .expect("delete draft");
+    assert!(
+        !storage
+            .toggle_favourite_issue(&a1.tenant, &IssueKey::new("ARCH-1"))
+            .expect("unfavourite")
+    );
+
+    assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
+    assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]);
+    assert!(!storage.list_projects(&a2.tenant).expect("p")[0].is_favourite);
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha");
+    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
+    let t = &a1.tenant;
+
+    storage.purge_tenant(t, false).expect("purge cache");
+    for table in [
+        "issues",
+        "comments",
+        "search_documents",
+        "projects",
+        "sync_state",
+        "drafts",
+        "favourite_issues",
+        "recent_issues",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1 AND site_id = ?2");
+        assert_eq!(count(&storage, &sql, t), 0, "{table} not purged");
+    }
+    assert!(hits(&storage, t, "\"alpha\"").is_empty());
+    let coverage = storage.index_coverage(t, FULL).expect("coverage");
+    assert_eq!(coverage.indexed_issues, 0);
+    assert!(coverage.last_sync_at.is_none());
+    // Without account removal, the site registration, saved views and preferences remain.
+    assert_eq!(storage.list_saved_views(t).expect("views").len(), 1);
+    assert_eq!(
+        storage
+            .load_preferences(t)
+            .expect("prefs")
+            .selected_project_key,
+        Some(ProjectKey::new("alpha"))
+    );
+    assert_eq!(storage.list_account_sites().expect("sites").len(), 2);
+    assert_fts_consistent(&storage);
+
+    storage.purge_tenant(t, true).expect("purge account");
+    assert!(storage.list_saved_views(t).expect("views").is_empty());
+    assert_eq!(
+        storage.load_preferences(t).expect("prefs"),
+        WorkspacePreferences::default()
+    );
+    let sites = storage.list_account_sites().expect("sites");
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].tenant_key(), a2.tenant);
+
+    assert_sees_only_own_data(&storage, &a2, &["alpha"]);
+    assert_fts_consistent(&storage);
+}
+
+// -----------------------------------------------------------------------------
+// Issues and FTS consistency
+// -----------------------------------------------------------------------------
+
+#[test]
+fn repeated_issue_upsert_is_idempotent() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Outbox relay",
+        Some("Relay worker design"),
+    );
+
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let docs_after_first = doc_count(&storage, &t);
+    assert_eq!(
+        docs_after_first, 3,
+        "key, summary and description documents"
+    );
+    for _ in 0..3 {
+        upsert(&storage, &t, std::slice::from_ref(&i));
+    }
+    assert_eq!(doc_count(&storage, &t), docs_after_first);
+    assert_eq!(
+        storage
+            .list_issues(&t, None, None, 10, 0)
+            .expect("list")
+            .len(),
+        1
+    );
+    assert_eq!(hits(&storage, &t, "\"relay\"").len(), 2);
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn issue_round_trips_all_persisted_fields() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue("1", "ARCH-1", "ARCH", "Round trip", Some("Body text"));
+    i.assignee = Some(user("u-1", "Alice"));
+    i.reporter = Some(user("u-2", "Bob"));
+    i.priority = Some(Priority {
+        id: "2".into(),
+        name: "High".into(),
+        icon_url: None,
+    });
+    i.labels = vec!["backend".into(), "infra".into()];
+    i.fix_versions = vec!["1.0".into()];
+    i.parent_key = Some(IssueKey::new("ARCH-0"));
+    i.due_date = Some("2026-03-01".into());
+    i.custom_fields
+        .insert("customfield_10010".into(), serde_json::json!({"value": 5}));
+    i.links = vec![IssueLink {
+        id: "l-1".into(),
+        relation: "blocks".into(),
+        target_key: IssueKey::new("ARCH-2"),
+        target_summary: "Other".into(),
+        target_status: Some("Open".into()),
+    }];
+    i.status.category = StatusCategory::InProgress;
+    i.comment_count = 4;
+    i.capabilities.can_edit = true;
+    upsert(&storage, &t, std::slice::from_ref(&i));
+
+    let mut back = storage
+        .get_issue_by_id(&t, &i.id)
+        .expect("read")
+        .expect("present");
+    // The persisted site comes from the tenant partition, not the DTO.
+    assert_eq!(back.site_id, SiteId::new("site"));
+    back.site_id = i.site_id.clone();
+    assert_eq!(back, i);
+}
+
+#[test]
+fn issue_updates_replace_stale_index_terms() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Kafka partition skew",
+        Some("Rebalance consumers"),
+    );
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    assert_eq!(hit_keys(&storage, &t, "\"kafka\""), vec!["ARCH-1"]);
+
+    i.summary = "Pulsar topic skew".into();
+    i.description_adf = Some(AdfDocument::from_plain_text("Tune bookkeepers").into_value());
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    assert!(hits(&storage, &t, "\"kafka\"").is_empty());
+    assert!(hits(&storage, &t, "\"rebalance\"").is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"pulsar\""), vec!["ARCH-1"]);
+    assert_eq!(hit_keys(&storage, &t, "\"bookkeepers\""), vec!["ARCH-1"]);
+    assert_eq!(doc_count(&storage, &t), 3);
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn moved_issue_is_found_only_by_its_new_key() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
+    upsert(&storage, &t, std::slice::from_ref(&i));
+
+    i.key = IssueKey::new("OPS-7");
+    i.project_key = ProjectKey::new("OPS");
+    upsert(&storage, &t, std::slice::from_ref(&i));
+
+    assert!(
+        storage
+            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("old")
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_issue_by_key(&t, &IssueKey::new("ops-7"))
+            .expect("new")
+            .is_some()
+    );
+    assert!(hits(&storage, &t, "\"ARCH-1\"").is_empty());
+    let moved = hits(&storage, &t, "\"moved\"");
+    assert!(
+        moved
+            .iter()
+            .all(|m| m.issue_key.as_str() == "OPS-7" && m.project_key.as_str() == "OPS")
+    );
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn clearing_description_text_removes_it_from_the_index() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Summary",
+        Some("obsolete rollout plan"),
+    );
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    assert_eq!(hit_keys(&storage, &t, "\"obsolete\""), vec!["ARCH-1"]);
+
+    i.description_adf = Some(AdfDocument::from_plain_text("").into_value());
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let stored = storage
+        .get_issue_by_id(&t, &i.id)
+        .expect("read")
+        .expect("present");
+    assert_eq!(stored.description_adf, i.description_adf);
+    assert!(
+        hits(&storage, &t, "\"obsolete\"").is_empty(),
+        "index must not retain text that is no longer in the stored description"
+    );
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn description_removed_on_server_is_cleared_from_cache_and_index() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Summary",
+        Some("withdrawn migration notes"),
+    );
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    assert_eq!(hit_keys(&storage, &t, "\"withdrawn\""), vec!["ARCH-1"]);
+
+    // Every full-content fetch requests `description`, so `None` means the server value is null.
+    i.description_adf = None;
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let stored = storage
+        .get_issue_by_id(&t, &i.id)
+        .expect("read")
+        .expect("present");
+    assert!(
+        stored.description_adf.is_none(),
+        "a description cleared on the server must not survive in the cache"
+    );
+    assert!(
+        hits(&storage, &t, "\"withdrawn\"").is_empty(),
+        "a cleared description must leave the index"
+    );
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn metadata_only_upsert_does_not_treat_withheld_description_as_cleared() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "Summary", Some("retained rollout"));
+    upsert(&storage, &t, std::slice::from_ref(&i));
+
+    // Under MetadataOnly the description is withheld by policy, not cleared on the server.
+    storage
+        .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .expect("metadata upsert");
+    let stored = storage
+        .get_issue_by_id(&t, &i.id)
+        .expect("read")
+        .expect("present");
+    assert_eq!(stored.description_adf, i.description_adf);
+    assert_eq!(hit_keys(&storage, &t, "\"retained\""), vec!["ARCH-1"]);
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn metadata_only_policy_stores_neither_description_nor_comments() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Visible summary",
+        Some("confidential body"),
+    );
+    storage
+        .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .expect("upsert");
+    let stored = storage
+        .get_issue_by_id(&t, &i.id)
+        .expect("read")
+        .expect("present");
+    assert!(stored.description_adf.is_none());
+    assert!(hits(&storage, &t, "\"confidential\"").is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"visible\""), vec!["ARCH-1"]);
+
+    let c = comment(
+        "c-1",
+        "1",
+        "private remark",
+        "Alice",
+        "2026-02-02T00:00:00Z",
+    );
+    storage
+        .replace_issue_comments(
+            &t,
+            CachePolicy::MetadataOnly,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            std::slice::from_ref(&c),
+        )
+        .expect("replace no-op");
+    storage
+        .upsert_comment(&t, CachePolicy::MetadataOnly, &i.key, &i.project_key, &c)
+        .expect("upsert no-op");
+    assert!(
+        storage
+            .list_comments(&t, &i.id)
+            .expect("comments")
+            .is_empty()
+    );
+    assert!(hits(&storage, &t, "\"private\"").is_empty());
+}
+
+#[test]
+fn disabled_policy_skips_projects_drafts_and_recents() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "S", None);
+    storage
+        .upsert_projects(
+            &t,
+            CachePolicy::Disabled,
+            &[Project {
+                id: ProjectId::new("p"),
+                key: ProjectKey::new("ARCH"),
+                name: "Arch".into(),
+                project_type_key: None,
+                style: None,
+                avatar_url: None,
+                is_favourite: false,
+            }],
+        )
+        .expect("projects");
+    storage
+        .save_draft(
+            &t,
+            CachePolicy::Disabled,
+            &Draft {
+                id: DraftId::new("d"),
+                issue_id: i.id.clone(),
+                issue_key: i.key.clone(),
+                kind: DraftKind::IssueEdit,
+                payload_json: "{}".into(),
+                updated_at: Utc::now(),
+            },
+        )
+        .expect("draft");
+    storage
+        .record_recent_issue(&t, CachePolicy::Disabled, &i)
+        .expect("recent");
+    assert!(storage.list_projects(&t).expect("p").is_empty());
+    assert!(
+        storage
+            .list_drafts_for_issue(&t, &i.id)
+            .expect("d")
+            .is_empty()
+    );
+    assert!(storage.list_recent_issues(&t, 10).expect("r").is_empty());
+}
+
+// -----------------------------------------------------------------------------
+// Eviction
+// -----------------------------------------------------------------------------
+
+#[test]
+fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let keep = issue("1", "ARCH-1", "ARCH", "Retained ticket", Some("kept body"));
+    let gone = issue(
+        "2",
+        "ARCH-2",
+        "ARCH",
+        "Deleted ticket",
+        Some("vanished body"),
+    );
+    let other = issue(
+        "3",
+        "OPS-1",
+        "OPS",
+        "Other project",
+        Some("vanished elsewhere"),
+    );
+    upsert(&storage, &t, &[keep.clone(), gone.clone(), other.clone()]);
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &gone.id,
+            &gone.key,
+            &gone.project_key,
+            &[comment(
+                "c-9",
+                "2",
+                "orphanable remark",
+                "Bob",
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+
+    let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
+    let evicted = storage
+        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .expect("reconcile");
+    assert_eq!(evicted, 1);
+
+    assert!(
+        storage
+            .get_issue_by_id(&t, &gone.id)
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        storage
+            .list_comments(&t, &gone.id)
+            .expect("comments")
+            .is_empty()
+    );
+    assert!(hits(&storage, &t, "\"orphanable\"").is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"vanished\""), vec!["OPS-1"]);
+    assert!(
+        storage
+            .get_issue_by_id(&t, &keep.id)
+            .expect("read")
+            .is_some()
+    );
+    assert!(
+        storage
+            .get_issue_by_id(&t, &other.id)
+            .expect("read")
+            .is_some()
+    );
+    let docs_for_gone = {
+        let conn = storage.lock_conn().expect("lock");
+        conn.query_row(
+            "SELECT COUNT(*) FROM search_documents WHERE issue_id = '2'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("count")
+    };
+    assert_eq!(docs_for_gone, 0);
+    assert_fts_consistent(&storage);
+
+    // A second pass with the same membership is a no-op.
+    assert_eq!(
+        storage
+            .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+            .expect("reconcile again"),
+        0
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Comments
+// -----------------------------------------------------------------------------
+
+#[test]
+fn replacing_comments_reindexes_edits_and_drops_deletions() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "Ticket", None);
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let first = [
+        comment(
+            "c-1",
+            "1",
+            "original wording",
+            "Alice",
+            "2026-02-02T00:00:00Z",
+        ),
+        comment("c-2", "1", "soon deleted", "Bob", "2026-02-03T00:00:00Z"),
+    ];
+    storage
+        .replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &first)
+        .expect("first");
+    assert_eq!(
+        storage
+            .get_issue_by_id(&t, &i.id)
+            .expect("r")
+            .expect("p")
+            .comment_count,
+        2
+    );
+
+    let edited = [comment(
+        "c-1",
+        "1",
+        "revised wording",
+        "Alice",
+        "2026-02-02T00:00:00Z",
+    )];
+    storage
+        .replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &edited)
+        .expect("second");
+    assert!(hits(&storage, &t, "\"original\"").is_empty());
+    assert!(hits(&storage, &t, "\"deleted\"").is_empty());
+    assert_eq!(hits(&storage, &t, "\"revised\"").len(), 1);
+    let comments = storage.list_comments(&t, &i.id).expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body_adf, edited[0].body_adf);
+    assert_eq!(
+        storage
+            .get_issue_by_id(&t, &i.id)
+            .expect("r")
+            .expect("p")
+            .comment_count,
+        1
+    );
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn single_comment_upsert_is_idempotent_and_ordered_by_creation() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "Ticket", None);
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let later = comment("c-2", "1", "second remark", "Bob", "2026-02-05T00:00:00Z");
+    let earlier = comment("c-1", "1", "first remark", "Alice", "2026-02-04T00:00:00Z");
+    for c in [&later, &earlier, &later] {
+        storage
+            .upsert_comment(&t, FULL, &i.key, &i.project_key, c)
+            .expect("upsert comment");
+    }
+    let ids: Vec<String> = storage
+        .list_comments(&t, &i.id)
+        .expect("comments")
+        .into_iter()
+        .map(|c| c.id.as_str().to_owned())
+        .collect();
+    assert_eq!(ids, vec!["c-1", "c-2"]);
+    assert_eq!(hits(&storage, &t, "\"remark\"").len(), 2);
+    assert_fts_consistent(&storage);
+}
+
+// -----------------------------------------------------------------------------
+// Search queries
+// -----------------------------------------------------------------------------
+
+#[test]
+fn search_matches_reference_their_source_document() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Ledger summary",
+        Some("ledger description"),
+    );
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[comment(
+                "c-42",
+                "1",
+                "ledger comment",
+                "Alice",
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+
+    let matches = hits(&storage, &t, "\"ledger\"");
+    assert_eq!(matches.len(), 3);
+    for m in &matches {
+        assert_eq!(m.issue_key.as_str(), "ARCH-1");
+        assert!(
+            m.snippet.to_lowercase().contains("«ledger»"),
+            "snippet {:?}",
+            m.snippet
+        );
+        match m.source_type {
+            SearchFieldKind::Comment => {
+                assert_eq!(m.source_id, "c-42");
+                assert_eq!(m.author.as_deref(), Some("Alice"));
+            }
+            SearchFieldKind::Summary | SearchFieldKind::Description => {
+                assert_eq!(m.source_id, "1");
+                assert!(m.author.is_none());
+            }
+            SearchFieldKind::Key => panic!("key document must not match 'ledger'"),
+        }
+    }
+}
+
+#[test]
+fn search_filters_narrow_by_project_status_assignee_and_field() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut a = issue("1", "ARCH-1", "ARCH", "Cache warmup", Some("cache body"));
+    a.assignee = Some(user("u-1", "Alice"));
+    let mut b = issue("2", "OPS-1", "OPS", "Cache eviction", None);
+    b.status.name = "Done".into();
+    upsert(&storage, &t, &[a, b]);
+
+    let run = |filter: SearchFilter| -> Vec<String> {
+        let mut keys: Vec<String> = storage
+            .search_fts(&t, "\"cache\"", &filter, 100)
+            .expect("fts")
+            .into_iter()
+            .map(|m| m.issue_key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    };
+    assert_eq!(
+        run(SearchFilter {
+            project_key: Some(ProjectKey::new("OPS")),
+            ..SearchFilter::default()
+        }),
+        vec!["OPS-1"]
+    );
+    assert_eq!(
+        run(SearchFilter {
+            status_name: Some("dOnE".into()),
+            ..SearchFilter::default()
+        }),
+        vec!["OPS-1"]
+    );
+    assert_eq!(
+        run(SearchFilter {
+            assignee_account_id: Some(UserAccountId::new("u-1")),
+            ..SearchFilter::default()
+        }),
+        vec!["ARCH-1"]
+    );
+    assert_eq!(
+        run(SearchFilter {
+            field_kind: Some(SearchFieldKind::Description),
+            ..SearchFilter::default()
+        }),
+        vec!["ARCH-1"]
+    );
+}
+
+#[test]
+fn search_filter_narrows_by_issue_type_name() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let task = issue("1", "ARCH-1", "ARCH", "Ledger task", Some("ledger body"));
+    let mut bug = issue("2", "ARCH-2", "ARCH", "Ledger bug", Some("ledger body"));
+    bug.issue_type = IssueType {
+        id: "10004".into(),
+        name: "Bug".into(),
+        subtask: false,
+    };
+    upsert(&storage, &t, &[task, bug]);
+
+    let filter = SearchFilter {
+        issue_type: Some("bUg".into()),
+        ..SearchFilter::default()
+    };
+    let keys = |matches: Vec<RawSearchMatch>| -> Vec<String> {
+        let mut keys: Vec<String> = matches
+            .into_iter()
+            .map(|m| m.issue_key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    };
+    assert_eq!(
+        keys(
+            storage
+                .search_fts(&t, "\"ledger\"", &filter, 100)
+                .expect("fts")
+        ),
+        vec!["ARCH-2"]
+    );
+    assert_eq!(
+        keys(
+            storage
+                .search_literal(&t, "ledger", &filter, 100)
+                .expect("literal")
+        ),
+        vec!["ARCH-2"]
+    );
+}
+
+#[test]
+fn malformed_fts_expression_is_an_error_and_storage_stays_usable() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Healthy", None)],
+    );
+    for bad in ["\"unbalanced", "AND", "NEAR(", "a OR", "*", "ARCH-1"] {
+        let result = storage.search_fts(&t, bad, &SearchFilter::default(), 10);
+        assert!(
+            matches!(result, Err(JiraError::Storage(_)) | Ok(_)),
+            "{bad:?} must not panic"
+        );
+    }
+    assert!(matches!(
+        storage.search_fts(&t, "\"unbalanced", &SearchFilter::default(), 10),
+        Err(JiraError::Storage(_))
+    ));
+    assert_eq!(hit_keys(&storage, &t, "\"healthy\""), vec!["ARCH-1"]);
+}
+
+#[test]
+fn literal_search_matches_punctuated_identifiers_with_bounded_excerpt() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let long_prefix = "lorem ipsum ".repeat(10);
+    upsert(
+        &storage,
+        &t,
+        &[issue(
+            "1",
+            "ARCH-1",
+            "ARCH",
+            "Trace",
+            Some(&format!(
+                "{long_prefix}failure at Foo::bar() in com/example/x.rs"
+            )),
+        )],
+    );
+    let matches = storage
+        .search_literal(&t, "foo::BAR()", &SearchFilter::default(), 10)
+        .expect("literal");
+    assert_eq!(matches.len(), 1);
+    let snippet = &matches[0].snippet;
+    assert!(snippet.starts_with('…'));
+    assert!(snippet.contains("Foo::bar()"));
+    assert!(snippet.chars().count() <= 141);
+}
+
+#[test]
+fn literal_search_tolerates_case_folding_that_changes_byte_length() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "TR-1", "TR", "İstanbul çalışma planı", None)],
+    );
+    let matches = storage
+        .search_literal(&t, "çalış", &SearchFilter::default(), 10)
+        .expect("literal search must not fail");
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].snippet.contains("çalışma"));
+    // The connection must remain usable afterwards (no poisoned mutex).
+    assert!(storage.list_issues(&t, None, None, 10, 0).is_ok());
+}
+
+#[test]
+fn literal_excerpt_is_char_boundary_safe() {
+    assert_eq!(build_literal_excerpt("İİİİx", "x", 140), "İİİİx");
+    let long = format!("{}needle tail", "İ".repeat(60));
+    let excerpt = build_literal_excerpt(&long, "NEEDLE", 60);
+    assert!(excerpt.starts_with('…'));
+    assert!(excerpt.contains("needle"));
+    assert_eq!(build_literal_excerpt("abc", "zzz", 2), "ab");
+}
+
+#[test]
+fn quick_lookup_ranks_exact_key_then_prefix_then_summary() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut prefix = issue("2", "ARCH-12", "ARCH", "Prefix match", None);
+    prefix.updated_at = ts("2026-03-01T00:00:00Z");
+    let mut summary = issue("3", "OPS-5", "OPS", "Mentions arch-1 in summary", None);
+    summary.updated_at = ts("2026-04-01T00:00:00Z");
+    let exact = issue("1", "ARCH-1", "ARCH", "Exact match", None);
+    upsert(&storage, &t, &[summary, prefix, exact]);
+
+    let keys: Vec<String> = storage
+        .quick_lookup_issues(&t, "  arch-1 ", 10)
+        .expect("lookup")
+        .into_iter()
+        .map(|i| i.key.as_str().to_owned())
+        .collect();
+    assert_eq!(keys, vec!["ARCH-1", "ARCH-12", "OPS-5"]);
+    assert_eq!(
+        storage
+            .quick_lookup_issues(&t, "arch-1", 1)
+            .expect("l")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn quick_lookup_treats_like_wildcards_literally() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue(
+                "1",
+                "ARCH-1",
+                "ARCH",
+                "Raise quota to 50% for tenants",
+                None,
+            ),
+            issue(
+                "2",
+                "ARCH-2",
+                "ARCH",
+                "Raise quota to 500 for tenants",
+                None,
+            ),
+            issue("3", "ARCH-3", "ARCH", "Rename snake_case field", None),
+            issue("4", "ARCH-4", "ARCH", "Rename snakeXcase field", None),
+            issue("5", "ARCH-5", "ARCH", "Escape C:\\temp path", None),
+            issue("6", "ARCH-6", "ARCH", "Escape C:temp path", None),
+        ],
+    );
+    let lookup = |q: &str| -> Vec<String> {
+        let mut keys: Vec<String> = storage
+            .quick_lookup_issues(&t, q, 10)
+            .expect("lookup")
+            .into_iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(lookup("50%"), vec!["ARCH-1"]);
+    assert_eq!(lookup("snake_case"), vec!["ARCH-3"]);
+    assert_eq!(lookup("C:\\temp"), vec!["ARCH-5"]);
+    assert_eq!(
+        lookup("%"),
+        vec!["ARCH-1"],
+        "a bare % must not match everything"
+    );
+    assert_eq!(
+        lookup("_"),
+        vec!["ARCH-3"],
+        "a bare _ must not match everything"
+    );
+}
+
+#[test]
+fn list_issues_filters_and_paginates_newest_first() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut issues = Vec::new();
+    for n in 1..=5 {
+        let mut i = issue(&n.to_string(), &format!("ARCH-{n}"), "ARCH", "S", None);
+        i.updated_at = ts(&format!("2026-02-0{n}T00:00:00Z"));
+        issues.push(i);
+    }
+    issues.push(issue("9", "OPS-9", "OPS", "S", None));
+    upsert(&storage, &t, &issues);
+
+    let page = |offset| -> Vec<String> {
+        storage
+            .list_issues(&t, Some(&ProjectKey::new("ARCH")), None, 2, offset)
+            .expect("list")
+            .into_iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(page(0), vec!["ARCH-5", "ARCH-4"]);
+    assert_eq!(page(2), vec!["ARCH-3", "ARCH-2"]);
+    assert_eq!(page(4), vec!["ARCH-1"]);
+    assert!(page(6).is_empty());
+}
+
+// -----------------------------------------------------------------------------
+// Checkpoints and coverage
+// -----------------------------------------------------------------------------
+
+#[test]
+fn sync_checkpoint_round_trips_and_overwrites() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    assert!(
+        storage
+            .get_sync_state(&t, "project:ARCH")
+            .expect("get")
+            .is_none()
+    );
+
+    let mut state = SyncState {
+        scope: "project:ARCH".into(),
+        watermark: Some(ts("2026-02-01T12:34:56Z")),
+        last_completed_at: Some(ts("2026-02-01T12:35:00Z")),
+        indexed_issues: 10,
+        indexed_comments: 4,
+        comments_complete: false,
+        last_error: Some("boom".into()),
+    };
+    storage.upsert_sync_state(&t, &state).expect("save");
+    assert_eq!(
+        storage.get_sync_state(&t, "project:ARCH").expect("get"),
+        Some(state.clone())
+    );
+
+    state.watermark = Some(ts("2026-02-02T00:00:00Z"));
+    state.last_error = None;
+    state.comments_complete = true;
+    storage.upsert_sync_state(&t, &state).expect("overwrite");
+    assert_eq!(
+        storage.get_sync_state(&t, "project:ARCH").expect("get"),
+        Some(state)
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM sync_state WHERE account_id = ?1 AND site_id = ?2",
+            &t
+        ),
+        1
+    );
+}
+
+#[test]
+fn index_coverage_reports_per_project_state_and_latest_sync() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+
+    let empty = storage
+        .index_coverage(&t, CachePolicy::MetadataOnly)
+        .expect("coverage");
+    assert_eq!(empty.indexed_issues, 0);
+    assert!(
+        !empty.comments_complete,
+        "nothing indexed is never complete"
+    );
+    assert!(empty.last_sync_at.is_none());
+    assert_eq!(empty.policy, CachePolicy::MetadataOnly);
+
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "a", None),
+            issue("2", "OPS-1", "OPS", "b", None),
+            issue("3", "WEB-1", "WEB", "c", None),
+        ],
+    );
+    let state = |scope: &str, at: &str, complete: bool, err: Option<&str>| SyncState {
+        scope: scope.into(),
+        watermark: Some(ts(at)),
+        last_completed_at: Some(ts(at)),
+        indexed_issues: 0,
+        indexed_comments: 0,
+        comments_complete: complete,
+        last_error: err.map(str::to_owned),
+    };
+    storage
+        .upsert_sync_state(
+            &t,
+            &state("project:ARCH", "2026-02-01T00:00:00Z", true, None),
+        )
+        .expect("a");
+    storage
+        .upsert_sync_state(
+            &t,
+            &state("project:OPS", "2026-02-03T00:00:00Z", false, None),
+        )
+        .expect("b");
+    storage
+        .upsert_sync_state(
+            &t,
+            &state(
+                "project:WEB",
+                "2026-02-02T00:00:00Z",
+                true,
+                Some("HTTP 503"),
+            ),
+        )
+        .expect("c");
+
+    let coverage = storage.index_coverage(&t, FULL).expect("coverage");
+    assert_eq!(coverage.indexed_issues, 3);
+    assert_eq!(coverage.projects_indexed, vec!["ARCH", "OPS", "WEB"]);
+    assert_eq!(
+        coverage.project_states,
+        vec![
+            (ProjectKey::new("ARCH"), ProjectIndexState::Complete),
+            (ProjectKey::new("OPS"), ProjectIndexState::CommentsPartial),
+            (ProjectKey::new("WEB"), ProjectIndexState::SyncFailed),
+        ]
+    );
+    assert_eq!(coverage.last_sync_at, Some(ts("2026-02-03T00:00:00Z")));
+    assert!(!coverage.comments_complete);
+
+    storage
+        .upsert_sync_state(
+            &t,
+            &state("project:OPS", "2026-02-03T00:00:00Z", true, None),
+        )
+        .expect("b complete");
+    assert!(
+        storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Workspace state repositories
+// -----------------------------------------------------------------------------
+
+#[test]
+fn project_favourite_survives_metadata_refresh() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let project = |id: &str, key: &str, name: &str| Project {
+        id: ProjectId::new(id),
+        key: ProjectKey::new(key),
+        name: name.into(),
+        project_type_key: None,
+        style: None,
+        avatar_url: None,
+        is_favourite: false,
+    };
+    storage
+        .upsert_projects(
+            &t,
+            FULL,
+            &[
+                project("1", "ARCH", "Architecture"),
+                project("2", "OPS", "Operations"),
+            ],
+        )
+        .expect("projects");
+    storage
+        .set_project_favourite(&t, &ProjectKey::new("OPS"), true)
+        .expect("favourite");
+    storage
+        .upsert_projects(
+            &t,
+            FULL,
+            &[
+                project("1", "ARCH", "Architecture"),
+                project("2", "OPS", "Operations (renamed)"),
+            ],
+        )
+        .expect("refresh");
+    let listed = storage.list_projects(&t).expect("list");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].key.as_str(), "OPS");
+    assert!(listed[0].is_favourite);
+    assert_eq!(listed[0].name, "Operations (renamed)");
+}
+
+#[test]
+fn drafts_upsert_by_id_and_preserve_kind() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut draft = Draft {
+        id: DraftId::new("d-1"),
+        issue_id: IssueId::new("1"),
+        issue_key: IssueKey::new("ARCH-1"),
+        kind: DraftKind::Comment,
+        payload_json: "{\"v\":1}".into(),
+        updated_at: ts("2026-02-01T00:00:00Z"),
+    };
+    storage.save_draft(&t, FULL, &draft).expect("save");
+    draft.payload_json = "{\"v\":2}".into();
+    draft.updated_at = ts("2026-02-02T00:00:00Z");
+    storage.save_draft(&t, FULL, &draft).expect("update");
+    assert_eq!(
+        storage
+            .list_drafts_for_issue(&t, &draft.issue_id)
+            .expect("list"),
+        vec![draft.clone()]
+    );
+    storage.delete_draft(&t, &draft.id).expect("delete");
+    assert!(
+        storage
+            .list_drafts_for_issue(&t, &draft.issue_id)
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[test]
+fn recent_issues_and_favourites_do_not_duplicate() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue("1", "ARCH-1", "ARCH", "Old title", None);
+    storage.record_recent_issue(&t, FULL, &i).expect("recent");
+    i.summary = "New title".into();
+    storage
+        .record_recent_issue(&t, FULL, &i)
+        .expect("recent again");
+    let recents = storage.list_recent_issues(&t, 10).expect("list");
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].summary, "New title");
+
+    assert!(storage.toggle_favourite_issue(&t, &i.key).expect("on"));
+    assert!(!storage.toggle_favourite_issue(&t, &i.key).expect("off"));
+    assert!(storage.list_favourite_issues(&t).expect("list").is_empty());
+}
+
+#[test]
+fn preferences_default_until_saved() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    assert_eq!(
+        storage.load_preferences(&t).expect("load"),
+        WorkspacePreferences::default()
+    );
+    let prefs = WorkspacePreferences {
+        density: ListDensity::Comfortable,
+        theme: ThemePreference::Light,
+        sidebar_collapsed: true,
+        open_tab_keys: vec![IssueKey::new("ARCH-1")],
+        active_tab_key: Some(IssueKey::new("ARCH-1")),
+        selected_project_key: Some(ProjectKey::new("ARCH")),
+    };
+    storage.save_preferences(&t, &prefs).expect("save");
+    assert_eq!(storage.load_preferences(&t).expect("load"), prefs);
+}
+
+#[test]
+fn account_site_upsert_updates_in_place() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let mut s = site("acc", "site");
+    storage.upsert_account_site(&s).expect("insert");
+    s.display_name = "Renamed".into();
+    s.auth_mode = AuthMode::PersonalApiToken {
+        email: "someone@example.com".into(),
+    };
+    s.cache_config.policy = CachePolicy::MetadataOnly;
+    storage.upsert_account_site(&s).expect("update");
+    assert_eq!(storage.list_account_sites().expect("list"), vec![s]);
+}
+
+#[test]
+fn fts_integrity_helper_detects_orphaned_index_rows() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Orphan me", None)],
+    );
+    let conn = storage.lock_conn().expect("lock");
+    // Remove a content row without the matching FTS5 'delete' command.
+    conn.execute(
+        "DELETE FROM search_documents WHERE source_type = 'summary'",
+        [],
+    )
+    .expect("delete content row");
+    let check = conn.execute(
+        "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    );
+    assert!(
+        check.is_err(),
+        "integrity-check must flag the orphaned index entry"
+    );
+}
+
+#[test]
+fn comment_edited_to_no_text_is_removed_from_the_index() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "Ticket", None);
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let mut c = comment(
+        "c-1",
+        "1",
+        "superseded wording",
+        "Alice",
+        "2026-02-02T00:00:00Z",
+    );
+    storage
+        .upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
+        .expect("first");
+    assert_eq!(hits(&storage, &t, "\"superseded\"").len(), 1);
+
+    // The edited body keeps only non-text content (e.g. an attachment).
+    c.body_adf = serde_json::json!({"type": "doc", "version": 1, "content": [
+        {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "m-1"}}]}
+    ]});
+    storage
+        .upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
+        .expect("edit");
+    assert_eq!(
+        storage.list_comments(&t, &i.id).expect("list")[0].body_adf,
+        c.body_adf
+    );
+    assert!(
+        hits(&storage, &t, "\"superseded\"").is_empty(),
+        "index must not retain text that is no longer in the stored comment"
+    );
+    assert_fts_consistent(&storage);
+}

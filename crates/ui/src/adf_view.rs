@@ -1,15 +1,18 @@
 //! Safe GPUI renderer for Atlassian Document Format (ADF) render models
 //! (PRD §7.3, ADR-005, and Workspace UI Design Spec §2.1).
 
-use crate::tokens::Palette;
-use gpui::{
-    AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px, rgb,
-};
+use crate::tokens::{Palette, code_text_color};
+use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
 use rusty_jira_adf::{AdfDocument, RenderBlock, RenderInline};
 
 /// Renders an optional raw ADF JSON value into GPUI elements, preserving unknown nodes
 /// via dashed placeholders (`Unsupported block: {node type}` / `not shown, preserved unchanged on save`).
-pub fn render_adf_value(value: Option<&serde_json::Value>, pal: &Palette) -> AnyElement {
+/// `mono` is the theme's monospace family, for code blocks and inline code.
+pub fn render_adf_value(
+    value: Option<&serde_json::Value>,
+    pal: &Palette,
+    mono: &SharedString,
+) -> AnyElement {
     let Some(raw) = value else {
         return div()
             .text_size(px(13.0))
@@ -30,7 +33,7 @@ pub fn render_adf_value(value: Option<&serde_json::Value>, pal: &Palette) -> Any
             }
             let mut container = div().flex().flex_col().gap_2();
             for block in &blocks {
-                container = container.child(render_block(block, pal));
+                container = container.child(render_block(block, pal, mono));
             }
             container.into_any_element()
         }
@@ -68,9 +71,9 @@ fn render_unsupported_placeholder(node_type: &str, pal: &Palette) -> AnyElement 
         .into_any_element()
 }
 
-fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
+fn render_block(block: &RenderBlock, pal: &Palette, mono: &SharedString) -> AnyElement {
     match block {
-        RenderBlock::Paragraph(inlines) => render_inlines(inlines, false, pal),
+        RenderBlock::Paragraph(inlines) => render_inlines(inlines, false, pal, mono),
         RenderBlock::Heading { level, inlines } => {
             let mut el = div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -81,7 +84,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
                 2 => el.text_size(px(15.0)),
                 _ => el.text_size(px(13.5)),
             };
-            el.child(render_inlines(inlines, true, pal))
+            el.child(render_inlines(inlines, true, pal, mono))
                 .into_any_element()
         }
         RenderBlock::CodeBlock { language, code } => {
@@ -108,7 +111,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .font_family("monospace")
+                        .font_family(mono.clone())
                         .text_color(pal.text_secondary)
                         .child(code.clone()),
                 )
@@ -123,7 +126,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
                 .border_l_2()
                 .border_color(pal.accent);
             for c in children {
-                col = col.child(render_block(c, pal));
+                col = col.child(render_block(c, pal, mono));
             }
             col.into_any_element()
         }
@@ -132,7 +135,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
             for item in items {
                 let mut item_col = div().flex().flex_col().gap_1().flex_1();
                 for blk in item {
-                    item_col = item_col.child(render_block(blk, pal));
+                    item_col = item_col.child(render_block(blk, pal, mono));
                 }
                 col = col.child(
                     div()
@@ -157,7 +160,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
                 let num = format!("{}.", start + idx as u32);
                 let mut item_col = div().flex().flex_col().gap_1().flex_1();
                 for blk in item {
-                    item_col = item_col.child(render_block(blk, pal));
+                    item_col = item_col.child(render_block(blk, pal, mono));
                 }
                 col = col.child(
                     div()
@@ -201,7 +204,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
                         c_el = c_el.bg(pal.bg_raised).font_weight(FontWeight::SEMIBOLD);
                     }
                     for blk in &cell.blocks {
-                        c_el = c_el.child(render_block(blk, pal));
+                        c_el = c_el.child(render_block(blk, pal, mono));
                     }
                     r_el = r_el.child(c_el);
                 }
@@ -231,7 +234,7 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
                         .child(panel_type.to_uppercase()),
                 );
             for child in children {
-                panel = panel.child(render_block(child, pal));
+                panel = panel.child(render_block(child, pal, mono));
             }
             panel.into_any_element()
         }
@@ -241,7 +244,12 @@ fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
     }
 }
 
-fn render_inlines(inlines: &[RenderInline], heading: bool, pal: &Palette) -> AnyElement {
+fn render_inlines(
+    inlines: &[RenderInline],
+    heading: bool,
+    pal: &Palette,
+    mono: &SharedString,
+) -> AnyElement {
     let mut row = div()
         .flex()
         .flex_row()
@@ -276,9 +284,9 @@ fn render_inlines(inlines: &[RenderInline], heading: bool, pal: &Palette) -> Any
                         .py(px(1.0))
                         .rounded(px(4.0))
                         .bg(pal.bg_hover)
-                        .font_family("monospace")
+                        .font_family(mono.clone())
                         .text_size(px(12.0))
-                        .text_color(rgb(0xE9C9A8));
+                        .text_color(code_text_color(pal.dark));
                 }
                 if let Some(href) = link {
                     span = span

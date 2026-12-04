@@ -223,10 +223,12 @@ impl CredentialStore for InMemoryCredentialStore {
 }
 
 /// Sanitizes arbitrary text before logging to strip accidental bearer/basic auth headers.
+/// Markers are matched case-insensitively (HTTP auth schemes are case-insensitive).
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut out = input.to_owned();
-    for marker in ["Basic ", "Bearer ", "ATATT3x"] {
-        if let Some(idx) = out.find(marker) {
+    for marker in ["basic ", "bearer ", "atatt3x"] {
+        // ASCII lowercasing keeps byte offsets identical, so `idx` is valid in `out`.
+        if let Some(idx) = out.to_ascii_lowercase().find(marker) {
             out.truncate(idx);
             out.push_str("[REDACTED_CREDENTIAL]");
         }
@@ -299,5 +301,259 @@ mod tests {
         let redacted = redact_sensitive_text(msg);
         assert!(!redacted.contains("dXNlcjpwYXNz"));
         assert!(redacted.contains("[REDACTED_CREDENTIAL]"));
+    }
+
+    #[test]
+    fn redacts_bearer_tokens_and_atlassian_api_tokens() {
+        let bearer = redact_sensitive_text("request failed: Bearer eyJhbGciOi.secret");
+        assert_eq!(bearer, "request failed: [REDACTED_CREDENTIAL]");
+
+        let api_token = redact_sensitive_text("token=ATATT3xFfGF0-secret-suffix");
+        assert!(!api_token.contains("secret-suffix"));
+
+        let clean = "GET /rest/api/3/myself returned 401";
+        assert_eq!(redact_sensitive_text(clean), clean);
+    }
+
+    #[test]
+    fn redaction_markers_are_case_insensitive() {
+        for raw in [
+            "failed: bearer eyJ-lower-secret",
+            "failed: BEARER eyJ-upper-secret",
+            "Authorization: basic dXNlcjpwYXNz-secret",
+            "token=atatt3x-lower-secret",
+        ] {
+            let redacted = redact_sensitive_text(raw);
+            assert!(!redacted.contains("secret"), "{raw:?} -> {redacted:?}");
+            assert!(redacted.ends_with("[REDACTED_CREDENTIAL]"));
+        }
+        // Multi-byte text before the marker must not disturb the cut position.
+        assert_eq!(
+            redact_sensitive_text("Échec: BEARER abc"),
+            "Échec: [REDACTED_CREDENTIAL]"
+        );
+    }
+
+    #[test]
+    fn store_load_delete_round_trip() {
+        let store = InMemoryCredentialStore::new();
+        let tenant = TenantKey::new("acc-1", "site-a");
+        let purpose = CredentialPurpose::JiraApiToken;
+
+        assert!(store.load(&tenant, purpose).expect("load").is_none());
+
+        store
+            .store(&tenant, purpose, &SecretToken::new("first"))
+            .expect("store");
+        store
+            .store(&tenant, purpose, &SecretToken::new("second"))
+            .expect("overwrite");
+        assert_eq!(
+            store
+                .load(&tenant, purpose)
+                .expect("load")
+                .expect("present")
+                .expose(),
+            "second"
+        );
+
+        store.delete(&tenant, purpose).expect("delete");
+        assert!(store.load(&tenant, purpose).expect("load").is_none());
+        store
+            .delete(&tenant, purpose)
+            .expect("deleting a missing secret is not an error");
+    }
+
+    #[test]
+    fn purposes_are_isolated_and_purge_clears_every_slot() {
+        let store = InMemoryCredentialStore::new();
+        let tenant = TenantKey::new("acc-1", "site-a");
+        let purposes = [
+            CredentialPurpose::JiraApiToken,
+            CredentialPurpose::JiraOAuthAccess,
+            CredentialPurpose::JiraOAuthRefresh,
+            CredentialPurpose::RovoMcpToken,
+        ];
+        for (i, purpose) in purposes.iter().enumerate() {
+            store
+                .store(&tenant, *purpose, &SecretToken::new(format!("tok-{i}")))
+                .expect("store");
+        }
+        for (i, purpose) in purposes.iter().enumerate() {
+            assert_eq!(
+                store
+                    .load(&tenant, *purpose)
+                    .expect("load")
+                    .expect("present")
+                    .expose(),
+                format!("tok-{i}")
+            );
+        }
+
+        // Same account on another site must not see these secrets.
+        let other_site = TenantKey::new("acc-1", "site-b");
+        assert!(
+            store
+                .load(&other_site, CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .is_none()
+        );
+
+        store.purge_tenant(&tenant).expect("purge");
+        for purpose in purposes {
+            assert!(store.load(&tenant, purpose).expect("load").is_none());
+        }
+    }
+
+    #[test]
+    fn in_memory_store_debug_output_never_contains_secrets() {
+        let store = InMemoryCredentialStore::new();
+        store
+            .store(
+                &TenantKey::new("acc-1", "site-a"),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("ATATT3x-in-memory-secret"),
+            )
+            .expect("store");
+        let rendered = format!("{store:?}");
+        assert!(!rendered.contains("in-memory-secret"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn secret_token_reports_emptiness_without_exposing_value() {
+        assert!(SecretToken::new("").is_empty());
+        let tok = SecretToken::new("value");
+        assert!(!tok.is_empty());
+        assert_eq!(format!("{:?}", tok.clone()), "SecretToken([REDACTED])");
+    }
+
+    /// Credential store whose backend is always unavailable.
+    struct UnavailableStore;
+
+    impl CredentialStore for UnavailableStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            Err(JiraError::Credential("unavailable".into()))
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            Err(JiraError::Credential("unavailable".into()))
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            Err(JiraError::Credential("unavailable".into()))
+        }
+    }
+
+    #[test]
+    fn purge_reports_failure_when_backend_is_unavailable() {
+        let err = UnavailableStore
+            .purge_tenant(&TenantKey::new("acc-1", "site-a"))
+            .expect_err("purge must not claim success");
+        assert!(matches!(err, JiraError::Credential(_)));
+    }
+
+    /// Builds mock keyring credentials that always fail with `NoStorageAccess`,
+    /// as a locked or missing OS secret service would.
+    struct LockedKeyringBuilder;
+
+    impl keyring::credential::CredentialBuilderApi for LockedKeyringBuilder {
+        fn build(
+            &self,
+            _target: Option<&str>,
+            _service: &str,
+            _user: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            let credential = keyring::mock::MockCredential::default();
+            credential.set_error(keyring::Error::NoStorageAccess(Box::new(
+                std::io::Error::other("secret service locked"),
+            )));
+            Ok(Box::new(credential))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Fails to create any keyring entry at all.
+    struct MissingKeyringBuilder;
+
+    impl keyring::credential::CredentialBuilderApi for MissingKeyringBuilder {
+        fn build(
+            &self,
+            _target: Option<&str>,
+            _service: &str,
+            _user: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            Err(keyring::Error::PlatformFailure(Box::new(
+                std::io::Error::other("no secret service"),
+            )))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The keyring default builder is process-global, so every `OsKeyringStore`
+    /// assertion lives in this single test and the real OS keyring is never touched.
+    #[test]
+    fn os_keyring_store_maps_missing_entries_and_fails_closed() {
+        let tenant = TenantKey::new("acc-test", "site-test");
+        let purpose = CredentialPurpose::JiraApiToken;
+        let secret = SecretToken::new("never-persisted");
+
+        // Healthy (mock) backend: a missing entry is `None`, deleting it is a no-op.
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        let store = OsKeyringStore::with_service("rusty-jira-test");
+        assert!(store.load(&tenant, purpose).expect("load").is_none());
+        store.delete(&tenant, purpose).expect("delete missing");
+        store.purge_tenant(&tenant).expect("purge missing");
+        store.store(&tenant, purpose, &secret).expect("store");
+
+        // Locked backend: every operation fails closed with a credential error;
+        // a read failure is never reported as "no credential".
+        keyring::set_default_credential_builder(Box::new(LockedKeyringBuilder));
+        assert!(matches!(
+            store.store(&tenant, purpose, &secret),
+            Err(JiraError::Credential(_))
+        ));
+        assert!(matches!(
+            store.load(&tenant, purpose),
+            Err(JiraError::Credential(_))
+        ));
+        assert!(matches!(
+            store.delete(&tenant, purpose),
+            Err(JiraError::Credential(_))
+        ));
+        assert!(matches!(
+            store.purge_tenant(&tenant),
+            Err(JiraError::Credential(_))
+        ));
+
+        // Backend cannot be initialised at all.
+        keyring::set_default_credential_builder(Box::new(MissingKeyringBuilder));
+        for result in [
+            store.store(&tenant, purpose, &secret).map(|_| ()),
+            store.load(&tenant, purpose).map(|_| ()),
+            store.delete(&tenant, purpose),
+        ] {
+            match result {
+                Err(JiraError::Credential(msg)) => {
+                    assert!(msg.contains("keyring init failed"));
+                    assert!(!msg.contains("never-persisted"));
+                }
+                other => panic!("expected credential error, got {other:?}"),
+            }
+        }
+
+        // Leave the process on the mock backend for safety.
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
     }
 }

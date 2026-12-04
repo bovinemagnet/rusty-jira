@@ -1,6 +1,7 @@
 //! Screen 4 — Releases: project fix versions timeline, list, and detail pane
 //! (docs/design/2026-12-04-workspace-ui-design.md §2.4 & §5).
 
+use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
 use crate::tokens::{Palette, status_pill_colors, version_state_colors};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
@@ -199,6 +200,7 @@ pub fn render_releases_panes<V: 'static>(
     on_copy_md: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_url: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> (AnyElement, AnyElement) {
+    let mono = mono_font(cx);
     let today = Utc::now().date_naive();
     let archived_count = state.versions.iter().filter(|v| v.archived).count();
     let visible_versions: Vec<&ProjectVersion> = state
@@ -305,7 +307,7 @@ pub fn render_releases_panes<V: 'static>(
                     .left(px(bx + bw + 6.0))
                     .top(px(by))
                     .text_size(px(11.0))
-                    .font_family("monospace")
+                    .font_family(mono.clone())
                     .text_color(if is_sel {
                         pal.text_strong
                     } else {
@@ -381,7 +383,7 @@ pub fn render_releases_panes<V: 'static>(
                         .gap(px(2.0))
                         .child(
                             div()
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if is_sel { pal.accent } else { pal.text_primary })
@@ -710,7 +712,7 @@ pub fn render_releases_panes<V: 'static>(
                             .child(
                                 div()
                                     .w(px(70.0))
-                                    .font_family("monospace")
+                                    .font_family(mono.clone())
                                     .text_size(px(12.0))
                                     .text_color(pal.accent)
                                     .child(issue.key.as_str().to_owned()),
@@ -785,7 +787,7 @@ pub fn render_releases_panes<V: 'static>(
                                 .child(
                                     div()
                                         .w(px(70.0))
-                                        .font_family("monospace")
+                                        .font_family(mono.clone())
                                         .text_size(px(12.0))
                                         .text_color(pal.text_muted)
                                         .child(issue.key.as_str().to_owned()),
@@ -898,7 +900,7 @@ pub fn render_releases_panes<V: 'static>(
                                 .gap(px(10.0))
                                 .child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(mono.clone())
                                         .text_size(px(22.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.text_strong)
@@ -1061,7 +1063,7 @@ pub fn render_releases_panes<V: 'static>(
                                 .bg(pal.bg_tab_bar)
                                 .border_1()
                                 .border_color(pal.border)
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_size(px(12.0))
                                 .text_color(pal.text_secondary)
                                 .child(notes_md),

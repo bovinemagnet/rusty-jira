@@ -103,7 +103,7 @@ impl SyncCoordinator {
         let mut builder = JqlBuilder::new().project(project_key);
         if use_incremental && let Some(wm) = prev_state.as_ref().and_then(|s| s.watermark) {
             let overlap_since = wm - Duration::minutes(WATERMARK_OVERLAP_MINS);
-            builder = builder.updated_since_rfc3339(&overlap_since);
+            builder = builder.updated_since(overlap_since, sync_started_at);
         }
         let jql = builder
             .order_by(SortField::Updated, SortDirection::Desc)
@@ -120,6 +120,8 @@ impl SyncCoordinator {
         let mut seen_ids: HashSet<IssueId> = HashSet::new();
         let mut synced_issues: Vec<Issue> = Vec::new();
         let mut pages_fetched = 0usize;
+        // Set when the page cap stops the traversal while the server still had more pages.
+        let mut truncated = false;
         const MAX_PAGES_PER_SYNC: usize = 200; // bounded memory/work per cycle
 
         let traverse_result: Result<(), JiraError> = async {
@@ -145,10 +147,11 @@ impl SyncCoordinator {
                 self.storage.upsert_issues(tenant, policy, &batch)?;
                 synced_issues.extend(batch);
 
-                if page.is_last
-                    || page.next_page_token.is_none()
-                    || pages_fetched >= MAX_PAGES_PER_SYNC
-                {
+                if page.is_last || page.next_page_token.is_none() {
+                    break;
+                }
+                if pages_fetched >= MAX_PAGES_PER_SYNC {
+                    truncated = true;
                     break;
                 }
                 next_token = page.next_page_token;
@@ -158,6 +161,12 @@ impl SyncCoordinator {
         .await;
 
         if let Err(err) = traverse_result {
+            if matches!(err, JiraError::Cancelled) {
+                // A superseded or user-cancelled sync is not a failure: keep the previous
+                // checkpoint (and any genuine earlier error) exactly as it was.
+                debug!(scope = %scope, "project sync cancelled; checkpoint unchanged");
+                return Err(err);
+            }
             warn!(scope = %scope, error = %err, "project sync interrupted; watermark NOT advanced");
             let mut failed_state = prev_state.unwrap_or(SyncState {
                 scope: scope.clone(),
@@ -175,20 +184,32 @@ impl SyncCoordinator {
 
         // Only reconcile and evict missing issues on a COMPLETE non-incremental traversal
         // (PRD Section 9: never treat incomplete or failed scans as deletion proof).
-        let issues_evicted = if !use_incremental && pages_fetched < MAX_PAGES_PER_SYNC {
+        let issues_evicted = if !use_incremental && !truncated {
             self.storage
                 .reconcile_project_membership(tenant, project_key, &seen_ids)?
         } else {
             0
         };
 
-        // Backfill paginated comments for synced issues if policy allows
+        // Backfill paginated comments if policy allows. Comment coverage is sticky: an
+        // incremental run only refreshes updated issues, so it cannot restore comments a
+        // previous run missed. When coverage was left partial, backfill every cached issue.
+        let fetch_comments = options.sync_comments && policy == CachePolicy::FullSelectedProjects;
+        let prev_comments_complete = prev_state.as_ref().is_some_and(|s| s.comments_complete);
+        let backfill_all_cached = fetch_comments && use_incremental && !prev_comments_complete;
+        let cached_issues;
+        let comment_targets: &[Issue] = if backfill_all_cached {
+            cached_issues = self.cached_project_issues(tenant, project_key)?;
+            &cached_issues
+        } else {
+            &synced_issues
+        };
         let mut comments_synced = 0usize;
-        let mut comments_complete = true;
-        if options.sync_comments && policy == CachePolicy::FullSelectedProjects {
-            for issue in &synced_issues {
+        let mut run_comments_ok = fetch_comments;
+        if fetch_comments {
+            for issue in comment_targets {
                 if cancel.is_cancelled() {
-                    comments_complete = false;
+                    run_comments_ok = false;
                     break;
                 }
                 match self
@@ -198,24 +219,48 @@ impl SyncCoordinator {
                     Ok(count) => comments_synced += count,
                     Err(e) => {
                         warn!(issue = %issue.key, error = %e, "comment backfill partial failure");
-                        comments_complete = false;
+                        run_comments_ok = false;
                     }
                 }
             }
-        } else {
-            comments_complete = false;
         }
+        // Only a pass that fetched comments for every issue in scope may mark coverage
+        // complete; any other pass can at most preserve the previous state.
+        let covered_every_issue = !truncated && (!use_incremental || backfill_all_cached);
+        let comments_complete = run_comments_ok && (covered_every_issue || prev_comments_complete);
 
         let coverage = self.storage.index_coverage(tenant, policy)?;
         let completed_at = Utc::now();
-        let new_state = SyncState {
-            scope: scope.clone(),
-            watermark: Some(sync_started_at),
-            last_completed_at: Some(completed_at),
-            indexed_issues: coverage.indexed_issues,
-            indexed_comments: coverage.indexed_comments,
-            comments_complete,
-            last_error: None,
+        let new_state = if truncated {
+            // The checkpoint advances only after a complete traversal; keep the previous
+            // one so unfetched issues are retried, and surface the gap in coverage.
+            warn!(
+                scope = %scope,
+                pages = pages_fetched,
+                "project sync stopped at the page cap; watermark NOT advanced"
+            );
+            SyncState {
+                scope: scope.clone(),
+                watermark: prev_state.as_ref().and_then(|s| s.watermark),
+                last_completed_at: prev_state.as_ref().and_then(|s| s.last_completed_at),
+                indexed_issues: coverage.indexed_issues,
+                indexed_comments: coverage.indexed_comments,
+                comments_complete: false,
+                last_error: Some(format!(
+                    "Sync stopped after {MAX_PAGES_PER_SYNC} pages before reaching the end; \
+                     the local cache does not cover the whole project."
+                )),
+            }
+        } else {
+            SyncState {
+                scope: scope.clone(),
+                watermark: Some(sync_started_at),
+                last_completed_at: Some(completed_at),
+                indexed_issues: coverage.indexed_issues,
+                indexed_comments: coverage.indexed_comments,
+                comments_complete,
+                last_error: None,
+            }
         };
         self.storage.upsert_sync_state(tenant, &new_state)?;
 
@@ -235,6 +280,26 @@ impl SyncCoordinator {
             issues_evicted,
             completed_at,
         })
+    }
+
+    /// Reads every cached issue of a project, page by page, for a full comment backfill.
+    fn cached_project_issues(
+        &self,
+        tenant: &TenantKey,
+        project_key: &ProjectKey,
+    ) -> Result<Vec<Issue>, JiraError> {
+        const PAGE: usize = 500;
+        let mut all = Vec::new();
+        loop {
+            let page =
+                self.storage
+                    .list_issues(tenant, Some(project_key), None, PAGE, all.len())?;
+            let count = page.len();
+            all.extend(page);
+            if count < PAGE {
+                return Ok(all);
+            }
+        }
     }
 
     /// Paginates and replaces comments for a single issue so comment edits and deletions
@@ -289,3 +354,6 @@ impl SyncCoordinator {
         Ok(total)
     }
 }
+
+#[cfg(test)]
+mod coordinator_tests;

@@ -1623,3 +1623,413 @@ fn extract_clause_value(jql_lower: &str, prefix: &str) -> Option<String> {
         Some(rest[..end].to_owned())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn all_issues_query(jql: &str) -> IssueQuery {
+        let mut q = IssueQuery::for_jql(jql);
+        q.max_results = 1_000;
+        q
+    }
+
+    #[tokio::test]
+    async fn search_paginates_with_offset_tokens_without_gaps_or_duplicates() {
+        let gw = DemoJiraGateway::seeded();
+        let mut query = IssueQuery::for_jql("project = ARCH");
+        query.max_results = 2;
+        let mut seen = BTreeSet::new();
+        let mut pages = 0;
+        let total = loop {
+            let page = gw.search(query.clone()).await.expect("page");
+            pages += 1;
+            assert_eq!(page.source, DataSource::DemoSeed);
+            for issue in &page.issues {
+                assert!(seen.insert(issue.key.clone()), "duplicate {}", issue.key);
+            }
+            if page.is_last {
+                assert!(page.next_page_token.is_none());
+                break page.total_approx.expect("total") as usize;
+            }
+            query.next_page_token = page.next_page_token;
+            assert!(query.next_page_token.is_some());
+        };
+        assert_eq!(seen.len(), total);
+        assert!(pages > 1, "expected several pages of two");
+    }
+
+    #[tokio::test]
+    async fn search_applies_supported_jql_filters() {
+        let gw = DemoJiraGateway::seeded();
+        let me = gw.myself().await.expect("me");
+
+        let mine = gw
+            .search(all_issues_query(
+                "assignee = currentUser() ORDER BY updated DESC",
+            ))
+            .await
+            .expect("mine");
+        assert!(!mine.issues.is_empty());
+        assert!(
+            mine.issues
+                .iter()
+                .all(|i| i.assignee.as_ref().map(|a| &a.account_id) == Some(&me.account_id))
+        );
+
+        let open = gw
+            .search(all_issues_query("statusCategory != Done"))
+            .await
+            .expect("open");
+        assert!(
+            open.issues
+                .iter()
+                .all(|i| i.status.category != StatusCategory::Done)
+        );
+
+        let in_progress = gw
+            .search(all_issues_query(
+                "project = ARCH AND status = \"In Progress\"",
+            ))
+            .await
+            .expect("in progress");
+        assert!(!in_progress.issues.is_empty());
+        assert!(
+            in_progress
+                .issues
+                .iter()
+                .all(|i| { i.status.name == "In Progress" && i.project_key.as_str() == "ARCH" })
+        );
+
+        let epics = gw
+            .search(all_issues_query("issuetype = Epic"))
+            .await
+            .expect("epics");
+        assert!(!epics.issues.is_empty());
+        assert!(epics.issues.iter().all(|i| i.issue_type.name == "Epic"));
+
+        let text = gw
+            .search(all_issues_query("text ~ \"order lifecycle\""))
+            .await
+            .expect("text");
+        assert!(text.issues.iter().any(|i| i.key.as_str() == "ARCH-124"));
+
+        let none = gw
+            .search(all_issues_query("project = NOPE"))
+            .await
+            .expect("none");
+        assert!(none.issues.is_empty() && none.is_last);
+    }
+
+    #[tokio::test]
+    async fn issue_lookup_accepts_id_or_case_insensitive_key() {
+        let gw = DemoJiraGateway::seeded();
+        let by_key = gw.issue("arch-124").await.expect("by key");
+        assert_eq!(by_key.key.as_str(), "ARCH-124");
+        let by_id = gw.issue(by_key.id.as_str()).await.expect("by id");
+        assert_eq!(by_id.key, by_key.key);
+        assert!(matches!(
+            gw.issue("ARCH-99999").await,
+            Err(JiraError::NotFound(_))
+        ));
+        assert!(matches!(
+            gw.edit_meta("ARCH-99999").await,
+            Err(JiraError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn edit_meta_exposes_required_summary_and_priority_values() {
+        let gw = DemoJiraGateway::seeded();
+        let meta = gw.edit_meta("ARCH-124").await.expect("meta");
+        assert!(meta.fields["summary"].required);
+        assert!(!meta.fields["labels"].required);
+        assert!(
+            meta.fields["priority"]
+                .allowed_values
+                .contains(&"Highest".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn transitions_exclude_current_status_and_enforce_required_fields() {
+        let gw = DemoJiraGateway::seeded();
+        let issue = gw.issue("ARCH-124").await.expect("issue");
+        let transitions = gw.transitions("ARCH-124").await.expect("transitions");
+        assert!(
+            transitions
+                .iter()
+                .all(|t| t.to_status.name != issue.status.name)
+        );
+        let done = transitions
+            .iter()
+            .find(|t| t.id.as_str() == "31")
+            .expect("done transition");
+        assert_eq!(done.required_fields()[0].key, "resolution");
+
+        // A transition to the current status is not offered, so it is rejected.
+        let current = gw
+            .transition(
+                "ARCH-124",
+                TransitionRequest {
+                    transition_id: TransitionId::new("21"),
+                    fields: BTreeMap::new(),
+                    comment_adf: None,
+                },
+            )
+            .await;
+        assert!(matches!(current, Err(JiraError::Validation { .. })));
+
+        match gw
+            .transition(
+                "ARCH-124",
+                TransitionRequest {
+                    transition_id: TransitionId::new("31"),
+                    fields: BTreeMap::new(),
+                    comment_adf: None,
+                },
+            )
+            .await
+        {
+            Err(JiraError::Validation { field_errors, .. }) => {
+                assert!(field_errors.contains_key("resolution"));
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+        assert_eq!(
+            gw.issue("ARCH-124").await.expect("issue").status.name,
+            issue.status.name,
+            "a rejected transition must not change status"
+        );
+
+        gw.transition(
+            "ARCH-124",
+            TransitionRequest {
+                transition_id: TransitionId::new("31"),
+                fields: BTreeMap::from([("resolution".into(), json!({ "name": "Done" }))]),
+                comment_adf: None,
+            },
+        )
+        .await
+        .expect("done");
+        assert_eq!(
+            gw.issue("ARCH-124").await.expect("issue").status.category,
+            StatusCategory::Done
+        );
+        let history = gw.changelog("ARCH-124").await.expect("history");
+        assert!(history.iter().any(|h| {
+            h.items
+                .iter()
+                .any(|i| i.field == "status" && i.to_string.as_deref() == Some("Done"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn update_validates_summary_and_records_history() {
+        let gw = DemoJiraGateway::seeded();
+        let before = gw.issue("ARCH-124").await.expect("issue");
+        let blank = gw
+            .update(
+                "ARCH-124",
+                IssuePatch {
+                    summary: Some("   ".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(blank, Err(JiraError::Validation { .. })));
+        assert_eq!(
+            gw.issue("ARCH-124").await.expect("issue").summary,
+            before.summary
+        );
+
+        gw.update(
+            "ARCH-124",
+            IssuePatch {
+                priority_name: Some("Lowest".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update");
+        let after = gw.issue("ARCH-124").await.expect("issue");
+        assert_eq!(after.priority.map(|p| p.name).as_deref(), Some("Lowest"));
+        assert!(after.updated_at >= before.updated_at);
+        let history = gw.changelog("ARCH-124").await.expect("history");
+        assert!(
+            history
+                .iter()
+                .any(|h| h.items.iter().any(|i| i.field == "priority"))
+        );
+
+        assert!(matches!(
+            gw.update("NOPE-1", IssuePatch::default()).await,
+            Err(JiraError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn assign_and_unassign_by_account_id() {
+        let gw = DemoJiraGateway::seeded();
+        let users = gw
+            .assignable_users(&ProjectKey::new("ARCH"), Some("mei"))
+            .await
+            .expect("users");
+        assert_eq!(users.len(), 1);
+        let mei = users[0].account_id.clone();
+
+        gw.assign("ARCH-124", Some(&mei)).await.expect("assign");
+        assert_eq!(
+            gw.issue("ARCH-124")
+                .await
+                .expect("issue")
+                .assignee
+                .map(|a| a.account_id),
+            Some(mei)
+        );
+        gw.assign("ARCH-124", None).await.expect("unassign");
+        assert!(
+            gw.issue("ARCH-124")
+                .await
+                .expect("issue")
+                .assignee
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn comments_paginate_and_new_comments_are_counted() {
+        let gw = DemoJiraGateway::seeded();
+        let before = gw.issue("ARCH-124").await.expect("issue").comment_count;
+        let first = gw
+            .comments(
+                "ARCH-124",
+                PageRequest {
+                    max_results: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first");
+        assert_eq!(first.comments.len(), 1);
+        assert!(first.total >= 2);
+        assert!(!first.is_last);
+
+        let body = json!({ "version": 1, "type": "doc", "content": [] });
+        let created = gw.add_comment("ARCH-124", body.clone()).await.expect("add");
+        assert_eq!(created.body_adf, body);
+        assert_eq!(
+            gw.issue("ARCH-124").await.expect("issue").comment_count,
+            before + 1
+        );
+        let all = gw
+            .comments("ARCH-124", PageRequest::default())
+            .await
+            .expect("all");
+        assert!(all.is_last);
+        assert!(all.comments.iter().any(|c| c.id == created.id));
+
+        assert!(matches!(
+            gw.add_comment("NOPE-1", body).await,
+            Err(JiraError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn parse_jql_flags_empty_and_unterminated_queries() {
+        let gw = DemoJiraGateway::seeded();
+        assert!(!gw.parse_jql("   ").await.expect("empty").valid);
+        let unterminated = gw.parse_jql("summary ~ \"open").await.expect("quote");
+        assert!(!unterminated.valid);
+        assert!(!unterminated.errors.is_empty());
+        let ok = gw.parse_jql("project = \"ARCH\"").await.expect("ok");
+        assert!(ok.valid && ok.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_issue_requires_known_project_and_is_retrievable() {
+        let gw = DemoJiraGateway::seeded();
+        let request = |project: &str| CreateIssueRequest {
+            project_key: ProjectKey::new(project),
+            issue_type_name: "Bug".into(),
+            summary: "Synthetic bug".into(),
+            description_adf: None,
+            priority_name: Some("High".into()),
+            labels: vec!["synthetic".into()],
+            fields: BTreeMap::new(),
+        };
+        assert!(matches!(
+            gw.create_issue(request("NOPE")).await,
+            Err(JiraError::NotFound(_))
+        ));
+
+        let created = gw.create_issue(request("ARCH")).await.expect("create");
+        assert!(created.key.as_str().starts_with("ARCH-"));
+        assert_eq!(created.status.category, StatusCategory::ToDo);
+        let fetched = gw.issue(created.key.as_str()).await.expect("fetch");
+        assert_eq!(fetched.summary, "Synthetic bug");
+        assert_eq!(fetched.labels, vec!["synthetic".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn projects_versions_and_users_are_filtered() {
+        let gw = DemoJiraGateway::seeded();
+        let all = gw.projects(PageRequest::default()).await.expect("all");
+        assert!(all.is_last);
+        assert_eq!(all.total, Some(all.projects.len() as u32));
+
+        let paged = gw
+            .projects(PageRequest {
+                max_results: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("paged");
+        assert_eq!(paged.projects.len(), 1);
+        assert_eq!(paged.is_last, all.projects.len() <= 1);
+
+        let filtered = gw
+            .projects(PageRequest {
+                query: Some("arch".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered");
+        assert!(filtered.projects.iter().any(|p| p.key.as_str() == "ARCH"));
+        assert!(filtered.projects.iter().all(|p| {
+            p.key.as_str().to_lowercase().contains("arch") || p.name.to_lowercase().contains("arch")
+        }));
+
+        let arch = ProjectKey::new("ARCH");
+        let versions = gw.versions(&arch).await.expect("versions");
+        assert!(!versions.is_empty());
+        assert!(versions.iter().all(|v| v.project_key == arch));
+
+        let everyone = gw.assignable_users(&arch, None).await.expect("users");
+        let nobody = gw
+            .assignable_users(&arch, Some("zzz-no-match"))
+            .await
+            .expect("users");
+        assert!(everyone.len() > 1);
+        assert!(nobody.is_empty());
+    }
+
+    #[test]
+    fn extract_clause_value_handles_quoted_and_bare_values() {
+        assert_eq!(
+            extract_clause_value("project = \"arch\" and x", "project ="),
+            Some("arch".to_owned())
+        );
+        assert_eq!(
+            extract_clause_value("project = arch order by key", "project ="),
+            Some("arch".to_owned())
+        );
+        assert_eq!(
+            extract_clause_value("(project = arch)", "project ="),
+            Some("arch".to_owned())
+        );
+        assert_eq!(extract_clause_value("status = \"open", "status ="), None);
+        assert_eq!(extract_clause_value("labels = x", "project ="), None);
+    }
+}

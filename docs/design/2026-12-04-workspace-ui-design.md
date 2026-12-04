@@ -47,41 +47,85 @@ The design is dark first, with a dense native layout like an editor. One rust ac
 
 The selection treatment is `bg.selected` plus an inset 2 px left bar in `accent`, and an issue key drawn in `accent`. Focus is shown by a 2 px `accent` outline.
 
-### 1.2 Semantic maps
+### 1.2 Colour tokens (light theme)
 
-Status colour follows `StatusCategory`; the label is the issue's actual status name.
+The light theme has the same tokens and roles as §1.1. The surfaces are cool greys around a white list pane, and text is near-black. The rust accent keeps its hue but is deeper (`#AD4E1A`), because it must work both as issue-key text on `bg.selected` and behind white button labels.
+
+| Token | Hex | Use |
+|---|---|---|
+| `bg.window` | `#F6F7F9` | window background |
+| `bg.chrome` | `#EFF1F4` | title bar, sidebar |
+| `bg.list` | `#FFFFFF` | centre pane |
+| `bg.inspector` | `#FAFAFB` | right pane |
+| `bg.graph` | `#F4F5F7` | graph canvas (20 px dot grid in `#D4D8DF`) |
+| `bg.raised` | `#F2F4F7` | field cards, linked-issue rows |
+| `bg.input` | `#FFFFFF` | search field, overlay dialogs |
+| `bg.selected` | `#E9EDF3` | selected row |
+| `bg.hover` | `#F1F3F6` | hover |
+| `border` | `#D8DCE3` | pane and row dividers |
+| `border.control` | `#C7CDD7` | buttons, inputs |
+| `text.primary` | `#1B1F24` | body |
+| `text.strong` | `#0D1014` | active item |
+| `text.secondary` | `#3B434E` | secondary labels |
+| `text.muted` | `#57606A` | metadata |
+| `text.caption` | `#636C76` | section captions (11 px, 600, letter-spaced) |
+| `accent` | `#AD4E1A` | focus ring, selection bar, primary button, progress, issue keys |
+| `accent.on` | `#FFFFFF` | text on an accent background |
+| `warning` | `#C96C1D` / text `#8C450A` / bg `#FDF1E3` | overdue, blocking arrows |
+| `success` | `#2B8A56` / text `#1B633C` | connected, done |
+| `danger` | `#BA2E22` | errors, failed sync |
+| graph structure line | `#808894` | hierarchy tree lines |
+
+Contrast rules, for both themes:
+
+- **Text:** every text token reaches 4.5:1 on each surface it is drawn on. This includes `accent` as issue-key and link text, `accent.on` on `accent`, the status and pill text colours, and inline code. The large-text allowance of 3:1 is not used: the only large text, the 21 px issue summary, is `text.strong`, which clears 4.5:1.
+- **Graphics:** meaningful non-text marks reach 3:1 against their surface. These are status dots, issue-type and priority icons, the focus ring, the selection bar, graph structure lines and blocking arrows.
+- **Exempt:** pane dividers and control borders are decorative. A control is also identified by its label and fill, so its border has no minimum.
+- **Tests:** `crates/ui/src/tokens.rs` checks these pairs in both themes. One dark pair is below its minimum: the graph structure line `#4A5059` on `bg.graph` measures 2.3:1. It is recorded for a design decision, because the §1.1 values are fixed.
+
+gpui-component widgets (inputs, buttons, scrollbars and popovers) use the theme set in `crates/ui/themes/rusty-jira.json`, whose `Rusty Jira Light` and `Rusty Jira Dark` themes take their colours from these tokens. The theme preference is `Dark` (default), `Light` or `System`, where `System` follows the desktop appearance. It is stored with the workspace preferences, the settings theme toggle saves an explicit `Light` or `Dark`, and the *Follow system appearance* choice beside it saves `System`.
+
+### 1.3 Semantic maps
+
+Status colour follows `StatusCategory`; the label is the issue's actual status name. Each cell gives the dark value, then the light value.
 
 | Category | Dot | Text | Pill background |
 |---|---|---|---|
-| `ToDo`, `Unknown` | `#8B949E` | `#C9CED4` | `#23262B` |
-| `InProgress` | `#5A9BF6` | `#9EC5FF` | `#17243A` |
-| `Done` | `#4CB57A` | `#8FD8AE` | `#16291F` |
+| `ToDo`, `Unknown` | `#8B949E` / `#6E7781` | `#C9CED4` / `#424A53` | `#23262B` / `#EAEEF2` |
+| `InProgress` | `#5A9BF6` / `#286AD4` | `#9EC5FF` / `#1C4E9E` | `#17243A` / `#E7F0FD` |
+| `Done` | `#4CB57A` / `#2B8A56` | `#8FD8AE` / `#1B633C` | `#16291F` / `#E6F5EC` |
 
-| Issue type | Colour | Icon shape |
-|---|---|---|
-| Epic | `#B48EF0` | lightning bolt |
-| Story | `#4CB57A` | bookmark |
-| Task | `#5A9BF6` | checked square |
-| Bug | `#F06A5A` | circle with exclamation mark |
-| Sub-task / other | `#8B949E` | plain square |
+| Issue type | Dark | Light | Icon shape |
+|---|---|---|---|
+| Epic | `#B48EF0` | `#8250DF` | lightning bolt |
+| Story | `#4CB57A` | `#2B8A56` | bookmark |
+| Task | `#5A9BF6` | `#286AD4` | checked square |
+| Bug | `#F06A5A` | `#BA2E22` | circle with exclamation mark |
+| Sub-task / other | `#8B949E` | `#6E7781` | plain square |
 
-| Priority | Colour | Icon |
-|---|---|---|
-| Highest | `#F06A5A` | double chevron up |
-| High | `#F0954A` | chevron up |
-| Medium | `#D9B24A` | equals |
-| Low, Lowest | `#6EA8FE` | chevron down |
+| Priority | Dark | Light | Icon |
+|---|---|---|---|
+| Highest | `#F06A5A` | `#BA2E22` | double chevron up |
+| High | `#F0954A` | `#C96C1D` | chevron up |
+| Medium | `#D9B24A` | `#9A6700` | equals |
+| Low, Lowest | `#6EA8FE` | `#3B78E7` | chevron down |
 
 | Version state | Dot | Text | Background |
 |---|---|---|---|
-| Unreleased | `#5A9BF6` | `#9EC5FF` | `#17243A` |
-| Overdue | `#F0954A` | `#F6C08F` | `#33240F` |
-| Released | `#4CB57A` | `#8FD8AE` | `#16291F` |
-| Archived | `#8B949E` | `#C9CED4` | `#23262B` |
+| Unreleased | `#5A9BF6` / `#286AD4` | `#9EC5FF` / `#1C4E9E` | `#17243A` / `#E7F0FD` |
+| Overdue | `#F0954A` / `#C96C1D` | `#F6C08F` / `#8C450A` | `#33240F` / `#FDF1E3` |
+| Released | `#4CB57A` / `#2B8A56` | `#8FD8AE` / `#1B633C` | `#16291F` / `#E6F5EC` |
+| Archived | `#8B949E` / `#6E7781` | `#C9CED4` / `#424A53` | `#23262B` / `#EAEEF2` |
 
-### 1.3 Type and sizing
+Project initial tiles and user avatars use one of four tints, chosen from a hash of the project key or user name. In the light theme they are pale tints with dark text, the reverse of the dark theme:
 
-- **Fonts:** the theme's UI sans font, and the theme's mono font for issue keys, version names, JQL and code.
+- **Project tiles (background / initial):** `#FBE3D3` / `#8A3A0E`, `#DDE9FC` / `#1C4E9E`, `#DDF2E5` / `#1B633C`, `#EDE3FA` / `#5B2E9E`.
+- **Avatars (background, initials in `text.primary`):** `#D6E2F5`, `#D5EBDD`, `#E4D9F3`, `#F3DDCB`.
+- **Inline code:** in descriptions and comments it is `#8A3A0E` on `bg.hover` (dark theme: `#E9C9A8`).
+
+### 1.4 Type and sizing
+
+- **Fonts:** the theme's UI sans font, and the theme's mono font for issue keys, version names, JQL and code. The mono font is the installed family gpui-component resolves for the theme, never the generic name `monospace`, which Linux cannot load.
 - **Text sizes:** 13 px body, 12 px metadata, 11 px captions, 15 px pane titles, 21 px issue summary.
 - **Chrome:** title bar 48 px, status bar 28 px, inspector tab strip 38 px.
 - **Panes:**

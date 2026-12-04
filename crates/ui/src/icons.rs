@@ -277,7 +277,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(12.0, 18.5));
                 }
                 StrokeIcon::TypeEpic => {
-                    // Lightning bolt (§1.2)
+                    // Lightning bolt (§1.3)
                     b.move_to(pt(13.0, 2.0));
                     b.line_to(pt(4.0, 14.0));
                     b.line_to(pt(11.0, 14.0));
@@ -287,7 +287,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.close();
                 }
                 StrokeIcon::TypeStory => {
-                    // Bookmark (§1.2)
+                    // Bookmark (§1.3)
                     b.move_to(pt(6.0, 3.0));
                     b.line_to(pt(18.0, 3.0));
                     b.line_to(pt(18.0, 21.0));
@@ -296,7 +296,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.close();
                 }
                 StrokeIcon::TypeTask => {
-                    // Checked square (§1.2)
+                    // Checked square (§1.3)
                     b.move_to(pt(4.0, 4.0));
                     b.line_to(pt(20.0, 4.0));
                     b.line_to(pt(20.0, 20.0));
@@ -307,7 +307,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(16.0, 9.0));
                 }
                 StrokeIcon::TypeBug => {
-                    // Circle with exclamation mark (§1.2)
+                    // Circle with exclamation mark (§1.3)
                     b.move_to(pt(12.0, 3.0));
                     b.line_to(pt(18.3, 5.7));
                     b.line_to(pt(21.0, 12.0));
@@ -323,7 +323,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(12.0, 17.2));
                 }
                 StrokeIcon::TypeSubtask => {
-                    // Plain square (§1.2)
+                    // Plain square (§1.3)
                     b.move_to(pt(6.0, 6.0));
                     b.line_to(pt(18.0, 6.0));
                     b.line_to(pt(18.0, 18.0));
@@ -331,7 +331,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.close();
                 }
                 StrokeIcon::PrioHighest => {
-                    // Double chevron up (§1.2)
+                    // Double chevron up (§1.3)
                     b.move_to(pt(6.0, 12.0));
                     b.line_to(pt(12.0, 6.0));
                     b.line_to(pt(18.0, 12.0));
@@ -340,20 +340,20 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(18.0, 18.0));
                 }
                 StrokeIcon::PrioHigh => {
-                    // Chevron up (§1.2)
+                    // Chevron up (§1.3)
                     b.move_to(pt(6.0, 15.0));
                     b.line_to(pt(12.0, 9.0));
                     b.line_to(pt(18.0, 15.0));
                 }
                 StrokeIcon::PrioMedium => {
-                    // Equals (§1.2)
+                    // Equals (§1.3)
                     b.move_to(pt(5.0, 9.5));
                     b.line_to(pt(19.0, 9.5));
                     b.move_to(pt(5.0, 14.5));
                     b.line_to(pt(19.0, 14.5));
                 }
                 StrokeIcon::PrioLow => {
-                    // Chevron down (§1.2)
+                    // Chevron down (§1.3)
                     b.move_to(pt(6.0, 9.0));
                     b.line_to(pt(12.0, 15.0));
                     b.line_to(pt(18.0, 9.0));
@@ -371,7 +371,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
     .into_any_element()
 }
 
-pub fn issue_type_icon(type_name: &str, subtask: bool, size: f32) -> AnyElement {
+pub fn issue_type_icon(type_name: &str, subtask: bool, size: f32, dark: bool) -> AnyElement {
     let icon = if subtask {
         StrokeIcon::TypeSubtask
     } else {
@@ -383,15 +383,15 @@ pub fn issue_type_icon(type_name: &str, subtask: bool, size: f32) -> AnyElement 
             _ => StrokeIcon::TypeSubtask,
         }
     };
-    stroke_icon(icon, size, issue_type_color(type_name, subtask))
+    stroke_icon(icon, size, issue_type_color(type_name, subtask, dark))
 }
 
-pub fn priority_icon(priority_name: &str, size: f32) -> AnyElement {
+pub fn priority_icon(priority_name: &str, size: f32, dark: bool) -> AnyElement {
     let icon = match priority_name.to_ascii_lowercase().as_str() {
         "highest" | "blocker" | "critical" => StrokeIcon::PrioHighest,
         "high" | "major" => StrokeIcon::PrioHigh,
         "medium" => StrokeIcon::PrioMedium,
         _ => StrokeIcon::PrioLow,
     };
-    stroke_icon(icon, size, priority_color(priority_name))
+    stroke_icon(icon, size, priority_color(priority_name, dark))
 }

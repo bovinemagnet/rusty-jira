@@ -49,4 +49,5 @@ cargo clippy --workspace --all-targets
 | `Ctrl/Cmd+B` | Toggle sidebar |
 | `Ctrl/Cmd+R` | Sync active project |
 | `Ctrl/Cmd+,` | Open Settings |
+| `Ctrl/Cmd+Q` | Quit, asking first if a tab has unsaved edits (Windows uses `Alt+F4`) |
 | `Esc` | Dismiss modal / overlay |

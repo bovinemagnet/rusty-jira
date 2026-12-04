@@ -252,6 +252,7 @@ pub struct CommentDto {
 pub struct ChangelogPageDto {
     #[serde(default)]
     pub values: Vec<ChangelogEntryDto>,
+    pub is_last: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +294,36 @@ pub struct JiraErrorBodyDto {
     pub error_messages: Vec<String>,
     #[serde(default)]
     pub errors: BTreeMap<String, String>,
+}
+
+/// System fields read by [`map_issue_dto`]. Keep in step with the mapping below.
+pub const MAPPED_ISSUE_FIELDS: &[&str] = &[
+    "summary",
+    "description",
+    "project",
+    "status",
+    "issuetype",
+    "priority",
+    "assignee",
+    "reporter",
+    "labels",
+    "fixVersions",
+    "parent",
+    "duedate",
+    "created",
+    "updated",
+    "comment",
+    "issuelinks",
+];
+
+/// `fields` value for `GET /issue/{key}`: the mapped system fields plus `*navigable`.
+/// Jira has no wildcard for custom fields alone, and the mapping preserves every
+/// `customfield_*` (needed for conflict checks on custom-field edits), so navigable
+/// fields are included rather than the endpoint's `*all` default.
+pub fn issue_detail_fields_param() -> String {
+    let mut fields = MAPPED_ISSUE_FIELDS.join(",");
+    fields.push_str(",*navigable");
+    fields
 }
 
 pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {

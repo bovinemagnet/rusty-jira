@@ -699,8 +699,9 @@ impl SqliteStorage {
     ) -> Result<Vec<Issue>, JiraError> {
         let conn = self.lock_conn()?;
         let q = query.trim();
-        let like_pattern = format!("%{q}%");
-        let prefix_pattern = format!("{q}%");
+        let escaped = escape_like(q);
+        let like_pattern = format!("%{escaped}%");
+        let prefix_pattern = format!("{escaped}%");
 
         let mut stmt = conn
             .prepare(
@@ -712,11 +713,12 @@ impl SqliteStorage {
                         fix_versions_json
                  FROM issues
                  WHERE account_id = ?1 AND site_id = ?2
-                   AND (UPPER(issue_key) LIKE UPPER(?3) OR LOWER(summary) LIKE LOWER(?3))
+                   AND (UPPER(issue_key) LIKE UPPER(?3) ESCAPE '\\'
+                        OR LOWER(summary) LIKE LOWER(?3) ESCAPE '\\')
                  ORDER BY
                    CASE
                      WHEN UPPER(issue_key) = UPPER(?4) THEN 0
-                     WHEN UPPER(issue_key) LIKE UPPER(?5) THEN 1
+                     WHEN UPPER(issue_key) LIKE UPPER(?5) ESCAPE '\\' THEN 1
                      ELSE 2
                    END,
                    updated_at DESC
@@ -1323,6 +1325,10 @@ fn upsert_issue_tx(
     policy: CachePolicy,
     issue: &Issue,
 ) -> Result<(), JiraError> {
+    // Every full-content fetch requests `description`, so under FullSelectedProjects a
+    // missing description means it was cleared on the server. Other policies withhold it,
+    // so the cached value is left untouched.
+    let stores_description = policy == CachePolicy::FullSelectedProjects;
     let description_json = match policy {
         CachePolicy::FullSelectedProjects => issue
             .description_adf
@@ -1383,7 +1389,10 @@ fn upsert_issue_tx(
             project_id = excluded.project_id,
             project_key = excluded.project_key,
             summary = excluded.summary,
-            description_adf_json = COALESCE(excluded.description_adf_json, issues.description_adf_json),
+            description_adf_json = CASE WHEN ?28
+                THEN excluded.description_adf_json
+                ELSE COALESCE(excluded.description_adf_json, issues.description_adf_json)
+            END,
             status_id = excluded.status_id,
             status_name = excluded.status_name,
             status_category = excluded.status_category,
@@ -1430,6 +1439,7 @@ fn upsert_issue_tx(
             issue.comment_count as i64,
             capabilities_json,
             fix_versions_json,
+            stores_description,
         ],
     )
     .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
@@ -1461,13 +1471,23 @@ fn upsert_issue_tx(
         &issue.summary,
     )?;
 
-    if policy == CachePolicy::FullSelectedProjects
-        && let Some(desc_val) = &issue.description_adf
-    {
-        let extracted = AdfDocument::from_value(desc_val.clone())
+    if stores_description {
+        let extracted = issue
+            .description_adf
+            .as_ref()
+            .and_then(|desc_val| AdfDocument::from_value(desc_val.clone()).ok())
             .map(|doc| doc.extract_plain_text())
             .unwrap_or_default();
-        if !extracted.is_empty() {
+        if extracted.is_empty() {
+            // The stored description no longer has text; drop any stale index entry.
+            delete_search_doc_tx(
+                tx,
+                tenant,
+                issue.id.as_str(),
+                SearchFieldKind::Description,
+                issue.id.as_str(),
+            )?;
+        } else {
             upsert_search_doc_tx(
                 tx,
                 tenant,
@@ -1483,6 +1503,43 @@ fn upsert_issue_tx(
         }
     }
 
+    Ok(())
+}
+
+fn delete_search_doc_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue_id: &str,
+    field: SearchFieldKind,
+    source_id: &str,
+) -> Result<(), JiraError> {
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT doc_id, extracted_text FROM search_documents
+             WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3 AND source_type = ?4 AND source_id = ?5",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id,
+                field.as_str(),
+                source_id
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    if let Some((doc_id, text)) = existing {
+        tx.execute(
+            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+            params![doc_id, text],
+        )
+        .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
+        tx.execute(
+            "DELETE FROM search_documents WHERE doc_id = ?1",
+            params![doc_id],
+        )
+        .map_err(|e| JiraError::Storage(format!("delete search_doc: {e}")))?;
+    }
     Ok(())
 }
 
@@ -1524,7 +1581,16 @@ fn upsert_comment_tx(
     let extracted = AdfDocument::from_value(comment.body_adf.clone())
         .map(|doc| doc.extract_plain_text())
         .unwrap_or_default();
-    if !extracted.is_empty() {
+    if extracted.is_empty() {
+        // The stored comment no longer has text; drop any stale index entry.
+        delete_search_doc_tx(
+            tx,
+            tenant,
+            comment.issue_id.as_str(),
+            SearchFieldKind::Comment,
+            comment.id.as_str(),
+        )?;
+    } else {
         upsert_search_doc_tx(
             tx,
             tenant,
@@ -1733,6 +1799,13 @@ fn append_search_filters(
             values.len()
         ));
     }
+    if let Some(issue_type) = &filter.issue_type {
+        values.push(issue_type.clone().into());
+        sql.push_str(&format!(
+            " AND LOWER(json_extract(i.issue_type_json, '$.name')) = LOWER(?{})",
+            values.len()
+        ));
+    }
     if let Some(assignee) = &filter.assignee_account_id {
         values.push(assignee.as_str().to_owned().into());
         sql.push_str(&format!(" AND i.assignee_account_id = ?{}", values.len()));
@@ -1741,6 +1814,19 @@ fn append_search_filters(
         values.push(field.as_str().to_owned().into());
         sql.push_str(&format!(" AND d.source_type = ?{}", values.len()));
     }
+}
+
+/// Escapes backslash, `%` and `_` so user input matches literally in a `LIKE` clause
+/// declared with a backslash `ESCAPE` character.
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
@@ -1830,12 +1916,22 @@ fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
 }
 
 fn build_literal_excerpt(text: &str, needle: &str, max_len: usize) -> String {
-    let lower_text = text.to_lowercase();
-    let lower_needle = needle.to_lowercase();
+    // Lower-casing can change byte lengths (e.g. 'İ'), so map each byte of the
+    // lowered text back to the index of the original character it came from.
+    let mut lower_text = String::with_capacity(text.len());
+    let mut source_char = Vec::with_capacity(text.len());
+    for (idx, ch) in text.chars().enumerate() {
+        for lowered in ch.to_lowercase() {
+            lower_text.push(lowered);
+            source_char.resize(lower_text.len(), idx);
+        }
+    }
+    let lower_needle: String = needle.chars().flat_map(char::to_lowercase).collect();
     let Some(byte_pos) = lower_text.find(&lower_needle) else {
         return text.chars().take(max_len).collect();
     };
-    let start_char = text[..byte_pos].chars().count().saturating_sub(35);
+    let match_char = source_char.get(byte_pos).copied().unwrap_or(0);
+    let start_char = match_char.saturating_sub(35);
     let snippet: String = text.chars().skip(start_char).take(max_len).collect();
     if start_char > 0 {
         format!("…{snippet}")
@@ -1843,6 +1939,9 @@ fn build_literal_excerpt(text: &str, needle: &str, max_len: usize) -> String {
         snippet
     }
 }
+
+#[cfg(test)]
+mod repository_tests;
 
 #[cfg(test)]
 mod tests {

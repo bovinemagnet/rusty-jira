@@ -4,7 +4,7 @@
 //! Never silently merges local cache results with live Jira results — each response
 //! carries an explicit `DataSource` and `IndexCoverage`.
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusty_jira_domain::*;
 use rusty_jira_storage::{RawSearchMatch, SqliteStorage};
 use std::collections::BTreeMap;
@@ -82,10 +82,16 @@ impl JqlBuilder {
         self
     }
 
-    pub fn updated_since_rfc3339(mut self, since: &chrono::DateTime<Utc>) -> Self {
-        // Jira JQL expects "yyyy-MM-dd HH:mm" in UTC
-        let formatted = since.format("%Y-%m-%d %H:%M").to_string();
-        self.clauses.push(format!("updated >= \"{formatted}\""));
+    /// Restricts results to issues updated at or after `since`, expressed relative to `now`.
+    ///
+    /// Jira reads absolute JQL dates in the searching user's configured time zone, not UTC,
+    /// so an absolute literal would shift the window by the user's offset. A relative period
+    /// (`"-Nm"`, quoted so it is not read as epoch milliseconds) is time-zone independent.
+    /// Partial minutes round up so the window never starts later than `since`.
+    pub fn updated_since(mut self, since: DateTime<Utc>, now: DateTime<Utc>) -> Self {
+        let elapsed_ms = (now - since).num_milliseconds().max(0);
+        let minutes = elapsed_ms.saturating_add(59_999) / 60_000;
+        self.clauses.push(format!("updated >= \"-{minutes}m\""));
         self
     }
 
@@ -101,7 +107,11 @@ impl JqlBuilder {
             SortDirection::Asc => "ASC",
             SortDirection::Desc => "DESC",
         };
-        self.order_by = Some(format!("ORDER BY {f} {d}, key ASC"));
+        // `key` is the stable tiebreak; repeating it when it is already the sort field is redundant.
+        self.order_by = Some(match field {
+            SortField::Key => format!("ORDER BY key {d}"),
+            _ => format!("ORDER BY {f} {d}, key ASC"),
+        });
         self
     }
 
@@ -343,6 +353,9 @@ fn group_and_rank(raw_matches: Vec<RawSearchMatch>, query: &str) -> Vec<SearchHi
     });
     hits
 }
+
+#[cfg(test)]
+mod service_tests;
 
 #[cfg(test)]
 mod tests {

@@ -5,7 +5,7 @@ use chrono::Utc;
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_credentials::{CredentialPurpose, CredentialStore, SecretToken};
 use rusty_jira_domain::*;
-use rusty_jira_jira_cloud::{JiraAuth, JiraCloudClient, JiraCloudConfig};
+use rusty_jira_jira_cloud::{ATLASSIAN_API_GATEWAY, JiraAuth, JiraCloudClient, JiraCloudConfig};
 use rusty_jira_mcp_client::{McpConfig, RovoMcpAdapter};
 use rusty_jira_search::{JqlBuilder, SearchService};
 use rusty_jira_storage::SqliteStorage;
@@ -50,6 +50,8 @@ pub struct WorkspaceService {
     sync: SyncCoordinator,
     mcp: Arc<RwLock<RovoMcpAdapter>>,
     session: Arc<RwLock<ActiveSession>>,
+    /// Atlassian API gateway origin for OAuth 2.0 (3LO) sites.
+    api_gateway: Arc<str>,
 }
 
 impl WorkspaceService {
@@ -59,6 +61,17 @@ impl WorkspaceService {
     pub async fn bootstrap(
         storage: SqliteStorage,
         credentials: Arc<dyn CredentialStore>,
+    ) -> Result<Self, JiraError> {
+        Self::bootstrap_with_api_gateway(storage, credentials, ATLASSIAN_API_GATEWAY).await
+    }
+
+    /// Same as [`Self::bootstrap`] but with an explicit Atlassian API gateway origin for
+    /// OAuth 2.0 (3LO) sites. Production uses [`ATLASSIAN_API_GATEWAY`]; tests point it at
+    /// a local mock server. The origin is never taken from persisted site data.
+    pub async fn bootstrap_with_api_gateway(
+        storage: SqliteStorage,
+        credentials: Arc<dyn CredentialStore>,
+        api_gateway: &str,
     ) -> Result<Self, JiraError> {
         let search = SearchService::new(storage.clone());
         let sync = SyncCoordinator::new(storage.clone());
@@ -90,6 +103,7 @@ impl WorkspaceService {
                 offline: false,
                 is_demo: true,
             })),
+            api_gateway: Arc::from(api_gateway),
         };
 
         // Seed demo projects, issues, comments, and default saved views into SQLite FTS5
@@ -211,9 +225,11 @@ impl WorkspaceService {
         };
 
         let cfg = match &site.auth_mode {
-            AuthMode::OAuth3lo { cloud_id } => {
-                JiraCloudConfig::for_oauth_cloud_id(site.site_id.clone(), cloud_id)?
-            }
+            AuthMode::OAuth3lo { cloud_id } => JiraCloudConfig::for_oauth_cloud_id_at(
+                site.site_id.clone(),
+                &self.api_gateway,
+                cloud_id,
+            )?,
             _ => JiraCloudConfig::for_site(site.site_id.clone(), &site.base_url)?,
         };
         let client: Arc<dyn JiraGateway> = Arc::new(JiraCloudClient::new(cfg, auth)?);
@@ -697,6 +713,24 @@ impl WorkspaceService {
             return Ok(baseline.clone());
         }
 
+        // Check the edit against the issue's current edit screen before writing; this
+        // applies even to forced overwrites. Failures keep the draft and send nothing.
+        // An assignee-only patch skips it: assignment does not use the edit screen.
+        let edits_screen_fields = patch
+            .changed_fields()
+            .iter()
+            .any(|field| field != "assignee");
+        if edits_screen_fields {
+            let checked = match gateway.edit_meta(baseline.key.as_str()).await {
+                Ok(meta) => validate_against_edit_meta(&meta, &patch),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = checked {
+                self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
+                return Err(err);
+            }
+        }
+
         // Best-effort conflict detection before writing (PRD Section 7.5 & ADR-008)
         if !force_overwrite {
             let latest = gateway.issue(baseline.key.as_str()).await?;
@@ -716,6 +750,17 @@ impl WorkspaceService {
             }
             if patch.labels.is_some() && latest.labels != baseline.labels {
                 conflicts.push("labels".to_owned());
+            }
+            if patch.assignee_account_id.is_some()
+                && latest.assignee.as_ref().map(|a| &a.account_id)
+                    != baseline.assignee.as_ref().map(|a| &a.account_id)
+            {
+                conflicts.push("assignee".to_owned());
+            }
+            for key in patch.custom_fields.keys() {
+                if latest.custom_fields.get(key) != baseline.custom_fields.get(key) {
+                    conflicts.push(key.clone());
+                }
             }
             if !conflicts.is_empty() {
                 self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
@@ -751,6 +796,18 @@ impl WorkspaceService {
         if offline {
             return Err(JiraError::Offline {
                 operation: format!("transition {}", issue_key),
+            });
+        }
+        // Re-fetch the currently available transitions (with fields) so a choice made
+        // against a stale workflow state is never posted.
+        let available = gateway.transitions(issue_key.as_str()).await?;
+        if !available.iter().any(|t| t.id == request.transition_id) {
+            return Err(JiraError::Validation {
+                message: format!(
+                    "Transition '{}' is no longer available for {}; refresh and choose again",
+                    request.transition_id, issue_key
+                ),
+                field_errors: Default::default(),
             });
         }
         gateway.transition(issue_key.as_str(), request).await?;
@@ -997,6 +1054,78 @@ impl WorkspaceService {
     }
 }
 
+/// Rejects patch fields that are absent from `editmeta` (not editable for this user and
+/// issue) or whose values fall outside the field's `allowedValues`. Assignee is exempt:
+/// it is written through `PUT /issue/{key}/assignee`, which needs *Assign Issues* rather
+/// than the edit screen. Allowed values are only enforced where both the metadata and
+/// the patch value yield comparable names, so partial metadata never blocks an edit.
+fn validate_against_edit_meta(meta: &EditMeta, patch: &IssuePatch) -> Result<(), JiraError> {
+    let mut field_errors = std::collections::BTreeMap::new();
+    let mut check = |key: &str, value_names: Option<Vec<&str>>| {
+        let Some(field) = meta.fields.get(key) else {
+            field_errors.insert(
+                key.to_owned(),
+                "This field cannot be edited on this issue".to_owned(),
+            );
+            return;
+        };
+        if field.allowed_values.is_empty() {
+            return;
+        }
+        if let Some(names) = value_names
+            && let Some(bad) = names
+                .into_iter()
+                .find(|n| !field.allowed_values.iter().any(|a| a == n))
+        {
+            field_errors.insert(
+                key.to_owned(),
+                format!("'{bad}' is not an allowed value for {}", field.name),
+            );
+        }
+    };
+
+    if patch.summary.is_some() {
+        check("summary", None);
+    }
+    if patch.description_adf.is_some() {
+        check("description", None);
+    }
+    if let Some(priority) = &patch.priority_name {
+        check("priority", Some(vec![priority.as_str()]));
+    }
+    if patch.labels.is_some() {
+        check("labels", None);
+    }
+    for (key, value) in &patch.custom_fields {
+        check(key, comparable_value_names(value));
+    }
+
+    if field_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(JiraError::Validation {
+            message: "Some edits are not allowed for this issue; the draft has been kept".into(),
+            field_errors,
+        })
+    }
+}
+
+/// Extracts option names from a field value (`"x"`, `{"value": "x"}`, `{"name": "x"}` or
+/// an array of those). Returns `None` when any part is not comparable (e.g. id-only).
+fn comparable_value_names(value: &serde_json::Value) -> Option<Vec<&str>> {
+    fn name_of(v: &serde_json::Value) -> Option<&str> {
+        v.as_str().or_else(|| {
+            v.get("value")
+                .or_else(|| v.get("name"))
+                .and_then(serde_json::Value::as_str)
+        })
+    }
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(name_of).collect(),
+        other => name_of(other).map(|n| vec![n]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1139,5 +1268,1271 @@ mod tests {
         svc.sign_out_and_purge().await.expect("purge ok");
         let cov = svc.index_coverage().await.expect("coverage");
         assert_eq!(cov.indexed_issues, 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const LIVE_ACCOUNT: &str = "acc-live";
+    const LIVE_KEY: &str = "ARCH-501";
+
+    fn live_issue_json() -> Value {
+        json!({
+            "id": "50001",
+            "key": LIVE_KEY,
+            "fields": {
+                "summary": "Live ticket",
+                "project": { "id": "10001", "key": "ARCH" },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": "Task", "subtask": false },
+                "priority": { "id": "3", "name": "Medium" },
+                "labels": []
+            }
+        })
+    }
+
+    async fn mount_live_handshake(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": LIVE_ACCOUNT,
+                "displayName": "Live Developer"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                "isLast": true
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [live_issue_json()],
+                "isLast": true
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(live_issue_json()))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fields": {
+                    "summary": { "name": "Summary", "required": true },
+                    "description": { "name": "Description" },
+                    "priority": {
+                        "name": "Priority",
+                        "allowedValues": [{ "name": "High" }, { "name": "Medium" }, { "name": "Low" }]
+                    },
+                    "labels": { "name": "Labels" },
+                    "customfield_10050": { "name": "Team" },
+                    "customfield_10051": { "name": "Story points" }
+                }
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn demo_service() -> (
+        WorkspaceService,
+        SqliteStorage,
+        Arc<InMemoryCredentialStore>,
+    ) {
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds.clone())
+            .await
+            .expect("bootstrap");
+        (svc, storage, creds)
+    }
+
+    async fn connect_live(
+        server: &MockServer,
+    ) -> (
+        WorkspaceService,
+        SqliteStorage,
+        Arc<InMemoryCredentialStore>,
+        TenantKey,
+    ) {
+        let (svc, storage, creds) = demo_service().await;
+        let snap = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                CacheConfig::default(),
+            )
+            .await
+            .expect("connect");
+        let tenant = snap.site.tenant_key();
+        (svc, storage, creds, tenant)
+    }
+
+    /// Loads the live baseline through the service so it is cached locally.
+    async fn live_baseline(svc: &WorkspaceService) -> Issue {
+        let page = svc
+            .load_issues_by_jql("project = ARCH", None, None)
+            .await
+            .expect("live search");
+        page.issues.into_iter().next().expect("one issue")
+    }
+
+    fn live_site_record(uri: &str) -> AccountSite {
+        AccountSite {
+            account_id: AccountId::new(LIVE_ACCOUNT),
+            site_id: SiteId::new("127.0.0.1"),
+            display_name: "127.0.0.1".into(),
+            base_url: uri.to_owned(),
+            cloud_id: None,
+            auth_mode: AuthMode::PersonalApiToken {
+                email: "dev@example.com".into(),
+            },
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        }
+    }
+
+    async fn request_count(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap_or_default().len()
+    }
+
+    /// Credential store whose OS backend is unavailable.
+    struct UnavailableCredentialStore;
+
+    impl CredentialStore for UnavailableCredentialStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            Err(JiraError::Credential("secret service unavailable".into()))
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            Err(JiraError::Credential("secret service unavailable".into()))
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            Err(JiraError::Credential("secret service unavailable".into()))
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Bootstrap and restore
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn bootstrap_registers_seeded_demo_tenant() {
+        let (svc, storage, _) = demo_service().await;
+        let snap = svc.connection_snapshot().await;
+        assert!(snap.is_demo);
+        assert!(!snap.offline);
+        assert_eq!(snap.site.site_id.as_str(), "demo-site");
+        assert_eq!(snap.site.auth_mode, AuthMode::Demo);
+
+        let sites = storage.list_account_sites().expect("sites");
+        assert!(sites.iter().any(|s| s.site_id.as_str() == "demo-site"));
+        assert_eq!(svc.list_saved_views().await.expect("views").len(), 3);
+        assert!(svc.index_coverage().await.expect("coverage").indexed_issues > 0);
+
+        // Re-bootstrapping the same database must not duplicate default views.
+        let again = WorkspaceService::bootstrap(storage, Arc::new(InMemoryCredentialStore::new()))
+            .await
+            .expect("second bootstrap");
+        assert_eq!(again.list_saved_views().await.expect("views").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_does_not_restore_live_site_without_credentials() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        storage
+            .upsert_account_site(&live_site_record(&server.uri()))
+            .expect("seed site");
+
+        let svc = WorkspaceService::bootstrap(storage, Arc::new(InMemoryCredentialStore::new()))
+            .await
+            .expect("bootstrap");
+        assert!(svc.connection_snapshot().await.is_demo);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_restores_live_site_when_credentials_exist() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let site = live_site_record(&server.uri());
+        storage.upsert_account_site(&site).expect("seed site");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        creds
+            .store(
+                &site.tenant_key(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("restored-token"),
+            )
+            .expect("seed credential");
+
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+        let snap = svc.connection_snapshot().await;
+        assert!(!snap.is_demo);
+        assert_eq!(snap.site.site_id.as_str(), "127.0.0.1");
+        assert_eq!(snap.identity.display_name, "Live Developer");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_restores_oauth_site_through_the_api_gateway() {
+        let gateway = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ex/jira/cloud-123/rest/api/3/myself"))
+            .and(wiremock::matchers::header(
+                "Authorization",
+                "Bearer restored-access",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": LIVE_ACCOUNT,
+                "displayName": "OAuth Developer"
+            })))
+            .expect(1)
+            .mount(&gateway)
+            .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let site = AccountSite {
+            cloud_id: Some("cloud-123".into()),
+            auth_mode: AuthMode::OAuth3lo {
+                cloud_id: "cloud-123".into(),
+            },
+            // The persisted site URL must not be used for OAuth requests.
+            base_url: "https://example.atlassian.net".into(),
+            ..live_site_record(&gateway.uri())
+        };
+        storage.upsert_account_site(&site).expect("seed site");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        creds
+            .store(
+                &site.tenant_key(),
+                CredentialPurpose::JiraOAuthAccess,
+                &SecretToken::new("restored-access"),
+            )
+            .expect("seed credential");
+
+        let svc = WorkspaceService::bootstrap_with_api_gateway(storage, creds, &gateway.uri())
+            .await
+            .expect("bootstrap");
+        let snap = svc.connection_snapshot().await;
+        assert!(!snap.is_demo);
+        assert_eq!(snap.identity.display_name, "OAuth Developer");
+        assert!(matches!(snap.site.auth_mode, AuthMode::OAuth3lo { .. }));
+        gateway.verify().await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_stays_in_demo_when_restored_credentials_are_rejected() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let site = live_site_record(&server.uri());
+        storage.upsert_account_site(&site).expect("seed site");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        creds
+            .store(
+                &site.tenant_key(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("revoked-token"),
+            )
+            .expect("seed credential");
+
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap still succeeds");
+        assert!(svc.connection_snapshot().await.is_demo);
+        server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Connect and sign-out
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn connect_rejects_missing_credentials_and_insecure_urls() {
+        let (svc, storage, _) = demo_service().await;
+        for (url, email, token) in [
+            ("https://example.atlassian.net", "", "tok"),
+            ("https://example.atlassian.net", "dev@example.com", ""),
+            ("http://example.atlassian.net", "dev@example.com", "tok"),
+            ("not a url", "dev@example.com", "tok"),
+        ] {
+            let err = svc
+                .connect_personal_token(url, email, SecretToken::new(token), CacheConfig::default())
+                .await
+                .expect_err("must be rejected");
+            assert!(
+                matches!(err, JiraError::InvalidConfiguration(_)),
+                "{url:?}: {err:?}"
+            );
+        }
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_with_rejected_token_keeps_demo_session_and_stores_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let (svc, storage, creds) = demo_service().await;
+
+        let err = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("wrong-token"),
+                CacheConfig::default(),
+            )
+            .await
+            .expect_err("rejected");
+        assert!(matches!(err, JiraError::Unauthorized(_)));
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
+        assert!(
+            creds
+                .load(&would_be_tenant, CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_fails_closed_when_credential_store_is_unavailable() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let svc =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(UnavailableCredentialStore))
+                .await
+                .expect("bootstrap works without keyring");
+
+        let err = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                CacheConfig::default(),
+            )
+            .await
+            .expect_err("must fail closed");
+        assert!(matches!(err, JiraError::Credential(_)));
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert!(
+            storage
+                .list_account_sites()
+                .expect("sites")
+                .iter()
+                .all(|s| s.auth_mode == AuthMode::Demo),
+            "no live site is persisted without a stored credential"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_swaps_gateway_to_live_site() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, creds, tenant) = connect_live(&server).await;
+
+        let snap = svc.connection_snapshot().await;
+        assert!(!snap.is_demo);
+        assert_eq!(snap.identity.account_id.as_str(), LIVE_ACCOUNT);
+        assert!(
+            creds
+                .load(&tenant, CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .is_some()
+        );
+
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("live detail");
+        assert_eq!(detail.source, DataSource::LiveServer);
+        assert_eq!(detail.issue.summary, "Live ticket");
+
+        // Demo-only tickets are no longer reachable once the live gateway is active.
+        assert!(
+            svc.load_issue_detail(&IssueKey::new("ARCH-124"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_out_purges_live_credentials_and_cache_then_returns_to_demo() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, creds, tenant) = connect_live(&server).await;
+        live_baseline(&svc).await;
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("lookup")
+                .is_some()
+        );
+
+        svc.sign_out_and_purge().await.expect("sign out");
+
+        assert!(
+            creds
+                .load(&tenant, CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
+        assert!(
+            storage
+                .list_account_sites()
+                .expect("sites")
+                .iter()
+                .all(|s| s.site_id != tenant.site_id)
+        );
+        let snap = svc.connection_snapshot().await;
+        assert!(snap.is_demo);
+        assert!(
+            svc.load_issue_detail(&IssueKey::new("ARCH-124"))
+                .await
+                .is_ok()
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Offline policy
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn offline_mode_blocks_every_write_without_contacting_jira() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        svc.set_offline(true).await;
+        assert!(svc.connection_snapshot().await.offline);
+        let before = request_count(&server).await;
+
+        let patch = IssuePatch {
+            summary: Some("Edited offline".into()),
+            ..Default::default()
+        };
+        for force in [false, true] {
+            assert!(matches!(
+                svc.save_issue_patch(&baseline, patch.clone(), force).await,
+                Err(JiraError::Offline { .. })
+            ));
+        }
+        assert!(matches!(
+            svc.execute_transition(
+                &baseline.key,
+                TransitionRequest {
+                    transition_id: TransitionId::new("21"),
+                    fields: Default::default(),
+                    comment_adf: None,
+                },
+            )
+            .await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.add_comment(&baseline, "Offline comment").await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.create_issue(CreateIssueRequest {
+                project_key: ProjectKey::new("ARCH"),
+                issue_type_name: "Task".into(),
+                summary: "Offline".into(),
+                description_adf: None,
+                priority_name: None,
+                labels: Vec::new(),
+                fields: Default::default(),
+            })
+            .await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.sync_project_now(&ProjectKey::new("ARCH"), true).await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.parse_jql("project = ARCH").await,
+            Err(JiraError::Offline { .. })
+        ));
+
+        assert_eq!(
+            request_count(&server).await,
+            before,
+            "no request may reach Jira while offline"
+        );
+
+        let drafts = storage
+            .list_drafts_for_issue(&tenant, &baseline.id)
+            .expect("drafts");
+        assert!(
+            drafts.iter().any(
+                |d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Edited offline")
+            )
+        );
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("Offline comment"))
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_reads_are_refused_when_policy_disallows_them() {
+        let (svc, _, _) = demo_service().await;
+        let arch = ProjectKey::new("ARCH");
+        svc.update_cache_config(CacheConfig {
+            allow_offline_reads: false,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("config");
+        svc.set_offline(true).await;
+
+        assert!(matches!(
+            svc.list_projects().await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.load_issue_detail(&IssueKey::new("ARCH-124")).await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.load_issues_by_jql("project = ARCH", Some(&arch), None)
+                .await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.load_project_versions(&arch).await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.load_project_hierarchy_issues(&arch).await,
+            Err(JiraError::Offline { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn offline_reads_serve_cache_when_policy_allows_them() {
+        let (svc, _, _) = demo_service().await;
+        let arch = ProjectKey::new("ARCH");
+        svc.set_offline(true).await;
+
+        assert!(
+            !svc.list_projects()
+                .await
+                .expect("cached projects")
+                .is_empty()
+        );
+        let page = svc
+            .load_issues_by_jql("project = ARCH", Some(&arch), None)
+            .await
+            .expect("cached issues");
+        assert_eq!(page.source, DataSource::LocalCache);
+        assert!(page.is_last && page.next_page_token.is_none());
+        assert!(!page.issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disabling_cache_purges_index_and_blocks_offline_listing() {
+        let (svc, _, _) = demo_service().await;
+        svc.update_cache_config(CacheConfig {
+            policy: CachePolicy::Disabled,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("disable cache");
+        let coverage = svc.index_coverage().await.expect("coverage");
+        assert_eq!(coverage.indexed_issues, 0);
+        assert_eq!(coverage.indexed_comments, 0);
+
+        svc.set_offline(true).await;
+        assert!(matches!(
+            svc.load_issues_by_jql("project = ARCH", None, None).await,
+            Err(JiraError::Offline { .. })
+        ));
+    }
+
+    // ---------------------------------------------------------------------
+    // Edit conflict detection and draft retention (ADR-008)
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn conflict_reports_only_fields_changed_on_server_and_keeps_draft() {
+        let (svc, storage, _) = demo_service().await;
+        let tenant = svc.active_tenant().await;
+        let stale = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("detail")
+            .issue;
+
+        // Another user changes the priority.
+        svc.save_issue_patch(
+            &stale,
+            IssuePatch {
+                priority_name: Some("Low".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("other user's edit");
+
+        let patch = IssuePatch {
+            summary: Some("My summary".into()),
+            priority_name: Some("Highest".into()),
+            ..Default::default()
+        };
+        match svc.save_issue_patch(&stale, patch.clone(), false).await {
+            Err(JiraError::Conflict { fields, .. }) => {
+                assert_eq!(fields, vec!["priority".to_owned()]);
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        let drafts = storage
+            .list_drafts_for_issue(&tenant, &stale.id)
+            .expect("drafts");
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("My summary"))
+        );
+
+        // Explicit overwrite applies the draft and clears it.
+        let saved = svc
+            .save_issue_patch(&stale, patch, true)
+            .await
+            .expect("forced save");
+        assert_eq!(saved.summary, "My summary");
+        assert_eq!(saved.priority.map(|p| p.name).as_deref(), Some("Highest"));
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &stale.id)
+                .expect("drafts")
+                .iter()
+                .all(|d| d.kind != DraftKind::IssueEdit)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_change_to_unedited_field_is_not_a_conflict() {
+        let (svc, _, _) = demo_service().await;
+        let stale = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("detail")
+            .issue;
+        svc.save_issue_patch(
+            &stale,
+            IssuePatch {
+                labels: Some(vec!["changed-elsewhere".into()]),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("other user's edit");
+
+        let saved = svc
+            .save_issue_patch(
+                &stale,
+                IssuePatch {
+                    summary: Some("Only summary".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect("no overlap, no conflict");
+        assert_eq!(saved.summary, "Only summary");
+        assert_eq!(saved.labels, vec!["changed-elsewhere".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn assignee_and_custom_field_changes_on_server_are_conflicts() {
+        let server = MockServer::start().await;
+        let mut latest = live_issue_json();
+        latest["fields"]["assignee"] = json!({ "accountId": "acc-other", "displayName": "Other" });
+        latest["fields"]["customfield_10050"] = json!({ "value": "Changed elsewhere" });
+        latest["fields"]["customfield_10051"] = json!(5);
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(latest))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .and(wiremock::matchers::body_json(
+                json!({ "fields": { "customfield_10051": 8 } }),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/assignee")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let mut baseline = live_baseline(&svc).await;
+        baseline
+            .custom_fields
+            .insert("customfield_10050".into(), json!({ "value": "Original" }));
+        baseline
+            .custom_fields
+            .insert("customfield_10051".into(), json!(5));
+
+        let patch = IssuePatch {
+            assignee_account_id: Some(Some(UserAccountId::new("acc-me"))),
+            custom_fields: std::collections::BTreeMap::from([
+                ("customfield_10050".into(), json!({ "value": "Mine" })),
+                ("customfield_10051".into(), json!(8)),
+            ]),
+            ..Default::default()
+        };
+        match svc.save_issue_patch(&baseline, patch, false).await {
+            Err(JiraError::Conflict { fields, .. }) => {
+                assert_eq!(
+                    fields,
+                    vec!["assignee".to_owned(), "customfield_10050".to_owned()]
+                );
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .iter()
+                .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Mine")),
+            "draft is kept on conflict"
+        );
+
+        // A custom field unchanged on the server is not a conflict.
+        let only_unchanged = IssuePatch {
+            custom_fields: std::collections::BTreeMap::from([(
+                "customfield_10051".into(),
+                json!(8),
+            )]),
+            ..Default::default()
+        };
+        svc.save_issue_patch(&baseline, only_unchanged, false)
+            .await
+            .expect("no overlap with server changes");
+        server.verify().await;
+    }
+
+    async fn mount_restrictive_editmeta(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fields": {
+                    "summary": { "name": "Summary", "required": true },
+                    "priority": {
+                        "name": "Priority",
+                        "allowedValues": [{ "name": "High" }, { "name": "Medium" }]
+                    },
+                    "customfield_10060": {
+                        "name": "Colour",
+                        "allowedValues": [{ "id": "1", "value": "Red" }, { "id": "2", "value": "Blue" }]
+                    }
+                }
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn edits_are_checked_against_editmeta_before_any_write() {
+        let server = MockServer::start().await;
+        mount_restrictive_editmeta(&server).await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .and(wiremock::matchers::body_json(json!({
+                "fields": { "priority": { "name": "High" }, "customfield_10060": { "value": "Blue" } }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(204))
+            .with_priority(10)
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        let rejected = [
+            (
+                IssuePatch {
+                    labels: Some(vec!["not-on-screen".into()]),
+                    ..Default::default()
+                },
+                "labels",
+            ),
+            (
+                IssuePatch {
+                    priority_name: Some("Urgent".into()),
+                    ..Default::default()
+                },
+                "priority",
+            ),
+            (
+                IssuePatch {
+                    custom_fields: std::collections::BTreeMap::from([(
+                        "customfield_10060".into(),
+                        json!({ "value": "Green" }),
+                    )]),
+                    ..Default::default()
+                },
+                "customfield_10060",
+            ),
+        ];
+        for (patch, field) in rejected {
+            for force in [false, true] {
+                match svc.save_issue_patch(&baseline, patch.clone(), force).await {
+                    Err(JiraError::Validation { field_errors, .. }) => {
+                        assert!(
+                            field_errors.contains_key(field),
+                            "{field}: {field_errors:?}"
+                        );
+                    }
+                    other => panic!("{field} (force={force}): expected validation, got {other:?}"),
+                }
+            }
+        }
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .iter()
+                .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Green")),
+            "the rejected draft is kept"
+        );
+
+        // Allowed values and editable fields go through.
+        svc.save_issue_patch(
+            &baseline,
+            IssuePatch {
+                priority_name: Some("High".into()),
+                custom_fields: std::collections::BTreeMap::from([(
+                    "customfield_10060".into(),
+                    json!({ "value": "Blue" }),
+                )]),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("valid edit");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn edit_fails_closed_when_editmeta_cannot_be_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(403))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        let err = svc
+            .save_issue_patch(
+                &baseline,
+                IssuePatch {
+                    summary: Some("Unverified edit".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect_err("no editmeta, no write");
+        assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .iter()
+                .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Unverified"))
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn assignee_only_edit_does_not_depend_on_editmeta() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(403))
+            .with_priority(1)
+            .expect(0)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/assignee")))
+            .and(wiremock::matchers::body_json(
+                json!({ "accountId": "acc-me" }),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        // Assignment uses PUT /assignee (Assign Issues permission), not the edit screen.
+        svc.save_issue_patch(
+            &baseline,
+            IssuePatch {
+                assignee_account_id: Some(Some(UserAccountId::new("acc-me"))),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect("assign without edit permission");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn empty_patch_returns_baseline_without_contacting_jira() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+        let before = request_count(&server).await;
+
+        let unchanged = svc
+            .save_issue_patch(&baseline, IssuePatch::default(), false)
+            .await
+            .expect("no-op");
+        assert_eq!(unchanged, baseline);
+        assert_eq!(request_count(&server).await, before);
+    }
+
+    #[tokio::test]
+    async fn rejected_write_is_sent_once_and_draft_is_retained() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        let err = svc
+            .save_issue_patch(
+                &baseline,
+                IssuePatch {
+                    summary: Some("Keep me".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect_err("server failure");
+        assert!(matches!(
+            err,
+            JiraError::Transient {
+                status: Some(503),
+                ..
+            }
+        ));
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .iter()
+                .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Keep me"))
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_write_timeout_is_not_retried_and_draft_is_retained() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        // Swap in a client with a short timeout so the write times out quickly.
+        let mut cfg =
+            JiraCloudConfig::for_site(tenant.site_id.clone(), &server.uri()).expect("cfg");
+        cfg.request_timeout = Duration::from_millis(300);
+        let fast = JiraCloudClient::new(
+            cfg,
+            JiraAuth::PersonalBasic {
+                email: "dev@example.com".into(),
+                token: SecretToken::new("test-token"),
+            },
+        )
+        .expect("client");
+        svc.session.write().await.gateway = Arc::new(fast);
+
+        let err = svc
+            .save_issue_patch(
+                &baseline,
+                IssuePatch {
+                    summary: Some("Maybe applied".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect_err("ambiguous");
+        assert!(matches!(err, JiraError::AmbiguousMutation(_)));
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .iter()
+                .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Maybe applied"))
+        );
+        server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Workflow transitions
+    // ---------------------------------------------------------------------
+
+    fn transition_request(id: &str) -> TransitionRequest {
+        TransitionRequest {
+            transition_id: TransitionId::new(id),
+            fields: Default::default(),
+            comment_adf: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn transition_is_refetched_and_stale_choice_is_rejected_without_posting() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/transitions")))
+            .and(wiremock::matchers::query_param("expand", "transitions.fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "transitions": [{
+                    "id": "21",
+                    "name": "In Progress",
+                    "to": { "id": "3", "name": "In Progress", "statusCategory": { "key": "indeterminate" } }
+                }]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/transitions")))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "transition": { "id": "21" } }),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/transitions")))
+            .and(wiremock::matchers::body_partial_json(
+                json!({ "transition": { "id": "31" } }),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let key = IssueKey::new(LIVE_KEY);
+
+        // "Done" (31) was offered earlier but has since disappeared from the workflow.
+        match svc.execute_transition(&key, transition_request("31")).await {
+            Err(JiraError::Validation { message, .. }) => {
+                assert!(message.contains("no longer available"), "{message}");
+            }
+            other => panic!("expected a stale-transition validation error, got {other:?}"),
+        }
+
+        svc.execute_transition(&key, transition_request("21"))
+            .await
+            .expect("still-available transition is posted");
+        server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Comments
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn comment_validation_and_draft_cleared_after_success() {
+        let (svc, storage, _) = demo_service().await;
+        let tenant = svc.active_tenant().await;
+        let issue = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("detail")
+            .issue;
+
+        assert!(matches!(
+            svc.add_comment(&issue, "   \n ").await,
+            Err(JiraError::Validation { .. })
+        ));
+
+        let comment = svc
+            .add_comment(&issue, "  Looks good  ")
+            .await
+            .expect("comment");
+        assert_eq!(comment.issue_id, issue.id);
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &issue.id)
+                .expect("drafts")
+                .iter()
+                .all(|d| d.kind != DraftKind::Comment)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_comment_is_sent_once_and_draft_is_retained() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        assert!(svc.add_comment(&baseline, "Unsent reply").await.is_err());
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .iter()
+                .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("Unsent reply"))
+        );
+        server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Optional MCP
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn semantic_search_is_disabled_by_default_and_config_is_validated() {
+        let (svc, _, _) = demo_service().await;
+        assert!(matches!(
+            svc.semantic_search("events", None).await,
+            Err(JiraError::InvalidConfiguration(_))
+        ));
+
+        let insecure = McpConfig {
+            enabled: true,
+            endpoint: "http://mcp.example.com/v2/mcp".into(),
+            ..McpConfig::default()
+        };
+        assert!(matches!(
+            svc.configure_mcp(insecure).await,
+            Err(JiraError::InvalidConfiguration(_))
+        ));
+
+        svc.configure_mcp(McpConfig {
+            enabled: true,
+            ..McpConfig::default()
+        })
+        .await
+        .expect("valid config");
+        // Still no results. The exact error depends on whether `rusty-jira-mcp-client`
+        // was compiled with its `mcp` feature (Cargo feature unification can switch it
+        // on from another crate), so branch on the flag the adapter itself was built with.
+        let result = svc.semantic_search("events", None).await;
+        if rusty_jira_mcp_client::MCP_FEATURE_ENABLED {
+            assert!(
+                matches!(result, Err(JiraError::Unauthorized(_))),
+                "with `mcp` the stub needs an OAuth session: {result:?}"
+            );
+        } else {
+            match result {
+                Err(JiraError::InvalidConfiguration(msg)) => {
+                    assert!(msg.contains("--features mcp"), "{msg}");
+                }
+                other => panic!("without `mcp` a rebuild is required, got {other:?}"),
+            }
+        }
     }
 }

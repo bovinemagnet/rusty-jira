@@ -8,6 +8,7 @@
 
 use crate::actions::*;
 use crate::adf_view::render_adf_value;
+use crate::appearance::{apply_theme_preference, mono_font};
 use crate::hierarchy_view::{HierarchyState, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::releases_view::{ReleasesState, render_releases_panes};
@@ -16,13 +17,13 @@ use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
+    Window, div, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::{Sizable, Theme, ThemeMode};
+use gpui_component::{ActiveTheme, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{ConnectionSnapshot, IssueDetailBundle, WorkspaceService};
 use rusty_jira_credentials::SecretToken;
@@ -31,6 +32,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
+use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveView {
@@ -93,6 +95,13 @@ struct OpenIssueTab {
     dirty: bool,
 }
 
+/// What closing the workspace ends: the window (its close button) or the app (Quit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Window,
+    App,
+}
+
 #[derive(Debug, Clone)]
 struct ConflictState {
     baseline: Issue,
@@ -122,12 +131,15 @@ pub struct WorkspaceView {
     sidebar_collapsed: bool,
     expanded_projects: HashSet<ProjectKey>,
     density: ListDensity,
-    dark_mode: bool,
+    /// The stored theme preference; the theme shown is read from gpui-component's global theme.
+    theme_preference: ThemePreference,
     busy_label: Option<String>,
     error_banner: Option<String>,
     error_count: u32,
     toast_banner: Option<String>,
     close_tab_warning: Option<IssueKey>,
+    /// Whether the window is asking about unsaved edits before closing or quitting.
+    leave_prompt_open: bool,
 
     // Navigation & views
     projects: Vec<Project>,
@@ -142,6 +154,11 @@ pub struct WorkspaceView {
 
     // Centre ticket list
     issues: Vec<Issue>,
+    /// Trimmed, lower-cased text of the local filter input.
+    filter_query: String,
+    /// Positions in `issues` of the rows the local filter keeps, in list order. Recomputed only
+    /// when the issues or the filter text change; `selected_index` indexes into this.
+    filtered_rows: Vec<usize>,
     issues_source: DataSource,
     total_approx: Option<u32>,
     next_page_token: Option<String>,
@@ -149,6 +166,10 @@ pub struct WorkspaceView {
     list_generation: Generation,
     detail_generation: Generation,
     search_generation: Generation,
+    /// In-flight read for each generation above, aborted when a newer request supersedes it.
+    list_task: Option<AbortHandle>,
+    detail_task: Option<AbortHandle>,
+    search_task: Option<AbortHandle>,
 
     // Releases & Hierarchy screen states
     releases_state: ReleasesState,
@@ -200,6 +221,9 @@ pub struct WorkspaceView {
     settings_email_input: Entity<InputState>,
     settings_token_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+    /// How many times the local filter has been applied to the loaded issues.
+    #[cfg(test)]
+    filter_recomputes: std::cell::Cell<usize>,
 }
 
 impl WorkspaceView {
@@ -270,13 +294,16 @@ impl WorkspaceView {
             }),
         );
 
-        subscriptions.push(
-            cx.subscribe(&local_filter_input, |_, _, event: &InputEvent, cx| {
+        subscriptions.push(cx.subscribe(
+            &local_filter_input,
+            |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.filter_query = input.read(cx).value().trim().to_lowercase();
+                    this.recompute_filter();
                     cx.notify();
                 }
-            }),
-        );
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &quick_lookup_input,
@@ -322,6 +349,38 @@ impl WorkspaceView {
             }),
         );
 
+        // A `System` preference follows the desktop's light or dark appearance as it changes.
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme_preference == ThemePreference::System {
+                apply_theme_preference(ThemePreference::System, Some(window), cx);
+            }
+        }));
+
+        // Closing the window asks about unsaved edits first, as Quit does.
+        let closing = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing
+                .update(cx, |this, cx| this.may_leave(Leaving::Window, window, cx))
+                .unwrap_or(true)
+        });
+        // Quit is handled for the app as a whole, so the keymap and the macOS app menu reach it
+        // whether or not this window has focus. The action arrives while its window is being
+        // updated, so the asking waits for that update to end; with the workspace gone, the app
+        // quits at once.
+        let quitting = cx.weak_entity();
+        let window_handle = window.window_handle();
+        App::on_action(cx, move |_: &Quit, cx: &mut App| {
+            let quitting = quitting.clone();
+            cx.defer(move |cx| {
+                let asked = window_handle.update(cx, |_, window, cx| {
+                    quitting.update(cx, |this, cx| this.quit(window, cx))
+                });
+                if !matches!(asked, Ok(Ok(()))) {
+                    cx.quit();
+                }
+            });
+        });
+
         let mut expanded_projects = HashSet::new();
         expanded_projects.insert(ProjectKey::new("ARCH"));
 
@@ -337,12 +396,13 @@ impl WorkspaceView {
             sidebar_collapsed: false,
             expanded_projects,
             density: ListDensity::Compact,
-            dark_mode: true,
+            theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
             error_banner: None,
             error_count: 0,
             toast_banner: None,
             close_tab_warning: None,
+            leave_prompt_open: false,
             projects: Vec::new(),
             saved_views: Vec::new(),
             recent_issues: Vec::new(),
@@ -356,6 +416,8 @@ impl WorkspaceView {
             show_jql_bar: false,
             sort: (SortField::Updated, SortDirection::Desc),
             issues: Vec::new(),
+            filter_query: String::new(),
+            filtered_rows: Vec::new(),
             issues_source: DataSource::LocalCache,
             total_approx: None,
             next_page_token: None,
@@ -363,6 +425,9 @@ impl WorkspaceView {
             list_generation: Generation::default(),
             detail_generation: Generation::default(),
             search_generation: Generation::default(),
+            list_task: None,
+            detail_task: None,
+            search_task: None,
             releases_state: ReleasesState::default(),
             hierarchy_state: HierarchyState::default(),
             open_tabs: Vec::new(),
@@ -404,14 +469,113 @@ impl WorkspaceView {
             settings_email_input,
             settings_token_input,
             _subscriptions: subscriptions,
+            #[cfg(test)]
+            filter_recomputes: std::cell::Cell::new(0),
         };
 
         view.bootstrap_load(window, cx);
+        // The `Workspace` key context only receives shortcuts while focus is inside it, so take
+        // focus at start-up unless something else already holds it.
+        if window.focused(cx).is_none() {
+            window.focus(&view.focus_handle, cx);
+        }
         view
     }
 
-    fn palette(&self) -> Palette {
-        Palette::for_mode(self.dark_mode)
+    /// Quit: quits at once with no unsaved edits; otherwise asks first, as closing the window
+    /// does, and quits once the edits are discarded.
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_leave(Leaving::App, window, cx) {
+            Self::leave(Leaving::App, window, cx);
+        }
+    }
+
+    /// Closes the window, and quits the app when `leaving` it.
+    fn leave(leaving: Leaving, window: &mut Window, cx: &mut App) {
+        window.remove_window();
+        if leaving == Leaving::App {
+            cx.quit();
+        }
+    }
+
+    /// Whether the window may close, or the app quit, now. With a tab holding unsaved edits, or
+    /// a comment typed but not submitted, it asks first and answers no; discarding then closes
+    /// the window (or quits), and Cancel keeps the window and its edits.
+    fn may_leave(&mut self, leaving: Leaving, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let comment_typed = !self.comment_input.read(cx).value().trim().is_empty();
+        let unsaved: Vec<String> = self
+            .open_tabs
+            .iter()
+            .filter(|tab| {
+                tab.dirty || (comment_typed && self.active_tab_key.as_ref() == Some(&tab.key))
+            })
+            .map(|tab| tab.key.to_string())
+            .collect();
+        if unsaved.is_empty() {
+            return true;
+        }
+        if self.leave_prompt_open {
+            return false;
+        }
+        self.leave_prompt_open = true;
+        let (message, discard) = match leaving {
+            Leaving::Window => ("Close Rusty Jira with unsaved edits?", "Discard and Close"),
+            Leaving::App => ("Quit Rusty Jira with unsaved edits?", "Discard and Quit"),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            message,
+            Some(&unsaved_edits_detail(&unsaved)),
+            &[PromptButton::ok(discard), PromptButton::cancel("Cancel")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let discarded = matches!(answer.await, Ok(0));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.leave_prompt_open = false;
+                if discarded {
+                    Self::leave(leaving, window, cx);
+                }
+            });
+        })
+        .detach();
+        false
+    }
+
+    /// The palette for the theme mode gpui-component is showing, so app surfaces and widgets
+    /// always share one mode.
+    fn palette(&self, cx: &App) -> Palette {
+        crate::appearance::palette(cx)
+    }
+
+    /// Shows `preference` and stores it in the tenant's preferences, keeping the rest of them.
+    /// The save is a write, so it is left to finish rather than superseded.
+    fn set_theme_preference(
+        &mut self,
+        preference: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_preference = preference;
+        apply_theme_preference(preference, Some(window), cx);
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            let mut prefs = svc.load_preferences().await?;
+            prefs.theme = preference;
+            svc.save_preferences(&prefs).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "theme preference was not saved");
+                    this.record_error("The theme preference could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn active_project_key(&self) -> ProjectKey {
@@ -435,6 +599,16 @@ impl WorkspaceView {
             .unwrap_or_else(|| key.as_str().to_owned())
     }
 
+    /// Closes the open overlay and returns focus to the workspace, since focus may have been in
+    /// the overlay, which is no longer rendered; without this the `Workspace` shortcuts stop
+    /// working until something is clicked. Does nothing if no overlay is open.
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay != ActiveOverlay::None {
+            window.focus(&self.focus_handle, cx);
+            self.overlay = ActiveOverlay::None;
+        }
+    }
+
     fn record_error(&mut self, msg: String) {
         self.error_count = self.error_count.saturating_add(1);
         self.error_banner = Some(msg);
@@ -444,12 +618,45 @@ impl WorkspaceView {
     // Async Tokio Bridge Helpers (ADR-006)
     // -------------------------------------------------------------------------
 
+    /// Unwraps the result of a service call's Tokio task, applied inside `update_in` (after any
+    /// generation check, so a stale request cannot touch state owned by a newer one).
+    ///
+    /// A task that failed (panicked) clears the busy state and records an error so the UI is not
+    /// left loading forever. A cancelled task was aborted deliberately because a newer request of
+    /// the same kind superseded it, so it is ignored without recording anything.
+    fn task_output<T>(&mut self, joined: Result<T, tokio::task::JoinError>) -> Option<T> {
+        match joined {
+            Ok(output) => Some(output),
+            Err(error) if error.is_cancelled() => None,
+            Err(_) => {
+                // The panic payload may quote issue data, so it is deliberately not logged.
+                tracing::error!("background task failed before returning a result");
+                self.busy_label = None;
+                self.record_error(
+                    "A background task failed unexpectedly. Refresh before trying again.".into(),
+                );
+                None
+            }
+        }
+    }
+
     fn run_tokio<T, Fut>(&self, fut: Fut) -> tokio::task::JoinHandle<T>
     where
         T: Send + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
         self.tokio.spawn(fut)
+    }
+
+    /// Records `task` as the in-flight read in `slot` and aborts the read it supersedes, whose
+    /// result the generation check would discard anyway.
+    ///
+    /// Only for reads: an aborted write could leave Jira in an unknown state that has to be
+    /// reconciled, so writes are always left to finish.
+    fn supersede_read(slot: &mut Option<AbortHandle>, task: AbortHandle) {
+        if let Some(previous) = slot.replace(task) {
+            previous.abort();
+        }
     }
 
     fn bootstrap_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,11 +673,13 @@ impl WorkspaceView {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((conn, projects, saved_views, recents, favs, coverage, prefs)) = handle.await
-            else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some((conn, projects, saved_views, recents, favs, coverage, prefs)) =
+                    this.task_output(joined)
+                else {
+                    return;
+                };
                 this.settings_cache_policy = conn.site.cache_config.policy;
                 this.settings_allow_offline = conn.site.cache_config.allow_offline_reads;
                 if !conn.is_demo {
@@ -491,6 +700,8 @@ impl WorkspaceView {
                 this.coverage = coverage;
                 this.density = prefs.density;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
+                this.theme_preference = prefs.theme;
+                apply_theme_preference(prefs.theme, Some(window), cx);
                 this.busy_label = None;
 
                 if let Some(first_proj) = this.projects.first().cloned() {
@@ -571,10 +782,11 @@ impl WorkspaceView {
         let handle = self.run_tokio(async move { svc.load_project_versions(&pk).await });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 match res {
                     Ok((versions, issues, fetched_at)) => {
@@ -621,10 +833,11 @@ impl WorkspaceView {
         let handle = self.run_tokio(async move { svc.load_project_hierarchy_issues(&pk).await });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 match res {
                     Ok((issues, fetched_at)) => {
@@ -734,20 +947,30 @@ impl WorkspaceView {
                     }
                     Err(e) => Err(e),
                 },
-                ActiveView::Releases(_) | ActiveView::Hierarchy(_) => unreachable!(),
+                // Not reached: both views return early above, before `view` is cloned. An empty
+                // page rather than a panic keeps a future change to that order recoverable.
+                ActiveView::Releases(_) | ActiveView::Hierarchy(_) => Ok(IssuePage {
+                    issues: Vec::new(),
+                    next_page_token: None,
+                    is_last: true,
+                    total_approx: None,
+                    source: DataSource::LocalCache,
+                }),
             };
             let cov = svc.index_coverage().await.ok();
             (page_res, cov)
         });
+        Self::supersede_read(&mut self.list_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((res, cov)) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.list_generation != req_gen {
                     return;
                 }
+                let Some((res, cov)) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 this.coverage = cov;
                 match res {
@@ -761,11 +984,13 @@ impl WorkspaceView {
                         };
                         if append {
                             this.issues.extend(page.issues);
+                            this.recompute_filter();
                         } else {
-                            this.issues = page.issues;
-                            if !this.issues.is_empty() && this.active_tab_key.is_none() {
+                            this.set_issues(page.issues);
+                            if this.active_tab_key.is_none()
+                                && let Some(first) = this.filtered_issue(0).cloned()
+                            {
                                 this.selected_index = Some(0);
-                                let first = this.issues[0].clone();
                                 this.open_issue_in_tab(first.key, Some(first.summary), window, cx);
                             }
                         }
@@ -839,15 +1064,17 @@ impl WorkspaceView {
             let recents = svc.list_recent_issues(15).await.unwrap_or_default();
             (detail, recents)
         });
+        Self::supersede_read(&mut self.detail_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((res, recents)) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.detail_generation != req_gen {
                     return;
                 }
+                let Some((res, recents)) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 this.recent_issues = recents;
                 match res {
@@ -994,10 +1221,11 @@ impl WorkspaceView {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 match res {
                     Ok(updated) => {
@@ -1076,10 +1304,11 @@ impl WorkspaceView {
             self.run_tokio(async move { svc.execute_transition(&key_clone, request).await });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 match res {
                     Ok(updated) => {
@@ -1113,10 +1342,11 @@ impl WorkspaceView {
         let handle = self.run_tokio(async move { svc.add_comment(&issue, &text).await });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 match res {
                     Ok(comment) => {
@@ -1144,15 +1374,17 @@ impl WorkspaceView {
         let req_gen = self.search_generation.bump();
         let svc = self.service.clone();
         let handle = self.run_tokio(async move { svc.quick_lookup(&query, 8).await });
+        Self::supersede_read(&mut self.search_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 if this.search_generation != req_gen {
                     return;
                 }
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 if let Ok((hits, _source)) = res {
                     this.quick_lookup_hits = hits;
                     this.quick_lookup_selected = 0;
@@ -1164,18 +1396,26 @@ impl WorkspaceView {
     }
 
     fn confirm_quick_lookup_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `enter` reaches here twice: through the workspace binding and through the input's
+        // `PressEnter` event. Whichever arrives first closes the overlay; ignore the other.
+        if self.overlay != ActiveOverlay::QuickLookup {
+            return;
+        }
         if let Some(hit) = self
             .quick_lookup_hits
             .get(self.quick_lookup_selected)
             .cloned()
         {
             self.overlay = ActiveOverlay::None;
+            // The overlay's input is no longer rendered, so return focus to the workspace.
+            window.focus(&self.focus_handle, cx);
             self.open_issue_in_tab(hit.key, Some(hit.summary), window, cx);
             return;
         }
         let q = self.quick_lookup_input.read(cx).value().trim().to_owned();
         if is_valid_issue_key(&q) {
             self.overlay = ActiveOverlay::None;
+            window.focus(&self.focus_handle, cx);
             self.open_issue_in_tab(IssueKey::new(q.to_ascii_uppercase()), None, window, cx);
         }
     }
@@ -1218,16 +1458,18 @@ impl WorkspaceView {
                 }
             }
         });
+        Self::supersede_read(&mut self.search_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let elapsed = started.elapsed().as_millis();
             let _ = this.update_in(cx, |this, _, cx| {
                 if this.search_generation != req_gen {
                     return;
                 }
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.content_search_elapsed_ms = elapsed;
                 match res {
                     Ok((fts_opt, live, jql)) => {
@@ -1262,10 +1504,11 @@ impl WorkspaceView {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((res, cov)) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some((res, cov)) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 this.coverage = cov;
                 match res {
@@ -1305,10 +1548,11 @@ impl WorkspaceView {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 this.busy_label = None;
                 match res {
                     Ok(snap) => {
@@ -1318,7 +1562,7 @@ impl WorkspaceView {
                             "Connected to {} as {}",
                             snap.site.display_name, snap.identity.display_name
                         ));
-                        this.overlay = ActiveOverlay::None;
+                        this.close_overlay(window, cx);
                         this.open_tabs.clear();
                         this.active_tab_key = None;
                         this.active_detail = None;
@@ -1336,17 +1580,18 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let handle = self.run_tokio(async move { svc.sign_out_and_purge().await });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = handle.await else {
-                return;
-            };
+            let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
                 match res {
                     Ok(()) => {
                         this.open_tabs.clear();
                         this.active_tab_key = None;
                         this.active_detail = None;
-                        this.issues.clear();
-                        this.overlay = ActiveOverlay::None;
+                        this.set_issues(Vec::new());
+                        this.close_overlay(window, cx);
                         this.toast_banner =
                             Some("Cleared local cache, FTS5 index, and OS credentials.".into());
                         this.bootstrap_load(window, cx);
@@ -1362,6 +1607,8 @@ impl WorkspaceView {
     fn replace_issue_in_state(&mut self, updated: Issue) {
         if let Some(slot) = self.issues.iter_mut().find(|i| i.id == updated.id) {
             *slot = updated.clone();
+            // The edit may change whether the issue matches the local filter.
+            self.recompute_filter();
         }
         if let Some(detail) = self.active_detail.as_mut()
             && detail.issue.id == updated.id
@@ -1408,28 +1655,45 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn filtered_issues(&self, cx: &App) -> Vec<Issue> {
-        let q = self
-            .local_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        if q.is_empty() {
-            return self.issues.clone();
-        }
-        self.issues
+    /// Replaces the loaded issues and re-applies the local filter to them.
+    fn set_issues(&mut self, issues: Vec<Issue>) {
+        self.issues = issues;
+        self.recompute_filter();
+    }
+
+    /// Re-applies the local filter to the loaded issues. Call whenever `issues` or
+    /// `filter_query` changes; rendering reads the cached result.
+    fn recompute_filter(&mut self) {
+        #[cfg(test)]
+        self.filter_recomputes.set(self.filter_recomputes.get() + 1);
+        let q = self.filter_query.as_str();
+        self.filtered_rows = self
+            .issues
             .iter()
-            .filter(|i| {
-                i.key.as_str().to_lowercase().contains(&q)
-                    || i.summary.to_lowercase().contains(&q)
-                    || i.status.name.to_lowercase().contains(&q)
+            .enumerate()
+            .filter(|(_, i)| {
+                q.is_empty()
+                    || i.key.as_str().to_lowercase().contains(q)
+                    || i.summary.to_lowercase().contains(q)
+                    || i.status.name.to_lowercase().contains(q)
                     || i.assignee
                         .as_ref()
-                        .is_some_and(|a| a.display_name.to_lowercase().contains(&q))
+                        .is_some_and(|a| a.display_name.to_lowercase().contains(q))
             })
-            .cloned()
-            .collect()
+            .map(|(pos, _)| pos)
+            .collect();
+    }
+
+    /// Number of rows the local filter leaves in the list.
+    fn filtered_len(&self) -> usize {
+        self.filtered_rows.len()
+    }
+
+    /// The issue shown at `pos` in the filtered list.
+    fn filtered_issue(&self, pos: usize) -> Option<&Issue> {
+        self.filtered_rows
+            .get(pos)
+            .and_then(|&idx| self.issues.get(idx))
     }
 
     fn copy_active_issue_link(&mut self, cx: &mut Context<Self>) {
@@ -1500,19 +1764,24 @@ impl WorkspaceView {
             }
             return;
         }
-        let list = self.filtered_issues(cx);
-        if list.is_empty() {
+        if self.overlay != ActiveOverlay::None {
+            // Another overlay has focus; do not move or open issues hidden behind it.
+            return;
+        }
+        let len = self.filtered_len();
+        if len == 0 {
             return;
         }
         let next = match self.selected_index {
-            Some(i) => (i + 1).min(list.len() - 1),
+            Some(i) => (i + 1).min(len - 1),
             None => 0,
         };
         self.selected_index = Some(next);
         self.list_scroll
             .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
-        let item = list[next].clone();
-        self.open_issue_in_tab(item.key, Some(item.summary), window, cx);
+        if let Some(item) = self.filtered_issue(next).cloned() {
+            self.open_issue_in_tab(item.key, Some(item.summary), window, cx);
+        }
     }
 
     fn on_select_prev(&mut self, _: &SelectPrevIssue, window: &mut Window, cx: &mut Context<Self>) {
@@ -1521,8 +1790,10 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let list = self.filtered_issues(cx);
-        if list.is_empty() {
+        if self.overlay != ActiveOverlay::None {
+            return;
+        }
+        if self.filtered_len() == 0 {
             return;
         }
         let prev = match self.selected_index {
@@ -1532,8 +1803,9 @@ impl WorkspaceView {
         self.selected_index = Some(prev);
         self.list_scroll
             .scroll_to_item(prev, gpui::ScrollStrategy::Nearest);
-        let item = list[prev].clone();
-        self.open_issue_in_tab(item.key, Some(item.summary), window, cx);
+        if let Some(item) = self.filtered_issue(prev).cloned() {
+            self.open_issue_in_tab(item.key, Some(item.summary), window, cx);
+        }
     }
 
     fn on_open_selected(
@@ -1544,6 +1816,11 @@ impl WorkspaceView {
     ) {
         if self.overlay == ActiveOverlay::QuickLookup {
             self.confirm_quick_lookup_selection(window, cx);
+            return;
+        }
+        if self.overlay != ActiveOverlay::None || self.inline_input_focused(window, cx) {
+            // `enter` belongs to the overlay or input that has focus (single-line inputs pass it
+            // on after handling it); do not open the issue selected behind it.
             return;
         }
         if matches!(self.active_view, ActiveView::Hierarchy(_)) {
@@ -1558,12 +1835,24 @@ impl WorkspaceView {
             }
             return;
         }
-        let list = self.filtered_issues(cx);
         if let Some(idx) = self.selected_index
-            && let Some(item) = list.get(idx).cloned()
+            && let Some(item) = self.filtered_issue(idx).cloned()
         {
             self.open_issue_in_tab(item.key, Some(item.summary), window, cx);
         }
+    }
+
+    /// Whether focus is in an inline single-line input that acts on `enter` itself: the JQL bar
+    /// runs its query and the summary and labels fields are being edited.
+    fn inline_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.jql_input,
+            &self.save_view_name_input,
+            &self.summary_input,
+            &self.labels_input,
+        ]
+        .into_iter()
+        .any(|input| input.focus_handle(cx).is_focused(window))
     }
 
     fn on_tree_collapse(
@@ -1626,9 +1915,14 @@ impl WorkspaceView {
     fn on_dismiss_overlay(
         &mut self,
         _: &DismissOverlay,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay != ActiveOverlay::None {
+            // Focus was inside the overlay, which is no longer rendered; without this the
+            // `Workspace` shortcuts stop working until something is clicked.
+            window.focus(&self.focus_handle, cx);
+        }
         self.overlay = ActiveOverlay::None;
         self.open_dropdown = ActiveDropdown::None;
         self.pending_transition = None;
@@ -1662,6 +1956,7 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     fn render_title_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = mono_font(cx);
         let site_name = self
             .connection
             .as_ref()
@@ -1678,7 +1973,7 @@ impl WorkspaceView {
             .map(|c| c.identity.display_name.clone())
             .unwrap_or_else(|| "Priya Nair".into());
         let initials = user_initials(&user_name);
-        let av_bg = user_avatar_bg(&user_name);
+        let av_bg = user_avatar_bg(&user_name, pal.dark);
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
 
         div()
@@ -1771,8 +2066,8 @@ impl WorkspaceView {
                                 .text_color(pal.text_muted)
                                 .child("Search issues, keys, commands…"),
                         )
-                        .child(kbd_cap("Ctrl", pal))
-                        .child(kbd_cap("K", pal)),
+                        .child(kbd_cap("Ctrl", pal, &mono))
+                        .child(kbd_cap("K", pal, &mono)),
                 ),
             )
             // Right: Content Search, Sync, Settings, Offline, Theme, User Initials
@@ -1842,7 +2137,7 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_status_bar(&self, pal: &Palette) -> AnyElement {
+    fn render_status_bar(&self, pal: &Palette, mono: &SharedString) -> AnyElement {
         let now = Utc::now();
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
         let is_demo = self.connection.as_ref().is_some_and(|c| c.is_demo);
@@ -1942,10 +2237,10 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(kbd_cap("←", pal))
-                    .child(kbd_cap("→", pal))
+                    .child(kbd_cap("←", pal, mono))
+                    .child(kbd_cap("→", pal, mono))
                     .child("collapse / expand ·")
-                    .child(kbd_cap("Enter", pal))
+                    .child(kbd_cap("Enter", pal, mono))
                     .child("open")
             } else {
                 div().child(format!("Policy: {policy_str}"))
@@ -2032,6 +2327,7 @@ impl WorkspaceView {
     }
 
     fn render_sidebar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = mono_font(cx);
         let mut sidebar = div()
             .id("workspace-sidebar")
             .w(px(232.0))
@@ -2108,7 +2404,7 @@ impl WorkspaceView {
 
         for proj in &self.projects {
             let expanded = self.expanded_projects.contains(&proj.key);
-            let (tile_bg, tile_fg) = project_tile_colors(proj.key.as_str());
+            let (tile_bg, tile_fg) = project_tile_colors(proj.key.as_str(), pal.dark);
             let initial = proj
                 .name
                 .chars()
@@ -2174,7 +2470,7 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(mono.clone())
                             .text_size(px(11.0))
                             .text_color(pal.text_caption)
                             .child(proj.key.as_str().to_owned()),
@@ -2362,12 +2658,10 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     fn render_issue_list_pane(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let filtered = self.filtered_issues(cx);
-        let row_count = filtered.len();
+        let mono = mono_font(cx);
+        let row_count = self.filtered_len();
         let density = self.density;
-        let selected_idx = self.selected_index;
-        let active_key = self.active_tab_key.clone();
-        let dark = self.dark_mode;
+        let dark = pal.dark;
         let pal_copy = *pal;
         let now = Utc::now();
 
@@ -2398,21 +2692,19 @@ impl WorkspaceView {
             _ => "Sort: Updated ↓",
         };
 
-        let list_entity = cx.entity().clone();
-        let issues_for_list = Arc::new(filtered);
-
+        // Only the rows in view are built, straight from the cached filter result.
+        let row_mono = mono.clone();
         let virtual_list = uniform_list(
             "issue-virtual-list",
             row_count,
-            move |range, _window, _cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 range
-                    .map(|idx| {
-                        let issue = &issues_for_list[idx];
-                        let is_selected =
-                            selected_idx == Some(idx) || active_key.as_ref() == Some(&issue.key);
+                    .filter_map(|idx| this.filtered_issue(idx).map(|issue| (idx, issue)))
+                    .map(|(idx, issue)| {
+                        let is_selected = this.selected_index == Some(idx)
+                            || this.active_tab_key.as_ref() == Some(&issue.key);
                         let key_click = issue.key.clone();
                         let sum_click = issue.summary.clone();
-                        let entity = list_entity.clone();
                         let sc = status_pill_colors(issue.status.category, dark);
                         let prio_name = issue
                             .priority
@@ -2427,7 +2719,7 @@ impl WorkspaceView {
                         let av_bg = issue
                             .assignee
                             .as_ref()
-                            .map(|a| user_avatar_bg(&a.display_name))
+                            .map(|a| user_avatar_bg(&a.display_name, pal_copy.dark))
                             .unwrap_or(pal_copy.border);
                         let age = format_relative_age(issue.updated_at, now);
 
@@ -2438,6 +2730,7 @@ impl WorkspaceView {
 
                         div()
                             .id(SharedString::from(format!("issue-row-{idx}")))
+                            .debug_selector(|| format!("issue-row-{}", issue.key))
                             .h(row_h)
                             .w_full()
                             .px_4()
@@ -2456,23 +2749,21 @@ impl WorkspaceView {
                                 el.border_l_2().border_color(pal_copy.accent)
                             })
                             .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.selected_index = Some(idx);
-                                    this.open_issue_in_tab(
-                                        key_click.clone(),
-                                        Some(sum_click.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected_index = Some(idx);
+                                this.open_issue_in_tab(
+                                    key_click.clone(),
+                                    Some(sum_click.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
                             // KEY (mono, accent when selected)
                             .child(
                                 div()
                                     .w(px(74.0))
                                     .flex_shrink_0()
-                                    .font_family("monospace")
+                                    .font_family(row_mono.clone())
                                     .text_size(px(12.0))
                                     .text_color(if is_selected {
                                         pal_copy.accent
@@ -2486,6 +2777,7 @@ impl WorkspaceView {
                                 &issue.issue_type.name,
                                 issue.issue_type.subtask,
                                 15.0,
+                                pal_copy.dark,
                             ))
                             // Summary (truncated)
                             .child(
@@ -2501,7 +2793,7 @@ impl WorkspaceView {
                                     })
                                     .child(issue.summary.clone()),
                             )
-                            // Status pill (dot + label + colour — §1.2)
+                            // Status pill (dot + label + colour — §1.3)
                             .child(
                                 div().w(px(104.0)).flex_shrink_0().child(
                                     div()
@@ -2523,7 +2815,7 @@ impl WorkspaceView {
                                 ),
                             )
                             // Priority stroke icon
-                            .child(priority_icon(prio_name, 14.0))
+                            .child(priority_icon(prio_name, 14.0, pal_copy.dark))
                             // Assignee initials circle
                             .child(
                                 div()
@@ -2552,7 +2844,7 @@ impl WorkspaceView {
                             )
                     })
                     .collect()
-            },
+            }),
         )
         .track_scroll(&self.list_scroll)
         .flex_1()
@@ -2617,6 +2909,7 @@ impl WorkspaceView {
                     // Filter chips + Sort + Density
                     .child(
                         div()
+                            .debug_selector(|| "list-chip-row".to_owned())
                             .flex()
                             .flex_row()
                             .flex_wrap()
@@ -2664,7 +2957,14 @@ impl WorkspaceView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(div().flex_1())
+                            // Fills the space before Sort, so it never wraps the row.
+                            .child(
+                                div()
+                                    .debug_selector(|| "local-filter".to_owned())
+                                    .flex_1()
+                                    .min_w(px(100.0))
+                                    .child(Input::new(&self.local_filter_input).small()),
+                            )
                             .child(
                                 div()
                                     .id("sort-cycle")
@@ -2780,19 +3080,21 @@ impl WorkspaceView {
                                                 svc.list_saved_views().await.unwrap_or_default()
                                             });
                                             cx.spawn_in(window, async move |this, cx| {
-                                                if let Ok(views) = h.await {
-                                                    let _ =
-                                                        this.update_in(cx, |this, window, cx| {
-                                                            this.saved_views = views;
-                                                            this.save_view_name_input
-                                                                .update(cx, |s, cx| {
-                                                                    s.set_value("", window, cx)
-                                                                });
-                                                            this.toast_banner =
-                                                                Some("Saved search view.".into());
-                                                            cx.notify();
+                                                let joined = h.await;
+                                                let _ = this.update_in(cx, |this, window, cx| {
+                                                    let Some(views) = this.task_output(joined)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    this.saved_views = views;
+                                                    this.save_view_name_input
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value("", window, cx)
                                                         });
-                                                }
+                                                    this.toast_banner =
+                                                        Some("Saved search view.".into());
+                                                    cx.notify();
+                                                });
                                             })
                                             .detach();
                                         })),
@@ -2857,10 +3159,10 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(kbd_cap("↑", pal))
-                            .child(kbd_cap("↓", pal))
+                            .child(kbd_cap("↑", pal, &mono))
+                            .child(kbd_cap("↓", pal, &mono))
                             .child("move ·")
-                            .child(kbd_cap("Enter", pal))
+                            .child(kbd_cap("Enter", pal, &mono))
                             .child("open")
                             .when_some(self.next_page_token.clone(), |el, token| {
                                 el.child(
@@ -2892,10 +3194,11 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     fn render_inspector_pane(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let dark = self.dark_mode;
+        let mono = mono_font(cx);
+        let dark = pal.dark;
         let now = Utc::now();
 
-        // 38 px Tab Strip (§1.3 & §2.1)
+        // 38 px Tab Strip (§1.4 & §2.1)
         let mut tab_strip = div()
             .id("inspector-tab-bar")
             .h(px(38.0))
@@ -2941,7 +3244,7 @@ impl WorkspaceView {
                             }))
                             .child(
                                 div()
-                                    .font_family("monospace")
+                                    .font_family(mono.clone())
                                     .text_size(px(12.0))
                                     .text_color(if is_active {
                                         pal.text_strong
@@ -3041,7 +3344,7 @@ impl WorkspaceView {
         let assignee_bg = issue
             .assignee
             .as_ref()
-            .map(|a| user_avatar_bg(&a.display_name))
+            .map(|a| user_avatar_bg(&a.display_name, pal.dark))
             .unwrap_or(pal.border);
         let reporter_name = issue
             .reporter
@@ -3157,7 +3460,7 @@ impl WorkspaceView {
                                     cx,
                                 );
                             }))
-                            .child(priority_icon(p, 13.0))
+                            .child(priority_icon(p, 13.0, pal.dark))
                             .child(p),
                     );
                 }
@@ -3218,7 +3521,7 @@ impl WorkspaceView {
                                     .w(px(18.0))
                                     .h(px(18.0))
                                     .rounded(px(9.0))
-                                    .bg(user_avatar_bg(&u.display_name))
+                                    .bg(user_avatar_bg(&u.display_name, pal.dark))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -3347,7 +3650,7 @@ impl WorkspaceView {
                         )
                         .child(
                             div()
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_size(px(12.0))
                                 .text_color(pal.accent)
                                 .child(lnk.target_key.as_str().to_owned()),
@@ -3405,7 +3708,10 @@ impl WorkspaceView {
                                                     .w(px(20.0))
                                                     .h(px(20.0))
                                                     .rounded(px(10.0))
-                                                    .bg(user_avatar_bg(&c.author.display_name))
+                                                    .bg(user_avatar_bg(
+                                                        &c.author.display_name,
+                                                        pal.dark,
+                                                    ))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -3429,7 +3735,7 @@ impl WorkspaceView {
                                             .child(format_relative_age(c.updated_at, now)),
                                     ),
                             )
-                            .child(render_adf_value(Some(&c.body_adf), pal)),
+                            .child(render_adf_value(Some(&c.body_adf), pal, &mono)),
                     );
                 }
                 // Comment composer (§2.1)
@@ -3465,8 +3771,8 @@ impl WorkspaceView {
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(kbd_cap("Ctrl", pal))
-                                        .child(kbd_cap("Enter", pal))
+                                        .child(kbd_cap("Ctrl", pal, &mono))
+                                        .child(kbd_cap("Enter", pal, &mono))
                                         .child(
                                             div()
                                                 .id("submit-comment-btn")
@@ -3632,6 +3938,7 @@ impl WorkspaceView {
                                                 &issue.issue_type.name,
                                                 issue.issue_type.subtask,
                                                 16.0,
+                                                pal.dark,
                                             ))
                                             .child(
                                                 div()
@@ -3644,7 +3951,7 @@ impl WorkspaceView {
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("monospace")
+                                                    .font_family(mono.clone())
                                                     .text_size(px(12.0))
                                                     .text_color(pal.text_primary)
                                                     .child(issue.key.as_str().to_owned()),
@@ -3905,7 +4212,7 @@ impl WorkspaceView {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.text_primary)
-                                            .child(priority_icon(prio_name, 14.0))
+                                            .child(priority_icon(prio_name, 14.0, pal.dark))
                                             .child(format!("{prio_name} ▾")),
                                     ),
                             )
@@ -4188,7 +4495,7 @@ impl WorkspaceView {
                                     )
                                     .into_any_element()
                             } else {
-                                render_adf_value(issue.description_adf.as_ref(), pal)
+                                render_adf_value(issue.description_adf.as_ref(), pal, &mono)
                             }),
                     )
                     // LINKED ISSUES
@@ -4291,7 +4598,8 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     fn render_quick_lookup_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let dark = self.dark_mode;
+        let mono = mono_font(cx);
+        let dark = pal.dark;
         let now = Utc::now();
         let raw_q = self.quick_lookup_input.read(cx).value().to_string();
         let trimmed_q = raw_q.trim();
@@ -4334,6 +4642,7 @@ impl WorkspaceView {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("ql-hit-{}", issue.key)))
+                    .debug_selector(|| format!("ql-hit-{}", issue.key))
                     .h(px(40.0))
                     .px(px(10.0))
                     .rounded(px(7.0))
@@ -4348,13 +4657,13 @@ impl WorkspaceView {
                     .items_center()
                     .gap(px(12.0))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.overlay = ActiveOverlay::None;
+                        this.close_overlay(window, cx);
                         this.open_issue_in_tab(k.clone(), Some(s.clone()), window, cx);
                     }))
                     .child(
                         div()
                             .w(px(78.0))
-                            .font_family("monospace")
+                            .font_family(mono.clone())
                             .text_size(px(12.5))
                             .flex()
                             .flex_row()
@@ -4414,7 +4723,7 @@ impl WorkspaceView {
                         .items_center()
                         .gap(px(12.0))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.overlay = ActiveOverlay::None;
+                            this.close_overlay(window, cx);
                             this.open_issue_in_tab(key_lookup.clone(), None, window, cx);
                         }))
                         .child(stroke_icon(StrokeIcon::Globe, 16.0, pal.text_muted))
@@ -4471,9 +4780,9 @@ impl WorkspaceView {
                                 format!("Search content for “{trimmed_q}”")
                             }),
                     )
-                    .child(kbd_cap("Ctrl", pal))
-                    .child(kbd_cap("Shift", pal))
-                    .child(kbd_cap("F", pal)),
+                    .child(kbd_cap("Ctrl", pal, &mono))
+                    .child(kbd_cap("Shift", pal, &mono))
+                    .child(kbd_cap("F", pal, &mono)),
             );
 
         let ql = trimmed_q.to_lowercase();
@@ -4486,6 +4795,7 @@ impl WorkspaceView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ql-proj-{}", proj.key)))
+                        .debug_selector(|| format!("ql-proj-{}", proj.key))
                         .h(px(40.0))
                         .px(px(10.0))
                         .rounded(px(7.0))
@@ -4495,7 +4805,7 @@ impl WorkspaceView {
                         .items_center()
                         .gap(px(12.0))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.overlay = ActiveOverlay::None;
+                            this.close_overlay(window, cx);
                             this.select_project(pk.clone(), ProjectPreset::All, window, cx);
                         }))
                         .child(stroke_icon(StrokeIcon::Folder, 16.0, pal.text_muted))
@@ -4514,6 +4824,8 @@ impl WorkspaceView {
         div()
             .absolute()
             .inset_0()
+            // Modal: clicks and scrolls must not reach the workspace behind the backdrop.
+            .occlude()
             .bg(pal.overlay_backdrop)
             .pt(px(96.0))
             .px_4()
@@ -4544,10 +4856,10 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .flex_1()
-                                    .font_family("monospace")
+                                    .font_family(mono.clone())
                                     .child(Input::new(&self.quick_lookup_input)),
                             )
-                            .child(kbd_cap("Esc", pal)),
+                            .child(kbd_cap("Esc", pal, &mono)),
                     )
                     .child(list)
                     .child(
@@ -4575,8 +4887,8 @@ impl WorkspaceView {
                                             .flex_row()
                                             .items_center()
                                             .gap_1()
-                                            .child(kbd_cap("↑", pal))
-                                            .child(kbd_cap("↓", pal))
+                                            .child(kbd_cap("↑", pal, &mono))
+                                            .child(kbd_cap("↓", pal, &mono))
                                             .child("navigate"),
                                     )
                                     .child(
@@ -4585,7 +4897,7 @@ impl WorkspaceView {
                                             .flex_row()
                                             .items_center()
                                             .gap_1()
-                                            .child(kbd_cap("Enter", pal))
+                                            .child(kbd_cap("Enter", pal, &mono))
                                             .child("open in tab"),
                                     ),
                             )
@@ -4600,7 +4912,8 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     fn render_content_search_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let dark = self.dark_mode;
+        let mono = mono_font(cx);
+        let dark = pal.dark;
         let now = Utc::now();
         let is_local = self.content_search_mode == ContentSearchMode::LocalFts5;
         let host = self
@@ -4679,7 +4992,7 @@ impl WorkspaceView {
                                 .gap(px(10.0))
                                 .child(
                                     div()
-                                        .font_family("monospace")
+                                        .font_family(mono.clone())
                                         .text_size(px(12.0))
                                         .text_color(pal.accent)
                                         .child(hit.issue_key.as_str().to_owned()),
@@ -4812,7 +5125,7 @@ impl WorkspaceView {
                             .text_color(pal.text_muted)
                             .child(
                                 div()
-                                    .font_family("monospace")
+                                    .font_family(mono.clone())
                                     .text_color(pal.text_primary)
                                     .child(hit.issue_key.as_str().to_owned()),
                             )
@@ -4856,7 +5169,7 @@ impl WorkspaceView {
                                     .items_center()
                                     .child("Open at match")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.overlay = ActiveOverlay::None;
+                                        this.close_overlay(window, cx);
                                         if jump_to_comments {
                                             this.activity_tab = ActivityTab::Comments;
                                         }
@@ -4883,7 +5196,7 @@ impl WorkspaceView {
                                     .items_center()
                                     .child("Open in new tab")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.overlay = ActiveOverlay::None;
+                                        this.close_overlay(window, cx);
                                         this.open_issue_in_tab(
                                             open_k2.clone(),
                                             Some(open_s2.clone()),
@@ -4914,7 +5227,7 @@ impl WorkspaceView {
                             .flex_col()
                             .child(
                                 div()
-                                    .font_family("monospace")
+                                    .font_family(mono.clone())
                                     .text_color(pal.text_primary)
                                     .child(pk.as_str().to_owned()),
                             )
@@ -4972,7 +5285,7 @@ impl WorkspaceView {
                         .bg(pal.bg_tab_bar)
                         .border_1()
                         .border_color(pal.border)
-                        .font_family("monospace")
+                        .font_family(mono.clone())
                         .text_size(px(12.5))
                         .text_color(pal.text_secondary)
                         .child(if self.live_search_jql.is_empty() {
@@ -5005,13 +5318,13 @@ impl WorkspaceView {
                         .items_center()
                         .gap(px(12.0))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.overlay = ActiveOverlay::None;
+                            this.close_overlay(window, cx);
                             this.open_issue_in_tab(k.clone(), Some(s.clone()), window, cx);
                         }))
                         .child(
                             div()
                                 .w(px(74.0))
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_size(px(12.0))
                                 .text_color(pal.accent)
                                 .child(issue.key.as_str().to_owned()),
@@ -5040,6 +5353,8 @@ impl WorkspaceView {
         div()
             .absolute()
             .inset_0()
+            // Modal: clicks and scrolls must not reach the workspace behind the backdrop.
+            .occlude()
             .bg(pal.overlay_backdrop)
             .pt(px(64.0))
             .px_4()
@@ -5147,7 +5462,7 @@ impl WorkspaceView {
                                             })),
                                     ),
                             )
-                            .child(kbd_cap("Esc", pal)),
+                            .child(kbd_cap("Esc", pal, &mono)),
                     )
                     // Filter chip row + summary
                     .child(
@@ -5249,12 +5564,15 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     fn render_settings_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = mono_font(cx);
         let policy = self.settings_cache_policy;
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
 
         div()
             .absolute()
             .inset_0()
+            // Modal: clicks and scrolls must not reach the workspace behind the backdrop.
+            .occlude()
             .bg(pal.overlay_backdrop)
             .flex()
             .items_center()
@@ -5286,12 +5604,13 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("close-settings")
+                                    .debug_selector(|| "close-settings".to_owned())
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.overlay = ActiveOverlay::None;
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overlay(window, cx);
                                         cx.notify();
                                     }))
-                                    .child(kbd_cap("Esc", pal)),
+                                    .child(kbd_cap("Esc", pal, &mono)),
                             ),
                     )
                     .child(caption_label("JIRA CLOUD CONNECTION (PERSONAL API TOKEN)", pal))
@@ -5347,15 +5666,18 @@ impl WorkspaceView {
                                             svc.switch_to_demo().await
                                         });
                                         cx.spawn_in(window, async move |this, cx| {
-                                            if let Ok(Ok(_)) = h.await {
-                                                let _ = this.update_in(cx, |this, window, cx| {
-                                                    this.overlay = ActiveOverlay::None;
-                                                    this.open_tabs.clear();
-                                                    this.active_tab_key = None;
-                                                    this.active_detail = None;
-                                                    this.bootstrap_load(window, cx);
-                                                });
-                                            }
+                                            let joined = h.await;
+                                            let _ = this.update_in(cx, |this, window, cx| {
+                                                let Some(Ok(_)) = this.task_output(joined)
+                                                else {
+                                                    return;
+                                                };
+                                                this.close_overlay(window, cx);
+                                                this.open_tabs.clear();
+                                                this.active_tab_key = None;
+                                                this.active_detail = None;
+                                                this.bootstrap_load(window, cx);
+                                            });
                                         })
                                         .detach();
                                     })),
@@ -5367,29 +5689,49 @@ impl WorkspaceView {
                             .flex()
                             .flex_row()
                             .gap_2()
-                            .child(filter_chip(
-                                "set-theme-toggle",
-                                if self.dark_mode {
-                                    "Theme: Dark (switch to Light)"
-                                } else {
-                                    "Theme: Light (switch to Dark)"
-                                },
-                                true,
-                                pal,
-                                cx.listener(|this, _, window, cx| {
-                                    this.dark_mode = !this.dark_mode;
-                                    Theme::change(
-                                        if this.dark_mode {
-                                            ThemeMode::Dark
+                            .child(
+                                div().debug_selector(|| "set-theme-toggle".to_owned()).child(
+                                    filter_chip(
+                                        "set-theme-toggle",
+                                        if pal.dark {
+                                            "Theme: Dark (switch to Light)"
                                         } else {
-                                            ThemeMode::Light
+                                            "Theme: Light (switch to Dark)"
                                         },
-                                        Some(window),
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }),
-                            ))
+                                        self.theme_preference != ThemePreference::System,
+                                        pal,
+                                        cx.listener(|this, _, window, cx| {
+                                            let next = if cx.theme().is_dark() {
+                                                ThemePreference::Light
+                                            } else {
+                                                ThemePreference::Dark
+                                            };
+                                            this.set_theme_preference(next, window, cx);
+                                        }),
+                                    ),
+                                ),
+                            )
+                            .child(
+                                div().debug_selector(|| "set-theme-system".to_owned()).child(
+                                    filter_chip(
+                                        "set-theme-system",
+                                        if self.theme_preference == ThemePreference::System {
+                                            "Follow system appearance: On"
+                                        } else {
+                                            "Follow system appearance: Off"
+                                        },
+                                        self.theme_preference == ThemePreference::System,
+                                        pal,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.set_theme_preference(
+                                                ThemePreference::System,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                ),
+                            )
                             .child(filter_chip(
                                 "set-offline-toggle",
                                 if is_offline {
@@ -5407,12 +5749,14 @@ impl WorkspaceView {
                                         svc.connection_snapshot().await
                                     });
                                     cx.spawn_in(window, async move |this, cx| {
-                                        if let Ok(snap) = h.await {
-                                            let _ = this.update_in(cx, |this, _, cx| {
-                                                this.connection = Some(snap);
-                                                cx.notify();
-                                            });
-                                        }
+                                        let joined = h.await;
+                                        let _ = this.update_in(cx, |this, _, cx| {
+                                            let Some(snap) = this.task_output(joined) else {
+                                                return;
+                                            };
+                                            this.connection = Some(snap);
+                                            cx.notify();
+                                        });
                                     })
                                     .detach();
                                 }),
@@ -5501,13 +5845,15 @@ impl WorkspaceView {
                     svc.index_coverage().await.ok()
                 });
                 cx.spawn_in(window, async move |this, cx| {
-                    if let Ok(cov) = h.await {
-                        let _ = this.update_in(cx, |this, _, cx| {
-                            this.coverage = cov;
-                            this.toast_banner = Some(format!("Cache policy: {target:?}"));
-                            cx.notify();
-                        });
-                    }
+                    let joined = h.await;
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        let Some(cov) = this.task_output(joined) else {
+                            return;
+                        };
+                        this.coverage = cov;
+                        this.toast_banner = Some(format!("Cache policy: {target:?}"));
+                        cx.notify();
+                    });
                 })
                 .detach();
             }),
@@ -5523,8 +5869,8 @@ impl Focusable for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = self.palette();
-        let dark = self.dark_mode;
+        let pal = self.palette(cx);
+        let dark = pal.dark;
         let site_base_url = self
             .connection
             .as_ref()
@@ -5661,7 +6007,7 @@ impl Render for WorkspaceView {
                     .child(mid_pane)
                     .child(right_pane),
             )
-            .child(self.render_status_bar(&pal));
+            .child(self.render_status_bar(&pal, &mono_font(cx)));
 
         match self.overlay {
             ActiveOverlay::None => {}
@@ -5695,7 +6041,7 @@ fn caption_label(text: &str, pal: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-fn kbd_cap(text: &str, pal: &Palette) -> AnyElement {
+fn kbd_cap(text: &str, pal: &Palette, mono: &SharedString) -> AnyElement {
     div()
         .px(px(5.0))
         .py(px(1.0))
@@ -5703,7 +6049,7 @@ fn kbd_cap(text: &str, pal: &Palette) -> AnyElement {
         .bg(pal.bg_kbd)
         .border_1()
         .border_color(pal.border_control)
-        .font_family("monospace")
+        .font_family(mono.clone())
         .text_size(px(11.0))
         .text_color(pal.text_secondary)
         .child(text.to_owned())
@@ -5854,6 +6200,21 @@ fn sidebar_sub_row(
         .into_any_element()
 }
 
+/// What closing with unsaved edits loses. Typed edits are kept only in the window until they
+/// are saved or submitted; a draft is stored on this device only when a save or comment fails
+/// or is made offline, and only when the cache policy is not `Disabled`.
+fn unsaved_edits_detail(keys: &[String]) -> String {
+    let tabs = match keys {
+        [key] => format!("{key} has unsaved edits."),
+        [rest @ .., last] => format!("{} and {last} have unsaved edits.", rest.join(", ")),
+        [] => String::new(),
+    };
+    format!(
+        "{tabs} Edits not yet saved or submitted will be lost. Drafts kept from a failed or \
+         offline save stay on this device when the cache policy allows it."
+    )
+}
+
 fn filter_chip(
     id: impl Into<gpui::ElementId>,
     label: &str,
@@ -5929,4 +6290,1215 @@ fn render_highlighted_snippet(snippet: &str, pal: &Palette) -> AnyElement {
         row = row.child(rest.to_owned());
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use gpui_component::{Root, Theme, ThemeMode};
+    use rusty_jira_credentials::InMemoryCredentialStore;
+    use rusty_jira_storage::SqliteStorage;
+    use std::time::Duration;
+
+    /// The seeded demo workspace open in a test window, driven through real key dispatch.
+    ///
+    /// Built by [`DemoWorkspace::open`], which mirrors `desktop`'s composition root: an in-memory
+    /// [`SqliteStorage`], an [`InMemoryCredentialStore`], [`WorkspaceService::bootstrap`] on a
+    /// one-worker multi-thread Tokio runtime, then `gpui_component::init` followed by
+    /// [`register_keybindings`] (the same order as `desktop`, so equal-depth application bindings
+    /// take precedence over gpui-component's), and finally a [`WorkspaceView`] wrapped in a
+    /// [`Root`] in a 1440×900 window. Reduced motion is enabled and nothing has been clicked, so
+    /// focus is wherever [`WorkspaceView::new`] left it.
+    ///
+    /// The Tokio runtime is owned here and lives as long as this value, so service calls spawned by
+    /// the view keep completing for the whole test. Those calls finish on a Tokio worker thread,
+    /// which `run_until_parked` does not wait for; use [`DemoWorkspace::run_until`] whenever an
+    /// assertion depends on a service result rather than on synchronous view state.
+    struct DemoWorkspace {
+        /// The workspace view under test.
+        view: Entity<WorkspaceView>,
+        /// Window context used to send keystrokes and read or update the view.
+        cx: &'static mut VisualTestContext,
+        /// Runtime the view's service calls run on; tests may also spawn their own tasks on it.
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl DemoWorkspace {
+        /// How long [`DemoWorkspace::run_until`] waits for Tokio-backed work before failing.
+        const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+        /// Boots the demo workspace and opens it in a test window, ready for keystrokes.
+        fn open(cx: &mut TestAppContext) -> Self {
+            Self::open_with_stored_theme(cx, None)
+        }
+
+        /// Like [`DemoWorkspace::open`], but first stores `theme` as the demo tenant's theme
+        /// preference, as a previous session would have.
+        fn open_with_stored_theme(cx: &mut TestAppContext, theme: Option<ThemePreference>) -> Self {
+            // Workspace requests finish on Tokio worker threads and wake GPUI tasks from there.
+            cx.executor().allow_parking();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+            let credentials = Arc::new(InMemoryCredentialStore::new());
+            let service = Arc::new(
+                runtime
+                    .block_on(WorkspaceService::bootstrap(storage, credentials))
+                    .expect("bootstrap demo workspace"),
+            );
+            if let Some(theme) = theme {
+                runtime
+                    .block_on(async {
+                        let mut prefs = service.load_preferences().await?;
+                        prefs.theme = theme;
+                        service.save_preferences(&prefs).await
+                    })
+                    .expect("store theme preference");
+            }
+            let handle = runtime.handle().clone();
+            cx.update(|cx| {
+                gpui_component::init(cx);
+                crate::appearance::install_themes(cx);
+                cx.set_reduce_motion(true);
+                register_keybindings(cx);
+                crate::actions::set_app_menus(cx);
+            });
+
+            let mut view = None;
+            let window = cx.open_window(size(px(1440.0), px(900.0)), |window, cx| {
+                let workspace = cx.new(|cx| WorkspaceView::new(service, handle, window, cx));
+                view = Some(workspace.clone());
+                Root::new(workspace, window, cx)
+            });
+            let view = view.expect("workspace view created");
+            let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+            cx.run_until_parked();
+            Self { view, cx, runtime }
+        }
+
+        /// Sends space-separated keystrokes (e.g. `"secondary-k"`, `"down enter"`) to the
+        /// focused element and runs the GPUI tasks they schedule.
+        fn press(&mut self, keystrokes: &str) {
+            self.cx.simulate_keystrokes(keystrokes);
+            self.cx.run_until_parked();
+        }
+
+        /// Reads a value from the workspace view.
+        fn read<R>(&mut self, f: impl FnOnce(&WorkspaceView) -> R) -> R {
+            let view = self.view.clone();
+            self.cx.update(|_, cx| f(view.read(cx)))
+        }
+
+        /// Mutates the workspace view directly, for arranging state a test is not exercising.
+        fn update<R>(&mut self, f: impl FnOnce(&mut WorkspaceView) -> R) -> R {
+            let view = self.view.clone();
+            self.cx.update(|_, cx| view.update(cx, |view, _| f(view)))
+        }
+
+        /// Runs GPUI tasks until `condition` holds, waiting for Tokio-backed service calls to
+        /// deliver their results. Panics with `waiting_for` if it does not hold within
+        /// [`DemoWorkspace::WAIT_LIMIT`].
+        fn run_until(&mut self, waiting_for: &str, condition: impl Fn(&WorkspaceView) -> bool) {
+            let deadline = Instant::now() + Self::WAIT_LIMIT;
+            loop {
+                self.cx.run_until_parked();
+                if self.read(&condition) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {waiting_for}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn workspace_shortcuts_work_at_start_up_without_a_click(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+
+        demo.press("secondary-k");
+
+        let overlay = demo.read(|view| view.overlay);
+        assert!(
+            matches!(overlay, ActiveOverlay::QuickLookup),
+            "secondary-k should open quick lookup before anything has been clicked"
+        );
+    }
+
+    /// Opens quick lookup with its shortcut and waits until it lists at least two issues, so the
+    /// selection has somewhere to move.
+    fn open_quick_lookup_with_hits(demo: &mut DemoWorkspace) {
+        demo.press("secondary-k");
+        demo.run_until("quick lookup to list at least two issues", |view| {
+            view.quick_lookup_hits.len() >= 2
+        });
+        assert_eq!(demo.read(|view| view.quick_lookup_selected), 0);
+    }
+
+    #[gpui::test]
+    fn quick_lookup_arrow_keys_move_the_selection(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+
+        demo.press("down");
+        assert_eq!(
+            demo.read(|view| view.quick_lookup_selected),
+            1,
+            "down should move the quick lookup selection to the next issue"
+        );
+
+        demo.press("up");
+        assert_eq!(
+            demo.read(|view| view.quick_lookup_selected),
+            0,
+            "up should move the quick lookup selection back"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_lookup_enter_opens_the_selected_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+        // Arrange the selection directly so this test only exercises `enter`.
+        let expected = demo.update(|view| {
+            view.quick_lookup_selected = 1;
+            view.quick_lookup_hits[1].key.clone()
+        });
+
+        demo.press("enter");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(expected),
+            "enter should open the selected quick lookup issue"
+        );
+    }
+
+    /// Waits until start-up has listed at least two issues and loaded the first one's detail.
+    fn wait_for_workspace_loaded(demo: &mut DemoWorkspace) {
+        demo.run_until("start-up to list issues and load the first issue", |view| {
+            view.issues.len() >= 2
+                && view.active_tab_key.is_some()
+                && view.active_detail.is_some()
+                && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn quick_lookup_enter_loads_the_selected_issue_once(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_quick_lookup_with_hits(&mut demo);
+        let before = demo.read(|view| view.detail_generation.0);
+
+        demo.press("enter");
+
+        assert_eq!(
+            demo.read(|view| view.detail_generation.0),
+            before + 1,
+            "enter should request the selected issue's detail exactly once"
+        );
+    }
+
+    #[gpui::test]
+    fn content_search_arrow_keys_leave_the_issue_list_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-shift-f");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::ContentSearch);
+        let before = demo.read(|view| {
+            (
+                view.selected_index,
+                view.active_tab_key.clone(),
+                view.detail_generation,
+            )
+        });
+
+        demo.press("down");
+        demo.press("up");
+
+        assert_eq!(
+            demo.read(|view| (
+                view.selected_index,
+                view.active_tab_key.clone(),
+                view.detail_generation,
+            )),
+            before,
+            "arrow keys in content search should not move or open issues behind the overlay"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_lookup_reopens_without_a_click_after_opening_an_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+        demo.press("enter");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+
+        demo.press("secondary-k");
+
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should reopen quick lookup after enter closed it"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_lookup_reopens_without_a_click_after_opening_a_typed_key(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+        demo.cx.simulate_input("ZZZ-999");
+        demo.run_until("quick lookup to find no cached match", |view| {
+            view.quick_lookup_hits.is_empty()
+        });
+
+        demo.press("enter");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("ZZZ-999")),
+            "enter should open the typed issue key"
+        );
+
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should reopen quick lookup after enter opened a typed key"
+        );
+    }
+
+    /// Clicks the centre of the element tagged with `selector` by `debug_selector`.
+    fn click(demo: &mut DemoWorkspace, selector: String) {
+        let selector: &'static str = selector.leak();
+        let bounds = demo
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"));
+        demo.cx
+            .simulate_click(bounds.center(), gpui::Modifiers::none());
+        demo.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn quick_lookup_reopens_without_a_key_after_clicking_an_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+        let clicked = demo.read(|view| view.quick_lookup_hits[1].key.clone());
+
+        click(&mut demo, format!("ql-hit-{clicked}"));
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(clicked),
+            "clicking a quick lookup issue should open it"
+        );
+
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should reopen quick lookup after clicking an issue"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_quick_lookup_does_not_click_the_list_behind_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.selected_index = None);
+        open_quick_lookup_with_hits(&mut demo);
+        let clicked = demo.read(|view| view.quick_lookup_hits[1].key.clone());
+
+        click(&mut demo, format!("ql-hit-{clicked}"));
+
+        assert_eq!(demo.read(|view| view.active_tab_key.clone()), Some(clicked));
+        assert_eq!(
+            demo.read(|view| view.selected_index),
+            None,
+            "the click should not also reach the issue list row under the overlay"
+        );
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_without_a_key_after_closing_settings_with_a_click(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.press("secondary-,");
+        focus_input(&mut demo, |view| view.settings_url_input.clone());
+
+        click(&mut demo, "close-settings".to_owned());
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should work after clicking settings closed"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_lookup_reopens_without_a_key_after_clicking_a_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+
+        click(&mut demo, "ql-proj-PLAT".to_owned());
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::Project {
+                key: ProjectKey::new("PLAT"),
+                preset: ProjectPreset::All,
+            },
+            "clicking a project row should go to that project"
+        );
+
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should reopen quick lookup after clicking a project"
+        );
+    }
+
+    /// Stands in for a service call whose Tokio task panics.
+    async fn panicking_service_call() -> u32 {
+        panic!("simulated background task failure")
+    }
+
+    #[gpui::test]
+    fn a_panicked_task_clears_the_busy_state_and_records_an_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let joined = demo
+            .runtime
+            .block_on(demo.runtime.spawn(panicking_service_call()));
+        assert!(joined.as_ref().is_err_and(|e| e.is_panic()));
+        let errors_before = demo.read(|view| view.error_count);
+        demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
+
+        let output = demo.update(|view| view.task_output(joined));
+
+        assert_eq!(output, None);
+        demo.read(|view| {
+            assert_eq!(
+                view.busy_label, None,
+                "a failed task must not leave the busy state set"
+            );
+            assert_eq!(view.error_count, errors_before + 1);
+            assert!(
+                view.error_banner.is_some(),
+                "a failed task should be reported"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn an_aborted_task_is_ignored_without_recording_an_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let task = demo.runtime.spawn(std::future::pending::<u32>());
+        task.abort();
+        let joined = demo.runtime.block_on(task);
+        assert!(joined.as_ref().is_err_and(|e| e.is_cancelled()));
+        let errors_before = demo.read(|view| view.error_count);
+        // A superseding request owns the busy state while the aborted one winds down.
+        demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
+
+        let output = demo.update(|view| view.task_output(joined));
+
+        assert_eq!(output, None);
+        demo.read(|view| {
+            assert_eq!(view.busy_label.as_deref(), Some("Loading tickets…"));
+            assert_eq!(view.error_count, errors_before);
+        });
+    }
+
+    #[test]
+    fn superseding_a_read_aborts_the_previous_task() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let first = runtime.spawn(std::future::pending::<()>());
+        let second = runtime.spawn(std::future::pending::<()>());
+        let mut slot = None;
+
+        WorkspaceView::supersede_read(&mut slot, first.abort_handle());
+        WorkspaceView::supersede_read(&mut slot, second.abort_handle());
+
+        let first_outcome =
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), first).await });
+        assert!(
+            first_outcome.is_ok_and(|joined| joined.is_err_and(|e| e.is_cancelled())),
+            "the superseded read should be aborted"
+        );
+        assert_eq!(slot.as_ref().map(AbortHandle::id), Some(second.id()));
+        assert!(!second.is_finished(), "the latest read must keep running");
+    }
+
+    /// Occupies the harness runtime's only worker until the returned sender is used or dropped,
+    /// so tasks spawned in the meantime queue up without being polled.
+    fn hold_tokio_worker(demo: &DemoWorkspace) -> std::sync::mpsc::Sender<()> {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        demo.runtime.spawn(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("tokio worker held");
+        release_tx
+    }
+
+    #[gpui::test]
+    fn a_superseded_issue_detail_load_is_aborted(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        let recent_keys = |demo: &DemoWorkspace| -> Vec<IssueKey> {
+            demo.runtime
+                .block_on(service.list_recent_issues(50))
+                .expect("recent issues")
+                .into_iter()
+                .map(|recent| recent.issue_key)
+                .collect()
+        };
+        let before = recent_keys(&demo);
+        let candidates: Vec<IssueKey> = demo.read(|view| {
+            view.issues
+                .iter()
+                .map(|issue| issue.key.clone())
+                .filter(|key| !before.contains(key))
+                .collect()
+        });
+        let [superseded, latest, ..] = candidates.as_slice() else {
+            panic!("need two issues that have not been opened yet");
+        };
+
+        let release = hold_tokio_worker(&demo);
+        let view = demo.view.clone();
+        let first_task = demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_issue_in_tab(superseded.clone(), None, window, cx);
+                let first_task = view.detail_task.clone();
+                view.open_issue_in_tab(latest.clone(), None, window, cx);
+                first_task
+            })
+        });
+        let first_task = first_task.expect("detail load recorded");
+        release.send(()).expect("release tokio worker");
+
+        demo.run_until("the latest issue's detail", |view| {
+            view.active_detail
+                .as_ref()
+                .is_some_and(|detail| &detail.issue.key == latest)
+                && view.busy_label.is_none()
+        });
+        demo.run_until("the superseded load to wind down", |_| {
+            first_task.is_finished()
+        });
+        let after = recent_keys(&demo);
+        assert!(
+            after.contains(latest),
+            "loading an issue records it as recent"
+        );
+        assert!(
+            !after.contains(superseded),
+            "the superseded load should be aborted before it fetches {superseded}"
+        );
+    }
+
+    #[gpui::test]
+    fn list_and_search_reads_record_their_in_flight_task(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let release = hold_tokio_worker(&demo);
+        let view = demo.view.clone();
+        let (earlier, latest) = demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.load_active_view(None, window, cx);
+                view.run_quick_lookup(String::new(), window, cx);
+                let earlier = (view.list_task.clone(), view.search_task.clone());
+                view.load_active_view(None, window, cx);
+                view.run_content_search(String::new(), window, cx);
+                (earlier, (view.list_task.clone(), view.search_task.clone()))
+            })
+        });
+        release.send(()).expect("release tokio worker");
+
+        for (kind, earlier, latest) in [
+            ("list", earlier.0, latest.0),
+            ("search", earlier.1, latest.1),
+        ] {
+            let earlier = earlier.unwrap_or_else(|| panic!("{kind} read recorded"));
+            let latest = latest.unwrap_or_else(|| panic!("{kind} read recorded"));
+            assert_ne!(
+                earlier.id(),
+                latest.id(),
+                "{kind} slot holds the newest read"
+            );
+            demo.run_until("both reads to finish", |_| {
+                earlier.is_finished() && latest.is_finished()
+            });
+        }
+    }
+
+    /// Mutates the workspace view and redraws it, for arranging state that changes what renders.
+    fn update_and_redraw(demo: &mut DemoWorkspace, f: impl FnOnce(&mut WorkspaceView)) {
+        let view = demo.view.clone();
+        demo.cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                f(view);
+                cx.notify();
+            })
+        });
+        demo.cx.run_until_parked();
+    }
+
+    /// Moves keyboard focus into the text input chosen by `input`.
+    fn focus_input(
+        demo: &mut DemoWorkspace,
+        input: impl FnOnce(&WorkspaceView) -> Entity<InputState>,
+    ) {
+        let input = demo.read(input);
+        demo.cx.update(|window, cx| {
+            let handle = input.focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        demo.cx.run_until_parked();
+    }
+
+    /// Waits for start-up, then selects the second list row, so that an `enter` reaching
+    /// [`WorkspaceView::on_open_selected`] would visibly open a different issue.
+    fn select_second_row(demo: &mut DemoWorkspace) -> (Option<IssueKey>, Generation) {
+        wait_for_workspace_loaded(demo);
+        demo.update(|view| view.selected_index = Some(1));
+        demo.read(|view| (view.active_tab_key.clone(), view.detail_generation))
+    }
+
+    #[gpui::test]
+    fn content_search_enter_leaves_the_issue_list_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let before = select_second_row(&mut demo);
+        demo.press("secondary-shift-f");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::ContentSearch);
+
+        demo.press("enter");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::ContentSearch);
+        assert_eq!(
+            demo.read(|view| (view.active_tab_key.clone(), view.detail_generation)),
+            before,
+            "enter in content search should not open the issue selected behind the overlay"
+        );
+    }
+
+    #[gpui::test]
+    fn settings_enter_leaves_the_issue_list_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let before = select_second_row(&mut demo);
+        demo.press("secondary-,");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+
+        demo.press("enter");
+        assert_eq!(
+            demo.read(|view| (view.active_tab_key.clone(), view.detail_generation)),
+            before,
+            "enter with settings open should not open the issue selected behind the overlay"
+        );
+
+        focus_input(&mut demo, |view| view.settings_url_input.clone());
+        demo.press("enter");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert_eq!(
+            demo.read(|view| (view.active_tab_key.clone(), view.detail_generation)),
+            before,
+            "enter in a settings field should not open the issue selected behind the overlay"
+        );
+    }
+
+    #[gpui::test]
+    fn jql_enter_runs_the_query_without_opening_the_selected_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let before = select_second_row(&mut demo);
+        update_and_redraw(&mut demo, |view| view.show_jql_bar = true);
+        focus_input(&mut demo, |view| view.jql_input.clone());
+        let jql = demo.read(|view| view.jql_input.clone());
+        let jql = demo.cx.update(|_, cx| jql.read(cx).value().to_string());
+        assert!(
+            !jql.trim().is_empty(),
+            "the JQL bar should hold the view's query"
+        );
+
+        demo.press("enter");
+
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::CustomJql(jql),
+            "enter in the JQL bar should still run the query"
+        );
+        demo.run_until("the JQL results", |view| view.busy_label.is_none());
+        assert_eq!(
+            demo.read(|view| (view.active_tab_key.clone(), view.detail_generation)),
+            before,
+            "enter in the JQL bar should not open the selected issue"
+        );
+    }
+
+    #[gpui::test]
+    fn summary_enter_keeps_editing_the_open_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let before = select_second_row(&mut demo);
+        update_and_redraw(&mut demo, |view| view.editing_summary = true);
+        focus_input(&mut demo, |view| view.summary_input.clone());
+
+        demo.press("enter");
+
+        assert!(
+            demo.read(|view| view.editing_summary),
+            "enter in the summary field should not leave edit mode"
+        );
+        assert_eq!(
+            demo.read(|view| (view.active_tab_key.clone(), view.detail_generation)),
+            before,
+            "enter in the summary field should not open the selected list issue"
+        );
+    }
+
+    /// Whether the list row for `key` was laid out in the last frame.
+    fn row_rendered(demo: &mut DemoWorkspace, key: &str) -> bool {
+        let selector: &'static str = format!("issue-row-{key}").leak();
+        demo.cx.debug_bounds(selector).is_some()
+    }
+
+    /// The local filter's matching rule, stated independently of the view's implementation.
+    fn local_filter_matches(issue: &Issue, query: &str) -> bool {
+        [
+            Some(issue.key.as_str()),
+            Some(issue.summary.as_str()),
+            Some(issue.status.name.as_str()),
+            issue.assignee.as_ref().map(|a| a.display_name.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.to_lowercase().contains(query))
+    }
+
+    /// Query typed into the local filter by the filtering tests; matches some, not all, issues.
+    const FILTER_QUERY: &str = "done";
+
+    /// Waits for start-up, types [`FILTER_QUERY`] into the local filter through its shortcut and
+    /// returns the keys of the loaded issues it should leave in the list, in list order.
+    fn type_local_filter(demo: &mut DemoWorkspace) -> Vec<IssueKey> {
+        wait_for_workspace_loaded(demo);
+        let expected: Vec<IssueKey> = demo.read(|view| {
+            view.issues
+                .iter()
+                .filter(|issue| local_filter_matches(issue, FILTER_QUERY))
+                .map(|issue| issue.key.clone())
+                .collect()
+        });
+        let total = demo.read(|view| view.issues.len());
+        assert!(
+            expected.len() >= 2 && expected.len() < total,
+            "the demo list should have some, but not all, issues matching {FILTER_QUERY:?}"
+        );
+        demo.press("secondary-f");
+        demo.cx.simulate_input(FILTER_QUERY);
+        demo.cx.run_until_parked();
+        expected
+    }
+
+    /// Asserts that exactly the `expected` issues are listed, in that order.
+    fn assert_listed(demo: &mut DemoWorkspace, expected: &[IssueKey], context: &str) {
+        let listed: Vec<IssueKey> = demo.read(|view| {
+            (0..view.filtered_len())
+                .filter_map(|pos| view.filtered_issue(pos).map(|issue| issue.key.clone()))
+                .collect()
+        });
+        assert_eq!(listed, expected, "{context}");
+        let issues: Vec<IssueKey> =
+            demo.read(|view| view.issues.iter().map(|issue| issue.key.clone()).collect());
+        for key in issues {
+            assert_eq!(
+                row_rendered(demo, key.as_str()),
+                expected.contains(&key),
+                "{context}: row {key} drawn"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn local_filter_shortcut_focuses_a_visible_input(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.press("secondary-f");
+        demo.cx.simulate_input("plat");
+        demo.cx.run_until_parked();
+
+        let input = demo.read(|view| view.local_filter_input.clone());
+        assert_eq!(
+            demo.cx.update(|_, cx| input.read(cx).value().to_string()),
+            "plat",
+            "secondary-f should focus a rendered local filter that accepts typing"
+        );
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn local_filter_sits_on_the_chip_row_without_wrapping_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        let filter = demo
+            .cx
+            .debug_bounds("local-filter")
+            .expect("local filter drawn");
+        let row = demo
+            .cx
+            .debug_bounds("list-chip-row")
+            .expect("chip row drawn");
+
+        assert!(
+            row.contains(&filter.center()),
+            "the filter belongs to the chip row"
+        );
+        assert!(
+            row.size.height < px(40.0),
+            "the chip row should stay on one line, not {:?}",
+            row.size.height
+        );
+    }
+
+    #[gpui::test]
+    fn local_filter_narrows_the_list_and_survives_a_reload(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let expected = type_local_filter(&mut demo);
+        assert_listed(&mut demo, &expected, "after typing the filter");
+
+        // With no issue open, a reload opens the first row the filter leaves in the list.
+        demo.update(|view| {
+            view.open_tabs.clear();
+            view.active_tab_key = None;
+        });
+        let view = demo.view.clone();
+        demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.load_active_view(None, window, cx))
+        });
+        demo.run_until("the reload", |view| {
+            view.busy_label.is_none() && view.active_tab_key.is_some()
+        });
+
+        assert_listed(&mut demo, &expected, "after reloading the issues");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            expected.first().cloned(),
+            "a reload should open the first filtered row"
+        );
+    }
+
+    #[gpui::test]
+    fn an_edited_issue_leaves_the_filtered_list_when_it_stops_matching(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let mut expected = type_local_filter(&mut demo);
+        let edited = expected.remove(0);
+        let mut updated = demo.read(|view| {
+            view.issues
+                .iter()
+                .find(|issue| issue.key == edited)
+                .cloned()
+                .expect("edited issue loaded")
+        });
+        updated.status.name = "In Progress".into();
+        assert!(!local_filter_matches(&updated, FILTER_QUERY));
+
+        update_and_redraw(&mut demo, |view| view.replace_issue_in_state(updated));
+
+        assert_listed(&mut demo, &expected, "after the edit");
+    }
+
+    #[gpui::test]
+    fn arrow_keys_and_enter_follow_the_filtered_rows(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let expected = type_local_filter(&mut demo);
+        let workspace = demo.read(|view| view.focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&workspace, cx));
+        demo.update(|view| view.selected_index = Some(0));
+
+        demo.press("down");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(expected[1].clone()),
+            "down should open the next filtered row"
+        );
+        demo.press("up");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(expected[0].clone()),
+            "up should open the previous filtered row"
+        );
+        demo.update(|view| view.selected_index = Some(1));
+        demo.press("enter");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(expected[1].clone()),
+            "enter should open the selected filtered row"
+        );
+    }
+
+    #[gpui::test]
+    fn a_long_list_lays_out_only_the_rows_in_view(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let template = demo.read(|view| view.issues[0].clone());
+        let synthetic: Vec<Issue> = (0..700)
+            .map(|n| Issue {
+                id: IssueId::new(format!("syn-{n}")),
+                key: IssueKey::new(format!("SYN-{n}")),
+                summary: format!("Synthetic issue {n}"),
+                ..template.clone()
+            })
+            .collect();
+
+        update_and_redraw(&mut demo, |view| view.set_issues(synthetic));
+
+        assert_eq!(demo.read(|view| view.filtered_len()), 700);
+        assert!(row_rendered(&mut demo, "SYN-0"), "the first row is in view");
+        assert!(
+            !row_rendered(&mut demo, "SYN-699"),
+            "rows out of view are not laid out"
+        );
+        let drawn = (0..700)
+            .filter(|n| row_rendered(&mut demo, &format!("SYN-{n}")))
+            .count();
+        assert!(
+            drawn < 60,
+            "only rows near the viewport are laid out, not {drawn}"
+        );
+    }
+
+    #[gpui::test]
+    fn redrawing_does_not_reapply_the_local_filter(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = demo.read(|view| view.filter_recomputes.get());
+
+        update_and_redraw(&mut demo, |_| {});
+        update_and_redraw(&mut demo, |_| {});
+
+        assert_eq!(
+            demo.read(|view| view.filter_recomputes.get()),
+            before,
+            "a redraw with unchanged issues and filter should reuse the filtered rows"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_lookup_escape_closes_and_shortcut_reopens_without_a_click(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+
+        demo.press("escape");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::None,
+            "escape should close quick lookup"
+        );
+
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should reopen quick lookup after escape closed it"
+        );
+    }
+
+    /// The widget theme's mode and name, and the palette the workspace paints with.
+    fn shown_theme(demo: &mut DemoWorkspace) -> (ThemeMode, String, Palette) {
+        let view = demo.view.clone();
+        demo.cx.update(|_, cx| {
+            let theme = Theme::global(cx);
+            (
+                theme.mode,
+                theme.theme_name().to_string(),
+                view.read(cx).palette(cx),
+            )
+        })
+    }
+
+    fn dark_theme() -> (ThemeMode, String, Palette) {
+        (
+            ThemeMode::Dark,
+            "Rusty Jira Dark".to_owned(),
+            Palette::dark(),
+        )
+    }
+
+    fn light_theme() -> (ThemeMode, String, Palette) {
+        (
+            ThemeMode::Light,
+            "Rusty Jira Light".to_owned(),
+            Palette::light(),
+        )
+    }
+
+    /// Waits until the demo tenant's stored preferences satisfy `condition`, and returns them.
+    fn stored_preferences_when(
+        demo: &mut DemoWorkspace,
+        waiting_for: &str,
+        condition: impl Fn(&WorkspacePreferences) -> bool,
+    ) -> WorkspacePreferences {
+        let service = demo.read(|view| view.service.clone());
+        let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+        loop {
+            demo.cx.run_until_parked();
+            let prefs = demo
+                .runtime
+                .block_on(service.load_preferences())
+                .expect("load preferences");
+            if condition(&prefs) {
+                return prefs;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {waiting_for}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[gpui::test]
+    fn no_stored_theme_opens_dark_in_widgets_and_palette(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        assert_eq!(shown_theme(&mut demo), dark_theme());
+    }
+
+    #[gpui::test]
+    fn stored_light_theme_opens_light_in_widgets_and_palette(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_theme(cx, Some(ThemePreference::Light));
+        wait_for_workspace_loaded(&mut demo);
+
+        assert_eq!(shown_theme(&mut demo), light_theme());
+    }
+
+    /// The test window reports a light appearance and the default preference is dark, so a
+    /// light workspace shows the stored `System` preference was followed. A later appearance
+    /// change cannot be simulated from outside gpui (its test window is crate-private).
+    #[gpui::test]
+    fn stored_system_theme_follows_the_window_appearance(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_theme(cx, Some(ThemePreference::System));
+        wait_for_workspace_loaded(&mut demo);
+
+        assert_eq!(shown_theme(&mut demo), light_theme());
+    }
+
+    #[gpui::test]
+    fn theme_toggle_switches_widgets_and_palette_and_stores_the_choice(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = stored_preferences_when(&mut demo, "stored preferences", |_| true);
+        demo.press("secondary-,");
+
+        click(&mut demo, "set-theme-toggle".to_owned());
+        assert_eq!(shown_theme(&mut demo), light_theme(), "toggle from dark");
+        let saved = stored_preferences_when(&mut demo, "light to be stored", |prefs| {
+            prefs.theme == ThemePreference::Light
+        });
+        assert_eq!(
+            saved,
+            WorkspacePreferences {
+                theme: ThemePreference::Light,
+                ..before.clone()
+            },
+            "only the theme preference should change"
+        );
+
+        click(&mut demo, "set-theme-toggle".to_owned());
+        assert_eq!(shown_theme(&mut demo), dark_theme(), "toggle from light");
+        stored_preferences_when(&mut demo, "dark to be stored", |prefs| {
+            prefs.theme == ThemePreference::Dark
+        });
+    }
+
+    /// The test window reports a light appearance and the workspace opens dark, so choosing
+    /// `System` shows it is followed as well as stored.
+    #[gpui::test]
+    fn choosing_system_theme_stores_it_and_follows_the_window_appearance(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(shown_theme(&mut demo), dark_theme());
+        demo.press("secondary-,");
+
+        click(&mut demo, "set-theme-system".to_owned());
+
+        assert_eq!(shown_theme(&mut demo), light_theme());
+        stored_preferences_when(&mut demo, "system to be stored", |prefs| {
+            prefs.theme == ThemePreference::System
+        });
+        assert_eq!(
+            demo.read(|view| view.theme_preference),
+            ThemePreference::System
+        );
+    }
+
+    /// Gives the workspace an open tab with unsaved edits, as typing into the inspector does.
+    fn open_dirty_tab(demo: &mut DemoWorkspace) {
+        demo.update(|view| {
+            view.open_tabs.push(OpenIssueTab {
+                key: IssueKey::new("ARCH-124"),
+                summary: "Design event integration for the order lifecycle".into(),
+                dirty: true,
+            });
+        });
+    }
+
+    /// Whether the workspace window is still open.
+    fn window_open(demo: &DemoWorkspace) -> bool {
+        !demo.cx.windows().is_empty()
+    }
+
+    #[gpui::test]
+    fn closing_the_window_without_unsaved_edits_closes_at_once(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        assert!(demo.cx.simulate_close(), "the window should close");
+        assert!(!demo.cx.has_pending_prompt(), "nothing should be asked");
+    }
+
+    #[gpui::test]
+    fn closing_the_window_with_unsaved_edits_asks_and_cancel_keeps_them(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_dirty_tab(&mut demo);
+
+        let closed = demo.cx.simulate_close();
+        assert!(
+            demo.cx.has_pending_prompt(),
+            "closing with unsaved edits should ask first"
+        );
+        assert!(!closed, "the window should stay open while asking");
+
+        demo.cx.simulate_prompt_answer("Cancel");
+        demo.cx.run_until_parked();
+        assert!(window_open(&demo), "Cancel should keep the window");
+        assert!(
+            demo.read(|view| view.open_tabs.iter().any(|tab| tab.dirty)),
+            "Cancel should keep the unsaved edits"
+        );
+    }
+
+    #[gpui::test]
+    fn closing_the_window_with_unsaved_edits_closes_once_discarded(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_dirty_tab(&mut demo);
+
+        demo.cx.simulate_close();
+        assert!(demo.cx.has_pending_prompt(), "closing should ask first");
+        demo.cx.simulate_prompt_answer("Discard and Close");
+        demo.cx.run_until_parked();
+
+        assert!(!window_open(&demo), "Discard should close the window");
+    }
+
+    #[gpui::test]
+    fn quit_without_unsaved_edits_closes_the_window_at_once(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.press("secondary-q");
+
+        assert!(!demo.cx.has_pending_prompt(), "nothing should be asked");
+        assert!(!window_open(&demo), "Quit should close the window");
+    }
+
+    #[gpui::test]
+    fn quit_with_unsaved_edits_asks_and_cancel_keeps_them(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_dirty_tab(&mut demo);
+
+        demo.press("secondary-q");
+        assert!(
+            demo.cx.has_pending_prompt(),
+            "quitting with unsaved edits should ask first"
+        );
+        assert!(
+            window_open(&demo),
+            "the window should stay open while asking"
+        );
+
+        // A second Quit while asking does not ask again.
+        demo.press("secondary-q");
+        demo.cx.simulate_prompt_answer("Cancel");
+        demo.cx.run_until_parked();
+        assert!(
+            !demo.cx.has_pending_prompt(),
+            "only one question should be asked"
+        );
+        assert!(window_open(&demo), "Cancel should keep the window");
+        assert!(
+            demo.read(|view| view.open_tabs.iter().any(|tab| tab.dirty)),
+            "Cancel should keep the unsaved edits"
+        );
+    }
+
+    #[gpui::test]
+    fn quit_with_an_unsubmitted_comment_asks_first(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let comment_input = demo.read(|view| view.comment_input.clone());
+        demo.cx.update(|window, cx| {
+            comment_input.update(cx, |input, cx| {
+                input.set_value("Half-written comment", window, cx)
+            })
+        });
+        demo.cx.run_until_parked();
+
+        demo.press("secondary-q");
+
+        assert!(
+            demo.cx.has_pending_prompt(),
+            "quitting with an unsubmitted comment should ask first"
+        );
+        assert!(
+            window_open(&demo),
+            "the window should stay open while asking"
+        );
+    }
+
+    #[gpui::test]
+    fn quit_with_unsaved_edits_quits_once_discarded(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_dirty_tab(&mut demo);
+
+        demo.press("secondary-q");
+        let (message, _) = demo.cx.pending_prompt().expect("quitting should ask first");
+        assert!(
+            message.contains("Quit"),
+            "the question should be about quitting: {message}"
+        );
+        demo.cx.simulate_prompt_answer("Discard and Quit");
+        demo.cx.run_until_parked();
+
+        assert!(!window_open(&demo), "Discard should quit");
+    }
 }
