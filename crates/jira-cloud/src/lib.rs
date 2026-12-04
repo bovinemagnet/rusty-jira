@@ -310,6 +310,20 @@ impl JiraGateway for JiraCloudClient {
         })
     }
 
+    async fn versions(&self, project_key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
+        let path = format!(
+            "project/{}/versions",
+            url_encode_segment(project_key.as_str())
+        );
+        let dtos: Vec<ProjectVersionDto> = self
+            .send_read::<(), _>(Method::GET, &path, &[], None)
+            .await?;
+        Ok(dtos
+            .into_iter()
+            .map(|d| d.into_domain(project_key))
+            .collect())
+    }
+
     async fn search(&self, query: IssueQuery) -> Result<IssuePage, JiraError> {
         let mut payload = Map::new();
         payload.insert("jql".into(), Value::String(query.jql));

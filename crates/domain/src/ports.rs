@@ -8,6 +8,7 @@ use async_trait::async_trait;
 pub trait JiraGateway: Send + Sync {
     async fn myself(&self) -> Result<UserIdentity, JiraError>;
     async fn projects(&self, page: PageRequest) -> Result<ProjectPage, JiraError>;
+    async fn versions(&self, project_key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError>;
     async fn search(&self, query: IssueQuery) -> Result<IssuePage, JiraError>;
     async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError>;
     async fn edit_meta(&self, id_or_key: &str) -> Result<EditMeta, JiraError>;

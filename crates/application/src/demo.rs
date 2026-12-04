@@ -1,8 +1,9 @@
-//! In-memory realistic Jira Cloud demo gateway so users can launch Rusty Jira
-//! immediately and exercise every P0/P1 workflow before configuring live credentials.
+//! In-memory realistic Jira Cloud demo gateway aligned with the Workspace UI Design
+//! Specification (synthetic projects, epics, child stories/tasks/bugs, sub-tasks,
+//! blocking dependencies, fix versions, rich ADF descriptions, comments, and history).
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use serde_json::json;
@@ -13,6 +14,7 @@ struct DemoState {
     me: UserIdentity,
     users: Vec<UserRef>,
     projects: Vec<Project>,
+    versions: Vec<ProjectVersion>,
     issues: Vec<Issue>,
     comments: BTreeMap<String, Vec<Comment>>,
     history: BTreeMap<String, Vec<HistoryEntry>>,
@@ -27,22 +29,28 @@ pub struct DemoJiraGateway {
 impl DemoJiraGateway {
     pub fn seeded() -> Self {
         let now = Utc::now();
-        let me_ref = UserRef {
-            account_id: UserAccountId::new("demo:paul"),
-            display_name: "Paul Architect".into(),
-            email_address: Some("paul@example.internal".into()),
+        let priya = UserRef {
+            account_id: UserAccountId::new("demo:priya"),
+            display_name: "Priya Nair".into(),
+            email_address: Some("priya@demo.atlassian.net".into()),
             avatar_url: None,
         };
-        let alice = UserRef {
-            account_id: UserAccountId::new("demo:alice"),
-            display_name: "Alice Chen".into(),
-            email_address: Some("alice@example.internal".into()),
+        let mei = UserRef {
+            account_id: UserAccountId::new("demo:mei"),
+            display_name: "Mei Lin".into(),
+            email_address: Some("mei@demo.atlassian.net".into()),
+            avatar_url: None,
+        };
+        let tom = UserRef {
+            account_id: UserAccountId::new("demo:tom"),
+            display_name: "Tom Okafor".into(),
+            email_address: Some("tom@demo.atlassian.net".into()),
             avatar_url: None,
         };
         let sam = UserRef {
             account_id: UserAccountId::new("demo:sam"),
-            display_name: "Sam Patel".into(),
-            email_address: Some("sam@example.internal".into()),
+            display_name: "Sam Kowalski".into(),
+            email_address: Some("sam@demo.atlassian.net".into()),
             avatar_url: None,
         };
 
@@ -76,6 +84,98 @@ impl DemoJiraGateway {
             },
         ];
 
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day);
+        let versions = vec![
+            ProjectVersion {
+                id: "v-250".into(),
+                project_key: ProjectKey::new("ARCH"),
+                name: "2.5.0".into(),
+                description: Some("Federated graph".into()),
+                archived: false,
+                released: false,
+                start_date: d(2026, 12, 15),
+                release_date: d(2027, 1, 30),
+                overdue: false,
+            },
+            ProjectVersion {
+                id: "v-240".into(),
+                project_key: ProjectKey::new("ARCH"),
+                name: "2.4.0".into(),
+                description: Some("Order events".into()),
+                archived: false,
+                released: false,
+                start_date: d(2026, 11, 18),
+                release_date: d(2026, 12, 12),
+                overdue: false,
+            },
+            ProjectVersion {
+                id: "v-232".into(),
+                project_key: ProjectKey::new("ARCH"),
+                name: "2.3.2".into(),
+                description: Some("Webhook replay hotfix".into()),
+                archived: false,
+                released: false,
+                start_date: d(2026, 11, 24),
+                release_date: d(2026, 11, 28),
+                overdue: true,
+            },
+            ProjectVersion {
+                id: "v-231".into(),
+                project_key: ProjectKey::new("ARCH"),
+                name: "2.3.1".into(),
+                description: Some("Gateway hardening".into()),
+                archived: false,
+                released: true,
+                start_date: d(2026, 11, 3),
+                release_date: d(2026, 11, 14),
+                overdue: false,
+            },
+            ProjectVersion {
+                id: "v-230".into(),
+                project_key: ProjectKey::new("ARCH"),
+                name: "2.3.0".into(),
+                description: Some("Outbox publisher".into()),
+                archived: false,
+                released: true,
+                start_date: d(2026, 10, 1),
+                release_date: d(2026, 10, 31),
+                overdue: false,
+            },
+            ProjectVersion {
+                id: "v-220".into(),
+                project_key: ProjectKey::new("ARCH"),
+                name: "2.2.0".into(),
+                description: Some("Legacy schema baseline".into()),
+                archived: true,
+                released: true,
+                start_date: d(2026, 8, 1),
+                release_date: d(2026, 9, 15),
+                overdue: false,
+            },
+            ProjectVersion {
+                id: "v-p12".into(),
+                project_key: ProjectKey::new("PLAT"),
+                name: "1.2.0".into(),
+                description: Some("Failover & autoscaler".into()),
+                archived: false,
+                released: false,
+                start_date: d(2026, 11, 20),
+                release_date: d(2026, 12, 20),
+                overdue: false,
+            },
+            ProjectVersion {
+                id: "v-i10".into(),
+                project_key: ProjectKey::new("INT"),
+                name: "1.0.0".into(),
+                description: Some("Kafka idempotency GA".into()),
+                archived: false,
+                released: false,
+                start_date: d(2026, 11, 25),
+                release_date: d(2026, 12, 18),
+                overdue: false,
+            },
+        ];
+
         let rich_adf_arch_124 = json!({
             "version": 1,
             "type": "doc",
@@ -91,12 +191,12 @@ impl DemoJiraGateway {
                         { "type": "text", "text": "Design the transactional outbox relay for " },
                         { "type": "text", "text": "com.example.EventService", "marks": [{ "type": "code" }] },
                         { "type": "text", "text": " with " },
-                        { "type": "mention", "attrs": { "id": "demo:alice", "text": "@Alice Chen" } },
+                        { "type": "mention", "attrs": { "id": "demo:mei", "text": "@Mei Lin" } },
                         { "type": "text", "text": ". See " },
                         {
                             "type": "text",
                             "text": "RFC-042 Architecture Doc",
-                            "marks": [{ "type": "link", "attrs": { "href": "https://example.atlassian.net/wiki/RFC-042" } }]
+                            "marks": [{ "type": "link", "attrs": { "href": "https://demo.atlassian.net/wiki/RFC-042" } }]
                         },
                         { "type": "text", "text": "." }
                     ]
@@ -155,251 +255,649 @@ impl DemoJiraGateway {
             ],
         };
 
+        let status_todo = || Status {
+            id: StatusId::new("1"),
+            name: "To Do".into(),
+            category: StatusCategory::ToDo,
+        };
+        let status_prog = || Status {
+            id: StatusId::new("3"),
+            name: "In Progress".into(),
+            category: StatusCategory::InProgress,
+        };
+        let status_review = || Status {
+            id: StatusId::new("4"),
+            name: "In Review".into(),
+            category: StatusCategory::InProgress,
+        };
+        let status_done = || Status {
+            id: StatusId::new("5"),
+            name: "Done".into(),
+            category: StatusCategory::Done,
+        };
+        let itype = |name: &str, subtask: bool| IssueType {
+            id: name.to_lowercase(),
+            name: name.to_owned(),
+            subtask,
+        };
+        let prio = |name: &str| {
+            Some(Priority {
+                id: name.to_lowercase(),
+                name: name.to_owned(),
+                icon_url: None,
+            })
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        let mk = |id: &str,
+                  key: &str,
+                  proj_id: &str,
+                  proj_key: &str,
+                  summary: &str,
+                  desc: &str,
+                  status: Status,
+                  issue_type: IssueType,
+                  priority: Option<Priority>,
+                  assignee: Option<UserRef>,
+                  reporter: Option<UserRef>,
+                  labels: &[&str],
+                  fix_versions: &[&str],
+                  parent_key: Option<&str>,
+                  mins_ago: i64,
+                  links: Vec<IssueLink>| Issue {
+            site_id: site_id.clone(),
+            id: IssueId::new(id),
+            key: IssueKey::new(key),
+            project_id: ProjectId::new(proj_id),
+            project_key: ProjectKey::new(proj_key),
+            summary: summary.into(),
+            description_adf: Some(AdfDocument::from_plain_text(desc).into_value()),
+            status,
+            issue_type,
+            priority,
+            assignee,
+            reporter,
+            labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+            fix_versions: fix_versions.iter().map(|s| (*s).to_owned()).collect(),
+            parent_key: parent_key.map(IssueKey::new),
+            due_date: None,
+            created_at: now - Duration::days(10),
+            updated_at: now - Duration::minutes(mins_ago),
+            fetched_at: now,
+            custom_fields: BTreeMap::new(),
+            links,
+            comment_count: 0,
+            capabilities: caps.clone(),
+        };
+
+        let mut arch_124 = mk(
+            "10124",
+            "ARCH-124",
+            "10001",
+            "ARCH",
+            "Design event integration for the order lifecycle",
+            "",
+            status_prog(),
+            itype("Story", false),
+            prio("High"),
+            Some(priya.clone()),
+            Some(sam.clone()),
+            &["events", "outbox", "q1-roadmap"],
+            &["2.4.0"],
+            Some("ARCH-125"),
+            12,
+            vec![
+                IssueLink {
+                    id: "lnk-1".into(),
+                    relation: "blocks".into(),
+                    target_key: IssueKey::new("ARCH-121"),
+                    target_summary: "Canonical data model for shipments".into(),
+                    target_status: Some("In Progress".into()),
+                },
+                IssueLink {
+                    id: "lnk-2".into(),
+                    relation: "blocks".into(),
+                    target_key: IssueKey::new("INT-42"),
+                    target_summary: "Implement Kafka consumer idempotency store".into(),
+                    target_status: Some("To Do".into()),
+                },
+                IssueLink {
+                    id: "lnk-3".into(),
+                    relation: "relates to".into(),
+                    target_key: IssueKey::new("ARCH-118"),
+                    target_summary: "PostgreSQL 17 upgrade review".into(),
+                    target_status: Some("In Review".into()),
+                },
+            ],
+        );
+        arch_124.description_adf = Some(rich_adf_arch_124);
+        arch_124.comment_count = 2;
+        arch_124
+            .custom_fields
+            .insert("customfield_10020".into(), json!("Architecture Sprint 14"));
+
+        let mut arch_119 = mk(
+            "10119",
+            "ARCH-119",
+            "10001",
+            "ARCH",
+            "Deadlock in outbox relay under load",
+            "Under sustained load we reproduced the deadlock at 400 msg/s with two relay workers. The relay retries, so no events are lost, but p99 latency climbs past 8 s.",
+            status_todo(),
+            itype("Bug", false),
+            prio("Highest"),
+            None,
+            Some(mei.clone()),
+            &["postgres", "outbox", "deadlock"],
+            &["2.4.0"],
+            Some("ARCH-125"),
+            45,
+            vec![IssueLink {
+                id: "lnk-4".into(),
+                relation: "blocks".into(),
+                target_key: IssueKey::new("ARCH-126"),
+                target_summary: "Consumer lag alerts".into(),
+                target_status: Some("In Progress".into()),
+            }],
+        );
+        arch_119.comment_count = 1;
+
+        let mut arch_118 = mk(
+            "10118",
+            "ARCH-118",
+            "10001",
+            "ARCH",
+            "PostgreSQL 17 upgrade review",
+            "Checklist: confirm extension versions, re-run the migration suite, review deadlock_timeout and deadlock alerts on the new dashboards before the cut-over.",
+            status_review(),
+            itype("Task", false),
+            prio("High"),
+            Some(tom.clone()),
+            Some(priya.clone()),
+            &["postgres", "performance"],
+            &["2.3.1"],
+            None,
+            90,
+            Vec::new(),
+        );
+        arch_118.comment_count = 1;
+
+        let mut plat_77 = mk(
+            "20077",
+            "PLAT-77",
+            "10002",
+            "PLAT",
+            "Connection pool exhaustion during failover",
+            "Investigate connection pool exhaustion when the primary database flips and ensure idle connections recycle within 5 seconds.",
+            status_prog(),
+            itype("Bug", false),
+            prio("Highest"),
+            Some(tom.clone()),
+            Some(priya.clone()),
+            &["failover", "postgres"],
+            &["1.2.0"],
+            None,
+            180,
+            Vec::new(),
+        );
+        plat_77.comment_count = 1;
+
         let issues = vec![
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("10124"),
-                key: IssueKey::new("ARCH-124"),
-                project_id: ProjectId::new("10001"),
-                project_key: ProjectKey::new("ARCH"),
-                summary: "Design event integration".into(),
-                description_adf: Some(rich_adf_arch_124),
-                status: Status {
-                    id: StatusId::new("3"),
-                    name: "In Progress".into(),
-                    category: StatusCategory::InProgress,
-                },
-                issue_type: IssueType { id: "10001".into(), name: "Story".into(), subtask: false },
-                priority: Some(Priority { id: "2".into(), name: "High".into(), icon_url: None }),
-                assignee: Some(me_ref.clone()),
-                reporter: Some(alice.clone()),
-                labels: vec!["architecture".into(), "outbox".into(), "kafka".into()],
-                parent_key: Some(IssueKey::new("ARCH-100")),
-                due_date: Some("2026-12-18".into()),
-                created_at: now - Duration::days(6),
-                updated_at: now - Duration::minutes(12),
-                fetched_at: now,
-                custom_fields: BTreeMap::from([(
-                    "customfield_10020".to_owned(),
-                    json!("Architecture Sprint 14"),
-                )]),
-                links: vec![
-                    IssueLink {
-                        id: "lnk-1".into(),
-                        relation: "blocks".into(),
-                        target_key: IssueKey::new("INT-42"),
-                        target_summary: "Implement Kafka consumer idempotency store".into(),
-                        target_status: Some("To Do".into()),
-                    },
-                    IssueLink {
-                        id: "lnk-2".into(),
-                        relation: "relates to".into(),
-                        target_key: IssueKey::new("ARCH-118"),
-                        target_summary: "PostgreSQL connection pooling and deadlock review".into(),
-                        target_status: Some("In Review".into()),
-                    },
-                ],
-                comment_count: 2,
-                capabilities: caps.clone(),
-            },
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("10123"),
-                key: IssueKey::new("ARCH-123"),
-                project_id: ProjectId::new("10001"),
-                project_key: ProjectKey::new("ARCH"),
-                summary: "API gateway rate limiting and OAuth token propagation".into(),
-                description_adf: Some(
-                    AdfDocument::from_plain_text(
-                        "Standardize sliding-window rate limits at the edge gateway and forward verified OAuth scopes downstream without exposing refresh tokens.",
-                    )
-                    .into_value(),
-                ),
-                status: Status {
-                    id: StatusId::new("1"),
-                    name: "To Do".into(),
-                    category: StatusCategory::ToDo,
-                },
-                issue_type: IssueType { id: "10001".into(), name: "Story".into(), subtask: false },
-                priority: Some(Priority { id: "2".into(), name: "High".into(), icon_url: None }),
-                assignee: Some(alice.clone()),
-                reporter: Some(me_ref.clone()),
-                labels: vec!["security".into(), "gateway".into()],
-                parent_key: None,
-                due_date: None,
-                created_at: now - Duration::days(9),
-                updated_at: now - Duration::hours(2),
-                fetched_at: now,
-                custom_fields: BTreeMap::new(),
-                links: Vec::new(),
-                comment_count: 1,
-                capabilities: caps.clone(),
-            },
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("10121"),
-                key: IssueKey::new("ARCH-121"),
-                project_id: ProjectId::new("10001"),
-                project_key: ProjectKey::new("ARCH"),
-                summary: "Canonical domain data model for multi-tenant isolation".into(),
-                description_adf: Some(
-                    AdfDocument::from_plain_text(
-                        "Partition every repository table and FTS5 index row by (account_id, site_id) so switching accounts can never leak cached results.",
-                    )
-                    .into_value(),
-                ),
-                status: Status {
-                    id: StatusId::new("3"),
-                    name: "In Progress".into(),
-                    category: StatusCategory::InProgress,
-                },
-                issue_type: IssueType { id: "10002".into(), name: "Task".into(), subtask: false },
-                priority: Some(Priority { id: "3".into(), name: "Medium".into(), icon_url: None }),
-                assignee: Some(me_ref.clone()),
-                reporter: Some(sam.clone()),
-                labels: vec!["data-model".into(), "multi-tenant".into()],
-                parent_key: None,
-                due_date: None,
-                created_at: now - Duration::days(12),
-                updated_at: now - Duration::hours(5),
-                fetched_at: now,
-                custom_fields: BTreeMap::new(),
-                links: Vec::new(),
-                comment_count: 0,
-                capabilities: caps.clone(),
-            },
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("10118"),
-                key: IssueKey::new("ARCH-118"),
-                project_id: ProjectId::new("10001"),
-                project_key: ProjectKey::new("ARCH"),
-                summary: "PostgreSQL connection pooling and deadlock review".into(),
-                description_adf: Some(
-                    AdfDocument::from_plain_text(
-                        "Post-mortem on transaction deadlock during batch upserts. Verified PgBouncer transaction pooling and consistent lock acquisition ordering.",
-                    )
-                    .into_value(),
-                ),
-                status: Status {
-                    id: StatusId::new("4"),
-                    name: "In Review".into(),
-                    category: StatusCategory::InProgress,
-                },
-                issue_type: IssueType { id: "10003".into(), name: "Bug".into(), subtask: false },
-                priority: Some(Priority { id: "1".into(), name: "Highest".into(), icon_url: None }),
-                assignee: Some(sam.clone()),
-                reporter: Some(alice.clone()),
-                labels: vec!["postgres".into(), "performance".into()],
-                parent_key: None,
-                due_date: None,
-                created_at: now - Duration::days(14),
-                updated_at: now - Duration::hours(7),
-                fetched_at: now,
-                custom_fields: BTreeMap::new(),
-                links: Vec::new(),
-                comment_count: 1,
-                capabilities: caps.clone(),
-            },
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("10116"),
-                key: IssueKey::new("ARCH-116"),
-                project_id: ProjectId::new("10001"),
-                project_key: ProjectKey::new("ARCH"),
-                summary: "GraphQL federation subgraph schema governance".into(),
-                description_adf: Some(
-                    AdfDocument::from_plain_text(
-                        "Investigate spring.graphql schema checks in CI and resolve NullPointerException in federation query planner when optional directives are omitted.",
-                    )
-                    .into_value(),
-                ),
-                status: Status {
-                    id: StatusId::new("5"),
-                    name: "Done".into(),
-                    category: StatusCategory::Done,
-                },
-                issue_type: IssueType { id: "10001".into(), name: "Story".into(), subtask: false },
-                priority: Some(Priority { id: "3".into(), name: "Medium".into(), icon_url: None }),
-                assignee: Some(alice.clone()),
-                reporter: Some(me_ref.clone()),
-                labels: vec!["graphql".into(), "federation".into()],
-                parent_key: None,
-                due_date: None,
-                created_at: now - Duration::days(20),
-                updated_at: now - Duration::days(1),
-                fetched_at: now,
-                custom_fields: BTreeMap::new(),
-                links: Vec::new(),
-                comment_count: 0,
-                capabilities: caps.clone(),
-            },
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("20010"),
-                key: IssueKey::new("PLAT-10"),
-                project_id: ProjectId::new("10002"),
-                project_key: ProjectKey::new("PLAT"),
-                summary: "Upgrade Kubernetes cluster autoscaler and pod disruption budgets".into(),
-                description_adf: Some(
-                    AdfDocument::from_plain_text(
-                        "Ensure zero-downtime rolling upgrades across production worker pools with strict PodDisruptionBudget coverage.",
-                    )
-                    .into_value(),
-                ),
-                status: Status {
-                    id: StatusId::new("3"),
-                    name: "In Progress".into(),
-                    category: StatusCategory::InProgress,
-                },
-                issue_type: IssueType { id: "10002".into(), name: "Task".into(), subtask: false },
-                priority: Some(Priority { id: "2".into(), name: "High".into(), icon_url: None }),
-                assignee: Some(sam.clone()),
-                reporter: Some(me_ref.clone()),
-                labels: vec!["kubernetes".into(), "sre".into()],
-                parent_key: None,
-                due_date: None,
-                created_at: now - Duration::days(5),
-                updated_at: now - Duration::hours(3),
-                fetched_at: now,
-                custom_fields: BTreeMap::new(),
-                links: Vec::new(),
-                comment_count: 0,
-                capabilities: caps.clone(),
-            },
-            Issue {
-                site_id: site_id.clone(),
-                id: IssueId::new("30042"),
-                key: IssueKey::new("INT-42"),
-                project_id: ProjectId::new("10003"),
-                project_key: ProjectKey::new("INT"),
-                summary: "Implement Kafka consumer idempotency store".into(),
-                description_adf: Some(
-                    AdfDocument::from_plain_text(
-                        "Store processed event UUIDs with TTL in PostgreSQL to guarantee idempotent consumption after rebalance retries.",
-                    )
-                    .into_value(),
-                ),
-                status: Status {
-                    id: StatusId::new("1"),
-                    name: "To Do".into(),
-                    category: StatusCategory::ToDo,
-                },
-                issue_type: IssueType { id: "10001".into(), name: "Story".into(), subtask: false },
-                priority: Some(Priority { id: "2".into(), name: "High".into(), icon_url: None }),
-                assignee: Some(me_ref.clone()),
-                reporter: Some(alice.clone()),
-                labels: vec!["kafka".into(), "idempotency".into()],
-                parent_key: None,
-                due_date: None,
-                created_at: now - Duration::days(4),
-                updated_at: now - Duration::hours(1),
-                fetched_at: now,
-                custom_fields: BTreeMap::new(),
-                links: Vec::new(),
-                comment_count: 0,
-                capabilities: caps,
-            },
+            // Primary active ticket + siblings
+            arch_124,
+            // Epic 1: ARCH-125 Order event platform
+            mk(
+                "10125",
+                "ARCH-125",
+                "10001",
+                "ARCH",
+                "Order event platform",
+                "End-to-end transactional outbox and event streaming architecture for the order lifecycle.",
+                status_prog(),
+                itype("Epic", false),
+                prio("High"),
+                Some(priya.clone()),
+                Some(priya.clone()),
+                &["events", "q1-roadmap"],
+                &["2.4.0"],
+                None,
+                30,
+                Vec::new(),
+            ),
+            mk(
+                "10121",
+                "ARCH-121",
+                "10001",
+                "ARCH",
+                "Canonical data model for shipments",
+                "Partition every repository table and FTS5 index row by (account_id, site_id) and define canonical shipment event schemas.",
+                status_prog(),
+                itype("Story", false),
+                prio("Medium"),
+                Some(mei.clone()),
+                Some(priya.clone()),
+                &["data-model", "events"],
+                &["2.4.0"],
+                Some("ARCH-125"),
+                180,
+                vec![IssueLink {
+                    id: "lnk-1-rev".into(),
+                    relation: "is blocked by".into(),
+                    target_key: IssueKey::new("ARCH-124"),
+                    target_summary: "Design event integration for the order lifecycle".into(),
+                    target_status: Some("In Progress".into()),
+                }],
+            ),
+            arch_119,
+            mk(
+                "10126",
+                "ARCH-126",
+                "10001",
+                "ARCH",
+                "Consumer lag alerts",
+                "Define SLO lag thresholds and route PagerDuty alerts for stalled order event consumers.",
+                status_prog(),
+                itype("Task", false),
+                prio("Medium"),
+                Some(tom.clone()),
+                Some(priya.clone()),
+                &["observability", "kafka"],
+                &["2.4.0"],
+                Some("ARCH-125"),
+                210,
+                vec![IssueLink {
+                    id: "lnk-4-rev".into(),
+                    relation: "is blocked by".into(),
+                    target_key: IssueKey::new("ARCH-119"),
+                    target_summary: "Deadlock in outbox relay under load".into(),
+                    target_status: Some("To Do".into()),
+                }],
+            ),
+            mk(
+                "10112",
+                "ARCH-112",
+                "10001",
+                "ARCH",
+                "Null timestamps from webhook replay",
+                "Handle missing timestamp fields defensively when replaying historical webhook deliveries.",
+                status_done(),
+                itype("Bug", false),
+                prio("High"),
+                Some(mei.clone()),
+                Some(sam.clone()),
+                &["webhooks"],
+                &["2.4.0", "2.3.2"],
+                Some("ARCH-125"),
+                600,
+                Vec::new(),
+            ),
+            // Sub-tasks under ARCH-124, ARCH-121, ARCH-126
+            mk(
+                "10140",
+                "ARCH-140",
+                "10001",
+                "ARCH",
+                "Draft event contract",
+                "Author JSON Schema and protobuf contract for OrderPlaced v1.",
+                status_done(),
+                itype("Sub-task", true),
+                prio("Medium"),
+                Some(priya.clone()),
+                Some(priya.clone()),
+                &["events"],
+                &["2.4.0"],
+                Some("ARCH-124"),
+                1440,
+                Vec::new(),
+            ),
+            mk(
+                "10141",
+                "ARCH-141",
+                "10001",
+                "ARCH",
+                "Outbox publisher spike",
+                "Benchmark SELECT ... FOR UPDATE SKIP LOCKED under concurrent worker load.",
+                status_done(),
+                itype("Sub-task", true),
+                prio("Medium"),
+                Some(priya.clone()),
+                Some(priya.clone()),
+                &["outbox"],
+                &["2.4.0"],
+                Some("ARCH-124"),
+                1200,
+                Vec::new(),
+            ),
+            mk(
+                "10142",
+                "ARCH-142",
+                "10001",
+                "ARCH",
+                "Consumer de-dup guide",
+                "Document idempotency key retention windows for downstream consumers.",
+                status_prog(),
+                itype("Sub-task", true),
+                prio("Low"),
+                Some(priya.clone()),
+                Some(priya.clone()),
+                &["docs"],
+                &["2.4.0"],
+                Some("ARCH-124"),
+                150,
+                Vec::new(),
+            ),
+            mk(
+                "10143",
+                "ARCH-143",
+                "10001",
+                "ARCH",
+                "Map carrier fields",
+                "Normalize carrier tracking codes across 4 shipping providers.",
+                status_prog(),
+                itype("Sub-task", true),
+                prio("Medium"),
+                Some(mei.clone()),
+                Some(mei.clone()),
+                &["data-model"],
+                &["2.4.0"],
+                Some("ARCH-121"),
+                300,
+                Vec::new(),
+            ),
+            mk(
+                "10144",
+                "ARCH-144",
+                "10001",
+                "ARCH",
+                "Lag SLO thresholds",
+                "Agree p99 consumer lag thresholds per tier.",
+                status_todo(),
+                itype("Sub-task", true),
+                prio("Medium"),
+                Some(tom.clone()),
+                Some(tom.clone()),
+                &["observability"],
+                &["2.4.0"],
+                Some("ARCH-126"),
+                400,
+                Vec::new(),
+            ),
+            mk(
+                "10145",
+                "ARCH-145",
+                "10001",
+                "ARCH",
+                "Alert routing",
+                "Configure PagerDuty escalation rules for order-relay-alerts.",
+                status_todo(),
+                itype("Sub-task", true),
+                prio("Low"),
+                Some(tom.clone()),
+                Some(tom.clone()),
+                &["observability"],
+                &["2.4.0"],
+                Some("ARCH-126"),
+                420,
+                Vec::new(),
+            ),
+            // Epic 2: ARCH-116 GraphQL federation rollout
+            mk(
+                "10116",
+                "ARCH-116",
+                "10001",
+                "ARCH",
+                "GraphQL federation rollout",
+                "Coordinate spring.graphql subgraph federation rollout and resolve NullPointerException in federation query planner.",
+                status_prog(),
+                itype("Epic", false),
+                prio("High"),
+                Some(sam.clone()),
+                Some(priya.clone()),
+                &["graphql", "federation"],
+                &["2.5.0"],
+                None,
+                360,
+                Vec::new(),
+            ),
+            mk(
+                "10130",
+                "ARCH-130",
+                "10001",
+                "ARCH",
+                "Gateway query planner limits",
+                "Enforce depth and complexity limits in the federated gateway.",
+                status_prog(),
+                itype("Task", false),
+                prio("High"),
+                Some(sam.clone()),
+                Some(priya.clone()),
+                &["graphql", "gateway"],
+                &["2.5.0"],
+                Some("ARCH-116"),
+                240,
+                Vec::new(),
+            ),
+            mk(
+                "10131",
+                "ARCH-131",
+                "10001",
+                "ARCH",
+                "Subgraph ownership map",
+                "Publish team ownership matrix for every federated GraphQL subgraph.",
+                status_todo(),
+                itype("Story", false),
+                prio("Medium"),
+                Some(priya.clone()),
+                Some(sam.clone()),
+                &["graphql"],
+                &["2.5.0"],
+                Some("ARCH-116"),
+                500,
+                vec![IssueLink {
+                    id: "lnk-5".into(),
+                    relation: "blocks".into(),
+                    target_key: IssueKey::new("ARCH-110"),
+                    target_summary: "Schema registry compatibility checks".into(),
+                    target_status: Some("To Do".into()),
+                }],
+            ),
+            mk(
+                "10110",
+                "ARCH-110",
+                "10001",
+                "ARCH",
+                "Schema registry compatibility checks",
+                "Fail CI builds when breaking GraphQL schema edits are proposed.",
+                status_todo(),
+                itype("Story", false),
+                prio("Medium"),
+                Some(sam.clone()),
+                Some(priya.clone()),
+                &["graphql", "ci"],
+                &["2.5.0", "2.4.0"],
+                Some("ARCH-116"),
+                520,
+                vec![IssueLink {
+                    id: "lnk-5-rev".into(),
+                    relation: "is blocked by".into(),
+                    target_key: IssueKey::new("ARCH-131"),
+                    target_summary: "Subgraph ownership map".into(),
+                    target_status: Some("To Do".into()),
+                }],
+            ),
+            mk(
+                "10133",
+                "ARCH-133",
+                "10001",
+                "ARCH",
+                "Federated auth context",
+                "Propagate signed OAuth claims across subgraph hops.",
+                status_review(),
+                itype("Story", false),
+                prio("High"),
+                Some(tom.clone()),
+                Some(priya.clone()),
+                &["security", "graphql"],
+                &["2.5.0"],
+                Some("ARCH-116"),
+                480,
+                Vec::new(),
+            ),
+            mk(
+                "10146",
+                "ARCH-146",
+                "10001",
+                "ARCH",
+                "Depth limit config",
+                "Configure max query depth of 8 in staging gateway.",
+                status_done(),
+                itype("Sub-task", true),
+                prio("Low"),
+                Some(sam.clone()),
+                Some(sam.clone()),
+                &["graphql"],
+                &["2.5.0"],
+                Some("ARCH-130"),
+                1440,
+                Vec::new(),
+            ),
+            // Epic 3: ARCH-102 Observability baseline
+            mk(
+                "10102",
+                "ARCH-102",
+                "10001",
+                "ARCH",
+                "Observability baseline",
+                "Standardize OpenTelemetry tracing and structured JSON logging across services.",
+                status_done(),
+                itype("Epic", false),
+                prio("Medium"),
+                Some(tom.clone()),
+                Some(priya.clone()),
+                &["observability"],
+                &["2.3.0"],
+                None,
+                4320,
+                Vec::new(),
+            ),
+            mk(
+                "10104",
+                "ARCH-104",
+                "10001",
+                "ARCH",
+                "Trace propagation across async hops",
+                "Inject W3C traceparent headers into outbox event envelopes.",
+                status_review(),
+                itype("Story", false),
+                prio("Medium"),
+                None,
+                Some(tom.clone()),
+                &["observability", "events"],
+                &["2.4.0"],
+                Some("ARCH-102"),
+                720,
+                Vec::new(),
+            ),
+            mk(
+                "10105",
+                "ARCH-105",
+                "10001",
+                "ARCH",
+                "Structured log fields",
+                "Mandate service, trace_id, and tenant_id in all structured logs with credential redaction.",
+                status_done(),
+                itype("Task", false),
+                prio("Low"),
+                Some(tom.clone()),
+                Some(priya.clone()),
+                &["observability"],
+                &["2.3.0"],
+                Some("ARCH-102"),
+                5000,
+                Vec::new(),
+            ),
+            // Standalone issues (No epic) & releases 2.3.2 / 2.3.1 / 2.3.0
+            mk(
+                "10123",
+                "ARCH-123",
+                "10001",
+                "ARCH",
+                "API gateway rate-limit policy review",
+                "Standardize sliding-window rate limits at the edge gateway and respect Retry-After headers.",
+                status_done(),
+                itype("Task", false),
+                prio("High"),
+                Some(priya.clone()),
+                Some(sam.clone()),
+                &["security", "gateway"],
+                &["2.3.1"],
+                None,
+                60,
+                Vec::new(),
+            ),
+            mk(
+                "10128",
+                "ARCH-128",
+                "10001",
+                "ARCH",
+                "Replay guard for duplicate webhooks",
+                "Reject duplicate webhook deliveries using bounded idempotency window.",
+                status_review(),
+                itype("Bug", false),
+                prio("High"),
+                Some(mei.clone()),
+                Some(priya.clone()),
+                &["webhooks", "hotfix"],
+                &["2.3.2"],
+                None,
+                75,
+                Vec::new(),
+            ),
+            arch_118,
+            // Platform & Integration projects
+            plat_77,
+            mk(
+                "20010",
+                "PLAT-10",
+                "10002",
+                "PLAT",
+                "Upgrade Kubernetes cluster autoscaler and pod disruption budgets",
+                "Ensure zero-downtime rolling upgrades across production worker pools with strict PodDisruptionBudget coverage.",
+                status_prog(),
+                itype("Task", false),
+                prio("High"),
+                Some(sam.clone()),
+                Some(priya.clone()),
+                &["kubernetes", "sre"],
+                &["1.2.0"],
+                None,
+                200,
+                Vec::new(),
+            ),
+            mk(
+                "30042",
+                "INT-42",
+                "10003",
+                "INT",
+                "Implement Kafka consumer idempotency store",
+                "Store processed event UUIDs with TTL in PostgreSQL to guarantee idempotent consumption after rebalance retries.",
+                status_todo(),
+                itype("Story", false),
+                prio("High"),
+                Some(priya.clone()),
+                Some(mei.clone()),
+                &["kafka", "idempotency"],
+                &["1.0.0"],
+                None,
+                65,
+                vec![IssueLink {
+                    id: "lnk-2-rev".into(),
+                    relation: "is blocked by".into(),
+                    target_key: IssueKey::new("ARCH-124"),
+                    target_summary: "Design event integration for the order lifecycle".into(),
+                    target_status: Some("In Progress".into()),
+                }],
+            ),
         ];
 
         let mut comments = BTreeMap::new();
@@ -409,7 +907,7 @@ impl DemoJiraGateway {
                 Comment {
                     id: CommentId::new("c-1001"),
                     issue_id: IssueId::new("10124"),
-                    author: alice.clone(),
+                    author: mei.clone(),
                     body_adf: AdfDocument::from_plain_text(
                         "Benchmarked SKIP LOCKED on staging: eliminated lock wait spikes completely under 4,000 events/sec.",
                     )
@@ -421,7 +919,7 @@ impl DemoJiraGateway {
                 Comment {
                     id: CommentId::new("c-1002"),
                     issue_id: IssueId::new("10124"),
-                    author: sam.clone(),
+                    author: tom.clone(),
                     body_adf: AdfDocument::from_plain_text(
                         "Confirmed dead-letter topic alerts are wired to PagerDuty. Ready for final sign-off once INT-42 merges.",
                     )
@@ -433,11 +931,26 @@ impl DemoJiraGateway {
             ],
         );
         comments.insert(
+            "10119".to_owned(),
+            vec![Comment {
+                id: CommentId::new("c-1005"),
+                issue_id: IssueId::new("10119"),
+                author: mei.clone(),
+                body_adf: AdfDocument::from_plain_text(
+                    "Captured pg_locks during the soak test. The relay and the cleanup job take row locks in opposite order, a classic deadlock once both run in the same second. Ordering the cleanup by id should fix it; I will pair with Tom tomorrow.",
+                )
+                .into_value(),
+                created_at: now - Duration::days(1),
+                updated_at: now - Duration::days(1),
+                fetched_at: now,
+            }],
+        );
+        comments.insert(
             "10118".to_owned(),
             vec![Comment {
                 id: CommentId::new("c-1003"),
                 issue_id: IssueId::new("10118"),
-                author: sam.clone(),
+                author: tom.clone(),
                 body_adf: AdfDocument::from_plain_text(
                     "Root cause was out-of-order row locking between order_items and inventory_ledger causing PostgreSQL deadlock 40P01.",
                 )
@@ -448,17 +961,17 @@ impl DemoJiraGateway {
             }],
         );
         comments.insert(
-            "10123".to_owned(),
+            "20077".to_owned(),
             vec![Comment {
-                id: CommentId::new("c-1004"),
-                issue_id: IssueId::new("10123"),
-                author: me_ref.clone(),
+                id: CommentId::new("c-1006"),
+                issue_id: IssueId::new("20077"),
+                author: tom.clone(),
                 body_adf: AdfDocument::from_plain_text(
-                    "Verified OAuth 3LO scopes with security team; no client secrets will ever be embedded in desktop binaries.",
+                    "Looked again: this is not a deadlock — the pool never returns connections after the primary flips, so callers queue until timeout.",
                 )
                 .into_value(),
-                created_at: now - Duration::hours(3),
-                updated_at: now - Duration::hours(3),
+                created_at: now - Duration::days(5),
+                updated_at: now - Duration::days(5),
                 fetched_at: now,
             }],
         );
@@ -469,7 +982,7 @@ impl DemoJiraGateway {
             vec![
                 HistoryEntry {
                     id: "h-1".into(),
-                    author: Some(alice.clone()),
+                    author: Some(mei.clone()),
                     created_at: now - Duration::days(3),
                     items: vec![HistoryItem {
                         field: "status".into(),
@@ -479,7 +992,7 @@ impl DemoJiraGateway {
                 },
                 HistoryEntry {
                     id: "h-2".into(),
-                    author: Some(me_ref.clone()),
+                    author: Some(priya.clone()),
                     created_at: now - Duration::days(1),
                     items: vec![HistoryItem {
                         field: "priority".into(),
@@ -493,19 +1006,20 @@ impl DemoJiraGateway {
         Self {
             state: RwLock::new(DemoState {
                 me: UserIdentity {
-                    account_id: me_ref.account_id.clone(),
-                    display_name: me_ref.display_name.clone(),
-                    email_address: me_ref.email_address.clone(),
+                    account_id: priya.account_id.clone(),
+                    display_name: priya.display_name.clone(),
+                    email_address: priya.email_address.clone(),
                     active: true,
                     avatar_url: None,
                 },
-                users: vec![me_ref, alice, sam],
+                users: vec![priya, mei, tom, sam],
                 projects,
+                versions,
                 issues,
                 comments,
                 history,
                 next_comment_seq: 2000,
-                next_issue_seq: 125,
+                next_issue_seq: 150,
             }),
         }
     }
@@ -559,6 +1073,18 @@ impl JiraGateway for DemoJiraGateway {
         })
     }
 
+    async fn versions(&self, project_key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
+        let g = self
+            .state
+            .read()
+            .map_err(|_| JiraError::Internal("demo lock".into()))?;
+        Ok(g.versions
+            .iter()
+            .filter(|v| &v.project_key == project_key)
+            .cloned()
+            .collect())
+    }
+
     async fn search(&self, query: IssueQuery) -> Result<IssuePage, JiraError> {
         let g = self
             .state
@@ -571,7 +1097,6 @@ impl JiraGateway for DemoJiraGateway {
             .issues
             .iter()
             .filter(|issue| {
-                // Lightweight JQL clause matching for demo workspace
                 if let Some(proj) = extract_clause_value(&jql_lower, "project =")
                     && !issue.project_key.as_str().eq_ignore_ascii_case(&proj)
                 {
@@ -593,6 +1118,11 @@ impl JiraGateway for DemoJiraGateway {
                 }
                 if let Some(st) = extract_clause_value(&jql_lower, "status =")
                     && !issue.status.name.eq_ignore_ascii_case(&st)
+                {
+                    return false;
+                }
+                if let Some(it) = extract_clause_value(&jql_lower, "issuetype =")
+                    && !issue.issue_type.name.eq_ignore_ascii_case(&it)
                 {
                     return false;
                 }
@@ -1058,6 +1588,7 @@ impl JiraGateway for DemoJiraGateway {
             assignee: None,
             reporter: g.users.first().cloned(),
             labels: request.labels,
+            fix_versions: Vec::new(),
             parent_key: None,
             due_date: None,
             created_at: now,

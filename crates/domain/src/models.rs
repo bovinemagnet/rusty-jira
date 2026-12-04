@@ -1,5 +1,5 @@
 use crate::ids::*;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -181,6 +181,8 @@ pub struct Issue {
     pub assignee: Option<UserRef>,
     pub reporter: Option<UserRef>,
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub fix_versions: Vec<String>,
     pub parent_key: Option<IssueKey>,
     pub due_date: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -414,6 +416,7 @@ impl IssueQuery {
                 "priority".into(),
                 "issuetype".into(),
                 "labels".into(),
+                "fixVersions".into(),
                 "parent".into(),
                 "duedate".into(),
                 "created".into(),
@@ -462,11 +465,89 @@ pub struct SyncState {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VersionState {
+    Unreleased,
+    Overdue,
+    Released,
+    Archived,
+}
+
+impl VersionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unreleased => "Unreleased",
+            Self::Overdue => "Overdue",
+            Self::Released => "Released",
+            Self::Archived => "Archived",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectVersion {
+    pub id: String,
+    pub project_key: ProjectKey,
+    pub name: String,
+    pub description: Option<String>,
+    pub archived: bool,
+    pub released: bool,
+    pub start_date: Option<NaiveDate>,
+    pub release_date: Option<NaiveDate>,
+    pub overdue: bool,
+}
+
+impl ProjectVersion {
+    pub fn state(&self, today: NaiveDate) -> VersionState {
+        if self.archived {
+            VersionState::Archived
+        } else if self.released {
+            VersionState::Released
+        } else if self.overdue || self.release_date.is_some_and(|d| d < today) {
+            VersionState::Overdue
+        } else {
+            VersionState::Unreleased
+        }
+    }
+
+    /// Formats timing copy per Workspace UI Design Spec §3.
+    pub fn timing_label(&self, today: NaiveDate) -> String {
+        if self.released || self.archived {
+            return "released".to_owned();
+        }
+        let Some(rd) = self.release_date else {
+            return "no release date".to_owned();
+        };
+        let delta = (rd - today).num_days();
+        match delta {
+            d if d > 1 => format!("in {d} days"),
+            1 => "tomorrow".to_owned(),
+            0 => "today".to_owned(),
+            -1 => "1 day overdue".to_owned(),
+            d => format!("{} days overdue", -d),
+        }
+    }
+
+    pub fn browser_url(&self, site_base_url: &str) -> String {
+        let base = site_base_url.trim_end_matches('/');
+        format!("{base}/projects/{}/versions/{}", self.project_key, self.id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectIndexState {
+    Complete,
+    CommentsPartial,
+    SyncFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexCoverage {
     pub indexed_issues: u64,
     pub indexed_comments: u64,
     pub projects_indexed: Vec<String>,
+    #[serde(default)]
+    pub project_states: Vec<(ProjectKey, ProjectIndexState)>,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub comments_complete: bool,
     pub policy: CachePolicy,

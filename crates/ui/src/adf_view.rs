@@ -1,19 +1,19 @@
 //! Safe GPUI renderer for Atlassian Document Format (ADF) render models
-//! (PRD Section 7.3 & ADR-005).
+//! (PRD §7.3, ADR-005, and Workspace UI Design Spec §2.1).
 
+use crate::tokens::Palette;
 use gpui::{
-    AnyElement, App, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px,
+    AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px, rgb,
 };
-use gpui_component::ActiveTheme;
 use rusty_jira_adf::{AdfDocument, RenderBlock, RenderInline};
 
 /// Renders an optional raw ADF JSON value into GPUI elements, preserving unknown nodes
-/// via explicit placeholders and opening only sanitized links.
-pub fn render_adf_value(value: Option<&serde_json::Value>, cx: &App) -> AnyElement {
+/// via dashed placeholders (`Unsupported block: {node type}` / `not shown, preserved unchanged on save`).
+pub fn render_adf_value(value: Option<&serde_json::Value>, pal: &Palette) -> AnyElement {
     let Some(raw) = value else {
         return div()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
+            .text_size(px(13.0))
+            .text_color(pal.text_muted)
             .child("No description provided.")
             .into_any_element();
     };
@@ -23,41 +23,65 @@ pub fn render_adf_value(value: Option<&serde_json::Value>, cx: &App) -> AnyEleme
             let blocks = doc.to_render_blocks();
             if blocks.is_empty() {
                 return div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_size(px(13.0))
+                    .text_color(pal.text_muted)
                     .child("Empty document.")
                     .into_any_element();
             }
             let mut container = div().flex().flex_col().gap_2();
             for block in &blocks {
-                container = container.child(render_block(block, cx));
+                container = container.child(render_block(block, pal));
             }
             container.into_any_element()
         }
-        Err(_) => div()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("Non-ADF description payload preserved verbatim (open in Jira to view).")
-            .into_any_element(),
+        Err(_) => render_unsupported_placeholder("raw_payload", pal),
     }
 }
 
-fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
-    let theme = cx.theme();
+fn render_unsupported_placeholder(node_type: &str, pal: &Palette) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(8.0))
+        .bg(pal.bg_raised)
+        .border_1()
+        .border_dashed()
+        .border_color(pal.border_control)
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_secondary)
+                .child(format!("Unsupported block: {node_type}")),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_muted)
+                .child("not shown, preserved unchanged on save"),
+        )
+        .into_any_element()
+}
+
+fn render_block(block: &RenderBlock, pal: &Palette) -> AnyElement {
     match block {
-        RenderBlock::Paragraph(inlines) => render_inlines(inlines, false, cx),
+        RenderBlock::Paragraph(inlines) => render_inlines(inlines, false, pal),
         RenderBlock::Heading { level, inlines } => {
-            let mut el = div().font_weight(FontWeight::SEMIBOLD).mt_1();
+            let mut el = div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_strong)
+                .mt_1();
             el = match level {
-                1 => el.text_lg(),
-                2 => el.text_base(),
-                _ => el.text_sm(),
+                1 => el.text_size(px(17.0)),
+                2 => el.text_size(px(15.0)),
+                _ => el.text_size(px(13.5)),
             };
-            el.child(render_inlines(inlines, true, cx))
+            el.child(render_inlines(inlines, true, pal))
                 .into_any_element()
         }
         RenderBlock::CodeBlock { language, code } => {
@@ -69,22 +93,23 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(theme.secondary)
+                .p_3()
+                .rounded(px(8.0))
+                .bg(pal.bg_tab_bar)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(pal.border)
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(lang_label.to_owned()),
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_caption)
+                        .child(lang_label.to_uppercase()),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .font_family("monospace")
-                        .text_color(theme.foreground)
+                        .text_color(pal.text_secondary)
                         .child(code.clone()),
                 )
                 .into_any_element()
@@ -96,9 +121,9 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
                 .gap_1()
                 .pl_3()
                 .border_l_2()
-                .border_color(theme.primary);
+                .border_color(pal.accent);
             for c in children {
-                col = col.child(render_block(c, cx));
+                col = col.child(render_block(c, pal));
             }
             col.into_any_element()
         }
@@ -107,7 +132,7 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
             for item in items {
                 let mut item_col = div().flex().flex_col().gap_1().flex_1();
                 for blk in item {
-                    item_col = item_col.child(render_block(blk, cx));
+                    item_col = item_col.child(render_block(blk, pal));
                 }
                 col = col.child(
                     div()
@@ -117,8 +142,8 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
                         .items_start()
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .text_size(px(13.0))
+                                .text_color(pal.text_muted)
                                 .child("•"),
                         )
                         .child(item_col),
@@ -132,7 +157,7 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
                 let num = format!("{}.", start + idx as u32);
                 let mut item_col = div().flex().flex_col().gap_1().flex_1();
                 for blk in item {
-                    item_col = item_col.child(render_block(blk, cx));
+                    item_col = item_col.child(render_block(blk, pal));
                 }
                 col = col.child(
                     div()
@@ -142,8 +167,8 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
                         .items_start()
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .text_size(px(13.0))
+                                .text_color(pal.text_muted)
                                 .child(num),
                         )
                         .child(item_col),
@@ -155,23 +180,28 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
             let mut table = div()
                 .flex()
                 .flex_col()
-                .rounded_md()
+                .rounded(px(8.0))
                 .border_1()
-                .border_color(theme.border)
+                .border_color(pal.border)
                 .overflow_hidden();
             for row in rows {
                 let mut r_el = div()
                     .flex()
                     .flex_row()
                     .border_b_1()
-                    .border_color(theme.border);
+                    .border_color(pal.border);
                 for cell in &row.cells {
-                    let mut c_el = div().flex_1().p_1().border_r_1().border_color(theme.border);
+                    let mut c_el = div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .border_r_1()
+                        .border_color(pal.border);
                     if cell.is_header {
-                        c_el = c_el.bg(theme.secondary).font_weight(FontWeight::SEMIBOLD);
+                        c_el = c_el.bg(pal.bg_raised).font_weight(FontWeight::SEMIBOLD);
                     }
                     for blk in &cell.blocks {
-                        c_el = c_el.child(render_block(blk, cx));
+                        c_el = c_el.child(render_block(blk, pal));
                     }
                     r_el = r_el.child(c_el);
                 }
@@ -179,11 +209,7 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
             }
             table.into_any_element()
         }
-        RenderBlock::Rule => div()
-            .h(px(1.0))
-            .w_full()
-            .bg(theme.border)
-            .into_any_element(),
+        RenderBlock::Rule => div().h(px(1.0)).w_full().bg(pal.border).into_any_element(),
         RenderBlock::Panel {
             panel_type,
             children,
@@ -192,58 +218,39 @@ fn render_block(block: &RenderBlock, cx: &App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(theme.secondary)
+                .p_3()
+                .rounded(px(8.0))
+                .bg(pal.bg_raised)
                 .border_l_2()
-                .border_color(theme.info)
+                .border_color(pal.info)
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
+                        .text_color(pal.info_text)
                         .child(panel_type.to_uppercase()),
                 );
             for child in children {
-                panel = panel.child(render_block(child, cx));
+                panel = panel.child(render_block(child, pal));
             }
             panel.into_any_element()
         }
-        RenderBlock::Placeholder { node_type, summary } => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .rounded_md()
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.warning)
-            .child(
-                div()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(theme.warning)
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.background)
-                    .child(format!("ADF:{node_type}")),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(summary.clone()),
-            )
-            .into_any_element(),
+        RenderBlock::Placeholder { node_type, .. } => {
+            render_unsupported_placeholder(node_type, pal)
+        }
     }
 }
 
-fn render_inlines(inlines: &[RenderInline], heading: bool, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let mut row = div().flex().flex_row().flex_wrap().items_center().gap_1();
+fn render_inlines(inlines: &[RenderInline], heading: bool, pal: &Palette) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .text_color(pal.text_primary);
     if !heading {
-        row = row.text_sm();
+        row = row.text_size(px(13.0));
     }
 
     for inline in inlines {
@@ -265,15 +272,17 @@ fn render_inlines(inlines: &[RenderInline], heading: bool, cx: &App) -> AnyEleme
                 }
                 if *code {
                     span = span
-                        .px_1()
-                        .rounded_sm()
-                        .bg(theme.secondary)
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(pal.bg_hover)
                         .font_family("monospace")
-                        .text_xs();
+                        .text_size(px(12.0))
+                        .text_color(rgb(0xE9C9A8));
                 }
                 if let Some(href) = link {
                     span = span
-                        .text_color(theme.link)
+                        .text_color(pal.accent)
                         .underline()
                         .child(format!(" ({href})"));
                 }
@@ -282,11 +291,12 @@ fn render_inlines(inlines: &[RenderInline], heading: bool, cx: &App) -> AnyEleme
             RenderInline::Mention { display, .. } => {
                 row = row.child(
                     div()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.primary)
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(pal.info_bg)
+                        .text_size(px(12.0))
+                        .text_color(pal.info_text)
                         .font_weight(FontWeight::MEDIUM)
                         .child(display.clone()),
                 );
@@ -294,17 +304,18 @@ fn render_inlines(inlines: &[RenderInline], heading: bool, cx: &App) -> AnyEleme
             RenderInline::InlineCard { label, .. } => {
                 row = row.child(
                     div()
-                        .px_1()
-                        .rounded_sm()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
                         .border_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.link)
+                        .border_color(pal.border_control)
+                        .text_size(px(12.0))
+                        .text_color(pal.accent)
                         .child(label.clone()),
                 );
             }
             RenderInline::Emoji { short_name } => {
-                row = row.child(div().text_sm().child(short_name.clone()));
+                row = row.child(div().text_size(px(12.0)).child(short_name.clone()));
             }
             RenderInline::HardBreak => {
                 row = row.child(div().w_full().h(px(2.0)));
@@ -312,11 +323,11 @@ fn render_inlines(inlines: &[RenderInline], heading: bool, cx: &App) -> AnyEleme
             RenderInline::UnsupportedInline { node_type } => {
                 row = row.child(
                     div()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(pal.bg_raised)
+                        .text_size(px(11.5))
+                        .text_color(pal.text_muted)
                         .child(format!("[{node_type}]")),
                 );
             }

@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS issues (
     assignee_json TEXT,
     reporter_json TEXT,
     labels_json TEXT NOT NULL,
+    fix_versions_json TEXT NOT NULL DEFAULT '[]',
     parent_key TEXT,
     due_date TEXT,
     created_at TEXT NOT NULL,

@@ -69,6 +69,11 @@ impl SqliteStorage {
         // Run embedded migration idempotently and verify FTS5 support.
         conn.execute_batch(MIGRATION_0001)
             .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
+        // Safe idempotent upgrade for pre-existing local databases adding fix_versions_json
+        let _ = conn.execute(
+            "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
             params![Utc::now().to_rfc3339()],
@@ -306,7 +311,8 @@ impl SqliteStorage {
                         description_adf_json, status_id, status_name, status_category,
                         issue_type_json, priority_json, assignee_json, reporter_json,
                         labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                        custom_fields_json, links_json, comment_count, capabilities_json
+                        custom_fields_json, links_json, comment_count, capabilities_json,
+                        fix_versions_json
                  FROM issues
                  WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) = UPPER(?3)",
             )
@@ -335,7 +341,8 @@ impl SqliteStorage {
                         description_adf_json, status_id, status_name, status_category,
                         issue_type_json, priority_json, assignee_json, reporter_json,
                         labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                        custom_fields_json, links_json, comment_count, capabilities_json
+                        custom_fields_json, links_json, comment_count, capabilities_json,
+                        fix_versions_json
                  FROM issues
                  WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
             )
@@ -366,7 +373,8 @@ impl SqliteStorage {
                     description_adf_json, status_id, status_name, status_category,
                     issue_type_json, priority_json, assignee_json, reporter_json,
                     labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                    custom_fields_json, links_json, comment_count, capabilities_json
+                    custom_fields_json, links_json, comment_count, capabilities_json,
+                    fix_versions_json
              FROM issues
              WHERE account_id = ?1 AND site_id = ?2",
         );
@@ -700,7 +708,8 @@ impl SqliteStorage {
                         description_adf_json, status_id, status_name, status_category,
                         issue_type_json, priority_json, assignee_json, reporter_json,
                         labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                        custom_fields_json, links_json, comment_count, capabilities_json
+                        custom_fields_json, links_json, comment_count, capabilities_json,
+                        fix_versions_json
                  FROM issues
                  WHERE account_id = ?1 AND site_id = ?2
                    AND (UPPER(issue_key) LIKE UPPER(?3) OR LOWER(summary) LIKE LOWER(?3))
@@ -847,10 +856,40 @@ impl SqliteStorage {
             )
             .map_err(|e| JiraError::Storage(e.to_string()))?;
 
+        let mut state_stmt = conn
+            .prepare(
+                "SELECT scope, comments_complete, last_error FROM sync_state
+                 WHERE account_id = ?1 AND site_id = ?2 AND scope LIKE 'project:%'
+                 ORDER BY scope ASC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let project_states: Vec<(ProjectKey, ProjectIndexState)> = state_stmt
+            .query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| {
+                    let scope: String = r.get(0)?;
+                    let comments_complete: i32 = r.get(1)?;
+                    let last_error: Option<String> = r.get(2)?;
+                    let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
+                    let st = if last_error.is_some() {
+                        ProjectIndexState::SyncFailed
+                    } else if comments_complete == 0 {
+                        ProjectIndexState::CommentsPartial
+                    } else {
+                        ProjectIndexState::Complete
+                    };
+                    Ok((ProjectKey::new(key), st))
+                },
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
         Ok(IndexCoverage {
             indexed_issues: indexed_issues.max(0) as u64,
             indexed_comments: indexed_comments.max(0) as u64,
             projects_indexed,
+            project_states,
             last_sync_at: last_sync_str.map(|s| parse_rfc3339(&s)),
             comments_complete: indexed_issues > 0 && incomplete_count == 0,
             policy,
@@ -1316,6 +1355,8 @@ fn upsert_issue_tx(
         .map_err(|e| JiraError::Storage(e.to_string()))?;
     let labels_json =
         serde_json::to_string(&issue.labels).map_err(|e| JiraError::Storage(e.to_string()))?;
+    let fix_versions_json = serde_json::to_string(&issue.fix_versions)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
     let custom_fields_json = serde_json::to_string(&issue.custom_fields)
         .map_err(|e| JiraError::Storage(e.to_string()))?;
     let links_json =
@@ -1329,13 +1370,13 @@ fn upsert_issue_tx(
             summary, description_adf_json, status_id, status_name, status_category,
             issue_type_json, priority_json, assignee_account_id, assignee_json, reporter_json,
             labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-            custom_fields_json, links_json, comment_count, capabilities_json
+            custom_fields_json, links_json, comment_count, capabilities_json, fix_versions_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16,
             ?17, ?18, ?19, ?20, ?21, ?22,
-            ?23, ?24, ?25, ?26
+            ?23, ?24, ?25, ?26, ?27
          )
          ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
             issue_key = excluded.issue_key,
@@ -1359,7 +1400,8 @@ fn upsert_issue_tx(
             custom_fields_json = excluded.custom_fields_json,
             links_json = excluded.links_json,
             comment_count = excluded.comment_count,
-            capabilities_json = excluded.capabilities_json",
+            capabilities_json = excluded.capabilities_json,
+            fix_versions_json = excluded.fix_versions_json",
         params![
             tenant.account_id.as_str(),
             tenant.site_id.as_str(),
@@ -1387,6 +1429,7 @@ fn upsert_issue_tx(
             links_json,
             issue.comment_count as i64,
             capabilities_json,
+            fix_versions_json,
         ],
     )
     .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
@@ -1711,6 +1754,7 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
     let custom_fields_json: String = row.get(20)?;
     let links_json: String = row.get(21)?;
     let capabilities_json: String = row.get(23)?;
+    let fix_versions_json: String = row.get(24).unwrap_or_else(|_| "[]".to_owned());
 
     Ok(Issue {
         site_id: SiteId::new(row.get::<_, String>(0)?),
@@ -1734,6 +1778,7 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
         assignee: assignee_json.and_then(|s| serde_json::from_str(&s).ok()),
         reporter: reporter_json.and_then(|s| serde_json::from_str(&s).ok()),
         labels: serde_json::from_str(&labels_json).unwrap_or_default(),
+        fix_versions: serde_json::from_str(&fix_versions_json).unwrap_or_default(),
         parent_key: row.get::<_, Option<String>>(15)?.map(IssueKey::new),
         due_date: row.get(16)?,
         created_at: parse_rfc3339(&row.get::<_, String>(17)?),
@@ -1845,6 +1890,7 @@ mod tests {
             assignee: None,
             reporter: None,
             labels: vec!["backend".into()],
+            fix_versions: Vec::new(),
             parent_key: None,
             due_date: None,
             created_at: now,

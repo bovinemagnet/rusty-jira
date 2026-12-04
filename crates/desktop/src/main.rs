@@ -66,7 +66,7 @@ fn main() {
         register_keybindings(cx);
         Theme::change(ThemeMode::Dark, None, cx);
 
-        let window_bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+        let window_bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window_bounds)),
             ..Default::default()

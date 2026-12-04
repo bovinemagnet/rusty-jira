@@ -441,6 +441,26 @@ impl WorkspaceService {
         sort: (SortField, SortDirection),
         next_page_token: Option<String>,
     ) -> Result<IssuePage, JiraError> {
+        self.load_project_issues_with_type(
+            project_key,
+            status_filter,
+            None,
+            only_open,
+            sort,
+            next_page_token,
+        )
+        .await
+    }
+
+    pub async fn load_project_issues_with_type(
+        &self,
+        project_key: &ProjectKey,
+        status_filter: Option<&str>,
+        issue_type_filter: Option<&str>,
+        only_open: bool,
+        sort: (SortField, SortDirection),
+        next_page_token: Option<String>,
+    ) -> Result<IssuePage, JiraError> {
         let mut builder = JqlBuilder::new().project(project_key);
         if only_open {
             builder = builder.status_not_done();
@@ -448,9 +468,70 @@ impl WorkspaceService {
         if let Some(st) = status_filter.filter(|s| !s.is_empty() && *s != "All") {
             builder = builder.status(st);
         }
+        if let Some(it) = issue_type_filter.filter(|s| !s.is_empty() && *s != "All") {
+            builder = builder.issue_type(it);
+        }
         let jql = builder.order_by(sort.0, sort.1).build();
         self.load_issues_by_jql(&jql, Some(project_key), next_page_token)
             .await
+    }
+
+    /// Loads project fix versions (for Releases screen §2.4) and project issues for progress counts.
+    pub async fn load_project_versions(
+        &self,
+        project_key: &ProjectKey,
+    ) -> Result<(Vec<ProjectVersion>, Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
+        let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
+        if offline {
+            if !allow_offline {
+                return Err(JiraError::Offline {
+                    operation: format!("load versions for {project_key}"),
+                });
+            }
+            let cached = self
+                .storage
+                .list_issues(&tenant, Some(project_key), None, 500, 0)?;
+            return Ok((Vec::new(), cached, Utc::now()));
+        }
+
+        let versions = gateway.versions(project_key).await?;
+        let jql = JqlBuilder::new()
+            .project(project_key)
+            .order_by(SortField::Updated, SortDirection::Desc)
+            .build();
+        let mut query = IssueQuery::for_jql(jql);
+        query.max_results = 200;
+        let page = gateway.search(query).await?;
+        let _ = self.storage.upsert_issues(&tenant, policy, &page.issues);
+        Ok((versions, page.issues, Utc::now()))
+    }
+
+    /// Loads all issues in a project (bounded) for the Epic Hierarchy tree & graph (§2.5).
+    pub async fn load_project_hierarchy_issues(
+        &self,
+        project_key: &ProjectKey,
+    ) -> Result<(Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
+        let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
+        if offline {
+            if !allow_offline {
+                return Err(JiraError::Offline {
+                    operation: format!("load hierarchy for {project_key}"),
+                });
+            }
+            let cached = self
+                .storage
+                .list_issues(&tenant, Some(project_key), None, 500, 0)?;
+            return Ok((cached, Utc::now()));
+        }
+        let jql = JqlBuilder::new()
+            .project(project_key)
+            .order_by(SortField::Key, SortDirection::Asc)
+            .build();
+        let mut query = IssueQuery::for_jql(jql);
+        query.max_results = 200;
+        let page = gateway.search(query).await?;
+        let _ = self.storage.upsert_issues(&tenant, policy, &page.issues);
+        Ok((page.issues, Utc::now()))
     }
 
     pub async fn load_my_work(
@@ -1013,13 +1094,16 @@ mod tests {
 
         // FR-07 & FR-10: add comment and verify FTS5 content search finds it
         let comment = svc
-            .add_comment(&transitioned, "Verified zero-copy protobuf serialization")
+            .add_comment(
+                &transitioned,
+                "Verified zero-copy flatbuffers serialization",
+            )
             .await
             .expect("comment added");
         assert!(!comment.id.as_str().is_empty());
 
         let search_resp = svc
-            .local_content_search("protobuf", &SearchFilter::default())
+            .local_content_search("flatbuffers", &SearchFilter::default())
             .await
             .expect("fts search");
         assert_eq!(search_resp.hits.len(), 1);

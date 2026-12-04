@@ -1,0 +1,1443 @@
+//! Screen 5 — Epic hierarchy: 3-level tree and GPUI canvas node graph
+//! implementing the exact logical-pixel geometry table from
+//! docs/design/2026-12-04-workspace-ui-design.md §2.5.
+
+use crate::icons::{StrokeIcon, issue_type_icon, stroke_icon};
+use crate::tokens::{Palette, status_pill_colors, user_avatar_bg, user_initials};
+use chrono::{DateTime, Utc};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point, px, size,
+};
+use gpui_component::Sizable;
+use gpui_component::input::{Input, InputState};
+use rusty_jira_domain::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Default)]
+pub struct HierarchyState {
+    pub project_key: Option<ProjectKey>,
+    pub project_name: String,
+    pub issues: Vec<Issue>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub expanded_epics: HashSet<IssueKey>,
+    pub expanded_children: HashSet<IssueKey>,
+    pub expand_no_epic: bool,
+    pub selected_epic_key: Option<IssueKey>,
+    pub selected_node_key: Option<IssueKey>,
+}
+
+impl HierarchyState {
+    pub fn seed_defaults(&mut self) {
+        let epics = collect_epics(&self.issues);
+        if self.selected_epic_key.is_none()
+            && let Some(first) = epics.first()
+        {
+            self.selected_epic_key = Some(first.key.clone());
+            self.expanded_epics.insert(first.key.clone());
+            // Default select first child if available, else the epic itself
+            let children = collect_children_of(&self.issues, &first.key);
+            if let Some(first_child) = children.first() {
+                self.selected_node_key = Some(first_child.key.clone());
+                for ch in &children {
+                    self.expanded_children.insert(ch.key.clone());
+                }
+            } else {
+                self.selected_node_key = Some(first.key.clone());
+            }
+        }
+    }
+
+    pub fn expand_all(&mut self) {
+        for issue in &self.issues {
+            if is_epic(issue) {
+                self.expanded_epics.insert(issue.key.clone());
+            } else if !issue.issue_type.subtask {
+                self.expanded_children.insert(issue.key.clone());
+            }
+        }
+        self.expand_no_epic = true;
+    }
+
+    pub fn collapse_selected(&mut self) {
+        let Some(sel) = self.selected_node_key.clone() else {
+            return;
+        };
+        if !self.expanded_children.remove(&sel) {
+            self.expanded_epics.remove(&sel);
+        }
+    }
+
+    pub fn expand_selected(&mut self) {
+        let Some(sel) = self.selected_node_key.clone() else {
+            return;
+        };
+        if self.issues.iter().any(|i| i.key == sel && is_epic(i)) {
+            self.expanded_epics.insert(sel.clone());
+            self.selected_epic_key = Some(sel);
+        } else {
+            self.expanded_children.insert(sel);
+        }
+    }
+}
+
+pub fn is_epic(issue: &Issue) -> bool {
+    issue.issue_type.name.eq_ignore_ascii_case("epic")
+}
+
+pub fn collect_epics(issues: &[Issue]) -> Vec<&Issue> {
+    issues.iter().filter(|i| is_epic(i)).collect()
+}
+
+pub fn collect_children_of<'a>(issues: &'a [Issue], parent_key: &IssueKey) -> Vec<&'a Issue> {
+    issues
+        .iter()
+        .filter(|i| !is_epic(i) && i.parent_key.as_ref() == Some(parent_key))
+        .collect()
+}
+
+pub fn collect_no_epic_issues(issues: &[Issue]) -> Vec<&Issue> {
+    let epic_keys: HashSet<&IssueKey> = issues
+        .iter()
+        .filter(|i| is_epic(i))
+        .map(|i| &i.key)
+        .collect();
+    let child_keys: HashSet<&IssueKey> = issues
+        .iter()
+        .filter(|i| i.parent_key.as_ref().is_some_and(|p| epic_keys.contains(p)))
+        .map(|i| &i.key)
+        .collect();
+    issues
+        .iter()
+        .filter(|i| {
+            !is_epic(i)
+                && !child_keys.contains(&i.key)
+                && !i
+                    .parent_key
+                    .as_ref()
+                    .is_some_and(|p| child_keys.contains(p))
+        })
+        .collect()
+}
+
+// -----------------------------------------------------------------------------
+// Exact Graph Geometry Engine (§2.5 Table)
+// -----------------------------------------------------------------------------
+
+pub const EPIC_W: f32 = 260.0;
+pub const EPIC_H: f32 = 72.0;
+pub const EPIC_TOP: f32 = 40.0;
+pub const BUS_Y: f32 = 144.0;
+pub const CHILD_W: f32 = 150.0;
+pub const CHILD_H: f32 = 76.0;
+pub const CHILD_TOP: f32 = 176.0;
+pub const CHILD_GAP: f32 = 36.0;
+pub const SUB_W: f32 = 112.0;
+pub const SUB_H: f32 = 32.0;
+pub const SUB_TOP_BASE: f32 = 272.0;
+pub const SUB_ROW_STEP: f32 = 42.0;
+pub const SUB_LEFT_OFFSET: f32 = 22.0;
+pub const SUB_RAIL_OFFSET: f32 = 10.0;
+pub const BLOCK_LANE_X_OFFSET: f32 = 142.0;
+pub const ADJACENT_BLOCK_Y: f32 = CHILD_TOP + 50.0; // 226.0
+
+#[derive(Debug, Clone)]
+pub struct ChildCardPos {
+    pub key: IssueKey,
+    pub left: f32,
+    pub top: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubCardPos {
+    pub key: IssueKey,
+    pub parent_index: usize,
+    pub left: f32,
+    pub top: f32,
+}
+
+#[derive(Debug, Clone)]
+pub enum BlockEdgeGeometry {
+    /// Adjacent left-to-right block: straight horizontal line at y = 226.
+    Adjacent { x1: f32, x2: f32, y: f32 },
+    /// Non-adjacent or right-to-left block: routed via lane below sub-tasks at x = left + 142.
+    Routed {
+        src_x: f32,
+        dst_x: f32,
+        card_bottom_y: f32,
+        lane_y: f32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct EpicGraphLayout {
+    pub width: f32,
+    pub height: f32,
+    pub epic_left: f32,
+    pub epic_center_x: f32,
+    pub children: Vec<ChildCardPos>,
+    pub subtasks: Vec<SubCardPos>,
+    pub tree_segments: Vec<((f32, f32), (f32, f32))>,
+    pub block_edges: Vec<BlockEdgeGeometry>,
+}
+
+/// Computes exact logical-pixel coordinates for an epic's child cards, sub-tasks,
+/// tree lines, sub-task rails, and intra-epic blocking arrows per §2.5.
+pub fn compute_epic_graph_layout(
+    child_keys: &[IssueKey],
+    subtasks_by_child: &[Vec<IssueKey>],
+    intra_epic_blocks: &[(usize, usize)],
+) -> EpicGraphLayout {
+    let n = child_keys.len();
+    let row_w = if n == 0 {
+        0.0
+    } else {
+        n as f32 * CHILD_W + (n - 1) as f32 * CHILD_GAP
+    };
+    let width = (row_w + 56.0).max(700.0);
+    let epic_center_x = width / 2.0;
+    let epic_left = epic_center_x - EPIC_W / 2.0;
+    let x0 = (width - row_w) / 2.0;
+
+    let mut tree_segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
+    let mut children = Vec::with_capacity(n);
+    let mut subtasks = Vec::new();
+    let mut max_sub_count = 0usize;
+
+    if n > 0 {
+        // Stem from epic bottom-centre (y = 112) down to bus (y = 144)
+        tree_segments.push(((epic_center_x, EPIC_TOP + EPIC_H), (epic_center_x, BUS_Y)));
+        let first_cx = x0 + CHILD_W / 2.0;
+        let last_cx = x0 + row_w - CHILD_W / 2.0;
+        if n > 1 {
+            tree_segments.push(((first_cx, BUS_Y), (last_cx, BUS_Y)));
+        }
+    }
+
+    for (i, key) in child_keys.iter().enumerate() {
+        let left = x0 + i as f32 * (CHILD_W + CHILD_GAP);
+        let cx = left + CHILD_W / 2.0;
+        tree_segments.push(((cx, BUS_Y), (cx, CHILD_TOP)));
+        children.push(ChildCardPos {
+            key: key.clone(),
+            left,
+            top: CHILD_TOP,
+        });
+
+        let subs = subtasks_by_child.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        if !subs.is_empty() {
+            max_sub_count = max_sub_count.max(subs.len());
+            let rail_x = left + SUB_RAIL_OFFSET;
+            let last_y = SUB_TOP_BASE + (subs.len() - 1) as f32 * SUB_ROW_STEP + SUB_H / 2.0;
+            tree_segments.push(((rail_x, CHILD_TOP + CHILD_H), (rail_x, last_y)));
+
+            for (j, sk) in subs.iter().enumerate() {
+                let top = SUB_TOP_BASE + j as f32 * SUB_ROW_STEP;
+                let cy = top + SUB_H / 2.0;
+                tree_segments.push(((rail_x, cy), (left + SUB_LEFT_OFFSET, cy)));
+                subtasks.push(SubCardPos {
+                    key: sk.clone(),
+                    parent_index: i,
+                    left: left + SUB_LEFT_OFFSET,
+                    top,
+                });
+            }
+        }
+    }
+
+    let content_bottom = if max_sub_count == 0 {
+        CHILD_TOP + CHILD_H
+    } else {
+        SUB_TOP_BASE + (max_sub_count - 1) as f32 * SUB_ROW_STEP + SUB_H
+    };
+
+    let mut block_edges = Vec::new();
+    let mut routed_lane = 0usize;
+    let mut last_lane_y = content_bottom;
+
+    for &(src, dst) in intra_epic_blocks {
+        if src >= n || dst >= n || src == dst {
+            continue;
+        }
+        let src_left = children[src].left;
+        let dst_left = children[dst].left;
+        if dst == src + 1 {
+            block_edges.push(BlockEdgeGeometry::Adjacent {
+                x1: src_left + CHILD_W,
+                x2: dst_left - 1.0,
+                y: ADJACENT_BLOCK_Y,
+            });
+        } else {
+            let lane_y = content_bottom + 16.0 + 12.0 * routed_lane as f32;
+            routed_lane += 1;
+            last_lane_y = lane_y;
+            block_edges.push(BlockEdgeGeometry::Routed {
+                src_x: src_left + BLOCK_LANE_X_OFFSET,
+                dst_x: dst_left + BLOCK_LANE_X_OFFSET,
+                card_bottom_y: CHILD_TOP + CHILD_H,
+                lane_y,
+            });
+        }
+    }
+
+    let height = last_lane_y + 28.0;
+
+    EpicGraphLayout {
+        width,
+        height,
+        epic_left,
+        epic_center_x,
+        children,
+        subtasks,
+        tree_segments,
+        block_edges,
+    }
+}
+
+/// Renders Screen 5: (left Issue Tree pane, right Epic Graph + Bottom Detail pane).
+#[allow(clippy::too_many_arguments)]
+pub fn render_hierarchy_panes<V: 'static>(
+    state: &HierarchyState,
+    tree_filter_input: &Entity<InputState>,
+    tree_filter_text: &str,
+    tree_focus_handle: &FocusHandle,
+    pal: &Palette,
+    dark: bool,
+    cx: &mut Context<V>,
+    on_select_epic: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_epic: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_child: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_select_node: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_no_epic: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_expand_all: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> (AnyElement, AnyElement) {
+    let filter_q = tree_filter_text.trim().to_lowercase();
+    let epics = collect_epics(&state.issues);
+    let no_epic = collect_no_epic_issues(&state.issues);
+    let issue_map: HashMap<&IssueKey, &Issue> = state.issues.iter().map(|i| (&i.key, i)).collect();
+
+    // -------------------------------------------------------------------------
+    // Left Issue Tree Pane (380 px basis)
+    // -------------------------------------------------------------------------
+    let mut tree_rows = div()
+        .id("hierarchy-tree-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.0));
+
+    let matches_filter = |issue: &Issue| {
+        filter_q.is_empty()
+            || issue.key.as_str().to_lowercase().contains(&filter_q)
+            || issue.summary.to_lowercase().contains(&filter_q)
+    };
+
+    for epic in &epics {
+        let kids = collect_children_of(&state.issues, &epic.key);
+        let any_kid_matches = kids.iter().any(|k| {
+            matches_filter(k)
+                || collect_children_of(&state.issues, &k.key)
+                    .iter()
+                    .any(|s| matches_filter(s))
+        });
+        if !matches_filter(epic) && !any_kid_matches {
+            continue;
+        }
+        let is_open = state.expanded_epics.contains(&epic.key) || !filter_q.is_empty();
+        let is_sel = state.selected_node_key.as_ref() == Some(&epic.key);
+        let ek = epic.key.clone();
+        let ek_tog = epic.key.clone();
+        let sel_epic_cb = on_select_epic.clone();
+        let tog_epic_cb = on_toggle_epic.clone();
+
+        tree_rows = tree_rows.child(tree_row(
+            SharedString::from(format!("tr-epic-{}", epic.key)),
+            1,
+            epic,
+            is_sel,
+            Some(is_open),
+            pal,
+            dark,
+            cx.listener(move |this, _, window, cx| {
+                tog_epic_cb(ek_tog.clone(), this, window, cx);
+                sel_epic_cb(ek.clone(), this, window, cx);
+            }),
+        ));
+
+        if is_open {
+            for kid in kids {
+                let subs = collect_children_of(&state.issues, &kid.key);
+                let any_sub_matches = subs.iter().any(|s| matches_filter(s));
+                if !matches_filter(kid) && !any_sub_matches {
+                    continue;
+                }
+                let kid_open = state.expanded_children.contains(&kid.key) || !filter_q.is_empty();
+                let kid_sel = state.selected_node_key.as_ref() == Some(&kid.key);
+                let kk = kid.key.clone();
+                let kk_tog = kid.key.clone();
+                let has_subs = !subs.is_empty();
+                let sel_node_cb = on_select_node.clone();
+                let tog_child_cb = on_toggle_child.clone();
+
+                tree_rows = tree_rows.child(tree_row(
+                    SharedString::from(format!("tr-kid-{}", kid.key)),
+                    2,
+                    kid,
+                    kid_sel,
+                    if has_subs { Some(kid_open) } else { None },
+                    pal,
+                    dark,
+                    cx.listener(move |this, _, window, cx| {
+                        if has_subs {
+                            tog_child_cb(kk_tog.clone(), this, window, cx);
+                        }
+                        sel_node_cb(kk.clone(), this, window, cx);
+                    }),
+                ));
+
+                if kid_open {
+                    for sub in subs {
+                        if !matches_filter(sub) {
+                            continue;
+                        }
+                        let sub_sel = state.selected_node_key.as_ref() == Some(&sub.key);
+                        let sk = sub.key.clone();
+                        let sel_sub_cb = on_select_node.clone();
+                        tree_rows = tree_rows.child(tree_row(
+                            SharedString::from(format!("tr-sub-{}", sub.key)),
+                            3,
+                            sub,
+                            sub_sel,
+                            None,
+                            pal,
+                            dark,
+                            cx.listener(move |this, _, window, cx| {
+                                sel_sub_cb(sk.clone(), this, window, cx);
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // No epic group at bottom (§2.5)
+    if !no_epic.is_empty() {
+        let tog_no_epic = on_toggle_no_epic;
+        tree_rows = tree_rows.child(
+            div()
+                .id("tr-no-epic-toggle")
+                .mt_2()
+                .h(px(34.0))
+                .px(px(10.0))
+                .border_t_1()
+                .border_color(pal.border)
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    tog_no_epic(this, window, cx);
+                }))
+                .child(stroke_icon(
+                    if state.expand_no_epic {
+                        StrokeIcon::ChevronDown
+                    } else {
+                        StrokeIcon::ChevronRight
+                    },
+                    12.0,
+                    pal.text_caption,
+                ))
+                .child(div().flex_1().child("No epic"))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .child(format!("{} issues", no_epic.len())),
+                ),
+        );
+
+        if state.expand_no_epic {
+            for issue in no_epic {
+                if !matches_filter(issue) {
+                    continue;
+                }
+                let is_sel = state.selected_node_key.as_ref() == Some(&issue.key);
+                let ik = issue.key.clone();
+                let sel_cb = on_select_node.clone();
+                tree_rows = tree_rows.child(tree_row(
+                    SharedString::from(format!("tr-orphan-{}", issue.key)),
+                    2,
+                    issue,
+                    is_sel,
+                    None,
+                    pal,
+                    dark,
+                    cx.listener(move |this, _, window, cx| {
+                        sel_cb(ik.clone(), this, window, cx);
+                    }),
+                ));
+            }
+        }
+    }
+
+    let tree_pane = div()
+        .w(px(380.0))
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border)
+        .key_context("HierarchyTree")
+        .track_focus(tree_focus_handle)
+        .child(
+            div()
+                .p(px(14.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(pal.text_muted)
+                                        .child(state.project_name.clone()),
+                                )
+                                .child(div().text_color(pal.text_caption).child("/"))
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_strong)
+                                        .child("Hierarchy"),
+                                ),
+                        )
+                        .child(div().text_size(px(12.0)).text_color(pal.text_muted).child(
+                            format!("{} epics · {} issues", epics.len(), state.issues.len()),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(Input::new(tree_filter_input).small()))
+                        .child(
+                            div()
+                                .id("hierarchy-expand-all")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(pal.border_control)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_secondary)
+                                .child("Expand all")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_expand_all(this, window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(tree_rows)
+        .into_any_element();
+
+    // -------------------------------------------------------------------------
+    // Right Epic Graph + Bottom Detail Panel
+    // -------------------------------------------------------------------------
+    let active_epic = state
+        .selected_epic_key
+        .as_ref()
+        .and_then(|k| epics.iter().copied().find(|e| &e.key == k))
+        .or_else(|| epics.first().copied());
+
+    let graph_pane = match active_epic {
+        None => div()
+            .flex_1()
+            .h_full()
+            .bg(pal.bg_graph)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(pal.text_muted)
+            .child("No epics found in this project.")
+            .into_any_element(),
+        Some(epic) => {
+            let kids = collect_children_of(&state.issues, &epic.key);
+            let kid_keys: Vec<IssueKey> = kids.iter().map(|k| k.key.clone()).collect();
+            let kid_index: HashMap<&IssueKey, usize> =
+                kid_keys.iter().enumerate().map(|(i, k)| (k, i)).collect();
+            let subs_by_child: Vec<Vec<IssueKey>> = kids
+                .iter()
+                .map(|k| {
+                    collect_children_of(&state.issues, &k.key)
+                        .into_iter()
+                        .map(|s| s.key.clone())
+                        .collect()
+                })
+                .collect();
+
+            // Discover intra-epic `blocks` links
+            let mut intra_blocks = Vec::new();
+            for (src_idx, kid) in kids.iter().enumerate() {
+                for lnk in &kid.links {
+                    if lnk.relation.eq_ignore_ascii_case("blocks")
+                        && let Some(&dst_idx) = kid_index.get(&lnk.target_key)
+                    {
+                        intra_blocks.push((src_idx, dst_idx));
+                    }
+                }
+            }
+
+            let layout = compute_epic_graph_layout(&kid_keys, &subs_by_child, &intra_blocks);
+            let done_count = kids
+                .iter()
+                .filter(|k| k.status.category == StatusCategory::Done)
+                .count();
+            let total_kids = kids.len();
+            let done_bar_w = if total_kids > 0 {
+                (done_count as f32 / total_kids as f32) * 72.0
+            } else {
+                0.0
+            };
+
+            // Paint 20 px dot grid + 1.5 px tree lines + 2 px dashed block arrows via GPUI canvas
+            let tree_segs = layout.tree_segments.clone();
+            let block_edges = layout.block_edges.clone();
+            let dot_color = pal.bg_graph_dot;
+            let tree_color = pal.graph_tree_line;
+            let warn_color = pal.warning;
+            let gw = layout.width;
+            let gh = layout.height;
+
+            let graph_bg_canvas = canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, (), window, _cx| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+
+                    // 20 px dot grid (§1.1)
+                    let mut gy = 10.0_f32;
+                    while gy < gh {
+                        let mut gx = 10.0_f32;
+                        while gx < gw {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(px(ox + gx), px(oy + gy)),
+                                    size(px(1.5), px(1.5)),
+                                ),
+                                dot_color,
+                            ));
+                            gx += 20.0;
+                        }
+                        gy += 20.0;
+                    }
+
+                    // 1.5 px solid tree lines & sub-task rails (§2.5)
+                    let mut tb = PathBuilder::stroke(px(1.5));
+                    for &((x1, y1), (x2, y2)) in &tree_segs {
+                        tb.move_to(point(px(ox + x1), px(oy + y1)));
+                        tb.line_to(point(px(ox + x2), px(oy + y2)));
+                    }
+                    if let Ok(path) = tb.build() {
+                        window.paint_path(path, tree_color);
+                    }
+
+                    // 2 px dashed (5 px dash / 4 px gap) #F0954A block arrows + filled heads
+                    let mut db = PathBuilder::stroke(px(2.0));
+                    let mut heads = PathBuilder::fill();
+                    for edge in &block_edges {
+                        match *edge {
+                            BlockEdgeGeometry::Adjacent { x1, x2, y } => {
+                                add_dashed_segment(&mut db, ox + x1, oy + y, ox + x2 - 6.0, oy + y);
+                                // Right-pointing filled arrowhead
+                                heads.move_to(point(px(ox + x2 - 8.0), px(oy + y - 5.0)));
+                                heads.line_to(point(px(ox + x2), px(oy + y)));
+                                heads.line_to(point(px(ox + x2 - 8.0), px(oy + y + 5.0)));
+                                heads.close();
+                            }
+                            BlockEdgeGeometry::Routed {
+                                src_x,
+                                dst_x,
+                                card_bottom_y,
+                                lane_y,
+                            } => {
+                                add_dashed_segment(
+                                    &mut db,
+                                    ox + src_x,
+                                    oy + card_bottom_y,
+                                    ox + src_x,
+                                    oy + lane_y,
+                                );
+                                add_dashed_segment(
+                                    &mut db,
+                                    ox + src_x,
+                                    oy + lane_y,
+                                    ox + dst_x,
+                                    oy + lane_y,
+                                );
+                                add_dashed_segment(
+                                    &mut db,
+                                    ox + dst_x,
+                                    oy + lane_y,
+                                    ox + dst_x,
+                                    oy + card_bottom_y + 7.0,
+                                );
+                                // Upward filled arrowhead into target bottom edge
+                                heads.move_to(point(
+                                    px(ox + dst_x - 5.0),
+                                    px(oy + card_bottom_y + 8.0),
+                                ));
+                                heads.line_to(point(px(ox + dst_x), px(oy + card_bottom_y + 1.0)));
+                                heads.line_to(point(
+                                    px(ox + dst_x + 5.0),
+                                    px(oy + card_bottom_y + 8.0),
+                                ));
+                                heads.close();
+                            }
+                        }
+                    }
+                    if let Ok(path) = db.build() {
+                        window.paint_path(path, warn_color);
+                    }
+                    if let Ok(path) = heads.build() {
+                        window.paint_path(path, warn_color);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .w(px(gw))
+            .h(px(gh));
+
+            // Positioned graph host containing canvas + cards
+            let epic_selected = state.selected_node_key.as_ref() == Some(&epic.key);
+            let epic_key_click = epic.key.clone();
+            let sel_epic_node_cb = on_select_node.clone();
+
+            let mut host = div()
+                .relative()
+                .w(px(gw))
+                .h(px(gh))
+                .mx_auto()
+                .child(graph_bg_canvas)
+                // Epic card: 260 × 72, top 40, centred horizontally
+                .child(
+                    div()
+                        .id(SharedString::from(format!("g-epic-{}", epic.key)))
+                        .absolute()
+                        .left(px(layout.epic_left))
+                        .top(px(EPIC_TOP))
+                        .w(px(EPIC_W))
+                        .h(px(EPIC_H))
+                        .px(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(pal.epic_bg)
+                        .border_2()
+                        .border_color(if epic_selected {
+                            pal.accent
+                        } else {
+                            pal.epic_border
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            sel_epic_node_cb(epic_key_click.clone(), this, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .text_color(pal.epic_text)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div().font_weight(FontWeight::SEMIBOLD).child("EPIC"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .child(epic.key.as_str().to_owned()),
+                                        ),
+                                )
+                                .child(epic.status.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_strong)
+                                .truncate()
+                                .child(epic.summary.clone()),
+                        ),
+                );
+
+            // Child cards: 150 × 76, top 176
+            for cpos in &layout.children {
+                let Some(issue) = issue_map.get(&cpos.key).copied() else {
+                    continue;
+                };
+                let is_sel = state.selected_node_key.as_ref() == Some(&issue.key);
+                let sc = status_pill_colors(issue.status.category, dark);
+                let initials = issue
+                    .assignee
+                    .as_ref()
+                    .map(|a| user_initials(&a.display_name))
+                    .unwrap_or_else(|| "–".to_owned());
+                let av_bg = issue
+                    .assignee
+                    .as_ref()
+                    .map(|a| user_avatar_bg(&a.display_name))
+                    .unwrap_or(pal.border);
+                let k_click = issue.key.clone();
+                let sel_cb = on_select_node.clone();
+
+                host = host.child(
+                    div()
+                        .id(SharedString::from(format!("g-child-{}", issue.key)))
+                        .absolute()
+                        .left(px(cpos.left))
+                        .top(px(cpos.top))
+                        .w(px(CHILD_W))
+                        .h(px(CHILD_H))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(pal.bg_raised)
+                        .border_2()
+                        .border_color(if is_sel {
+                            pal.accent
+                        } else {
+                            pal.border_control
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            sel_cb(k_click.clone(), this, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(issue_type_icon(
+                                            &issue.issue_type.name,
+                                            issue.issue_type.subtask,
+                                            13.0,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(11.0))
+                                                .text_color(if is_sel {
+                                                    pal.accent
+                                                } else {
+                                                    pal.text_secondary
+                                                })
+                                                .child(issue.key.as_str().to_owned()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(9.0))
+                                        .bg(av_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(8.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .child(initials),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_primary)
+                                .truncate()
+                                .child(issue.summary.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(10.5))
+                                .text_color(sc.text)
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
+                                .child(issue.status.name.clone()),
+                        ),
+                );
+            }
+
+            // Sub-task cards: 112 × 32, left = child left + 22, top = 272 + 42*j
+            for spos in &layout.subtasks {
+                let Some(sub) = issue_map.get(&spos.key).copied() else {
+                    continue;
+                };
+                let is_sel = state.selected_node_key.as_ref() == Some(&sub.key);
+                let sc = status_pill_colors(sub.status.category, dark);
+                let k_click = sub.key.clone();
+                let sel_cb = on_select_node.clone();
+
+                host = host.child(
+                    div()
+                        .id(SharedString::from(format!("g-sub-{}", sub.key)))
+                        .absolute()
+                        .left(px(spos.left))
+                        .top(px(spos.top))
+                        .w(px(SUB_W))
+                        .h(px(SUB_H))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(pal.bg_raised)
+                        .border_2()
+                        .border_color(if is_sel {
+                            pal.accent
+                        } else {
+                            pal.border_control
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            sel_cb(k_click.clone(), this, window, cx);
+                        }))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(pal.text_secondary)
+                                .child(sub.summary.clone()),
+                        ),
+                );
+            }
+
+            // Bottom detail panel for selected card (§2.5)
+            let selected_issue = state
+                .selected_node_key
+                .as_ref()
+                .and_then(|k| issue_map.get(k).copied())
+                .unwrap_or(epic);
+            let sel_sc = status_pill_colors(selected_issue.status.category, dark);
+            let assignee_name = selected_issue
+                .assignee
+                .as_ref()
+                .map(|a| a.display_name.as_str())
+                .unwrap_or("Unassigned");
+
+            let mut epic_member_keys: HashSet<&IssueKey> = HashSet::new();
+            epic_member_keys.insert(&epic.key);
+            for k in &kid_keys {
+                epic_member_keys.insert(k);
+            }
+            for subs in &subs_by_child {
+                for s in subs {
+                    epic_member_keys.insert(s);
+                }
+            }
+
+            let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
+                .links
+                .iter()
+                .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
+                .map(|l| {
+                    (
+                        &l.target_key,
+                        l.target_summary.as_str(),
+                        !epic_member_keys.contains(&l.target_key),
+                    )
+                })
+                .collect();
+
+            let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
+                .links
+                .iter()
+                .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
+                .map(|l| {
+                    (
+                        &l.target_key,
+                        l.target_summary.as_str(),
+                        !epic_member_keys.contains(&l.target_key),
+                    )
+                })
+                .collect();
+
+            let open_key = selected_issue.key.clone();
+            let open_sum = selected_issue.summary.clone();
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(pal.bg_graph)
+                // Graph header with epic key, summary, progress, and legend
+                .child(
+                    div()
+                        .min_h(px(48.0))
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(issue_type_icon("Epic", false, 16.0))
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_secondary)
+                                        .child(epic.key.as_str().to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_strong)
+                                        .child(epic.summary.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .ml_2()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .h(px(5.0))
+                                                .rounded(px(3.0))
+                                                .bg(pal.border_control)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(px(done_bar_w))
+                                                        .bg(pal.success),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(pal.text_muted)
+                                                .child(format!(
+                                                    "{done_count} of {total_kids} done"
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            // Key: solid child line + dashed warning blocks line
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_muted)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().w(px(18.0)).h(px(2.0)).bg(pal.graph_tree_line))
+                                        .child("child"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(18.0))
+                                                .h(px(2.0))
+                                                .border_t_2()
+                                                .border_dashed()
+                                                .border_color(pal.warning),
+                                        )
+                                        .child("blocks"),
+                                ),
+                        ),
+                )
+                // Scrollable graph canvas at 100% (§5 deviation: zoom/Fit deferred)
+                .child(
+                    div()
+                        .id("hierarchy-graph-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .child(host),
+                )
+                // Bottom detail panel (§2.5)
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .bg(pal.bg_inspector)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_color(pal.accent)
+                                                .child(selected_issue.key.as_str().to_owned()),
+                                        )
+                                        .child(selected_issue.issue_type.name.clone())
+                                        .child("·")
+                                        .child(
+                                            div()
+                                                .text_color(sel_sc.text)
+                                                .child(selected_issue.status.name.clone()),
+                                        )
+                                        .child("·")
+                                        .child(assignee_name.to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_strong)
+                                        .child(selected_issue.summary.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_4()
+                                        .mt_1()
+                                        .text_size(px(12.0))
+                                        .child(dep_list_column("Blocked by", &blocked_by_list, pal))
+                                        .child(dep_list_column("Blocks", &blocks_list, pal)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("hierarchy-open-tab")
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(6.0))
+                                .bg(pal.accent)
+                                .text_color(pal.accent_on)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .child("Open in tab")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_open_in_tab(
+                                        open_key.clone(),
+                                        open_sum.clone(),
+                                        this,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    (tree_pane, graph_pane)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_row(
+    id: SharedString,
+    level: u8,
+    issue: &Issue,
+    selected: bool,
+    expanded: Option<bool>,
+    pal: &Palette,
+    dark: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let sc = status_pill_colors(issue.status.category, dark);
+    let indent = 10.0 + (level.saturating_sub(1) as f32) * 20.0;
+    let height = if level == 1 { 36.0 } else { 30.0 };
+
+    div()
+        .id(id)
+        .w_full()
+        .h(px(height))
+        .pl(px(indent))
+        .pr(px(10.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .bg(if selected {
+            pal.bg_selected
+        } else {
+            pal.bg_list
+        })
+        .when(selected, |el| el.border_l_2().border_color(pal.accent))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_click(on_click)
+        .child(match expanded {
+            Some(true) => stroke_icon(StrokeIcon::ChevronDown, 12.0, pal.text_caption),
+            Some(false) => stroke_icon(StrokeIcon::ChevronRight, 12.0, pal.text_caption),
+            None => div()
+                .w(px(12.0))
+                .h(px(12.0))
+                .flex_shrink_0()
+                .into_any_element(),
+        })
+        .child(issue_type_icon(
+            &issue.issue_type.name,
+            issue.issue_type.subtask,
+            14.0,
+        ))
+        .child(
+            div()
+                .font_family("monospace")
+                .text_size(px(11.5))
+                .text_color(if selected { pal.accent } else { pal.text_muted })
+                .flex_shrink_0()
+                .child(issue.key.as_str().to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(if level == 1 {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(pal.text_primary)
+                .child(issue.summary.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(sc.text)
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
+                .child(issue.status.name.clone()),
+        )
+        .into_any_element()
+}
+
+fn dep_list_column(title: &str, items: &[(&IssueKey, &str, bool)], pal: &Palette) -> AnyElement {
+    let mut col = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_caption)
+                .child(format!("{title}:")),
+        );
+    if items.is_empty() {
+        col = col.child(div().text_color(pal.text_muted).child("None"));
+    } else {
+        for (key, summary, outside) in items {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(pal.bg_raised)
+                    .border_1()
+                    .border_color(pal.border)
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                            .text_color(pal.warning_text)
+                            .child(key.as_str().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_secondary)
+                            .child((*summary).to_owned()),
+                    )
+                    .when(*outside, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(pal.text_muted)
+                                .child("(outside this epic)"),
+                        )
+                    }),
+            );
+        }
+    }
+    col.into_any_element()
+}
+
+/// Adds a 5 px dash / 4 px gap axis-aligned dashed segment to `PathBuilder` (§2.5).
+fn add_dashed_segment(pb: &mut PathBuilder, x1: f32, y1: f32, x2: f32, y2: f32) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.5 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let dash = 5.0_f32;
+    let gap = 4.0_f32;
+    let mut dist = 0.0_f32;
+    while dist < len {
+        let end = (dist + dash).min(len);
+        pb.move_to(point(px(x1 + ux * dist), px(y1 + uy * dist)));
+        pb.line_to(point(px(x1 + ux * end), px(y1 + uy * end)));
+        dist += dash + gap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epic_graph_geometry_matches_spec_table() {
+        let kids = vec![
+            IssueKey::new("ARCH-124"),
+            IssueKey::new("ARCH-121"),
+            IssueKey::new("ARCH-119"),
+            IssueKey::new("ARCH-126"),
+            IssueKey::new("ARCH-112"),
+        ];
+        let subs = vec![
+            vec![
+                IssueKey::new("ARCH-140"),
+                IssueKey::new("ARCH-141"),
+                IssueKey::new("ARCH-142"),
+            ],
+            vec![IssueKey::new("ARCH-143")],
+            vec![],
+            vec![IssueKey::new("ARCH-144"), IssueKey::new("ARCH-145")],
+            vec![],
+        ];
+        // One adjacent left-to-right (0->1), one non-adjacent (0->3)
+        let layout = compute_epic_graph_layout(&kids, &subs, &[(0, 1), (0, 3)]);
+
+        // Width = max(5*150 + 4*36 + 56, 700) = max(950, 700) = 950
+        assert_eq!(layout.width, 950.0);
+        // Epic centred horizontally
+        assert_eq!(layout.epic_left, 950.0 / 2.0 - 130.0);
+        // Sub-task positions: left = child left + 22, top = 272 + 42*j
+        assert_eq!(layout.subtasks[0].left, layout.children[0].left + 22.0);
+        assert_eq!(layout.subtasks[0].top, 272.0);
+        assert_eq!(layout.subtasks[2].top, 272.0 + 84.0);
+        // Content bottom = 272 + 2*42 + 32 = 388; first routed lane = 388 + 16 = 404; height = 432
+        assert_eq!(layout.height, 432.0);
+        assert!(matches!(
+            layout.block_edges[0],
+            BlockEdgeGeometry::Adjacent { y, .. } if (y - 226.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            layout.block_edges[1],
+            BlockEdgeGeometry::Routed { lane_y, .. } if (lane_y - 404.0).abs() < 0.01
+        ));
+    }
+}

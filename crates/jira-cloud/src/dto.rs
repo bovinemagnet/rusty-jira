@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rusty_jira_domain::*;
 use serde::Deserialize;
 use serde_json::Value;
@@ -71,6 +71,41 @@ impl From<ProjectDto> for Project {
 }
 
 /// Enhanced JQL search response (`POST /rest/api/3/search/jql`).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersionDto {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub released: bool,
+    pub start_date: Option<String>,
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub overdue: bool,
+}
+
+impl ProjectVersionDto {
+    pub fn into_domain(self, project_key: &ProjectKey) -> ProjectVersion {
+        let parse_d = |s: Option<String>| {
+            s.and_then(|raw| NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok())
+        };
+        ProjectVersion {
+            id: self.id,
+            project_key: project_key.clone(),
+            name: self.name,
+            description: self.description,
+            archived: self.archived,
+            released: self.released,
+            start_date: parse_d(self.start_date),
+            release_date: parse_d(self.release_date),
+            overdue: self.overdue,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchJqlResponseDto {
@@ -360,6 +395,16 @@ pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {
         })
         .unwrap_or_default();
 
+    let fix_versions = f
+        .get("fixVersions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.get("name").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let parent_key = f
         .get("parent")
         .and_then(|p| p.get("key"))
@@ -412,6 +457,7 @@ pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {
         assignee,
         reporter,
         labels,
+        fix_versions,
         parent_key,
         due_date,
         created_at,

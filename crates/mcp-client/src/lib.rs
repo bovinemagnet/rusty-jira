@@ -224,6 +224,9 @@ mod tests {
             async fn projects(&self, _: PageRequest) -> Result<ProjectPage, JiraError> {
                 unimplemented!()
             }
+            async fn versions(&self, _: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
+                unimplemented!()
+            }
             async fn search(&self, _: IssueQuery) -> Result<IssuePage, JiraError> {
                 unimplemented!()
             }

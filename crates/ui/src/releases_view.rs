@@ -1,0 +1,1162 @@
+//! Screen 4 — Releases: project fix versions timeline, list, and detail pane
+//! (docs/design/2026-12-04-workspace-ui-design.md §2.4 & §5).
+
+use crate::icons::{StrokeIcon, stroke_icon};
+use crate::tokens::{Palette, status_pill_colors, version_state_colors};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use rusty_jira_domain::*;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default)]
+pub struct ReleasesState {
+    pub project_key: Option<ProjectKey>,
+    pub project_name: String,
+    pub versions: Vec<ProjectVersion>,
+    pub project_issues: Vec<Issue>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub show_archived: bool,
+    pub selected_version_id: Option<String>,
+    pub show_done_issues: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionStats<'a> {
+    pub version: &'a ProjectVersion,
+    pub state: VersionState,
+    pub done: Vec<&'a Issue>,
+    pub in_progress: Vec<&'a Issue>,
+    pub to_do: Vec<&'a Issue>,
+}
+
+impl<'a> VersionStats<'a> {
+    pub fn total(&self) -> usize {
+        self.done.len() + self.in_progress.len() + self.to_do.len()
+    }
+
+    pub fn open_issues(&self) -> Vec<&'a Issue> {
+        let mut out = Vec::with_capacity(self.in_progress.len() + self.to_do.len());
+        out.extend(self.in_progress.iter().copied());
+        out.extend(self.to_do.iter().copied());
+        out
+    }
+}
+
+pub fn compute_version_stats<'a>(
+    version: &'a ProjectVersion,
+    issues: &'a [Issue],
+    today: NaiveDate,
+) -> VersionStats<'a> {
+    let mut done = Vec::new();
+    let mut in_progress = Vec::new();
+    let mut to_do = Vec::new();
+    for issue in issues {
+        if issue
+            .fix_versions
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&version.name))
+        {
+            match issue.status.category {
+                StatusCategory::Done => done.push(issue),
+                StatusCategory::InProgress => in_progress.push(issue),
+                StatusCategory::ToDo | StatusCategory::Unknown => to_do.push(issue),
+            }
+        }
+    }
+    VersionStats {
+        version,
+        state: version.state(today),
+        done,
+        in_progress,
+        to_do,
+    }
+}
+
+/// Builds Markdown release notes grouped by issue type (§2.4).
+pub fn build_release_notes_markdown(issues: &[&Issue]) -> String {
+    if issues.is_empty() {
+        return "_No issues assigned to this fix version._".to_owned();
+    }
+    let mut groups: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for issue in issues {
+        let bucket = match issue.issue_type.name.to_ascii_lowercase().as_str() {
+            "story" | "epic" => "Features",
+            "bug" => "Fixes",
+            "task" | "sub-task" => "Tasks",
+            _ => "Other",
+        };
+        groups
+            .entry(bucket)
+            .or_default()
+            .push(format!("- {} ({})", issue.summary, issue.key));
+    }
+
+    let order = ["Features", "Fixes", "Tasks", "Other"];
+    let mut sections = Vec::new();
+    for heading in order {
+        if let Some(items) = groups.get(heading) {
+            sections.push(format!("### {heading}\n{}", items.join("\n")));
+        }
+    }
+    sections.join("\n\n")
+}
+
+#[derive(Debug, Clone)]
+pub struct TimelinePlacement {
+    pub version_id: String,
+    pub name: String,
+    pub state: VersionState,
+    pub left_frac: f32,
+    pub width_frac: f32,
+    pub lane: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimelineGeometry {
+    pub months: Vec<(String, f32)>,
+    pub today_frac: f32,
+    pub today_label: String,
+    pub bars: Vec<TimelinePlacement>,
+}
+
+pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> TimelineGeometry {
+    let mut dates: Vec<NaiveDate> = vec![today];
+    for v in versions {
+        if let Some(s) = v.start_date {
+            dates.push(s);
+        }
+        if let Some(r) = v.release_date {
+            dates.push(r);
+        }
+    }
+    let min_raw = dates.iter().copied().min().unwrap_or(today);
+    let max_raw = dates.iter().copied().max().unwrap_or(today);
+    let start_bound = NaiveDate::from_ymd_opt(min_raw.year(), min_raw.month(), 1)
+        .unwrap_or(min_raw - Duration::days(15));
+    let end_bound = max_raw + Duration::days(20);
+    let span_days = (end_bound - start_bound).num_days().max(30) as f32;
+
+    let frac = |d: NaiveDate| ((d - start_bound).num_days() as f32 / span_days).clamp(0.0, 1.0);
+
+    // Month ticks across [start_bound..end_bound]
+    let mut months = Vec::new();
+    let mut cursor = start_bound;
+    while cursor <= end_bound {
+        months.push((cursor.format("%b").to_string(), frac(cursor)));
+        let (ny, nm) = if cursor.month() == 12 {
+            (cursor.year() + 1, 1)
+        } else {
+            (cursor.year(), cursor.month() + 1)
+        };
+        let Some(next) = NaiveDate::from_ymd_opt(ny, nm, 1) else {
+            break;
+        };
+        cursor = next;
+    }
+
+    let mut bars = Vec::new();
+    for (idx, v) in versions.iter().enumerate() {
+        let Some(rd) = v.release_date else {
+            continue;
+        };
+        let sd = v.start_date.unwrap_or(rd - Duration::days(14));
+        let left_frac = frac(sd);
+        let right_frac = frac(rd).max(left_frac + 0.02);
+        bars.push(TimelinePlacement {
+            version_id: v.id.clone(),
+            name: v.name.clone(),
+            state: v.state(today),
+            left_frac,
+            width_frac: (right_frac - left_frac).min(1.0 - left_frac),
+            lane: idx,
+        });
+    }
+
+    TimelineGeometry {
+        months,
+        today_frac: frac(today),
+        today_label: format!("Today · {}", today.format("%-d %b")),
+        bars,
+    }
+}
+
+/// Renders Screen 4: (middle Releases Timeline + List pane, right Release Detail pane).
+#[allow(clippy::too_many_arguments)]
+pub fn render_releases_panes<V: 'static>(
+    state: &ReleasesState,
+    site_base_url: &str,
+    pal: &Palette,
+    dark: bool,
+    cx: &mut Context<V>,
+    on_toggle_archived: impl Fn(bool, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_select_version: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_done: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_open_issue: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_copy_md: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_open_url: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> (AnyElement, AnyElement) {
+    let today = Utc::now().date_naive();
+    let archived_count = state.versions.iter().filter(|v| v.archived).count();
+    let visible_versions: Vec<&ProjectVersion> = state
+        .versions
+        .iter()
+        .filter(|v| v.archived == state.show_archived)
+        .collect();
+
+    let selected = state
+        .selected_version_id
+        .as_deref()
+        .and_then(|id| visible_versions.iter().copied().find(|v| v.id == id))
+        .or_else(|| visible_versions.first().copied());
+
+    let visible_owned: Vec<ProjectVersion> = visible_versions.iter().copied().cloned().collect();
+    let timeline = compute_timeline(&visible_owned, today);
+    let timeline_width_px = 520.0_f32;
+    let lane_h = 22.0_f32;
+    let timeline_h = (timeline.bars.len().max(2) as f32 * lane_h + 24.0).max(96.0);
+
+    // Build Timeline section
+    let mut month_labels = div().relative().h(px(18.0)).w(px(timeline_width_px));
+    let mut timeline_canvas = div().relative().h(px(timeline_h)).w(px(timeline_width_px));
+
+    for (label, f) in &timeline.months {
+        let x = f * timeline_width_px;
+        month_labels = month_labels.child(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(0.0))
+                .text_size(px(11.0))
+                .text_color(pal.text_caption)
+                .child(label.clone()),
+        );
+        timeline_canvas = timeline_canvas.child(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .w(px(1.0))
+                .bg(pal.border_row),
+        );
+    }
+
+    // Today vertical line + badge
+    let today_x = timeline.today_frac * timeline_width_px;
+    timeline_canvas = timeline_canvas
+        .child(
+            div()
+                .absolute()
+                .left(px(today_x))
+                .top(px(0.0))
+                .bottom(px(14.0))
+                .w(px(2.0))
+                .bg(pal.accent),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px((today_x - 36.0).max(0.0)))
+                .bottom(px(0.0))
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(pal.accent)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_on)
+                .child(timeline.today_label.clone()),
+        );
+
+    for bar in &timeline.bars {
+        let is_sel = selected.is_some_and(|s| s.id == bar.version_id);
+        let sc = version_state_colors(bar.state, dark);
+        let bx = bar.left_frac * timeline_width_px;
+        let bw = (bar.width_frac * timeline_width_px).max(12.0);
+        let by = bar.lane as f32 * lane_h + 2.0;
+        let vid = bar.version_id.clone();
+        let select_cb = on_select_version.clone();
+
+        timeline_canvas = timeline_canvas
+            .child(
+                div()
+                    .id(SharedString::from(format!("tl-bar-{}", bar.version_id)))
+                    .absolute()
+                    .left(px(bx))
+                    .top(px(by))
+                    .w(px(bw))
+                    .h(px(14.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(if is_sel { sc.dot } else { sc.bg })
+                    .border_1()
+                    .border_color(if is_sel { pal.accent } else { sc.dot })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        select_cb(vid.clone(), this, window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(bx + bw + 6.0))
+                    .top(px(by))
+                    .text_size(px(11.0))
+                    .font_family("monospace")
+                    .text_color(if is_sel {
+                        pal.text_strong
+                    } else {
+                        pal.text_secondary
+                    })
+                    .child(bar.name.clone()),
+            );
+    }
+
+    // Build Version List rows
+    let mut rows_col = div()
+        .id("releases-list-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
+
+    for ver in &visible_versions {
+        let stats = compute_version_stats(ver, &state.project_issues, today);
+        let total = stats.total();
+        let is_sel = selected.is_some_and(|s| s.id == ver.id);
+        let sc = version_state_colors(stats.state, dark);
+        let timing = ver.timing_label(today);
+        let timing_color = match stats.state {
+            VersionState::Overdue => pal.warning_text,
+            VersionState::Released => pal.success_text,
+            _ => pal.text_muted,
+        };
+        let date_str = ver
+            .release_date
+            .map(|d| d.format("%-d %b %Y").to_string())
+            .unwrap_or_else(|| "—".to_owned());
+
+        let done_w = if total > 0 {
+            (stats.done.len() as f32 / total as f32) * 140.0
+        } else {
+            0.0
+        };
+        let prog_w = if total > 0 {
+            (stats.in_progress.len() as f32 / total as f32) * 140.0
+        } else {
+            0.0
+        };
+
+        let vid = ver.id.clone();
+        let select_cb = on_select_version.clone();
+
+        rows_col = rows_col.child(
+            div()
+                .id(SharedString::from(format!("ver-row-{}", ver.id)))
+                .w_full()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .bg(if is_sel { pal.bg_selected } else { pal.bg_list })
+                .border_b_1()
+                .border_color(pal.border_row)
+                .when(is_sel, |el| el.border_l_2().border_color(pal.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    select_cb(vid.clone(), this, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_sel { pal.accent } else { pal.text_primary })
+                                .child(ver.name.clone()),
+                        )
+                        .when_some(ver.description.clone(), |el, desc| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                        }),
+                )
+                .child(
+                    div().w(px(94.0)).child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(11.0))
+                            .bg(sc.bg)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sc.text)
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
+                            .child(stats.state.label()),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(144.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(pal.border)
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .child(div().h_full().w(px(done_w)).bg(pal.success))
+                                .child(div().h_full().w(px(prog_w)).bg(pal.info)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_muted)
+                                .child(format!("{} of {total} done", stats.done.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(92.0))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_primary)
+                                .child(date_str),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(timing_color)
+                                .child(timing),
+                        ),
+                ),
+        );
+    }
+
+    let toggle_active_cb = on_toggle_archived.clone();
+    let toggle_arch_cb = on_toggle_archived;
+
+    // Middle Releases pane
+    let middle_pane = div()
+        .flex_1()
+        .min_w(px(520.0))
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(pal.bg_list)
+        .border_r_1()
+        .border_color(pal.border)
+        .child(
+            // Header: {Project} / Releases + Active & recent / Archived {n}
+            div()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(pal.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(pal.text_muted)
+                                .child(state.project_name.clone()),
+                        )
+                        .child(div().text_color(pal.text_caption).child("/"))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_strong)
+                                .child("Releases"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .p(px(2.0))
+                        .gap(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(pal.bg_tab_bar)
+                        .border_1()
+                        .border_color(pal.border)
+                        .child(
+                            div()
+                                .id("rel-tab-active")
+                                .h(px(24.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .bg(if !state.show_archived {
+                                    pal.border_control
+                                } else {
+                                    pal.bg_tab_bar
+                                })
+                                .text_color(if !state.show_archived {
+                                    pal.text_strong
+                                } else {
+                                    pal.text_muted
+                                })
+                                .child("Active & recent")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    toggle_active_cb(false, this, window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("rel-tab-archived")
+                                .h(px(24.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .bg(if state.show_archived {
+                                    pal.border_control
+                                } else {
+                                    pal.bg_tab_bar
+                                })
+                                .text_color(if state.show_archived {
+                                    pal.text_strong
+                                } else {
+                                    pal.text_muted
+                                })
+                                .child(format!("Archived {archived_count}"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    toggle_arch_cb(true, this, window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            // Timeline panel
+            div()
+                .id("rel-timeline-scroll")
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(pal.border)
+                .overflow_x_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(month_labels)
+                .child(timeline_canvas),
+        )
+        .child(
+            // Column headers
+            div()
+                .h(px(30.0))
+                .px_4()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(pal.border)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_caption)
+                .child(div().flex_1().child("VERSION"))
+                .child(div().w(px(94.0)).child("STATE"))
+                .child(div().w(px(144.0)).child("PROGRESS"))
+                .child(div().w(px(92.0)).text_right().child("RELEASE DATE")),
+        )
+        .child(rows_col)
+        .into_any_element();
+
+    // Right Release Detail pane
+    let detail_pane = match selected {
+        None => div()
+            .w(px(520.0))
+            .h_full()
+            .bg(pal.bg_inspector)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(pal.text_muted)
+            .child("No versions in this view.")
+            .into_any_element(),
+        Some(ver) => {
+            let stats = compute_version_stats(ver, &state.project_issues, today);
+            let sc = version_state_colors(stats.state, dark);
+            let total = stats.total();
+            let open_issues = stats.open_issues();
+            let all_issues: Vec<&Issue> = stats
+                .done
+                .iter()
+                .chain(stats.in_progress.iter())
+                .chain(stats.to_do.iter())
+                .copied()
+                .collect();
+            let notes_md = build_release_notes_markdown(&all_issues);
+            let notes_for_copy = notes_md.clone();
+            let open_url = ver.browser_url(site_base_url);
+            let timing = ver.timing_label(today);
+            let timing_color = match stats.state {
+                VersionState::Overdue => pal.warning_text,
+                VersionState::Released => pal.success_text,
+                _ => pal.text_primary,
+            };
+            let start_str = ver
+                .start_date
+                .map(|d| d.format("%-d %b %Y").to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let rel_str = ver
+                .release_date
+                .map(|d| d.format("%-d %b %Y").to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let fetched_hhmm = state
+                .fetched_at
+                .map(|t| t.format("%H:%M").to_string())
+                .unwrap_or_else(|| "now".to_owned());
+
+            let bar_total = 460.0_f32;
+            let done_w = if total > 0 {
+                (stats.done.len() as f32 / total as f32) * bar_total
+            } else {
+                0.0
+            };
+            let prog_w = if total > 0 {
+                (stats.in_progress.len() as f32 / total as f32) * bar_total
+            } else {
+                0.0
+            };
+
+            let mut open_col = div().flex().flex_col().gap(px(4.0)).child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_caption)
+                    .mb_1()
+                    .child("NOT DONE"),
+            );
+
+            if open_issues.is_empty() {
+                open_col = open_col.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(pal.bg_raised)
+                        .text_size(px(12.5))
+                        .text_color(pal.success_text)
+                        .child("Every issue in this version is done."),
+                );
+            } else {
+                for issue in &open_issues {
+                    let isc = status_pill_colors(issue.status.category, dark);
+                    let k = issue.key.clone();
+                    let s = issue.summary.clone();
+                    let open_cb = on_open_issue.clone();
+                    open_col = open_col.child(
+                        div()
+                            .id(SharedString::from(format!("rel-open-{}", issue.key)))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(pal.bg_raised)
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                open_cb(k.clone(), s.clone(), this, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(70.0))
+                                    .font_family("monospace")
+                                    .text_size(px(12.0))
+                                    .text_color(pal.accent)
+                                    .child(issue.key.as_str().to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .text_color(pal.text_primary)
+                                    .child(issue.summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(isc.text)
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(isc.dot))
+                                    .child(issue.status.name.clone()),
+                            ),
+                    );
+                }
+            }
+
+            if !stats.done.is_empty() {
+                let toggle_done_cb = on_toggle_done.clone();
+                open_col = open_col.child(
+                    div()
+                        .id("rel-toggle-done")
+                        .mt_1()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_secondary)
+                        .child(if state.show_done_issues {
+                            format!("Hide {} done issues ▴", stats.done.len())
+                        } else {
+                            format!("Show {} done issues ▾", stats.done.len())
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            toggle_done_cb(this, window, cx);
+                        })),
+                );
+                if state.show_done_issues {
+                    for issue in &stats.done {
+                        let k = issue.key.clone();
+                        let s = issue.summary.clone();
+                        let open_cb = on_open_issue.clone();
+                        open_col = open_col.child(
+                            div()
+                                .id(SharedString::from(format!("rel-done-{}", issue.key)))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(pal.bg_raised)
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    open_cb(k.clone(), s.clone(), this, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(70.0))
+                                        .font_family("monospace")
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child(issue.key.as_str().to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(pal.text_secondary)
+                                        .child(issue.summary.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.success_text)
+                                        .child(issue.status.name.clone()),
+                                ),
+                        );
+                    }
+                }
+            }
+
+            div()
+                .id("rel-detail-scroll")
+                .w(px(520.0))
+                .h_full()
+                .overflow_y_scroll()
+                .px_6()
+                .py_5()
+                .bg(pal.bg_inspector)
+                .flex()
+                .flex_col()
+                .gap(px(18.0))
+                .child(
+                    // Header row + title
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .h(px(22.0))
+                                                .px(px(8.0))
+                                                .rounded(px(11.0))
+                                                .bg(sc.bg)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(sc.text)
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(sc.dot),
+                                                )
+                                                .child(stats.state.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(pal.text_muted)
+                                                .child(format!(
+                                                    "{} · fix version",
+                                                    state.project_name
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("rel-open-jira")
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(pal.border_control)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_secondary)
+                                        .child("Open in Jira ↗")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_open_url(open_url.clone(), this, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(22.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_strong)
+                                        .child(ver.name.clone()),
+                                )
+                                .when_some(ver.description.clone(), |el, d| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(17.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_secondary)
+                                            .child(d),
+                                    )
+                                }),
+                        ),
+                )
+                // 3 date cards: Start, Release date, Timing
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(date_card("Start", &start_str, pal.text_primary, pal))
+                        .child(date_card("Release date", &rel_str, pal.text_primary, pal))
+                        .child(date_card("Timing", &timing, timing_color, pal)),
+                )
+                // 10 px split progress bar + legend + counted from Jira {hh:mm}
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(pal.border)
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .child(div().h_full().w(px(done_w)).bg(pal.success))
+                                .child(div().h_full().w(px(prog_w)).bg(pal.info)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_3()
+                                        .text_color(pal.text_secondary)
+                                        .child(legend_swatch(
+                                            pal.success,
+                                            &format!("Done {}", stats.done.len()),
+                                        ))
+                                        .child(legend_swatch(
+                                            pal.info,
+                                            &format!("In progress {}", stats.in_progress.len()),
+                                        ))
+                                        .child(legend_swatch(
+                                            pal.border_control,
+                                            &format!("To do {}", stats.to_do.len()),
+                                        )),
+                                )
+                                .child(div().text_color(pal.text_muted).child(format!(
+                                    "{total} issues · counted from Jira {fetched_hhmm}"
+                                ))),
+                        ),
+                )
+                // Warning box for unreleased versions with open issues (§2.4)
+                .when(!ver.released && !open_issues.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(pal.warning_bg)
+                            .border_1()
+                            .border_color(pal.warning_border)
+                            .child(stroke_icon(StrokeIcon::Warning, 16.0, pal.warning_text))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(pal.warning_text)
+                                    .child(format!("{} issues are not done.", open_issues.len())),
+                            ),
+                    )
+                })
+                .child(open_col)
+                // RELEASE NOTES with Copy as Markdown
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.text_caption)
+                                                .child("RELEASE NOTES"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(pal.text_muted)
+                                                .child(
+                                                    "· built from issue summaries, grouped by type",
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("rel-copy-md")
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(pal.border_control)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_secondary)
+                                        .child("Copy as Markdown")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_copy_md(notes_for_copy.clone(), this, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p_3()
+                                .rounded(px(8.0))
+                                .bg(pal.bg_tab_bar)
+                                .border_1()
+                                .border_color(pal.border)
+                                .font_family("monospace")
+                                .text_size(px(12.0))
+                                .text_color(pal.text_secondary)
+                                .child(notes_md),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    (middle_pane, detail_pane)
+}
+
+fn date_card(label: &str, value: &str, value_color: gpui::Rgba, pal: &Palette) -> AnyElement {
+    div()
+        .flex_1()
+        .px_3()
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(pal.bg_raised)
+        .border_1()
+        .border_color(pal.border)
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.text_caption)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(value_color)
+                .child(value.to_owned()),
+        )
+        .into_any_element()
+}
+
+fn legend_swatch(color: gpui::Rgba, label: &str) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
+        .child(label.to_owned())
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_notes_groups_by_type() {
+        let now = Utc::now();
+        let mk = |key: &str, kind: &str, sum: &str| Issue {
+            site_id: SiteId::new("s"),
+            id: IssueId::new(key),
+            key: IssueKey::new(key),
+            project_id: ProjectId::new("p"),
+            project_key: ProjectKey::new("ARCH"),
+            summary: sum.into(),
+            description_adf: None,
+            status: Status {
+                id: StatusId::new("5"),
+                name: "Done".into(),
+                category: StatusCategory::Done,
+            },
+            issue_type: IssueType {
+                id: kind.into(),
+                name: kind.into(),
+                subtask: false,
+            },
+            priority: None,
+            assignee: None,
+            reporter: None,
+            labels: Vec::new(),
+            fix_versions: vec!["2.4.0".into()],
+            parent_key: None,
+            due_date: None,
+            created_at: now,
+            updated_at: now,
+            fetched_at: now,
+            custom_fields: BTreeMap::new(),
+            links: Vec::new(),
+            comment_count: 0,
+            capabilities: IssueCapabilities::default(),
+        };
+        let a = mk("ARCH-1", "Story", "Order events");
+        let b = mk("ARCH-2", "Bug", "Deadlock fix");
+        let md = build_release_notes_markdown(&[&a, &b]);
+        assert!(md.contains("### Features\n- Order events (ARCH-1)"));
+        assert!(md.contains("### Fixes\n- Deadlock fix (ARCH-2)"));
+    }
+}

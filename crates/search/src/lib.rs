@@ -416,6 +416,7 @@ mod tests {
             assignee: None,
             reporter: None,
             labels: Vec::new(),
+            fix_versions: Vec::new(),
             parent_key: None,
             due_date: None,
             created_at: now,

@@ -199,6 +199,7 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
             assignee: None,
             reporter: None,
             labels: Vec::new(),
+            fix_versions: Vec::new(),
             parent_key: None,
             due_date: None,
             created_at: now,
