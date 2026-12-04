@@ -1,0 +1,246 @@
+# Workspace UI design specification
+
+**Status:** proposed · **Date:** 2026-12-04 · **Author:** Paul Snow · **Version:** 0.0.0
+
+This specification records the visual design for five screens of the Rusty Jira workspace. It refines the PRD section 5 sketch and stays within the PRD's functional requirements. All names, keys and content in examples are synthetic and match the demo workspace.
+
+Screens:
+
+1. Workspace: three panes, title bar and status bar.
+2. Quick lookup overlay (`Ctrl/Cmd+K`).
+3. Content search overlay (`Ctrl/Cmd+Shift+F`).
+4. Releases: project fix versions.
+5. Epic hierarchy: tree and node graph.
+
+The screen design source files are in [`workspace-ui/`](workspace-ui/README.md); exact colours, spacing, copy and sample data can be read from them.
+
+`docs/images/Screenshot_20261204_121448.png` is a reference for the hierarchy graph's structure lines, dependency arrows, key and detail panel.
+
+## 1. Visual language
+
+The design is dark first, with a dense native layout like an editor. One rust accent marks focus, selection, primary actions and progress. Status is always shown as a dot, a text label and a colour, never colour alone. Icons are stroke icons, with no emoji.
+
+### 1.1 Colour tokens (dark theme)
+
+| Token | Hex | Use |
+|---|---|---|
+| `bg.window` | `#0F1012` | window background |
+| `bg.chrome` | `#121316` | title bar, sidebar |
+| `bg.list` | `#15171A` | centre pane |
+| `bg.inspector` | `#131417` | right pane |
+| `bg.graph` | `#111214` | graph canvas (20 px dot grid in `#23262B`) |
+| `bg.raised` | `#16181B` | field cards, linked-issue rows |
+| `bg.input` | `#17191C` | search field, overlay dialogs |
+| `bg.selected` | `#20242A` | selected row |
+| `bg.hover` | `#1C1F23` | hover |
+| `border` | `#24272C` | pane and row dividers |
+| `border.control` | `#2A2E34` | buttons, inputs |
+| `text.primary` | `#E6E7E9` | body |
+| `text.strong` | `#F4F5F6` | active item |
+| `text.secondary` | `#C5CAD0` | secondary labels |
+| `text.muted` | `#9AA1A9` | metadata (passes 4.5:1 on every surface above) |
+| `text.caption` | `#8A9199` | section captions (11 px, 600, letter-spaced) |
+| `accent` | `#F08A4B` | focus ring, selection bar, primary button, progress |
+| `accent.on` | `#1A0E06` | text on an accent background |
+| `warning` | `#F0954A` / text `#F6C08F` / bg `#33240F` | overdue, blocking arrows |
+| `success` | `#4CB57A` / text `#8FD8AE` | connected, done |
+
+The selection treatment is `bg.selected` plus an inset 2 px left bar in `accent`, and an issue key drawn in `accent`. Focus is shown by a 2 px `accent` outline.
+
+### 1.2 Semantic maps
+
+Status colour follows `StatusCategory`; the label is the issue's actual status name.
+
+| Category | Dot | Text | Pill background |
+|---|---|---|---|
+| `ToDo`, `Unknown` | `#8B949E` | `#C9CED4` | `#23262B` |
+| `InProgress` | `#5A9BF6` | `#9EC5FF` | `#17243A` |
+| `Done` | `#4CB57A` | `#8FD8AE` | `#16291F` |
+
+| Issue type | Colour | Icon shape |
+|---|---|---|
+| Epic | `#B48EF0` | lightning bolt |
+| Story | `#4CB57A` | bookmark |
+| Task | `#5A9BF6` | checked square |
+| Bug | `#F06A5A` | circle with exclamation mark |
+| Sub-task / other | `#8B949E` | plain square |
+
+| Priority | Colour | Icon |
+|---|---|---|
+| Highest | `#F06A5A` | double chevron up |
+| High | `#F0954A` | chevron up |
+| Medium | `#D9B24A` | equals |
+| Low, Lowest | `#6EA8FE` | chevron down |
+
+| Version state | Dot | Text | Background |
+|---|---|---|---|
+| Unreleased | `#5A9BF6` | `#9EC5FF` | `#17243A` |
+| Overdue | `#F0954A` | `#F6C08F` | `#33240F` |
+| Released | `#4CB57A` | `#8FD8AE` | `#16291F` |
+| Archived | `#8B949E` | `#C9CED4` | `#23262B` |
+
+### 1.3 Type and sizing
+
+- **Fonts:** the theme's UI sans font, and the theme's mono font for issue keys, version names, JQL and code.
+- **Text sizes:** 13 px body, 12 px metadata, 11 px captions, 15 px pane titles, 21 px issue summary.
+- **Chrome:** title bar 48 px, status bar 28 px, inspector tab strip 38 px.
+- **Panes:**
+  - sidebar 232 px basis (200 px minimum);
+  - issue list 520 px minimum;
+  - inspector 560 px minimum;
+  - icon rail 52 px when the sidebar is collapsed.
+- **Controls:** list rows 32 px (compact) or 40 px (comfortable); sidebar rows 30 px; radius 6 px on controls and 8 px on cards.
+
+## 2. Screens
+
+### 2.1 Workspace
+
+- **Title bar:**
+  - a workspace switcher showing the site name and host;
+  - a centred search button reading `Search issues, keys, commands…` with `Ctrl K` key caps, which opens Quick lookup;
+  - sync and settings icon buttons with accessible labels;
+  - the signed-in user's initials.
+- **Sidebar:**
+  - sections `MY WORK` (Assigned to me, Recent, Favourites), `PROJECTS` and `SAVED SEARCHES`;
+  - each project row has a coloured initial tile, a name and its key in mono;
+  - an expanded project shows All issues, In progress, Open bugs, Releases and Hierarchy;
+  - a `Local index` card at the bottom shows the policy state, an accent progress bar and `{issues} issues · {comments} comments`.
+- **Issue list:**
+  - breadcrumb `Project / View`, followed by the loaded-results summary (section 3);
+  - a filter chip row and a `Sort: Updated ↓` control;
+  - a column header row: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.;
+  - each row shows the key (mono), type icon, a summary truncated with an ellipsis, the status pill, priority icon, assignee initials and a relative age;
+  - the footer shows the loaded summary, `↑ ↓ move · Enter open` and a `Load next page` button.
+- **Inspector:**
+  - the tab strip shows issue keys; a tab with a retained draft shows an `accent` dot labelled "Unsaved draft"; a `+` button opens a new tab;
+  - the header shows a type icon, `{Type} · {Project} /`, the key, and `Copy link` and `Open in Jira ↗` buttons;
+  - the summary is a heading;
+  - three field cards (Status, Priority, Assignee) act as dropdown buttons: Status opens the valid transitions, Assignee opens assignable users;
+  - a labels row ends with `Reporter {name} · Updated {age} ago`;
+  - `DESCRIPTION` renders the ADF;
+  - unsupported nodes render as a dashed placeholder: `Unsupported block: {node type}` and `not shown, preserved unchanged on save`;
+  - `LINKED ISSUES` rows show the relation, key, summary and status;
+  - a `Comments {n}` / `History` tab pair sits beside a freshness label (section 3);
+  - the comment composer has a visible label, the hint `Draft kept locally until you submit`, `Ctrl Enter` and a `Comment` button.
+- **Status bar:**
+  - connection dot and label;
+  - `Last sync {age} ago`;
+  - per-project index state (section 3);
+  - the busy label while sync runs;
+  - `{n} errors`;
+  - the policy label on the right.
+
+### 2.2 Quick lookup
+
+A 640 px dialog sits 96 px from the top over a dimmed workspace (`rgba(6,7,8,.62)`), with an input in mono.
+
+Its groups are:
+
+- **`ISSUES · CACHED`:** each row shows the key with the matched prefix in `accent`, the summary, the status and its age.
+- **`NOT CACHED`:** `Look up {QUERY} on {host}`, labelled `Server fallback`, shown only when the query looks like an issue key.
+- **`COMMANDS`:** `Search content for “{query}”` with `Ctrl Shift F`, and `Go to project: {name}` for each project whose key or name starts with the query.
+
+The footer shows `↑ ↓ navigate`, `Enter open in tab` and the index freshness.
+
+### 2.3 Content search
+
+A 1040 × 720 px dialog sits 64 px from the top. A segmented `Local index` / `Live Jira (JQL)` control separates the two sources; they are never merged.
+
+- **Filter row:** `Projects`, `Fields`, `Status` and `Updated` chips, plus a summary: `{n} matches in {m} issues · {ms} ms · ranked by relevance`.
+- **Local results:**
+  - the left column groups excerpts by issue, with a header showing the key, summary and status;
+  - each excerpt shows its field caption (`SUMMARY`, `DESCRIPTION`, `COMMENT`), its author and date, and the snippet with the matched term highlighted (`#4A2E19` background, `#FFD2B0` text);
+  - the right column previews the selected excerpt in context, with `Open at match` and `Open in new tab`;
+  - a `Coverage of this search` panel lists each indexed project's state and ends with `Cached content only — not every issue on the server. Use Live Jira for server-wide text search.`
+- **Live results:**
+  - the generated JQL is shown in mono;
+  - then `Results from {host} · page {n} · Jira matches whole words, not substrings`;
+  - then result rows.
+
+### 2.4 Releases
+
+The middle pane has the header `{Project} / Releases` and an `Active & recent` / `Archived {n}` toggle.
+
+- **Timeline:**
+  - month labels, and one lane per dated version;
+  - each bar runs from start date to release date in its state colour; the selected bar is filled and ringed;
+  - a 2 px `accent` today line with a `Today · {d MMM}` tag;
+  - clicking a bar selects that version.
+- **List:** VERSION (name in mono, description below), STATE pill, PROGRESS (a split bar, done `#4CB57A` then in progress `#5A9BF6` on `#24272C`, captioned `{done} of {total} done`), RELEASE DATE (date plus timing label).
+- **Detail pane:**
+  - state pill, `{Project} · fix version` and `Open in Jira ↗`;
+  - the name in mono, with the description;
+  - date cards for Start, Release date and Timing;
+  - a 10 px split progress bar with a legend: Done, In progress, To do;
+  - `{total} issues · counted from Jira {hh:mm}`;
+  - a warning box for unreleased versions with open issues: `{n} issues are not done.`;
+  - a `NOT DONE` list, then `Show {n} done issues`;
+  - `RELEASE NOTES`, built from issue summaries and grouped by type, with `Copy as Markdown`.
+
+### 2.5 Epic hierarchy
+
+The sidebar collapses to the icon rail. The left pane (380 px basis) shows `{Project} / Hierarchy`, `{e} epics · {n} issues`, a tree filter and `Expand all`. The tree has epics at level 1, child issues at level 2 and sub-tasks at level 3; each row shows a chevron, type icon, key, summary and status. A `No epic` group comes last.
+
+The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks.
+
+The graph's geometry, in logical pixels, is:
+
+| Element | Rule |
+|---|---|
+| Epic card | 260 × 72, top 40, centred horizontally |
+| Child cards | 150 × 76, top 176, gap 36, row centred |
+| Graph width | `max(children·150 + (children−1)·36 + 56, 700)` |
+| Tree lines | epic bottom-centre down to y 144; a bus at y 144 from the first to the last child centre; a drop at each child centre from 144 to 176 |
+| Sub-tasks | 112 × 32, left = child left + 22, top = 272 + 42·j |
+| Sub-task rail | x = child left + 10, from y 252 to the last sub-task's centre, with a tick into each sub-task's centre |
+| Adjacent block (left to right) | a straight arrow at y = child top + 50, from the source's right edge to 1 px before the target's left edge |
+| Any other block | leaves the source at x = left + 142 (a strip kept clear of sub-tasks), runs down to lane y = content bottom + 16 + 12·k, across to x = target left + 142, then up to the target's bottom edge |
+| Graph height | last lane y (or content bottom when there are no lanes) + 28 |
+
+Block arrows are 2 px, dashed 5/4, `#F0954A`, with a filled head. Tree lines are 1.5 px `#4A5059`.
+
+Clicking a card selects it; the selected card gets a 2 px `accent` ring. The bottom detail panel shows:
+
+- key, type, status and assignee;
+- the summary;
+- `Blocked by` and `Blocks` lists, which include links outside the epic, marked `outside this epic`;
+- an `Open in tab` button.
+
+## 3. Copy derived from data
+
+| Situation | Copy |
+|---|---|
+| More pages on the server, total unknown | `{loaded} loaded · more on server` |
+| Last page reached | `{loaded} loaded · all results` |
+| Approximate total known | `{loaded} of {total} loaded` |
+| Relative age | under 1 minute `now`; under 1 hour `{m}m`; under 1 day `{h}h`; under 7 days `{d}d`; under 8 weeks `{w}w`; otherwise `{d} {Mon}` |
+| Freshness: live | `Fresh from server · {HH:MM}` |
+| Freshness: cache | `Cached · {age} old` |
+| Freshness: demo | `Demo data` |
+| Project index: complete | `{KEY} full` |
+| Project index: comments partial | `{KEY} comments partial` |
+| Project index: last sync failed | `{KEY} sync failed` |
+| Timing: unreleased | `in {n} days`, `tomorrow`, `today` |
+| Timing: overdue | `{n} days overdue`, `1 day overdue` |
+| Timing: released or archived | `released` |
+| Timing: no release date | `no release date` |
+
+## 4. Accessibility
+
+- **Real controls:** every clickable element is a real control with keyboard focus, and icon-only buttons carry accessible labels.
+- **Colour:** status, version state and priority always carry text or an accessible label as well as colour.
+- **Overlays:** they trap focus and close with `Esc`.
+- **Keyboard:** the tree supports arrow-key expand and collapse; in the graph, `Enter` opens the selected card in a tab.
+- **Narrow windows:** panes stack in wrapping order; the graph scrolls horizontally.
+
+## 5. Deviations from the canvas mock-ups
+
+These are deliberate, because the data the mock-ups showed is not available through the API:
+
+- **Status colours:** "In review" shares the `InProgress` colours, because Jira guarantees only status categories.
+- **Totals:** list totals like "50 of 128" appear only when the server returns an approximate total.
+- **Coverage figures:** a percentage such as "PLAT 62%" is replaced by complete, partial or failed, because the server total is unknown to the cache.
+- **Sidebar counts:** shown only for views whose results are already loaded.
+- **Release writes:** `Release…`, `Archive…` and `Edit dates` are deferred to a later plan; the first slice is read-only.
+- **Graph tools:** zoom and Fit are deferred, so the graph renders at 100% and scrolls.
+- **Other deferred controls:** `Group`, `Columns`, `Run as JQL` and `open beside` in Quick lookup, and `Add child issue`.

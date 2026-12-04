@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Epic hierarchy</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0F1012}
+a{color:#F08A4B}a:hover{color:#F6A877}
+button{font:inherit;color:inherit;cursor:pointer}
+.row:hover,.ghost:hover{background:#1C1F23 !important}
+.node:hover{border-color:#4A5059 !important}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #F08A4B;outline-offset:2px}
+kbd{font-family:'JetBrains Mono',monospace;font-size:11px;padding:1px 5px;border:1px solid #33373D;border-radius:4px;color:#B4BAC1;background:#181A1D}
+</style>
+</helmet>
+<div style="min-height: 900px; display: flex; flex-direction: column; background: #0F1012; color: #E6E7E9; font-family: Inter, system-ui, sans-serif; font-size: 13px; line-height: 1.45">
+
+<header style="height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 0 12px; background: #121316; border-bottom: 1px solid #24272C">
+  <span style="width: 22px; height: 22px; margin-left: 4px; border-radius: 5px; background: {{accent}}; display: grid; place-items: center; color: #1A0E06; font-weight: 700; font-size: 12px">R</span>
+  <span style="font-weight: 600">Demo Workspace</span>
+  <div style="flex: 1; display: flex; justify-content: center; min-width: 0">
+    <a href="QuickLookup.dc.html" style="width: 100%; max-width: 520px; height: 32px; box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid #2A2E34; border-radius: 7px; background: #17191C; color: #9AA1A9; text-decoration: none">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+      <span style="flex: 1">Search issues, keys, commands…</span><kbd>Ctrl</kbd><kbd>K</kbd>
+    </a>
+  </div>
+  <span aria-label="Signed in as Priya Nair" style="width: 28px; height: 28px; border-radius: 50%; background: #2B3A55; color: #CFE0FF; display: grid; place-items: center; font-size: 11px; font-weight: 600">PN</span>
+</header>
+
+<div style="flex: 1; display: flex; flex-wrap: wrap; min-height: 0">
+
+<nav aria-label="Sidebar (collapsed, Ctrl B to expand)" style="flex: 0 0 52px; height: 824px; box-sizing: border-box; padding: 10px 0; background: #121316; border-right: 1px solid #24272C; display: flex; flex-direction: column; align-items: center; gap: 6px">
+  <a href="Main.dc.html" aria-label="Issues" class="ghost" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; color: #9AA1A9"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"></path></svg></a>
+  <a href="Hierarchy.dc.html" aria-label="Hierarchy" aria-current="page" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; background: #22252A; color: {{accent}}"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"></rect><rect x="3" y="16" width="6" height="5" rx="1"></rect><rect x="15" y="16" width="6" height="5" rx="1"></rect><path d="M12 8v4M6 16v-4h12v4"></path></svg></a>
+  <a href="Releases.dc.html" aria-label="Releases" class="ghost" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; color: #9AA1A9"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 12 12 20l-9-9V3h8Z"></path><circle cx="7.5" cy="7.5" r="1.5"></circle></svg></a>
+  <a href="ContentSearch.dc.html" aria-label="Content search" class="ghost" style="width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; color: #9AA1A9"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7"></path><circle cx="17" cy="16" r="3"></circle><path d="m21 20-1.8-1.8"></path></svg></a>
+</nav>
+
+<section aria-label="Issue tree" style="flex: 1 1 380px; min-width: 0; height: 824px; display: flex; flex-direction: column; background: #15171A; border-right: 1px solid #24272C">
+  <div style="padding: 14px 14px 10px; display: flex; flex-direction: column; gap: 10px; border-bottom: 1px solid #24272C">
+    <div style="display: flex; align-items: baseline; gap: 8px"><span style="color: #9AA1A9">Architecture</span><span style="color: #5C636B">/</span><h1 style="margin: 0; font-size: 15px; font-weight: 600">Hierarchy</h1><span style="flex: 1"></span><span style="font-size: 12px; color: #9AA1A9">3 epics · 16 issues</span></div>
+    <div style="display: flex; gap: 6px">
+      <label for="tf" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Filter tree</label>
+      <input id="tf" placeholder="Filter tree…" style="flex: 1; min-width: 0; height: 28px; box-sizing: border-box; padding: 0 10px; border: 1px solid #2A2E34; border-radius: 6px; background: #101113; color: #E6E7E9; font: inherit; font-size: 12px">
+      <button type="button" class="ghost" style="height: 28px; padding: 0 10px; border: 1px solid #2A2E34; border-radius: 6px; background: transparent; font-size: 12px; color: #C5CAD0">Expand all</button>
+    </div>
+  </div>
+  <div role="tree" aria-label="Epics and child issues" style="flex: 1; overflow: auto; min-height: 0; padding: 6px">
+    <sc-for list="{{rows}}" as="r" hint-placeholder-count="12">
+      <button type="button" role="treeitem" aria-level="{{r.level}}" aria-expanded="{{r.expanded}}" aria-selected="{{r.selected}}" class="row" onClick="{{r.pick}}" style="width: 100%; display: flex; align-items: center; gap: 8px; height: {{r.height}}; padding: 0 10px 0 {{r.indent}}; border: 0; border-radius: 6px; background: {{r.bg}}; box-shadow: {{r.ring}}; text-align: left">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#8A9199" stroke-width="2.5" aria-hidden="true" style="flex-shrink: 0"><path d="{{r.chevron}}"></path></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="{{r.typeColor}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="{{r.type}}" style="flex-shrink: 0"><path d="{{r.typePath}}"></path></svg>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{r.keyColor}}; flex-shrink: 0">{{r.key}}</span>
+        <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: {{r.weight}}">{{r.summary}}</span>
+        <span style="display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 11px; color: {{r.statusText}}"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{r.statusDot}}"></span>{{r.statusShort}}</span>
+      </button>
+    </sc-for>
+    <button type="button" class="row" aria-expanded="false" style="width: 100%; display: flex; align-items: center; gap: 8px; height: 34px; margin-top: 6px; padding: 0 10px; border: 0; border-top: 1px solid #24272C; border-radius: 0; background: transparent; text-align: left; color: #9AA1A9">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#8A9199" stroke-width="2.5" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>No epic<span style="flex: 1"></span><span style="font-size: 11px">3 issues</span>
+    </button>
+  </div>
+</section>
+
+<section aria-label="Epic graph" style="flex: 999 1 620px; min-width: 0; height: 824px; display: flex; flex-direction: column; background: #111214">
+  <div style="min-height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 16px; border-bottom: 1px solid #24272C">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#B48EF0" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7Z"></path></svg>
+    <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C5CAD0">{{epic.key}}</span>
+    <span style="font-weight: 600">{{epic.summary}}</span>
+    <span style="display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #9AA1A9"><span style="display: inline-flex; width: 72px; height: 5px; border-radius: 3px; overflow: hidden; background: #2A2E34"><span style="width: {{epic.donePct}}; background: #4CB57A"></span></span>{{epic.done}} of {{epic.total}} done</span>
+    <span style="flex: 1"></span>
+    <span style="display: inline-flex; align-items: center; gap: 12px; font-size: 11.5px; color: #9AA1A9">
+      <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 18px; height: 2px; background: #4A5059"></span>child</span>
+      <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 18px; border-top: 2px dashed #F0954A"></span>blocks</span>
+    </span>
+    <div role="group" aria-label="Zoom" style="display: flex; border: 1px solid #2A2E34; border-radius: 6px; overflow: hidden; font-size: 12px">
+      <button type="button" class="ghost" aria-label="Zoom out" style="width: 28px; height: 26px; border: 0; background: transparent; color: #C5CAD0">−</button>
+      <span style="display: grid; place-items: center; padding: 0 8px; color: #9AA1A9; border-left: 1px solid #2A2E34; border-right: 1px solid #2A2E34">100%</span>
+      <button type="button" class="ghost" aria-label="Zoom in" style="width: 28px; height: 26px; border: 0; background: transparent; color: #C5CAD0">+</button>
+      <button type="button" class="ghost" style="height: 26px; padding: 0 9px; border: 0; border-left: 1px solid #2A2E34; background: transparent; color: #C5CAD0">Fit</button>
+    </div>
+  </div>
+
+  <div style="flex: 1; min-height: 0; overflow: auto; background-color: #111214; background-image: radial-gradient(#23262B 1px, transparent 1px); background-size: 20px 20px">
+    <div style="position: relative; width: {{host.w}}; height: {{host.h}}; margin: 0 auto">
+      <svg aria-hidden="true" width="{{host.wn}}" height="{{host.hn}}" style="position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none">
+        <path d="{{treePath}}" fill="none" stroke="#4A5059" stroke-width="1.5"></path>
+        <path d="{{depPath}}" fill="none" stroke="#F0954A" stroke-width="2" stroke-dasharray="5 4"></path>
+        <path d="{{depHeads}}" fill="#F0954A" stroke="none"></path>
+      </svg>
+      <button type="button" class="node" onClick="{{epic.pick}}" aria-pressed="{{epic.selected}}" style="position: absolute; left: {{epic.left}}; top: 40px; width: 260px; height: 72px; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 4px; padding: 0 14px; border: 1px solid #4B3A66; border-radius: 10px; background: #1E1828; box-shadow: {{epic.ring}}; text-align: left">
+        <span style="display: flex; align-items: center; gap: 8px; font-size: 11px; color: #D9B8FA"><span style="font-weight: 600; letter-spacing: .06em">EPIC</span><span style="font-family: 'JetBrains Mono', monospace">{{epic.key}}</span><span style="flex: 1"></span><span>{{epic.status}}</span></span>
+        <span style="font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{epic.summary}}</span>
+      </button>
+      <sc-for list="{{nodes}}" as="n" hint-placeholder-count="5">
+        <button type="button" class="node" onClick="{{n.pick}}" aria-pressed="{{n.selected}}" style="position: absolute; left: {{n.left}}; top: 176px; width: 150px; height: 76px; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid #2E3238; border-radius: 9px; background: #191B1F; box-shadow: {{n.ring}}; text-align: left">
+          <span style="display: flex; align-items: center; gap: 6px; font-size: 11px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="{{n.typeColor}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="{{n.type}}"><path d="{{n.typePath}}"></path></svg><span style="font-family: 'JetBrains Mono', monospace; color: #C5CAD0">{{n.key}}</span><span style="flex: 1"></span><span style="width: 18px; height: 18px; border-radius: 50%; background: {{n.avatarBg}}; display: grid; place-items: center; font-size: 8.5px; font-weight: 600">{{n.who}}</span></span>
+          <span style="font-size: 12px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical">{{n.summary}}</span>
+          <span style="margin-top: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: {{n.statusText}}"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{n.statusDot}}"></span>{{n.status}}</span>
+        </button>
+      </sc-for>
+      <sc-for list="{{subs}}" as="s" hint-placeholder-count="4">
+        <button type="button" class="node" onClick="{{s.pick}}" aria-pressed="{{s.selected}}" style="position: absolute; left: {{s.left}}; top: {{s.top}}; width: 128px; height: 32px; box-sizing: border-box; display: flex; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid #2A2E34; border-radius: 7px; background: #16181B; box-shadow: {{s.ring}}; text-align: left; font-size: 11px">
+          <span style="width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: {{s.statusDot}}" role="img" aria-label="{{s.status}}"></span>
+          <span style="min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #C5CAD0">{{s.summary}}</span>
+        </button>
+      </sc-for>
+    </div>
+  </div>
+
+  <div style="flex-shrink: 0; display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; padding: 14px 16px; border-top: 1px solid #24272C; background: #131417">
+    <div style="flex: 1; min-width: 260px; display: flex; flex-direction: column; gap: 4px">
+      <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #9AA1A9"><span style="font-family: 'JetBrains Mono', monospace; color: {{accent}}">{{sel.key}}</span><span>{{sel.type}}</span><span>·</span><span style="color: {{sel.statusText}}">{{sel.status}}</span><span>·</span><span>{{sel.whoName}}</span></div>
+      <div style="font-size: 15px; font-weight: 600">{{sel.summary}}</div>
+      <div style="font-size: 12px; color: #9AA1A9">{{sel.note}}</div>
+    </div>
+    <div style="display: flex; gap: 8px; align-self: center">
+      <a href="Main.dc.html" style="height: 30px; display: inline-flex; align-items: center; padding: 0 12px; border-radius: 6px; background: {{accent}}; color: #1A0E06; font-weight: 600; font-size: 12px; text-decoration: none">Open in tab</a>
+      <button type="button" class="ghost" style="height: 30px; padding: 0 12px; border: 1px solid #2A2E34; border-radius: 6px; background: transparent; font-size: 12px; color: #C5CAD0">Add child issue</button>
+    </div>
+  </div>
+</section>
+</div>
+
+<footer style="height: 28px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 12px; background: #101113; border-top: 1px solid #24272C; font-size: 11.5px; color: #9AA1A9; overflow-x: auto; white-space: nowrap">
+  <span style="display: inline-flex; align-items: center; gap: 6px; color: #8FD8AE"><span style="width: 7px; height: 7px; border-radius: 50%; background: #4CB57A"></span>Connected</span>
+  <span>Hierarchy from parent and issue links · fetched 14:32</span>
+  <span>0 errors</span>
+  <span style="flex: 1"></span>
+  <span><kbd>←</kbd> <kbd>→</kbd> collapse / expand · <kbd>Enter</kbd> open</span>
+</footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F08A4B","options":["#F08A4B","#E5A54B","#6EA8FE","#9C8CF5"]},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { epic: 'ARCH-125', node: 'ARCH-124' }; }
+  renderVals() {
+    const accent = this.props.accent ?? '#F08A4B';
+    const T = {
+      Epic: ['#B48EF0', 'M13 2 4 14h7l-1 8 9-12h-7Z'], Story: ['#4CB57A', 'M6 3h12v18l-6-4-6 4Z'],
+      Task: ['#5A9BF6', 'M4 4h16v16H4Z M8 12l3 3 5-6'], Bug: ['#F06A5A', 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z M12 8v5 M12 16v.5'],
+      'Sub-task': ['#8B949E', 'M6 6h12v12H6Z']
+    };
+    const S = { 'To do': ['#8B949E', '#C9CED4'], 'In progress': ['#5A9BF6', '#9EC5FF'], 'In review': ['#C08BF0', '#D9B8FA'], 'Done': ['#4CB57A', '#8FD8AE'] };
+    const P = { PN: ['Priya Nair', '#2B3A55'], TO: ['Tom Okafor', '#2D4236'], ML: ['Mei Lin', '#3B2D4D'], SK: ['Sam Kowalski', '#4A3524'], '–': ['Unassigned', '#24272C'] };
+    const E = [
+      { key: 'ARCH-125', summary: 'Order event platform', status: 'In progress', who: 'PN', deps: [[0, 1, 'ARCH-124 blocks ARCH-121'], [2, 3, 'ARCH-119 blocks ARCH-126']], kids: [
+        ['ARCH-124', 'Story', 'Design event integration for the order lifecycle', 'In progress', 'PN', [['ARCH-140', 'Draft event contract', 'Done'], ['ARCH-141', 'Outbox publisher spike', 'Done'], ['ARCH-142', 'Consumer de-dup guide', 'In progress']]],
+        ['ARCH-121', 'Story', 'Canonical data model for shipments', 'In progress', 'ML', [['ARCH-143', 'Map carrier fields', 'In progress']]],
+        ['ARCH-119', 'Bug', 'Deadlock in outbox relay under load', 'To do', '–', []],
+        ['ARCH-126', 'Task', 'Consumer lag alerts', 'In progress', 'TO', [['ARCH-144', 'Lag SLO thresholds', 'To do'], ['ARCH-145', 'Alert routing', 'To do']]],
+        ['ARCH-112', 'Bug', 'Null timestamps from webhook replay', 'Done', 'ML', []]
+      ] },
+      { key: 'ARCH-116', summary: 'GraphQL federation rollout', status: 'In progress', who: 'SK', deps: [[1, 2, 'ARCH-131 blocks ARCH-110']], kids: [
+        ['ARCH-130', 'Task', 'Gateway query planner limits', 'In progress', 'SK', [['ARCH-146', 'Depth limit config', 'Done'], ['ARCH-147', 'Cost analysis rules', 'In progress']]],
+        ['ARCH-131', 'Story', 'Subgraph ownership map', 'To do', 'PN', []],
+        ['ARCH-110', 'Story', 'Schema registry compatibility checks', 'To do', 'SK', []],
+        ['ARCH-133', 'Story', 'Federated auth context', 'In review', 'TO', [['ARCH-148', 'Token claims mapping', 'Done']]]
+      ] },
+      { key: 'ARCH-102', summary: 'Observability baseline', status: 'Done', who: 'TO', deps: [], kids: [
+        ['ARCH-104', 'Story', 'Trace propagation across async hops', 'In review', '–', []],
+        ['ARCH-105', 'Task', 'Structured log fields', 'Done', 'TO', []],
+        ['ARCH-106', 'Task', 'Error budget alerts', 'Done', 'ML', []]
+      ] }
+    ];
+    const short = { 'To do': 'To do', 'In progress': 'Doing', 'In review': 'Review', 'Done': 'Done' };
+    const cur = E.find((e) => e.key === this.state.epic) ?? E[0];
+    const lookup = {};
+    const rows = [];
+    const rowOf = (level, key, type, summary, status, extra) => {
+      const selected = key === this.state.node;
+      return {
+        level, key, type, summary, statusShort: short[status],
+        statusDot: S[status][0], statusText: S[status][1],
+        typeColor: T[type][0], typePath: T[type][1],
+        indent: (10 + (level - 1) * 20) + 'px', height: level === 1 ? '36px' : '30px',
+        weight: level === 1 ? '600' : '400', selected,
+        bg: selected ? '#20242A' : 'transparent', ring: selected ? 'inset 2px 0 0 ' + accent : 'none',
+        keyColor: selected ? accent : '#9AA1A9', ...extra
+      };
+    };
+    E.forEach((e) => {
+      const open = e === cur;
+      rows.push(rowOf(1, e.key, 'Epic', e.summary, e.status, { expanded: open, chevron: open ? 'm6 9 6 6 6-6' : 'm9 6 6 6-6 6', pick: () => this.setState({ epic: e.key, node: e.key }) }));
+      lookup[e.key] = { key: e.key, type: 'Epic', summary: e.summary, status: e.status, who: e.who, note: e.kids.length + ' child issues · ' + e.deps.length + ' blocking links inside the epic' };
+      e.kids.forEach(([key, type, summary, status, who, subs]) => {
+        lookup[key] = { key, type, summary, status, who, note: subs.length ? subs.length + ' sub-tasks' : 'No sub-tasks' };
+        subs.forEach(([sk, ss, st]) => { lookup[sk] = { key: sk, type: 'Sub-task', summary: ss, status: st, who: who, note: 'Sub-task of ' + key }; });
+        if (!open) return;
+        rows.push(rowOf(2, key, type, summary, status, { expanded: subs.length ? true : null, chevron: subs.length ? 'm6 9 6 6 6-6' : '', pick: () => this.setState({ node: key }) }));
+        subs.forEach(([sk, ss, st]) => rows.push(rowOf(3, sk, 'Sub-task', ss, st, { expanded: null, chevron: '', pick: () => this.setState({ node: sk }) })));
+      });
+    });
+    cur.deps.forEach(([a, b, text]) => {
+      const ka = cur.kids[a][0], kb = cur.kids[b][0];
+      lookup[ka].note += ' · blocks ' + kb;
+      lookup[kb].note += ' · blocked by ' + ka;
+    });
+
+    const CW = 150, GAP = 36, M = 28, n = cur.kids.length;
+    const rowW = n * CW + (n - 1) * GAP;
+    const maxSubs = Math.max(0, ...cur.kids.map((k) => k[5].length));
+    const W = Math.max(rowW + 2 * M, 700), H = 272 + maxSubs * 42 + M;
+    const x0 = (W - rowW) / 2, ex = W / 2;
+    const ring = (k) => k === this.state.node ? '0 0 0 2px #111214, 0 0 0 4px ' + accent : 'none';
+    let tree = 'M ' + ex + ' 112 L ' + ex + ' 144 M ' + (x0 + CW / 2) + ' 144 L ' + (x0 + rowW - CW / 2) + ' 144';
+    const nodes = [], subs = [];
+    cur.kids.forEach(([key, type, summary, status, who, sk], i) => {
+      const left = x0 + i * (CW + GAP), cx = left + CW / 2;
+      tree += ' M ' + cx + ' 144 L ' + cx + ' 176';
+      nodes.push({ key, type, summary, status, who, left: left + 'px', selected: key === this.state.node, ring: ring(key),
+        typeColor: T[type][0], typePath: T[type][1], statusDot: S[status][0], statusText: S[status][1], avatarBg: P[who][1],
+        pick: () => this.setState({ node: key }) });
+      if (sk.length) {
+        const rx = left + 10, lastY = 272 + (sk.length - 1) * 42 + 16;
+        tree += ' M ' + rx + ' 252 L ' + rx + ' ' + lastY;
+        sk.forEach(([k2, s2, st2], j) => {
+          const top = 272 + j * 42;
+          tree += ' M ' + rx + ' ' + (top + 16) + ' L ' + (left + 22) + ' ' + (top + 16);
+          subs.push({ key: k2, summary: s2, status: st2, left: (left + 22) + 'px', top: top + 'px', statusDot: S[st2][0],
+            selected: k2 === this.state.node, ring: ring(k2), pick: () => this.setState({ node: k2 }) });
+        });
+      }
+    });
+    let dep = '', heads = '';
+    cur.deps.forEach(([a, b]) => {
+      const x1 = x0 + a * (CW + GAP) + CW, x2 = x0 + b * (CW + GAP) - 1, y = 226;
+      dep += ' M ' + x1 + ' ' + y + ' L ' + (x2 - 6) + ' ' + y;
+      heads += ' M ' + (x2 - 8) + ' ' + (y - 5) + ' L ' + x2 + ' ' + y + ' L ' + (x2 - 8) + ' ' + (y + 5) + ' Z';
+    });
+    const done = cur.kids.filter((k) => k[3] === 'Done').length;
+    const s = lookup[this.state.node] ?? lookup[cur.key];
+    return {
+      accent, rows, nodes, subs, treePath: tree, depPath: dep || 'M 0 0', depHeads: heads || 'M 0 0',
+      host: { w: W + 'px', h: H + 'px', wn: W, hn: H },
+      epic: { key: cur.key, summary: cur.summary, status: cur.status, done, total: n, donePct: (done / n * 100) + '%',
+        left: (ex - 130) + 'px', selected: this.state.node === cur.key, ring: ring(cur.key), pick: () => this.setState({ node: cur.key }) },
+      sel: { ...s, statusText: S[s.status][1], whoName: P[s.who][0] }
+    };
+  }
+}
+</script>
+</body>
+</html>

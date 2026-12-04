@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Content search</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0F1012}
+button{font:inherit;color:inherit;cursor:pointer}
+.hit:hover{background:#1C1F23 !important}
+input:focus-visible,button:focus-visible{outline:2px solid #F08A4B;outline-offset:-2px}
+kbd{font-family:'JetBrains Mono',monospace;font-size:11px;padding:1px 5px;border:1px solid #33373D;border-radius:4px;color:#B4BAC1;background:#181A1D}
+mark{background:#4A2E19;color:#FFD2B0;border-radius:3px;padding:0 2px}
+</style>
+</helmet>
+<div style="position: relative; min-height: 900px; overflow: hidden; font-family: Inter, system-ui, sans-serif; font-size: 13px; color: #E6E7E9">
+  <div aria-hidden="true" style="pointer-events: none"><dc-import name="Main" hint-size="100%,900px"></dc-import></div>
+  <div style="position: absolute; inset: 0; background: rgba(6,7,8,.62); display: flex; justify-content: center; align-items: flex-start; padding: 64px 16px 0">
+    <div role="dialog" aria-label="Content search" style="width: 100%; max-width: 1040px; height: 720px; display: flex; flex-direction: column; border: 1px solid #33373D; border-radius: 12px; background: #17191C; box-shadow: 0 24px 64px rgba(0,0,0,.55); overflow: hidden">
+
+      <div style="display: flex; align-items: center; gap: 10px; padding: 0 16px; height: 52px; border-bottom: 1px solid #26292E">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7"></path><circle cx="17" cy="16" r="3"></circle><path d="m21 20-1.8-1.8"></path></svg>
+        <label for="cs" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Search summaries, descriptions and comments</label>
+        <input id="cs" value="deadlock" autocomplete="off" style="flex: 1; height: 50px; border: 0; background: transparent; color: #F4F5F6; font: inherit; font-size: 16px">
+        <div role="tablist" aria-label="Search source" style="display: flex; padding: 3px; gap: 2px; border-radius: 8px; background: #101113; border: 1px solid #26292E">
+          <button type="button" role="tab" aria-selected="{{isLocal}}" onClick="{{toLocal}}" style="height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: {{localBg}}; color: {{localColor}}; font-size: 12px; font-weight: 500">Local index</button>
+          <button type="button" role="tab" aria-selected="{{isLive}}" onClick="{{toLive}}" style="height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: {{liveBg}}; color: {{liveColor}}; font-size: 12px; font-weight: 500">Live Jira (JQL)</button>
+        </div>
+        <kbd>Esc</kbd>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid #26292E; font-size: 12px">
+        <button type="button" style="height: 26px; padding: 0 9px; border: 1px solid #2A2E34; border-radius: 6px; background: #1A1C20; color: #C5CAD0">Projects: ARCH, PLAT, INT ▾</button>
+        <button type="button" style="height: 26px; padding: 0 9px; border: 1px solid #2A2E34; border-radius: 6px; background: #1A1C20; color: #C5CAD0">Fields: All ▾</button>
+        <button type="button" style="height: 26px; padding: 0 9px; border: 1px dashed #33373D; border-radius: 6px; background: transparent; color: #9AA1A9">Status ▾</button>
+        <button type="button" style="height: 26px; padding: 0 9px; border: 1px dashed #33373D; border-radius: 6px; background: transparent; color: #9AA1A9">Updated ▾</button>
+        <span style="flex: 1"></span>
+        <sc-if value="{{isLocal}}" hint-placeholder-val="{{ true }}"><span style="color: #9AA1A9">5 matches in 3 issues · 4 ms · ranked by relevance</span></sc-if>
+        <sc-if value="{{isLive}}" hint-placeholder-val="{{ false }}"><span style="color: #9AA1A9">7 server results · Jira text rules apply</span></sc-if>
+      </div>
+
+      <sc-if value="{{isLocal}}" hint-placeholder-val="{{ true }}">
+      <div style="flex: 1; min-height: 0; display: flex">
+        <div style="flex: 1 1 52%; min-width: 0; overflow: auto; padding: 8px; border-right: 1px solid #26292E; display: flex; flex-direction: column; gap: 10px">
+          <sc-for list="{{groups}}" as="g" hint-placeholder-count="3">
+            <div style="display: flex; flex-direction: column; gap: 2px">
+              <div style="display: flex; align-items: center; gap: 10px; padding: 6px 10px">
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{accent}}">{{g.key}}</span>
+                <span style="flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{g.summary}}</span>
+                <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: {{g.statusText}}"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{g.statusDot}}"></span>{{g.status}}</span>
+              </div>
+              <sc-for list="{{g.hits}}" as="h" hint-placeholder-count="2">
+                <button type="button" class="hit" onClick="{{h.pick}}" aria-pressed="{{h.selected}}" style="display: flex; flex-direction: column; gap: 3px; padding: 8px 10px 8px 22px; border: 0; border-radius: 7px; background: {{h.bg}}; box-shadow: {{h.ring}}; text-align: left">
+                  <span style="display: flex; gap: 8px; font-size: 11px; color: #9AA1A9"><span style="font-weight: 600; letter-spacing: .04em; color: #C5CAD0">{{h.field}}</span><span>{{h.meta}}</span></span>
+                  <span style="font-size: 12.5px; line-height: 1.5; color: #D5D9DE">{{h.pre}}<mark>{{h.term}}</mark>{{h.post}}</span>
+                </button>
+              </sc-for>
+            </div>
+          </sc-for>
+        </div>
+
+        <div style="flex: 1 1 48%; min-width: 0; overflow: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; background: #141518">
+          <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #9AA1A9">
+            <span style="font-family: 'JetBrains Mono', monospace; color: #E6E7E9">{{sel.key}}</span><span>·</span><span>{{sel.field}}</span><span>·</span><span>{{sel.meta}}</span>
+          </div>
+          <div style="font-size: 16px; font-weight: 600; line-height: 1.35">{{sel.summary}}</div>
+          <div style="padding: 14px 16px; border: 1px solid #26292E; border-radius: 8px; background: #17191C; font-size: 13px; line-height: 1.65; color: #D5D9DE">{{sel.ctxA}}<mark>{{sel.term}}</mark>{{sel.ctxB}}</div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <button type="button" style="height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: {{accent}}; color: #1A0E06; font-weight: 600; font-size: 12px">Open at match</button>
+            <button type="button" style="height: 30px; padding: 0 12px; border: 1px solid #2A2E34; border-radius: 6px; background: transparent; font-size: 12px; color: #C5CAD0">Open in new tab</button>
+          </div>
+          <div style="margin-top: auto; padding: 12px 14px; border-radius: 8px; border: 1px solid #26292E; display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: #9AA1A9">
+            <div style="font-weight: 600; color: #C5CAD0">Coverage of this search</div>
+            <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px">
+              <div><div style="color: #E6E7E9">ARCH</div><div style="color: #8FD8AE">Full · comments complete</div></div>
+              <div><div style="color: #E6E7E9">INT</div><div style="color: #8FD8AE">Full · comments complete</div></div>
+              <div><div style="color: #E6E7E9">PLAT</div><div style="color: #F0B27A">62% · comments partial</div></div>
+            </div>
+            <div>Cached content only — not every issue on the server. Use Live Jira for server-wide text search.</div>
+          </div>
+        </div>
+      </div>
+      </sc-if>
+
+      <sc-if value="{{isLive}}" hint-placeholder-val="{{ false }}">
+      <div style="flex: 1; min-height: 0; overflow: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px">
+        <div style="padding: 10px 12px; border: 1px solid #26292E; border-radius: 8px; background: #101113; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #C9D1D9">text ~ "deadlock" AND project IN (ARCH, PLAT, INT) ORDER BY updated DESC</div>
+        <div style="font-size: 12px; color: #9AA1A9">Results from demo.atlassian.net · page 1 · Jira matches whole words, not substrings</div>
+        <sc-for list="{{live}}" as="r" hint-placeholder-count="7">
+          <button type="button" class="hit" style="display: flex; align-items: center; gap: 12px; height: 38px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; text-align: left">
+            <span style="width: 74px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{accent}}">{{r.key}}</span>
+            <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{r.summary}}</span>
+            <span style="font-size: 11.5px; color: #9AA1A9">{{r.where}}</span>
+          </button>
+        </sc-for>
+      </div>
+      </sc-if>
+
+      <div style="display: flex; align-items: center; gap: 16px; height: 36px; flex-shrink: 0; padding: 0 16px; border-top: 1px solid #26292E; background: #141518; font-size: 11.5px; color: #9AA1A9">
+        <span><kbd>↑</kbd> <kbd>↓</kbd> move</span>
+        <span><kbd>Enter</kbd> open at match</span>
+        <span><kbd>Tab</kbd> switch source</span>
+        <span style="flex: 1"></span>
+        <span>Save as search…</span>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F08A4B","options":["#F08A4B","#E5A54B","#6EA8FE","#9C8CF5"]},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { source: 'local', picked: 'h2' }; }
+  renderVals() {
+    const accent = this.props.accent ?? '#F08A4B';
+    const S = { 'To do': ['#8B949E', '#C9CED4'], 'In review': ['#C08BF0', '#D9B8FA'], 'In progress': ['#5A9BF6', '#9EC5FF'] };
+    const data = [
+      { key: 'ARCH-119', summary: 'Deadlock in outbox relay under load', status: 'To do', hits: [
+        { id: 'h1', field: 'SUMMARY', meta: 'exact term', pre: '', post: ' in outbox relay under load',
+          ctxA: '', ctxB: ' in outbox relay under load' },
+        { id: 'h2', field: 'COMMENT', meta: 'Mei Lin · 3 Dec', pre: '…relay and cleanup take row locks in opposite order, a classic ', post: ' once both run…',
+          ctxA: 'Captured pg_locks during the soak test. The relay and the cleanup job take row locks in opposite order, a classic ', ctxB: ' once both run in the same second. Ordering the cleanup by id should fix it; I will pair with Tom tomorrow.' },
+        { id: 'h3', field: 'DESCRIPTION', meta: 'reported 1 Dec', pre: '…reproduced the ', post: ' at 400 msg/s with two relay workers…',
+          ctxA: 'Under sustained load we reproduced the ', ctxB: ' at 400 msg/s with two relay workers. The relay retries, so no events are lost, but p99 latency climbs past 8 s.' }
+      ] },
+      { key: 'PLAT-77', summary: 'Connection pool exhaustion during failover', status: 'In progress', hits: [
+        { id: 'h4', field: 'COMMENT', meta: 'Tom Okafor · 28 Nov', pre: '…not a ', post: ' — the pool never returns connections after…',
+          ctxA: 'Looked again: this is not a ', ctxB: ' — the pool never returns connections after the primary flips, so callers queue until timeout.' }
+      ] },
+      { key: 'ARCH-118', summary: 'PostgreSQL 17 upgrade review', status: 'In review', hits: [
+        { id: 'h5', field: 'DESCRIPTION', meta: 'updated 1d', pre: '…review deadlock_timeout and ', post: ' alerts on the new dashboards…',
+          ctxA: 'Checklist: confirm extension versions, re-run the migration suite, review deadlock_timeout and ', ctxB: ' alerts on the new dashboards before the cut-over.' }
+      ] }
+    ];
+    let sel = null;
+    const groups = data.map((g) => ({
+      key: g.key, summary: g.summary, status: g.status,
+      statusDot: S[g.status][0], statusText: S[g.status][1],
+      hits: g.hits.map((h) => {
+        const selected = h.id === this.state.picked;
+        const out = { ...h, term: 'deadlock', selected,
+          bg: selected ? '#22262C' : 'transparent',
+          ring: selected ? 'inset 2px 0 0 ' + accent : 'none',
+          pick: () => this.setState({ picked: h.id }) };
+        if (h.id === 'h1') out.pre = '';
+        if (h.id === 'h1') out.term = 'Deadlock';
+        if (selected) sel = { ...out, key: g.key, summary: g.summary };
+        return out;
+      })
+    }));
+    const live = [
+      ['ARCH-119', 'Deadlock in outbox relay under load', 'summary, comment'],
+      ['PLAT-77', 'Connection pool exhaustion during failover', 'comment'],
+      ['ARCH-118', 'PostgreSQL 17 upgrade review', 'description'],
+      ['PLAT-64', 'Batch import stalls on lock wait', 'comment'],
+      ['INT-212', 'Retry storm after partner outage', 'comment'],
+      ['PLAT-51', 'Advisory locks for scheduled jobs', 'description'],
+      ['ARCH-87', 'Spike: optimistic locking for inventory', 'comment']
+    ].map(([key, summary, where]) => ({ key, summary, where }));
+    const local = this.state.source === 'local';
+    return {
+      accent, groups, live, sel: sel ?? groups[0].hits[0],
+      isLocal: local, isLive: !local,
+      localBg: local ? '#2A2E34' : 'transparent', liveBg: local ? 'transparent' : '#2A2E34',
+      localColor: local ? '#F4F5F6' : '#9AA1A9', liveColor: local ? '#9AA1A9' : '#F4F5F6',
+      toLocal: () => this.setState({ source: 'local' }),
+      toLive: () => this.setState({ source: 'live' })
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Releases</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0F1012}
+a{color:#F08A4B}a:hover{color:#F6A877}
+button{font:inherit;color:inherit;cursor:pointer}
+.nav:hover,.row:hover,.ghost:hover{background:#1C1F23 !important}
+button:focus-visible,a:focus-visible{outline:2px solid #F08A4B;outline-offset:-2px}
+kbd{font-family:'JetBrains Mono',monospace;font-size:11px;padding:1px 5px;border:1px solid #33373D;border-radius:4px;color:#B4BAC1;background:#181A1D}
+</style>
+</helmet>
+<div style="min-height: 900px; display: flex; flex-direction: column; background: #0F1012; color: #E6E7E9; font-family: Inter, system-ui, sans-serif; font-size: 13px; line-height: 1.45">
+
+<header style="height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 0 12px; background: #121316; border-bottom: 1px solid #24272C">
+  <button type="button" class="ghost" style="display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent">
+    <span style="width: 22px; height: 22px; border-radius: 5px; background: {{accent}}; display: grid; place-items: center; color: #1A0E06; font-weight: 700; font-size: 12px">R</span>
+    <span style="display: flex; flex-direction: column; align-items: flex-start; line-height: 1.15"><span style="font-weight: 600">Demo Workspace</span><span style="font-size: 11px; color: #9AA1A9">demo.atlassian.net</span></span>
+  </button>
+  <div style="flex: 1; display: flex; justify-content: center; min-width: 0">
+    <a href="QuickLookup.dc.html" style="width: 100%; max-width: 520px; height: 32px; box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid #2A2E34; border-radius: 7px; background: #17191C; color: #9AA1A9; text-decoration: none">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+      <span style="flex: 1">Search issues, keys, commands…</span><kbd>Ctrl</kbd><kbd>K</kbd>
+    </a>
+  </div>
+  <span aria-label="Signed in as Priya Nair" style="width: 28px; height: 28px; border-radius: 50%; background: #2B3A55; color: #CFE0FF; display: grid; place-items: center; font-size: 11px; font-weight: 600">PN</span>
+</header>
+
+<div style="flex: 1; display: flex; flex-wrap: wrap; min-height: 0">
+
+<nav aria-label="Projects and views" style="flex: 1 1 232px; min-width: 200px; height: 824px; overflow: auto; box-sizing: border-box; padding: 12px 8px; background: #121316; border-right: 1px solid #24272C; display: flex; flex-direction: column; gap: 18px">
+  <div style="display: flex; flex-direction: column; gap: 1px">
+    <div style="font-size: 11px; font-weight: 600; letter-spacing: .06em; color: #8A9199; padding: 0 10px 6px">MY WORK</div>
+    <a href="Main.dc.html" class="nav" style="display: flex; align-items: center; height: 30px; padding: 0 10px; border-radius: 6px; text-decoration: none; color: #E6E7E9"><span style="flex: 1">Assigned to me</span><span style="font-size: 11px; color: #8A9199">12</span></a>
+    <a href="Main.dc.html" class="nav" style="display: flex; align-items: center; height: 30px; padding: 0 10px; border-radius: 6px; text-decoration: none; color: #E6E7E9">Recent</a>
+    <a href="Main.dc.html" class="nav" style="display: flex; align-items: center; height: 30px; padding: 0 10px; border-radius: 6px; text-decoration: none; color: #E6E7E9"><span style="flex: 1">Favourites</span><span style="font-size: 11px; color: #8A9199">4</span></a>
+  </div>
+  <div style="display: flex; flex-direction: column; gap: 1px">
+    <div style="font-size: 11px; font-weight: 600; letter-spacing: .06em; color: #8A9199; padding: 0 10px 6px">PROJECTS</div>
+    <div style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2.5" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg><span style="width: 18px; height: 18px; border-radius: 4px; background: #3A2A1E; color: #F3B48A; display: grid; place-items: center; font-size: 10px; font-weight: 700">A</span><span style="flex: 1; font-weight: 500">Architecture</span><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8A9199">ARCH</span></div>
+    <a href="Main.dc.html" class="nav" style="display: flex; align-items: center; height: 30px; padding: 0 10px 0 46px; border-radius: 6px; text-decoration: none; color: #C5CAD0"><span style="flex: 1">All issues</span><span style="font-size: 11px; color: #8A9199">128</span></a>
+    <a href="Main.dc.html" class="nav" style="display: flex; align-items: center; height: 30px; padding: 0 10px 0 46px; border-radius: 6px; text-decoration: none; color: #C5CAD0"><span style="flex: 1">In progress</span><span style="font-size: 11px; color: #8A9199">23</span></a>
+    <a href="Main.dc.html" class="nav" style="display: flex; align-items: center; height: 30px; padding: 0 10px 0 46px; border-radius: 6px; text-decoration: none; color: #C5CAD0"><span style="flex: 1">Open bugs</span><span style="font-size: 11px; color: #8A9199">9</span></a>
+    <a href="Releases.dc.html" aria-current="page" style="display: flex; align-items: center; height: 30px; padding: 0 10px 0 46px; border-radius: 6px; background: #22252A; text-decoration: none; color: #F4F5F6; font-weight: 500"><span style="flex: 1">Releases</span><span style="font-size: 11px; color: #F0B27A">1 overdue</span></a>
+    <div style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; color: #C5CAD0"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2.5" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg><span style="width: 18px; height: 18px; border-radius: 4px; background: #1D2B3F; color: #9EC5FF; display: grid; place-items: center; font-size: 10px; font-weight: 700">P</span><span style="flex: 1">Platform</span></div>
+    <div style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; color: #C5CAD0"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2.5" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg><span style="width: 18px; height: 18px; border-radius: 4px; background: #1E2E25; color: #8FD8AE; display: grid; place-items: center; font-size: 10px; font-weight: 700">I</span><span style="flex: 1">Integration</span></div>
+  </div>
+</nav>
+
+<section aria-label="Releases" style="flex: 999 1 560px; min-width: 0; height: 824px; display: flex; flex-direction: column; background: #15171A">
+  <div style="padding: 14px 16px 12px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid #24272C">
+    <span style="color: #9AA1A9">Architecture</span><span style="color: #5C636B">/</span>
+    <h1 style="margin: 0; font-size: 15px; font-weight: 600">Releases</h1>
+    <span style="flex: 1"></span>
+    <div role="group" aria-label="Show" style="display: flex; padding: 2px; gap: 2px; border-radius: 7px; background: #101113; border: 1px solid #26292E; font-size: 12px">
+      <button type="button" aria-pressed="true" style="height: 24px; padding: 0 10px; border: 0; border-radius: 5px; background: #2A2E34; color: #F4F5F6">Active &amp; recent</button>
+      <button type="button" aria-pressed="false" style="height: 24px; padding: 0 10px; border: 0; border-radius: 5px; background: transparent; color: #9AA1A9">Archived 6</button>
+    </div>
+  </div>
+
+  <div style="padding: 14px 16px 6px; border-bottom: 1px solid #24272C">
+    <div style="position: relative; height: 18px; font-size: 11px; color: #8A9199">
+      <sc-for list="{{months}}" as="m" hint-placeholder-count="5"><span style="position: absolute; left: {{m.left}}; top: 0">{{m.label}}</span></sc-for>
+    </div>
+    <div style="position: relative; height: 112px">
+      <sc-for list="{{months}}" as="m" hint-placeholder-count="5"><span aria-hidden="true" style="position: absolute; left: {{m.left}}; top: 0; bottom: 0; width: 1px; background: #22252A"></span></sc-for>
+      <span aria-hidden="true" style="position: absolute; left: 46.7%; top: 0; bottom: 0; width: 2px; background: {{accent}}"></span>
+      <span style="position: absolute; left: 46.7%; bottom: -2px; transform: translateX(-50%); padding: 1px 6px; border-radius: 4px; background: {{accent}}; color: #1A0E06; font-size: 10.5px; font-weight: 600">Today · 4 Dec</span>
+      <sc-for list="{{releases}}" as="r" hint-placeholder-count="5">
+        <button type="button" onClick="{{r.pick}}" aria-label="{{r.barLabel}}" style="position: absolute; left: {{r.left}}; width: {{r.width}}; top: {{r.top}}; min-width: 10px; height: 14px; padding: 0; border: 1px solid {{r.barEdge}}; border-radius: 4px; background: {{r.barFill}}; box-shadow: {{r.barRing}}"></button>
+        <span style="position: absolute; left: {{r.labelLeft}}; top: {{r.top}}; margin-left: 6px; font-family: 'JetBrains Mono', monospace; font-size: 11px; line-height: 14px; color: #C5CAD0; white-space: nowrap">{{r.name}}</span>
+      </sc-for>
+    </div>
+  </div>
+
+  <div role="row" style="display: flex; align-items: center; gap: 14px; padding: 0 16px; height: 30px; font-size: 11px; font-weight: 600; letter-spacing: .04em; color: #8A9199; border-bottom: 1px solid #24272C">
+    <span style="flex: 1">VERSION</span><span style="width: 92px">STATE</span><span style="width: 150px">PROGRESS</span><span style="width: 86px; text-align: right">RELEASE DATE</span>
+  </div>
+  <div style="flex: 1; overflow: auto; min-height: 0">
+    <sc-for list="{{releases}}" as="r" hint-placeholder-count="5">
+      <button type="button" class="row" onClick="{{r.pick}}" aria-pressed="{{r.selected}}" style="width: 100%; display: flex; align-items: center; gap: 14px; padding: 12px 16px; border: 0; border-bottom: 1px solid #1E2125; background: {{r.rowBg}}; box-shadow: {{r.ring}}; text-align: left">
+        <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 500; color: {{r.nameColor}}">{{r.name}}</span>
+          <span style="color: #9AA1A9; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{r.theme}}</span>
+        </span>
+        <span style="width: 92px"><span style="display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 11px; background: {{r.stateBg}}; color: {{r.stateText}}; font-size: 11.5px; font-weight: 500"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{r.stateDot}}"></span>{{r.state}}</span></span>
+        <span style="width: 150px; display: flex; flex-direction: column; gap: 5px">
+          <span style="display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: #24272C"><span style="width: {{r.donePct}}; background: #4CB57A"></span><span style="width: {{r.progPct}}; background: #5A9BF6"></span></span>
+          <span style="font-size: 11.5px; color: #9AA1A9">{{r.done}} of {{r.total}} done</span>
+        </span>
+        <span style="width: 86px; display: flex; flex-direction: column; align-items: flex-end; gap: 2px"><span style="font-size: 12.5px">{{r.date}}</span><span style="font-size: 11.5px; color: {{r.relColor}}">{{r.rel}}</span></span>
+      </button>
+    </sc-for>
+  </div>
+</section>
+
+<section aria-label="Release detail" style="flex: 999 1 520px; min-width: 0; height: 824px; overflow: auto; box-sizing: border-box; padding: 20px 24px 28px; background: #131417; border-left: 1px solid #24272C; display: flex; flex-direction: column; gap: 18px">
+  <div style="display: flex; flex-direction: column; gap: 8px">
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+      <span style="display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 11px; background: {{sel.stateBg}}; color: {{sel.stateText}}; font-size: 11.5px; font-weight: 500"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{sel.stateDot}}"></span>{{sel.state}}</span>
+      <span style="font-size: 12px; color: #9AA1A9">Architecture · fix version</span>
+      <span style="flex: 1"></span>
+      <button type="button" class="ghost" style="height: 28px; padding: 0 10px; border: 1px solid #2A2E34; border-radius: 6px; background: transparent; font-size: 12px; color: #C5CAD0">Open in Jira ↗</button>
+    </div>
+    <h2 style="margin: 0; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap"><span style="font-family: 'JetBrains Mono', monospace; font-size: 22px; font-weight: 500">{{sel.name}}</span><span style="font-size: 18px; font-weight: 600; color: #C5CAD0">{{sel.theme}}</span></h2>
+  </div>
+
+  <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px">
+    <div style="padding: 10px 12px; border: 1px solid #24272C; border-radius: 8px; background: #16181B"><div style="font-size: 11px; color: #8A9199">Start</div><div style="font-weight: 500">{{sel.start}}</div></div>
+    <div style="padding: 10px 12px; border: 1px solid #24272C; border-radius: 8px; background: #16181B"><div style="font-size: 11px; color: #8A9199">Release date</div><div style="font-weight: 500">{{sel.date}}</div></div>
+    <div style="padding: 10px 12px; border: 1px solid #24272C; border-radius: 8px; background: #16181B"><div style="font-size: 11px; color: #8A9199">Timing</div><div style="font-weight: 500; color: {{sel.relColor}}">{{sel.rel}}</div></div>
+  </div>
+
+  <div style="display: flex; flex-direction: column; gap: 8px">
+    <div style="display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #24272C"><span style="width: {{sel.donePct}}; background: #4CB57A"></span><span style="width: {{sel.progPct}}; background: #5A9BF6"></span></div>
+    <div style="display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: #C5CAD0">
+      <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 8px; height: 8px; border-radius: 2px; background: #4CB57A"></span>Done {{sel.done}}</span>
+      <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 8px; height: 8px; border-radius: 2px; background: #5A9BF6"></span>In progress {{sel.prog}}</span>
+      <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 8px; height: 8px; border-radius: 2px; background: #3A3F46"></span>To do {{sel.todo}}</span>
+      <span style="flex: 1"></span><span style="color: #9AA1A9">{{sel.total}} issues · counted from Jira 14:32</span>
+    </div>
+  </div>
+
+  <sc-if value="{{sel.hasOpen}}" hint-placeholder-val="{{ true }}">
+    <div style="display: flex; gap: 10px; padding: 12px 14px; border: 1px solid #4A3A22; border-radius: 8px; background: #1F1A12; font-size: 12.5px; color: #E9D3B4">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#F0B27A" stroke-width="2" aria-hidden="true" style="flex-shrink: 0; margin-top: 2px"><path d="M12 3 2 21h20Z"></path><path d="M12 10v5M12 18v.5"></path></svg>
+      <span>{{sel.openCount}} issues are not done. Releasing asks where to move them; nothing is changed until you confirm.</span>
+    </div>
+  </sc-if>
+
+  <div style="display: flex; flex-direction: column; gap: 4px">
+    <h3 style="margin: 0 0 6px; font-size: 12px; font-weight: 600; letter-spacing: .06em; color: #8A9199">NOT DONE</h3>
+    <sc-for list="{{sel.open}}" as="i" hint-placeholder-count="4">
+      <a href="Main.dc.html" style="display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 6px; background: #16181B; text-decoration: none; color: #E6E7E9">
+        <span style="width: 70px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{accent}}">{{i.key}}</span>
+        <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{i.summary}}</span>
+        <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: {{i.text}}"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{i.dot}}"></span>{{i.status}}</span>
+      </a>
+    </sc-for>
+    <sc-if value="{{sel.allDone}}" hint-placeholder-val="{{ false }}">
+      <div style="padding: 10px 12px; border-radius: 6px; background: #16181B; color: #8FD8AE; font-size: 12.5px">Every issue in this version is done.</div>
+    </sc-if>
+    <button type="button" class="ghost" style="margin-top: 4px; align-self: flex-start; height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: #B4BAC1; font-size: 12px">Show {{sel.done}} done issues ▾</button>
+  </div>
+
+  <div style="display: flex; flex-direction: column; gap: 8px">
+    <div style="display: flex; align-items: center; gap: 8px">
+      <h3 style="margin: 0; font-size: 12px; font-weight: 600; letter-spacing: .06em; color: #8A9199">RELEASE NOTES</h3>
+      <span style="font-size: 11.5px; color: #9AA1A9">· built from issue summaries, grouped by type</span>
+      <span style="flex: 1"></span>
+      <button type="button" class="ghost" style="height: 26px; padding: 0 10px; border: 1px solid #2A2E34; border-radius: 6px; background: transparent; font-size: 12px; color: #C5CAD0">Copy as Markdown</button>
+    </div>
+    <div style="padding: 12px 14px; border: 1px solid #24272C; border-radius: 8px; background: #0D0E10; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.7; color: #C9D1D9; white-space: pre-line">{{sel.notes}}</div>
+  </div>
+
+  <div style="margin-top: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 14px; border-top: 1px solid #24272C">
+    <span style="flex: 1; font-size: 11.5px; color: #9AA1A9">Releasing writes to Jira and needs project admin rights.</span>
+    <button type="button" class="ghost" style="height: 32px; padding: 0 12px; border: 1px solid #2A2E34; border-radius: 6px; background: transparent; font-size: 12.5px; color: #C5CAD0">Edit dates</button>
+    <button type="button" style="height: 32px; padding: 0 14px; border: 0; border-radius: 6px; background: {{sel.cta}}; color: {{sel.ctaText}}; font-weight: 600; font-size: 12.5px">{{sel.ctaLabel}}</button>
+  </div>
+</section>
+</div>
+
+<footer style="height: 28px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 12px; background: #101113; border-top: 1px solid #24272C; font-size: 11.5px; color: #9AA1A9; overflow-x: auto; white-space: nowrap">
+  <span style="display: inline-flex; align-items: center; gap: 6px; color: #8FD8AE"><span style="width: 7px; height: 7px; border-radius: 50%; background: #4CB57A"></span>Connected</span>
+  <span>Versions fetched 14:32</span>
+  <span>Index: ARCH, INT full · PLAT 62%</span>
+  <span>0 errors</span>
+  <span style="flex: 1"></span>
+  <span>Policy: Full content · selected projects</span>
+</footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F08A4B","options":["#F08A4B","#E5A54B","#6EA8FE","#9C8CF5"]},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { picked: '2.4.0' }; }
+  renderVals() {
+    const accent = this.props.accent ?? '#F08A4B';
+    const ST = {
+      Unreleased: ['#5A9BF6', '#9EC5FF', '#17243A', '#5A9BF6', '#1D3152'],
+      Overdue: ['#F0954A', '#F6C08F', '#33240F', '#F0954A', '#4A3214'],
+      Released: ['#4CB57A', '#8FD8AE', '#16291F', '#4CB57A', '#1B3526']
+    };
+    const IS = { 'In progress': ['#5A9BF6', '#9EC5FF'], 'In review': ['#C08BF0', '#D9B8FA'], 'To do': ['#8B949E', '#C9CED4'] };
+    const data = [
+      { name: '2.5.0', theme: 'Federated graph', state: 'Unreleased', start: '15 Dec 2026', date: '30 Jan 2027', rel: 'in 57 days', relColor: '#9AA1A9',
+        done: 1, prog: 2, todo: 2, left: 54.7, width: 33.6, top: 84,
+        open: [['ARCH-116', 'GraphQL federation rollout', 'In progress'], ['ARCH-130', 'Gateway query planner limits', 'In progress'], ['ARCH-131', 'Subgraph ownership map', 'To do'], ['ARCH-110', 'Schema registry compatibility checks', 'To do']],
+        notes: 'Features\n- GraphQL federation rollout\n- Subgraph ownership map\n\nTasks\n- Gateway query planner limits' },
+      { name: '2.4.0', theme: 'Order events', state: 'Unreleased', start: '18 Nov 2026', date: '12 Dec 2026', rel: 'in 8 days', relColor: '#C5CAD0',
+        done: 11, prog: 5, todo: 2, left: 35.0, width: 17.5, top: 62,
+        open: [['ARCH-124', 'Design event integration for the order lifecycle', 'In progress'], ['ARCH-121', 'Canonical data model for shipments', 'In progress'], ['ARCH-104', 'Trace propagation across async hops', 'In review'], ['ARCH-126', 'Consumer lag alerts', 'In progress'], ['ARCH-127', 'Outbox metrics dashboard', 'In progress'], ['ARCH-119', 'Deadlock in outbox relay under load', 'To do'], ['ARCH-110', 'Schema registry compatibility checks', 'To do']],
+        notes: 'Features\n- Order lifecycle events with an outbox publisher\n- Canonical shipment data model\n\nFixes\n- Null timestamps from webhook replay\n- Deadlock in outbox relay under load\n\nTasks\n- ADR for idempotency keys' },
+      { name: '2.3.2', theme: 'Webhook replay hotfix', state: 'Overdue', start: '24 Nov 2026', date: '28 Nov 2026', rel: '6 days overdue', relColor: '#F6C08F',
+        done: 3, prog: 1, todo: 0, left: 39.4, width: 2.9, top: 40,
+        open: [['ARCH-128', 'Replay guard for duplicate webhooks', 'In review']],
+        notes: 'Fixes\n- Null timestamps from webhook replay\n- Replay guard for duplicate webhooks\n- Retry jitter on partner callbacks' },
+      { name: '2.3.1', theme: 'Gateway hardening', state: 'Released', start: '3 Nov 2026', date: '14 Nov 2026', rel: 'released', relColor: '#8FD8AE',
+        done: 6, prog: 0, todo: 0, left: 24.1, width: 8.0, top: 18, open: [],
+        notes: 'Fixes\n- Rate-limit headers on 429 responses\n\nTasks\n- API gateway rate-limit policy review' },
+      { name: '2.3.0', theme: 'Outbox publisher', state: 'Released', start: '1 Oct 2026', date: '31 Oct 2026', rel: 'released', relColor: '#8FD8AE',
+        done: 22, prog: 0, todo: 0, left: 0, width: 21.9, top: 0, open: [],
+        notes: 'Features\n- Transactional outbox publisher\n- Spike: change data capture with logical replication' }
+    ];
+    const releases = data.map((r) => {
+      const selected = r.name === this.state.picked;
+      const total = r.done + r.prog + r.todo;
+      const s = ST[r.state];
+      const openCount = r.prog + r.todo;
+      return {
+        ...r, total, selected, openCount,
+        hasOpen: openCount > 0 && r.state !== 'Released', allDone: openCount === 0,
+        open: r.open.map(([key, summary, status]) => ({ key, summary, status, dot: IS[status][0], text: IS[status][1] })),
+        stateDot: s[0], stateText: s[1], stateBg: s[2],
+        barEdge: s[3], barFill: selected ? s[3] : s[4], barRing: selected ? '0 0 0 2px #0F1012, 0 0 0 3px ' + s[3] : 'none',
+        barLabel: r.name + ', ' + r.state + ', ' + r.date,
+        left: r.left + '%', width: r.width + '%', top: r.top + 'px', labelLeft: (r.left + r.width) + '%',
+        donePct: (r.done / total * 100) + '%', progPct: (r.prog / total * 100) + '%',
+        rowBg: selected ? '#20242A' : 'transparent', ring: selected ? 'inset 2px 0 0 ' + accent : 'none',
+        nameColor: selected ? accent : '#E6E7E9',
+        cta: r.state === 'Released' ? '#24272C' : accent, ctaText: r.state === 'Released' ? '#C5CAD0' : '#1A0E06',
+        ctaLabel: r.state === 'Released' ? 'Archive…' : 'Release ' + r.name + '…',
+        pick: () => this.setState({ picked: r.name })
+      };
+    });
+    const months = [['Oct', 0], ['Nov', 22.6], ['Dec', 44.5], ['Jan', 67.2], ['Feb', 89.8]].map(([label, l]) => ({ label, left: l + '%' }));
+    return { accent, releases, months, sel: releases.find((r) => r.selected) ?? releases[1] };
+  }
+}
+</script>
+</body>
+</html>

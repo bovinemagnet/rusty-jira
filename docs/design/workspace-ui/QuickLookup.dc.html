@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quick lookup</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#0F1012}
+button{font:inherit;color:inherit;cursor:pointer}
+.opt:hover{background:#1E2126 !important}
+input:focus-visible,button:focus-visible{outline:2px solid #F08A4B;outline-offset:-2px}
+kbd{font-family:'JetBrains Mono',monospace;font-size:11px;padding:1px 5px;border:1px solid #33373D;border-radius:4px;color:#B4BAC1;background:#181A1D}
+</style>
+</helmet>
+<div style="position: relative; min-height: 900px; overflow: hidden; font-family: Inter, system-ui, sans-serif; font-size: 13px; color: #E6E7E9">
+  <div aria-hidden="true" style="pointer-events: none"><dc-import name="Main" hint-size="100%,900px"></dc-import></div>
+  <div style="position: absolute; inset: 0; background: rgba(6,7,8,.62); display: flex; justify-content: center; align-items: flex-start; padding: 96px 16px 0">
+    <div role="dialog" aria-label="Quick lookup" style="width: 100%; max-width: 640px; border: 1px solid #33373D; border-radius: 12px; background: #17191C; box-shadow: 0 24px 64px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.02); overflow: hidden">
+      <div style="display: flex; align-items: center; gap: 10px; padding: 0 16px; height: 52px; border-bottom: 1px solid #26292E">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+        <label for="ql" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Search issues, keys and commands</label>
+        <input id="ql" value="arch-12" autocomplete="off" style="flex: 1; height: 50px; border: 0; background: transparent; color: #F4F5F6; font: inherit; font-size: 16px; font-family: 'JetBrains Mono', monospace">
+        <span style="font-size: 11.5px; color: #9AA1A9">Key prefix</span>
+        <kbd>Esc</kbd>
+      </div>
+
+      <div role="listbox" aria-label="Results" style="padding: 6px 6px 8px; display: flex; flex-direction: column; gap: 1px">
+        <div style="padding: 8px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: .06em; color: #8A9199">ISSUES · CACHED</div>
+        <sc-for list="{{issues}}" as="it" hint-placeholder-count="4">
+          <button type="button" role="option" class="opt" aria-selected="{{it.selected}}" onClick="{{it.pick}}" style="display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 10px; border: 0; border-radius: 7px; background: {{it.bg}}; text-align: left">
+            <span style="width: 78px; font-family: 'JetBrains Mono', monospace; font-size: 12.5px"><span style="color: {{accent}}; font-weight: 500">ARCH-12</span><span style="color: #C5CAD0">{{it.tail}}</span></span>
+            <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{it.summary}}</span>
+            <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: {{it.statusText}}"><span style="width: 6px; height: 6px; border-radius: 50%; background: {{it.statusDot}}"></span>{{it.status}}</span>
+            <span style="width: 54px; text-align: right; font-size: 11px; color: #8A9199">{{it.age}}</span>
+          </button>
+        </sc-for>
+
+        <div style="padding: 10px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: .06em; color: #8A9199">NOT CACHED</div>
+        <button type="button" class="opt" style="display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; text-align: left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>
+          <span style="flex: 1">Look up <span style="font-family: 'JetBrains Mono', monospace">ARCH-12</span> on demo.atlassian.net</span>
+          <span style="font-size: 11.5px; color: #9AA1A9">Server fallback</span>
+        </button>
+
+        <div style="padding: 10px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: .06em; color: #8A9199">COMMANDS</div>
+        <button type="button" class="opt" style="display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; text-align: left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7"></path><circle cx="17" cy="16" r="3"></circle><path d="m21 20-1.8-1.8"></path></svg>
+          <span style="flex: 1">Search content for “arch-12”</span><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd>
+        </button>
+        <button type="button" class="opt" style="display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; text-align: left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2" aria-hidden="true"><path d="M4 7h16M8 4v6M16 4v6M5 7v13h14V7"></path></svg>
+          <span style="flex: 1">Run as JQL: <span style="font-family: 'JetBrains Mono', monospace; color: #C5CAD0">key ~ "ARCH-12*"</span></span>
+        </button>
+        <button type="button" class="opt" style="display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; text-align: left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA1A9" stroke-width="2" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"></path></svg>
+          <span style="flex: 1">Go to project: Architecture</span>
+        </button>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 16px; height: 36px; padding: 0 16px; border-top: 1px solid #26292E; background: #141518; font-size: 11.5px; color: #9AA1A9">
+        <span><kbd>↑</kbd> <kbd>↓</kbd> navigate</span>
+        <span><kbd>Enter</kbd> open in tab</span>
+        <span><kbd>Ctrl</kbd> <kbd>Enter</kbd> open beside</span>
+        <span style="flex: 1"></span>
+        <span>Index fresh · 2 min</span>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F08A4B","options":["#F08A4B","#E5A54B","#6EA8FE","#9C8CF5"]},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { picked: 'ARCH-124' }; }
+  renderVals() {
+    const accent = this.props.accent ?? '#F08A4B';
+    const S = { 'In progress': ['#5A9BF6', '#9EC5FF'], 'In review': ['#C08BF0', '#D9B8FA'], 'Done': ['#4CB57A', '#8FD8AE'] };
+    const rows = [
+      ['4', 'Design event integration for the order lifecycle', 'In progress', 'viewed 3m'],
+      ['3', 'API gateway rate-limit policy review', 'In review', '1h'],
+      ['1', 'Canonical data model for shipments', 'In progress', '3h'],
+      ['0', 'Consumer-driven contract tests for billing', 'Done', '3w']
+    ];
+    const issues = rows.map(([tail, summary, status, age]) => {
+      const key = 'ARCH-12' + tail;
+      const selected = key === this.state.picked;
+      return {
+        tail, summary, status, age, selected,
+        statusDot: S[status][0], statusText: S[status][1],
+        bg: selected ? '#23272D' : 'transparent',
+        pick: () => this.setState({ picked: key })
+      };
+    });
+    return { accent, issues };
+  }
+}
+</script>
+</body>
+</html>

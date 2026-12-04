@@ -1,0 +1,78 @@
+{
+  "v": 3,
+  "attachments": {},
+  "boards": {
+    "ContentSearch.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "is_interactive": true,
+      "title": "Content search (Ctrl Shift F)",
+      "w": 1440,
+      "x": 3040,
+      "y": 0
+    },
+    "Hierarchy.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "is_interactive": true,
+      "title": "Epic hierarchy — tree + graph",
+      "w": 1440,
+      "x": 3372,
+      "y": 1020
+    },
+    "Main.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "is_interactive": true,
+      "title": "Workspace — three-pane",
+      "w": 1440,
+      "x": 0,
+      "y": 0
+    },
+    "QuickLookup.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "is_interactive": true,
+      "title": "Quick lookup (Ctrl K)",
+      "w": 1440,
+      "x": 1520,
+      "y": 0
+    },
+    "Releases.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "is_interactive": true,
+      "title": "Releases (fix versions)",
+      "w": 1440,
+      "x": 1852,
+      "y": 1020
+    }
+  },
+  "createdOnFiles": {
+    "at": "2026-12-04T01:04:12Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "launch": {
+    "view": "canvas"
+  },
+  "notes": {
+    "title": {
+      "kind": "title1",
+      "maxW": 4480,
+      "text": "Rusty Jira — native workspace",
+      "w": 240,
+      "x": 0,
+      "y": -300
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "QuickLookup.dc.html",
+    "ContentSearch.dc.html",
+    "Releases.dc.html",
+    "Hierarchy.dc.html"
+  ],
+  "pages": [],
+  "title": "Rusty Jira — Workspace UI"
+}
