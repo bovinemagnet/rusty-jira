@@ -140,6 +140,70 @@ mod tests {
         );
     }
 
+    /// The packaging directory at the repository root.
+    fn packaging() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging")
+    }
+
+    /// Linux desktops match the window's app id to the desktop entry of the same name, and take
+    /// the window's icon from that entry.
+    #[test]
+    fn desktop_entry_is_found_by_the_app_id() {
+        let entry = packaging().join("linux").join(format!("{APP_ID}.desktop"));
+        let text =
+            std::fs::read_to_string(&entry).expect("the desktop entry is named for the app id");
+        assert!(
+            text.lines()
+                .any(|line| line == format!("StartupWMClass={APP_ID}"))
+        );
+        assert!(text.lines().any(|line| line == format!("Icon={APP_ID}")));
+    }
+
+    /// The width, height, bit depth and colour type from a PNG's IHDR chunk.
+    fn png_header(bytes: &[u8]) -> (u32, u32, u8, u8) {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+        assert_eq!(&bytes[12..16], b"IHDR", "the first chunk is IHDR");
+        let be = |at: usize| {
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        (be(16), be(20), bytes[24], bytes[25])
+    }
+
+    /// The PNG icons are square at their nominal size, with an alpha channel so the rounded
+    /// corners are transparent.
+    #[test]
+    fn png_icons_are_square_with_an_alpha_channel() {
+        for (file, size) in [("rusty-jira.png", 1024), ("rusty-jira-256.png", 256)] {
+            let bytes = std::fs::read(packaging().join("icons").join(file)).expect(file);
+            let (width, height, depth, colour) = png_header(&bytes);
+            assert_eq!((width, height), (size, size), "{file} dimensions");
+            assert_eq!(depth, 8, "{file} bit depth");
+            assert_eq!(colour, 6, "{file} should be RGBA (colour type 6)");
+        }
+    }
+
+    /// The Windows icon carries every size Windows asks for, up to 256, all 32-bit.
+    #[test]
+    fn windows_icon_lists_every_size_up_to_256() {
+        let bytes =
+            std::fs::read(packaging().join("icons/rusty-jira.ico")).expect("rusty-jira.ico");
+        let le = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        assert_eq!((le(0), le(2)), (0, 1), "ICONDIR reserved and type");
+        let mut sizes: Vec<u32> = (0..usize::from(le(4)))
+            .map(|index| {
+                let entry = 6 + 16 * index;
+                assert_eq!(le(entry + 6), 32, "entry {index} should be 32-bit");
+                // A width byte of 0 means 256.
+                match bytes[entry] {
+                    0 => 256,
+                    width => u32::from(width),
+                }
+            })
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [16, 24, 32, 48, 64, 256]);
+    }
+
     /// The window keeps the platform's own title bar and window controls, titled with the app's
     /// name; the workspace's top row is a toolbar drawn below it, not a replacement for it.
     #[test]

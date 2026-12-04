@@ -9,12 +9,13 @@ use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, point, px, size,
+    ParentElement, PathBuilder, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, point, px, size,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputState};
 use rusty_jira_domain::*;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
@@ -28,6 +29,22 @@ pub struct HierarchyState {
     pub expand_no_epic: bool,
     pub selected_epic_key: Option<IssueKey>,
     pub selected_node_key: Option<IssueKey>,
+    /// Scroll state of the tree pane's rows.
+    pub tree_scroll: ScrollHandle,
+    /// Set by [`HierarchyState::reveal`]; the next render scrolls the selected row into view and
+    /// clears it.
+    pub scroll_to_selected: Cell<bool>,
+}
+
+/// Where [`HierarchyState::reveal`] found an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reveal {
+    /// The issue is an epic, or sits under one; its epic is shown in the graph.
+    InEpic,
+    /// The issue has no epic and is listed in the "No epic" group.
+    NoEpic,
+    /// The issue is not among the issues loaded for the hierarchy.
+    NotLoaded,
 }
 
 impl HierarchyState {
@@ -49,6 +66,44 @@ impl HierarchyState {
                 self.selected_node_key = Some(first.key.clone());
             }
         }
+    }
+
+    /// Selects `key` in the tree, expanding the rows above it and showing its epic in the
+    /// graph, and asks the next render to scroll it into view.
+    pub fn reveal(&mut self, key: &IssueKey) -> Reveal {
+        let find = |k: &IssueKey| self.issues.iter().find(|i| &i.key == k);
+        let Some(issue) = find(key) else {
+            return Reveal::NotLoaded;
+        };
+        let parent = issue.parent_key.as_ref().and_then(&find);
+        let grandparent = parent.and_then(|p| p.parent_key.as_ref()).and_then(&find);
+        // The tree shows an epic, its children, and their children (sub-tasks).
+        let (epic, expanded_child) = if is_epic(issue) {
+            (Some(issue.key.clone()), None)
+        } else {
+            match (parent, grandparent) {
+                (Some(p), _) if is_epic(p) => (Some(p.key.clone()), None),
+                (Some(p), Some(g)) if is_epic(g) => (Some(g.key.clone()), Some(p.key.clone())),
+                _ => (None, None),
+            }
+        };
+        let outcome = match epic {
+            Some(epic) => {
+                self.expanded_epics.insert(epic.clone());
+                if let Some(child) = expanded_child {
+                    self.expanded_children.insert(child);
+                }
+                self.selected_epic_key = Some(epic);
+                Reveal::InEpic
+            }
+            None => {
+                self.expand_no_epic = true;
+                Reveal::NoEpic
+            }
+        };
+        self.selected_node_key = Some(key.clone());
+        self.scroll_to_selected.set(true);
+        outcome
     }
 
     pub fn expand_all(&mut self) {
@@ -326,13 +381,25 @@ pub fn render_hierarchy_panes<V: 'static>(
     // -------------------------------------------------------------------------
     let mut tree_rows = div()
         .id("hierarchy-tree-scroll")
+        .debug_selector(|| "hierarchy-tree-scroll".to_owned())
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&state.tree_scroll)
         .p(px(6.0))
         .flex()
         .flex_col()
         .gap(px(1.0));
+
+    // Counts the rows as they are added, and scrolls a revealed selection into view.
+    let scroll_pending = state.scroll_to_selected.replace(false);
+    let mut row_ix = 0usize;
+    let mut place_row = |key: Option<&IssueKey>| {
+        if scroll_pending && key.is_some() && key == state.selected_node_key.as_ref() {
+            state.tree_scroll.scroll_to_item(row_ix);
+        }
+        row_ix += 1;
+    };
 
     let matches_filter = |issue: &Issue| {
         filter_q.is_empty()
@@ -358,6 +425,7 @@ pub fn render_hierarchy_panes<V: 'static>(
         let sel_epic_cb = on_select_epic.clone();
         let tog_epic_cb = on_toggle_epic.clone();
 
+        place_row(Some(&epic.key));
         tree_rows = tree_rows.child(tree_row(
             SharedString::from(format!("tr-epic-{}", epic.key)),
             1,
@@ -388,6 +456,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                 let sel_node_cb = on_select_node.clone();
                 let tog_child_cb = on_toggle_child.clone();
 
+                place_row(Some(&kid.key));
                 tree_rows = tree_rows.child(tree_row(
                     SharedString::from(format!("tr-kid-{}", kid.key)),
                     2,
@@ -413,6 +482,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                         let sub_sel = state.selected_node_key.as_ref() == Some(&sub.key);
                         let sk = sub.key.clone();
                         let sel_sub_cb = on_select_node.clone();
+                        place_row(Some(&sub.key));
                         tree_rows = tree_rows.child(tree_row(
                             SharedString::from(format!("tr-sub-{}", sub.key)),
                             3,
@@ -435,6 +505,7 @@ pub fn render_hierarchy_panes<V: 'static>(
     // No epic group at bottom (§2.5)
     if !no_epic.is_empty() {
         let tog_no_epic = on_toggle_no_epic;
+        place_row(None);
         tree_rows = tree_rows.child(
             div()
                 .id("tr-no-epic-toggle")
@@ -478,6 +549,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                 let is_sel = state.selected_node_key.as_ref() == Some(&issue.key);
                 let ik = issue.key.clone();
                 let sel_cb = on_select_node.clone();
+                place_row(Some(&issue.key));
                 tree_rows = tree_rows.child(tree_row(
                     SharedString::from(format!("tr-orphan-{}", issue.key)),
                     2,
@@ -1260,8 +1332,10 @@ fn tree_row(
     let indent = 10.0 + (level.saturating_sub(1) as f32) * 20.0;
     let height = if level == 1 { 36.0 } else { 30.0 };
 
+    let selector = id.to_string();
     div()
         .id(id)
+        .debug_selector(move || selector)
         .w_full()
         .h(px(height))
         .pl(px(indent))
@@ -1416,6 +1490,122 @@ fn add_dashed_segment(pb: &mut PathBuilder, x1: f32, y1: f32, x2: f32, y2: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn issue(key: &str, type_name: &str, parent: Option<&str>) -> Issue {
+        let now = Utc::now();
+        Issue {
+            site_id: SiteId::new("test-site"),
+            id: IssueId::new(key),
+            key: IssueKey::new(key),
+            project_id: ProjectId::new("10000"),
+            project_key: ProjectKey::new("ARCH"),
+            summary: format!("{key} summary"),
+            description_adf: None,
+            status: Status {
+                id: StatusId::new("1"),
+                name: "To Do".into(),
+                category: StatusCategory::ToDo,
+            },
+            issue_type: IssueType {
+                id: type_name.to_owned(),
+                name: type_name.to_owned(),
+                subtask: type_name == "Sub-task",
+            },
+            priority: None,
+            assignee: None,
+            reporter: None,
+            labels: Vec::new(),
+            fix_versions: Vec::new(),
+            parent_key: parent.map(IssueKey::new),
+            due_date: None,
+            created_at: now,
+            updated_at: now,
+            fetched_at: now,
+            custom_fields: Default::default(),
+            links: Vec::new(),
+            comment_count: 0,
+            capabilities: IssueCapabilities::default(),
+        }
+    }
+
+    /// Two epics (the first one seeded by default), a story with a sub-task under the second,
+    /// and a story with no epic.
+    fn loaded_state() -> HierarchyState {
+        let mut state = HierarchyState {
+            issues: vec![
+                issue("ARCH-1", "Epic", None),
+                issue("ARCH-2", "Story", Some("ARCH-1")),
+                issue("ARCH-10", "Epic", None),
+                issue("ARCH-11", "Story", Some("ARCH-10")),
+                issue("ARCH-12", "Sub-task", Some("ARCH-11")),
+                issue("ARCH-20", "Story", None),
+            ],
+            ..HierarchyState::default()
+        };
+        state.seed_defaults();
+        state
+    }
+
+    #[test]
+    fn revealing_a_sub_task_expands_its_epic_and_parent_and_selects_it() {
+        let mut state = loaded_state();
+
+        let outcome = state.reveal(&IssueKey::new("ARCH-12"));
+
+        assert_eq!(outcome, Reveal::InEpic);
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-12")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("ARCH-10")));
+        assert!(state.expanded_children.contains(&IssueKey::new("ARCH-11")));
+        assert!(
+            state.scroll_to_selected.get(),
+            "the tree should scroll to it"
+        );
+    }
+
+    #[test]
+    fn revealing_a_story_or_an_epic_selects_it_under_its_epic() {
+        let mut state = loaded_state();
+
+        assert_eq!(state.reveal(&IssueKey::new("ARCH-11")), Reveal::InEpic);
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-11")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("ARCH-10")));
+
+        state.expanded_epics.clear();
+        assert_eq!(state.reveal(&IssueKey::new("ARCH-1")), Reveal::InEpic);
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-1")));
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-1")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("ARCH-1")));
+    }
+
+    #[test]
+    fn revealing_an_issue_without_an_epic_opens_the_no_epic_group() {
+        let mut state = loaded_state();
+        let epic_before = state.selected_epic_key.clone();
+
+        let outcome = state.reveal(&IssueKey::new("ARCH-20"));
+
+        assert_eq!(outcome, Reveal::NoEpic);
+        assert!(state.expand_no_epic);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
+        assert_eq!(
+            state.selected_epic_key, epic_before,
+            "the graph keeps its epic"
+        );
+    }
+
+    #[test]
+    fn revealing_an_issue_that_was_not_loaded_changes_nothing() {
+        let mut state = loaded_state();
+        let selected_before = state.selected_node_key.clone();
+
+        let outcome = state.reveal(&IssueKey::new("ARCH-999"));
+
+        assert_eq!(outcome, Reveal::NotLoaded);
+        assert_eq!(state.selected_node_key, selected_before);
+        assert!(!state.scroll_to_selected.get());
+    }
 
     #[test]
     fn epic_graph_geometry_matches_spec_table() {

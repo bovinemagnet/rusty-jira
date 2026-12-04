@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Jira
+GenericName=Jira client
+Comment=Browse, search and edit Jira issues from a keyboard-first desktop client
+Exec=rusty-jira
+Icon=io.github.bovinemagnet.RustyJira
+Terminal=false
+Categories=Development;ProjectManagement;
+Keywords=Jira;issue;tracker;ticket;
+StartupWMClass=io.github.bovinemagnet.RustyJira

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The app bundle's Info.plist. There is no bundle script yet: building the bundle means
+     substituting @VERSION@ and making Contents/Resources/RustyJira.icns from
+     packaging/icons/rusty-jira.png on macOS with `sips` and `iconutil`. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Rusty Jira</string>
+  <key>CFBundleDisplayName</key><string>Rusty Jira</string>
+  <key>CFBundleIdentifier</key><string>io.github.bovinemagnet.RustyJira</string>
+  <key>CFBundleExecutable</key><string>rusty-jira</string>
+  <key>CFBundleIconFile</key><string>RustyJira</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>

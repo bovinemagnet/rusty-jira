@@ -140,10 +140,13 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
 ### 2.1 Workspace
 
 - **Title bar:**
-  - a workspace switcher showing the site name and host;
+  - an application menu button (three bars, labelled "Menu") at the far left, as in Zed: it opens the File menu and shows every menu's name (File, Edit, View, Go, Help) in its place; pointing at a name opens that menu, choosing an item or `Esc` folds the names back into the button, and each item shows its shortcut. On macOS the same menus also fill the native menu bar, and Quit lives in its app menu;
+  - a workspace switcher showing the app icon (accessible label "Rusty Jira"), the site name and host;
   - a centred search button reading `Search issues, keys, commands…` with `Ctrl K` key caps, which opens Quick lookup;
   - sync and settings icon buttons with accessible labels;
+  - a `?` button, also `F1` or `Ctrl/Cmd+/`, opening Help on connecting to Jira Cloud (also linked as `How to connect` beside the Settings connection form); Help ends with a keyboard shortcut list built from the key-binding table, which Help › Keyboard shortcuts opens directly;
   - the signed-in user's initials.
+- **Settings connection form:** `Connect` and, beside it, `Verify`, which checks the site address, email and token without connecting or storing anything. While it runs it reads `Verifying…`; it then shows `Signed in as {name}`, `{n} projects visible` (or `Project count unavailable`), a row per checked permission (Browse projects, Create issues, Edit issues, Transition issues, Assign issues, Add comments) with a tick or cross and the word `granted` or `missing`, and a summary: `Ready: can read and edit`, `Read-only: missing …`, `Can read and make some changes: missing …` or `Cannot browse projects — ask your Jira admin`. A note says permissions are checked across the user's projects and may differ for particular projects or issues. A rejected token, refused access, rate limit or network failure is shown as plain copy, never Jira's own message or the token. Editing any field clears the result.
 - **Sidebar:**
   - sections `MY WORK` (Assigned to me, Recent, Favourites), `PROJECTS` and `SAVED SEARCHES`;
   - each project row has a coloured initial tile, a name and its key in mono;
@@ -154,7 +157,8 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - a filter chip row and a `Sort: Updated ↓` control;
   - a column header row: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.;
   - each row shows the key (mono), type icon, a summary truncated with an ellipsis, the status pill, priority icon, assignee initials and a relative age;
-  - the footer shows the loaded summary, `↑ ↓ move · Enter open` and a `Load next page` button.
+  - the footer shows the loaded summary, `↑ ↓ move · Enter open` and a `Load next page` button;
+  - right-clicking a row, or `Shift+F10` or the Menu key on the selected row, opens a menu with `Open`, `Open in Hierarchy` (selects and scrolls to the issue in its project's hierarchy) and `Copy link`.
 - **Inspector:**
   - the tab strip shows issue keys; a tab with a retained draft shows an `accent` dot labelled "Unsaved draft"; a `+` button opens a new tab;
   - the header shows a type icon, `{Type} · {Project} /`, the key, and `Copy link` and `Open in Jira ↗` buttons;

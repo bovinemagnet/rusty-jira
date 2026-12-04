@@ -35,6 +35,16 @@ cargo fmt --check
 cargo clippy --workspace --all-targets
 ```
 
+## Packaging
+
+The app id `io.github.bovinemagnet.RustyJira` names the window (Wayland app id and X11 `WM_CLASS`) and the files below, so desktops match the window to its entry and icon.
+
+- `packaging/icons/`: `rusty-jira.png` (1024×1024), `rusty-jira-256.png` (to be installed as `share/icons/hicolor/256x256/apps/io.github.bovinemagnet.RustyJira.png`) and `rusty-jira.ico` (16–256 pixels, for Windows; `crates/desktop/build.rs` embeds it in the executable as resource 1, which GPUI uses for the window icon and Explorer for the file icon).
+- `packaging/linux/`: the desktop entry and AppStream metainfo.
+- `packaging/macos/Info.plist`: the app bundle's property list. There is no bundle script yet: building the bundle means substituting `@VERSION@` and making `RustyJira.icns` from `rusty-jira.png` on macOS with `sips` and `iconutil`.
+
+The icons are generated from the design master `docs/design/icons/app_icon_1.png` with ImageMagick 7; regenerate them with `packaging/icons/build-icons.sh`.
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -49,5 +59,11 @@ cargo clippy --workspace --all-targets
 | `Ctrl/Cmd+B` | Toggle sidebar |
 | `Ctrl/Cmd+R` | Sync active project |
 | `Ctrl/Cmd+,` | Open Settings |
+| `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |
+| `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link); right-click opens it too |
 | `Ctrl/Cmd+Q` | Quit, asking first if a tab has unsaved edits (Windows uses `Alt+F4`) |
 | `Esc` | Dismiss modal / overlay |
+
+Every command is also in the application menu: the button at the left of the title bar opens File, Edit, View, Go and Help, and each item shows its shortcut. Help › Keyboard shortcuts lists the shortcuts in the app, built from the same key-binding table.
+
+In Settings, `Verify` checks the site address, email and API token without connecting or storing anything: it shows who you are signed in as, how many projects you can see, and which of the permissions Rusty Jira uses (browse projects, create, edit, transition and assign issues, add comments) your account holds in at least one project.

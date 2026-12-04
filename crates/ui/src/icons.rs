@@ -33,6 +33,12 @@ pub enum StrokeIcon {
     PrioHigh,
     PrioMedium,
     PrioLow,
+    /// Three bars: the application menu button.
+    Menu,
+    /// A tick: a check that passed.
+    Check,
+    /// A cross: a check that failed.
+    Cross,
 }
 
 pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
@@ -357,6 +363,25 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.move_to(pt(6.0, 9.0));
                     b.line_to(pt(12.0, 15.0));
                     b.line_to(pt(18.0, 9.0));
+                }
+                StrokeIcon::Menu => {
+                    b.move_to(pt(4.0, 6.0));
+                    b.line_to(pt(20.0, 6.0));
+                    b.move_to(pt(4.0, 12.0));
+                    b.line_to(pt(20.0, 12.0));
+                    b.move_to(pt(4.0, 18.0));
+                    b.line_to(pt(20.0, 18.0));
+                }
+                StrokeIcon::Check => {
+                    b.move_to(pt(5.0, 12.5));
+                    b.line_to(pt(10.0, 17.5));
+                    b.line_to(pt(19.0, 6.5));
+                }
+                StrokeIcon::Cross => {
+                    b.move_to(pt(6.0, 6.0));
+                    b.line_to(pt(18.0, 18.0));
+                    b.move_to(pt(18.0, 6.0));
+                    b.line_to(pt(6.0, 18.0));
                 }
             }
 

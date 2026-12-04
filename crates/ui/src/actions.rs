@@ -23,47 +23,181 @@ actions!(
         OpenSettings,
         TreeCollapseNode,
         TreeExpandNode,
+        OpenRowMenu,
+        OpenHelp,
         Quit,
+        ConnectToJira,
+        VerifyConnection,
+        UseDemoWorkspace,
+        SignOut,
+        UseLightTheme,
+        UseDarkTheme,
+        FollowSystemTheme,
+        OpenInHierarchy,
+        ShowKeyboardShortcuts,
     ]
 );
 
-/// Registers proposed default keyboard shortcuts (PRD §5.2 & Workspace UI Design Spec §4).
-/// Uses `secondary` which maps to Cmd on macOS and Ctrl on Linux/Windows.
+/// A default key binding: its keystrokes, the action, the key context it applies in, and what it
+/// does, as the Help overlay's shortcut list says.
+pub(crate) struct DefaultBinding {
+    pub keys: &'static str,
+    pub action: Box<dyn Action>,
+    pub context: &'static str,
+    pub description: &'static str,
+}
+
+/// The default key bindings (PRD §5.2 & Workspace UI Design Spec §4), the one table that
+/// [`register_keybindings`], the menus' coverage test and the Help shortcut list are built from.
+/// `secondary` is Cmd on macOS and Ctrl on Linux and Windows.
+pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
+    let binding = |keys, action: Box<dyn Action>, context, description| DefaultBinding {
+        keys,
+        action,
+        context,
+        description,
+    };
+    let mut bindings = vec![
+        binding(
+            "secondary-k",
+            Box::new(OpenQuickLookup),
+            "Workspace",
+            "Quick lookup: find an issue by key or summary",
+        ),
+        binding(
+            "secondary-shift-f",
+            Box::new(OpenContentSearch),
+            "Workspace",
+            "Search summaries, descriptions and comments",
+        ),
+        binding(
+            "secondary-f",
+            Box::new(FocusLocalFilter),
+            "Workspace",
+            "Filter the loaded issues",
+        ),
+        binding(
+            "down",
+            Box::new(SelectNextIssue),
+            "Workspace",
+            "Select the next issue",
+        ),
+        binding(
+            "up",
+            Box::new(SelectPrevIssue),
+            "Workspace",
+            "Select the previous issue",
+        ),
+        binding(
+            "enter",
+            Box::new(OpenSelectedIssue),
+            "Workspace",
+            "Open the selected issue",
+        ),
+        binding(
+            "left",
+            Box::new(TreeCollapseNode),
+            "HierarchyTree",
+            "Collapse the selected hierarchy row",
+        ),
+        binding(
+            "right",
+            Box::new(TreeExpandNode),
+            "HierarchyTree",
+            "Expand the selected hierarchy row",
+        ),
+        binding(
+            "secondary-t",
+            Box::new(NewTab),
+            "Workspace",
+            "New tab (opens quick lookup)",
+        ),
+        binding(
+            "secondary-w",
+            Box::new(CloseActiveTab),
+            "Workspace",
+            "Close the active tab",
+        ),
+        binding(
+            "secondary-s",
+            Box::new(SaveActiveEdit),
+            "Workspace",
+            "Save the issue edit",
+        ),
+        binding(
+            "secondary-enter",
+            Box::new(SubmitComment),
+            "Workspace",
+            "Submit the comment",
+        ),
+        binding(
+            "secondary-shift-c",
+            Box::new(CopyIssueLink),
+            "Workspace",
+            "Copy the open issue's link",
+        ),
+        binding(
+            "escape",
+            Box::new(DismissOverlay),
+            "Workspace",
+            "Close the open panel, menu or message",
+        ),
+        binding(
+            "secondary-b",
+            Box::new(ToggleSidebar),
+            "Workspace",
+            "Show or hide the sidebar",
+        ),
+        binding(
+            "secondary-r",
+            Box::new(RefreshWorkspace),
+            "Workspace",
+            "Refresh from Jira",
+        ),
+        binding(
+            "secondary-,",
+            Box::new(OpenSettings),
+            "Workspace",
+            "Settings",
+        ),
+        // The selected issue row's context menu, as Shift-F10 and the Menu key open it elsewhere.
+        binding(
+            "shift-f10",
+            Box::new(OpenRowMenu),
+            "Workspace",
+            "Open the selected issue's menu",
+        ),
+        binding(
+            "menu",
+            Box::new(OpenRowMenu),
+            "Workspace",
+            "Open the selected issue's menu",
+        ),
+        binding("f1", Box::new(OpenHelp), "Workspace", "Help"),
+        binding("secondary-/", Box::new(OpenHelp), "Workspace", "Help"),
+    ];
+    // Windows quits with Alt-F4, which closes the window, and gives Quit no key of its own.
+    if !cfg!(target_os = "windows") {
+        bindings.push(binding("secondary-q", Box::new(Quit), "Workspace", "Quit"));
+    }
+    bindings
+}
+
+/// Registers the [`default_bindings`].
 ///
 /// Bindings are resolved with [`KeyBinding::load`] so that `secondary` is mapped using the host
 /// operating system reported by the platform. A binding that fails to parse is logged and skipped
 /// rather than aborting start-up.
 pub fn register_keybindings(cx: &mut App) {
-    let mut defaults: Vec<(&str, Box<dyn Action>, &str)> = vec![
-        ("secondary-k", Box::new(OpenQuickLookup), "Workspace"),
-        (
-            "secondary-shift-f",
-            Box::new(OpenContentSearch),
-            "Workspace",
-        ),
-        ("secondary-f", Box::new(FocusLocalFilter), "Workspace"),
-        ("down", Box::new(SelectNextIssue), "Workspace"),
-        ("up", Box::new(SelectPrevIssue), "Workspace"),
-        ("enter", Box::new(OpenSelectedIssue), "Workspace"),
-        ("left", Box::new(TreeCollapseNode), "HierarchyTree"),
-        ("right", Box::new(TreeExpandNode), "HierarchyTree"),
-        ("secondary-t", Box::new(NewTab), "Workspace"),
-        ("secondary-w", Box::new(CloseActiveTab), "Workspace"),
-        ("secondary-s", Box::new(SaveActiveEdit), "Workspace"),
-        ("secondary-enter", Box::new(SubmitComment), "Workspace"),
-        ("secondary-shift-c", Box::new(CopyIssueLink), "Workspace"),
-        ("escape", Box::new(DismissOverlay), "Workspace"),
-        ("secondary-b", Box::new(ToggleSidebar), "Workspace"),
-        ("secondary-r", Box::new(RefreshWorkspace), "Workspace"),
-        ("secondary-,", Box::new(OpenSettings), "Workspace"),
-    ];
-    // Windows quits with Alt-F4, which closes the window, and gives Quit no key of its own.
-    if !cfg!(target_os = "windows") {
-        defaults.push(("secondary-q", Box::new(Quit), "Workspace"));
-    }
-
+    let defaults = default_bindings();
     let mut bindings = Vec::with_capacity(defaults.len());
-    for (keystrokes, action, context) in defaults {
+    for DefaultBinding {
+        keys: keystrokes,
+        action,
+        context,
+        ..
+    } in defaults
+    {
         let predicate = match KeyBindingContextPredicate::parse(context) {
             Ok(predicate) => Rc::new(predicate),
             Err(error) => {
@@ -79,25 +213,107 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-/// Sets the app menu in macOS's menu bar, which shows the keys bound when it is set, so call it
-/// after [`register_keybindings`]. Other platforms have no app menu, and this does nothing there.
-pub fn set_app_menus(cx: &mut App) {
-    if cfg!(target_os = "macos") {
-        use gpui::{Menu, MenuItem, SystemMenuType};
-        cx.set_menus([Menu::new("Rusty Jira").items([
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Quit Rusty Jira", Quit),
-        ])]);
+/// A row of the Help overlay's shortcut list: every key for one thing, and what it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShortcutRow {
+    pub keys: String,
+    pub description: &'static str,
+}
+
+/// `keys` from the binding table as the platform names them, such as `Ctrl+Shift+F`.
+pub(crate) fn shortcut_label(keys: &str) -> String {
+    keys.split('-')
+        .map(|part| match part {
+            "secondary" if cfg!(target_os = "macos") => "Cmd".to_owned(),
+            "secondary" => "Ctrl".to_owned(),
+            "escape" => "Esc".to_owned(),
+            other => {
+                let mut chars = other.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// The shortcut list, in binding-table order, with each binding's alternatives in one row.
+pub(crate) fn shortcut_rows() -> Vec<ShortcutRow> {
+    let mut rows: Vec<ShortcutRow> = Vec::new();
+    for binding in default_bindings() {
+        let label = shortcut_label(binding.keys);
+        match rows.last_mut() {
+            Some(row) if row.description == binding.description => {
+                row.keys = format!("{} / {label}", row.keys);
+            }
+            _ => rows.push(ShortcutRow {
+                keys: label,
+                description: binding.description,
+            }),
+        }
     }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    /// Cmd on macOS, Ctrl elsewhere.
+    fn secondary() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        }
+    }
+
+    #[test]
+    fn shortcut_labels_name_keys_as_the_platform_does() {
+        let ctrl = secondary();
+        assert_eq!(
+            shortcut_label("secondary-shift-f"),
+            format!("{ctrl}+Shift+F")
+        );
+        assert_eq!(shortcut_label("secondary-,"), format!("{ctrl}+,"));
+        assert_eq!(shortcut_label("secondary-/"), format!("{ctrl}+/"));
+        assert_eq!(shortcut_label("secondary-enter"), format!("{ctrl}+Enter"));
+        assert_eq!(shortcut_label("shift-f10"), "Shift+F10");
+        assert_eq!(shortcut_label("escape"), "Esc");
+        assert_eq!(shortcut_label("down"), "Down");
+        assert_eq!(shortcut_label("menu"), "Menu");
+    }
+
+    #[test]
+    fn shortcut_rows_list_every_binding_once_with_alternatives_together() {
+        let rows = shortcut_rows();
+        let bindings = default_bindings();
+        assert!(bindings.iter().all(|b| !b.description.is_empty()));
+        let mut descriptions: Vec<&str> = bindings.iter().map(|b| b.description).collect();
+        descriptions.dedup();
+        assert_eq!(
+            rows.iter().map(|row| row.description).collect::<Vec<_>>(),
+            descriptions,
+            "one row per description, in table order"
+        );
+        let keys = |description: &str| {
+            rows.iter()
+                .find(|row| row.description == description)
+                .map(|row| row.keys.clone())
+        };
+        assert_eq!(
+            keys("Open the selected issue's menu").as_deref(),
+            Some("Shift+F10 / Menu")
+        );
+        assert_eq!(keys("Help"), Some(format!("F1 / {}+/", secondary())));
+        assert_eq!(
+            keys("Quick lookup: find an issue by key or summary"),
+            Some(format!("{}+K", secondary()))
+        );
+    }
 
     #[test]
     fn register_keybindings_binds_every_action() {
@@ -106,7 +322,7 @@ mod tests {
             register_keybindings(cx);
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
-            let actions: [&dyn Action; 17] = [
+            let actions: [&dyn Action; 19] = [
                 &OpenQuickLookup,
                 &OpenContentSearch,
                 &FocusLocalFilter,
@@ -124,6 +340,8 @@ mod tests {
                 &OpenSettings,
                 &TreeCollapseNode,
                 &TreeExpandNode,
+                &OpenRowMenu,
+                &OpenHelp,
             ];
             for action in actions {
                 assert!(
@@ -132,6 +350,11 @@ mod tests {
                     action.name()
                 );
             }
+            assert_eq!(
+                keymap.bindings_for_action(&OpenRowMenu).count(),
+                2,
+                "the row menu should open with both Shift-F10 and the Menu key"
+            );
             // Windows quits with Alt-F4, which closes the window, so Quit has no key there.
             assert_eq!(
                 keymap.bindings_for_action(&Quit).next().is_some(),

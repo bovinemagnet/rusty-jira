@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata, for software centres (GNOME Software, KDE Discover).
+     Validate with `appstreamcli validate`. -->
+<component type="desktop-application">
+  <id>io.github.bovinemagnet.RustyJira</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Rusty Jira</name>
+  <summary>Keyboard-first desktop client for Jira Cloud</summary>
+  <developer id="io.github.bovinemagnet">
+    <name>Paul Snow</name>
+  </developer>
+  <description>
+    <p>
+      Rusty Jira is a native desktop client for Jira Cloud, built for navigating projects,
+      reading and editing issues, and searching summaries, descriptions and comments from the
+      keyboard.
+    </p>
+    <ul>
+      <li>Browses projects and issues in a three-pane workspace with tabs</li>
+      <li>Searches a local full-text index of cached issues and runs JQL against the server</li>
+      <li>Keeps credentials in the operating system's credential store</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.bovinemagnet.RustyJira.desktop</launchable>
+  <url type="homepage">https://github.com/bovinemagnet/rusty-jira</url>
+  <url type="bugtracker">https://github.com/bovinemagnet/rusty-jira/issues</url>
+  <url type="vcs-browser">https://github.com/bovinemagnet/rusty-jira</url>
+  <categories>
+    <category>Development</category>
+    <category>ProjectManagement</category>
+  </categories>
+  <keywords>
+    <keyword>Jira</keyword>
+    <keyword>issue tracker</keyword>
+    <keyword>JQL</keyword>
+  </keywords>
+  <provides>
+    <binary>rusty-jira</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

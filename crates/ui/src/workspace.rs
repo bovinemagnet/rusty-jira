@@ -9,20 +9,24 @@
 use crate::actions::*;
 use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
-use crate::hierarchy_view::{HierarchyState, render_hierarchy_panes};
+use crate::help::{HELP_SECTIONS, HelpLine};
+use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
+use crate::menus::AppMenu;
 use crate::releases_view::{ReleasesState, render_releases_panes};
 use crate::tokens::*;
+use crate::verify::VerifyOutcome;
 use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    Window, div, px, uniform_list,
+    AnyElement, App, AppContext, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement, PromptButton,
+    PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, anchored, deferred, div, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::{ActiveTheme, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{ConnectionSnapshot, IssueDetailBundle, WorkspaceService};
@@ -33,6 +37,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
+
+/// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
+const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveView {
@@ -80,6 +87,7 @@ enum ActiveOverlay {
     QuickLookup,
     ContentSearch,
     Settings,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +103,17 @@ struct OpenIssueTab {
     dirty: bool,
 }
 
+/// The context menu open on an issue list row.
+struct RowMenu {
+    /// The issue the menu acts on; its row is highlighted while the menu is open.
+    issue_key: IssueKey,
+    /// Where the menu's top-left corner sits, in window coordinates.
+    position: gpui::Point<gpui::Pixels>,
+    menu: Entity<PopupMenu>,
+    /// Close the menu when it is dismissed or loses focus.
+    _subscriptions: [Subscription; 2],
+}
+
 /// What closing the workspace ends: the window (its close button) or the app (Quit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leaving {
@@ -108,6 +127,15 @@ struct ConflictState {
     patch: IssuePatch,
     fields: Vec<String>,
     message: String,
+}
+
+/// The Settings form's Verify check, which never changes the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifyState {
+    Idle,
+    /// A check is in flight; its button is disabled.
+    Running,
+    Done(VerifyOutcome),
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +216,14 @@ pub struct WorkspaceView {
     pending_transition: Option<PendingTransitionPrompt>,
 
     // Overlays
+    /// The menu button at the left of the title bar, and the menus it opens into.
+    app_menu: Entity<AppMenu>,
+    /// The app icon, shown at the start of the title bar.
+    brand_icon: Arc<gpui::Image>,
     overlay: ActiveOverlay,
+    /// The Help overlay's scroll position, so Keyboard shortcuts can open it at its list.
+    help_scroll: gpui::ScrollHandle,
+    row_menu: Option<RowMenu>,
     quick_lookup_hits: Vec<Issue>,
     quick_lookup_selected: usize,
     content_search_mode: ContentSearchMode,
@@ -205,6 +240,10 @@ pub struct WorkspaceView {
     // Settings draft state
     settings_cache_policy: CachePolicy,
     settings_allow_offline: bool,
+    verify: VerifyState,
+    /// Bumped by every Verify and by editing the form, so a superseded check is dropped.
+    verify_generation: Generation,
+    verify_task: Option<AbortHandle>,
 
     // Input entities
     jql_input: Entity<InputState>,
@@ -349,6 +388,19 @@ impl WorkspaceView {
             }),
         );
 
+        // A Verify result describes the form as it was checked; editing it drops the result.
+        for input in [
+            &settings_url_input,
+            &settings_email_input,
+            &settings_token_input,
+        ] {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.reset_verify(cx);
+                }
+            }));
+        }
+
         // A `System` preference follows the desktop's light or dark appearance as it changes.
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_preference == ThemePreference::System {
@@ -384,10 +436,13 @@ impl WorkspaceView {
         let mut expanded_projects = HashSet::new();
         expanded_projects.insert(ProjectKey::new("ARCH"));
 
+        let focus_handle = cx.focus_handle();
+        let app_menu = cx.new(|_| AppMenu::new(focus_handle.clone()));
+
         let mut view = Self {
             service,
             tokio,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             list_focus_handle: cx.focus_handle(),
             tree_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
@@ -440,7 +495,14 @@ impl WorkspaceView {
             editing_description: false,
             conflict_state: None,
             pending_transition: None,
+            app_menu,
+            brand_icon: Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                BRAND_ICON_PNG.to_vec(),
+            )),
             overlay: ActiveOverlay::None,
+            help_scroll: gpui::ScrollHandle::new(),
+            row_menu: None,
             quick_lookup_hits: Vec::new(),
             quick_lookup_selected: 0,
             content_search_mode: ContentSearchMode::LocalFts5,
@@ -455,6 +517,9 @@ impl WorkspaceView {
             live_search_jql: String::new(),
             settings_cache_policy: CachePolicy::FullSelectedProjects,
             settings_allow_offline: true,
+            verify: VerifyState::Idle,
+            verify_generation: Generation::default(),
+            verify_task: None,
             jql_input,
             local_filter_input,
             tree_filter_input,
@@ -813,9 +878,12 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Shows `project_key`'s hierarchy, and once it has loaded selects and scrolls to `reveal`,
+    /// if given, with a status message when that issue has no epic or was not loaded.
     fn open_hierarchy(
         &mut self,
         project_key: ProjectKey,
+        reveal: Option<IssueKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -831,10 +899,11 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_hierarchy_issues(&pk).await });
+        let pk = project_key;
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
@@ -844,6 +913,12 @@ impl WorkspaceView {
                         this.hierarchy_state.issues = issues;
                         this.hierarchy_state.fetched_at = Some(fetched_at);
                         this.hierarchy_state.seed_defaults();
+                        // Only while this project's hierarchy is still the one shown.
+                        if let Some(key) = reveal
+                            && this.active_view == ActiveView::Hierarchy(pk.clone())
+                        {
+                            this.reveal_in_hierarchy(&key, &pk, window, cx);
+                        }
                     }
                     Err(e) => this.record_error(e.actionable_message()),
                 }
@@ -851,6 +926,26 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    /// Selects `key` in the loaded hierarchy, clearing the tree filter so its row is shown, and
+    /// says so in the status bar when it has no epic or is not among the loaded issues.
+    fn reveal_in_hierarchy(
+        &mut self,
+        key: &IssueKey,
+        project_key: &ProjectKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_filter_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.toast_banner = match self.hierarchy_state.reveal(key) {
+            Reveal::InEpic => None,
+            Reveal::NoEpic => Some(format!("{key} has no epic; it is listed under No epic.")),
+            Reveal::NotLoaded => Some(format!(
+                "{key} is not among the issues loaded for the {project_key} hierarchy."
+            )),
+        };
     }
 
     fn load_active_view(
@@ -865,7 +960,7 @@ impl WorkspaceView {
                 return;
             }
             ActiveView::Hierarchy(pk) => {
-                self.open_hierarchy(pk, window, cx);
+                self.open_hierarchy(pk, None, window, cx);
                 return;
             }
             _ => {}
@@ -1558,6 +1653,7 @@ impl WorkspaceView {
                     Ok(snap) => {
                         this.settings_token_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.reset_verify(cx);
                         this.toast_banner = Some(format!(
                             "Connected to {} as {}",
                             snap.site.display_name, snap.identity.display_name
@@ -1574,6 +1670,52 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    /// Checks the Settings form's site, email and token with Jira, and which of the permissions
+    /// the workspace relies on the account holds, without connecting or storing anything. A
+    /// newer check, or editing the form, supersedes this one.
+    fn verify_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.settings_url_input.read(cx).value().to_string();
+        let email = self.settings_email_input.read(cx).value().to_string();
+        let token = SecretToken::new(self.settings_token_input.read(cx).value().to_string());
+        let generation = self.verify_generation.bump();
+        self.verify = VerifyState::Running;
+
+        let svc = self.service.clone();
+        let handle =
+            self.run_tokio(async move { svc.verify_personal_token(&url, &email, token).await });
+        Self::supersede_read(&mut self.verify_task, handle.abort_handle());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.verify_generation != generation {
+                    return;
+                }
+                this.verify_task = None;
+                // A check that failed to run at all leaves the button ready to try again.
+                this.verify = match this.task_output(joined) {
+                    Some(result) => VerifyState::Done(crate::verify::describe(&result)),
+                    None => VerifyState::Idle,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Drops the Verify result, and aborts the check in flight, once the form it checked changes.
+    fn reset_verify(&mut self, cx: &mut Context<Self>) {
+        self.verify_generation.bump();
+        if let Some(task) = self.verify_task.take() {
+            task.abort();
+        }
+        if self.verify != VerifyState::Idle {
+            self.verify = VerifyState::Idle;
+            cx.notify();
+        }
     }
 
     fn purge_and_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1697,9 +1839,14 @@ impl WorkspaceView {
     }
 
     fn copy_active_issue_link(&mut self, cx: &mut Context<Self>) {
-        let Some(issue) = self.active_detail.as_ref().map(|d| &d.issue) else {
+        let Some(issue) = self.active_detail.as_ref().map(|d| d.issue.clone()) else {
             return;
         };
+        self.copy_issue_link(&issue, cx);
+    }
+
+    /// Copies `issue`'s key and browser link to the clipboard.
+    fn copy_issue_link(&mut self, issue: &Issue, cx: &mut Context<Self>) {
         let base = self
             .connection
             .as_ref()
@@ -1709,6 +1856,109 @@ impl WorkspaceView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.toast_banner = Some(format!("Copied {} link", issue.key));
         cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue row context menu
+    // -------------------------------------------------------------------------
+
+    /// Opens the context menu for `issue` with its top-left corner at `position`. The menu takes
+    /// focus, and closing it (escape, a click outside, or choosing an item) returns focus to the
+    /// workspace.
+    fn open_row_menu(
+        &mut self,
+        issue: Issue,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        let workspace_focus = self.focus_handle.clone();
+        let for_items = issue.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let item = |label: &'static str,
+                        act: fn(
+                &mut WorkspaceView,
+                Issue,
+                &mut Window,
+                &mut Context<WorkspaceView>,
+            )| {
+                let view = view.clone();
+                let issue = for_items.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let issue = issue.clone();
+                    let _ = view.update(cx, |this, cx| act(this, issue, window, cx));
+                })
+            };
+            // Closing the menu returns focus here, since its row may no longer be shown.
+            menu.action_context(workspace_focus)
+                .item(item("Open", |this, issue, window, cx| {
+                    this.open_issue_in_tab(issue.key, Some(issue.summary), window, cx);
+                }))
+                .item(item("Open in Hierarchy", |this, issue, window, cx| {
+                    this.open_hierarchy(issue.project_key, Some(issue.key), window, cx);
+                }))
+                .separator()
+                .item(item("Copy link", |this, issue, _, cx| {
+                    this.copy_issue_link(&issue, cx);
+                }))
+        });
+        let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.row_menu = None;
+            cx.notify();
+        });
+        // A shortcut that moves focus elsewhere, such as to the local filter, closes the menu.
+        let blurred = cx.on_focus_out(&menu.focus_handle(cx), window, |this, _, _, cx| {
+            this.row_menu = None;
+            cx.notify();
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        self.row_menu = Some(RowMenu {
+            issue_key: issue.key,
+            position,
+            menu,
+            _subscriptions: [dismissed, blurred],
+        });
+        cx.notify();
+    }
+
+    /// Opens the selected row's context menu from the keyboard, just below the row.
+    fn on_open_row_menu(&mut self, _: &OpenRowMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay != ActiveOverlay::None
+            || matches!(
+                self.active_view,
+                ActiveView::Releases(_) | ActiveView::Hierarchy(_)
+            )
+        {
+            return;
+        }
+        let Some(pos) = self.selected_index else {
+            return;
+        };
+        let Some(issue) = self.filtered_issue(pos).cloned() else {
+            return;
+        };
+        self.list_scroll
+            .scroll_to_item(pos, gpui::ScrollStrategy::Nearest);
+        let position = self.row_menu_anchor(pos);
+        self.open_row_menu(issue, position, window, cx);
+    }
+
+    /// Where a keyboard-opened menu for the row at `pos` goes: under the row's key, once the
+    /// row has been scrolled into view.
+    fn row_menu_anchor(&self, pos: usize) -> gpui::Point<gpui::Pixels> {
+        let state = self.list_scroll.0.borrow();
+        let list = state.base_handle.bounds();
+        // `last_item_size` holds the list's viewport and content sizes, not one row's.
+        let rows = self.filtered_len().max(1) as f32;
+        let row_h = state
+            .last_item_size
+            .map(|size| size.contents.height / rows)
+            .unwrap_or(px(32.0));
+        let top = list.top() + state.base_handle.offset().y + row_h * pos as f32;
+        // Scrolling the row into view leaves it at the nearest edge of the list.
+        let top = top.max(list.top()).min(list.bottom() - row_h);
+        gpui::point(list.left() + px(24.0), top + row_h)
     }
 
     // -------------------------------------------------------------------------
@@ -1951,6 +2201,185 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn on_open_help(&mut self, _: &OpenHelp, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_help(window, cx);
+    }
+
+    /// Shows Help from the top. Focus moves to the workspace, since it may have been in a
+    /// Settings input that Help replaces; escape then closes Help.
+    fn open_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::Help;
+        self.help_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Shows Help scrolled to its keyboard shortcut list, which follows the help sections.
+    fn on_show_keyboard_shortcuts(
+        &mut self,
+        _: &ShowKeyboardShortcuts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_help(window, cx);
+        self.help_scroll.scroll_to_top_of_item(HELP_SECTIONS.len());
+    }
+
+    /// Opens Settings with focus in the connection form's first empty field, or the site
+    /// address when every field is filled, and says whether they all are.
+    fn open_settings_at_connection_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.overlay = ActiveOverlay::Settings;
+        let empty = [
+            &self.settings_url_input,
+            &self.settings_email_input,
+            &self.settings_token_input,
+        ]
+        .into_iter()
+        .find(|input| input.read(cx).value().trim().is_empty())
+        .cloned();
+        let target = empty.clone().unwrap_or(self.settings_url_input.clone());
+        window.focus(&target.focus_handle(cx), cx);
+        cx.notify();
+        empty.is_none()
+    }
+
+    fn on_connect_to_jira(
+        &mut self,
+        _: &ConnectToJira,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_at_connection_form(window, cx);
+    }
+
+    /// Opens Settings at the connection form and verifies it, once every field is filled.
+    fn on_verify_connection(
+        &mut self,
+        _: &VerifyConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_settings_at_connection_form(window, cx) {
+            self.verify_connection(window, cx);
+        }
+    }
+
+    fn on_use_demo_workspace(
+        &mut self,
+        _: &UseDemoWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_to_demo(window, cx);
+    }
+
+    /// Switches to the built-in demo workspace, keeping the site's token and cache.
+    fn switch_to_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let h = self.run_tokio(async move { svc.switch_to_demo().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = h.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(Ok(_)) = this.task_output(joined) else {
+                    return;
+                };
+                this.close_overlay(window, cx);
+                this.open_tabs.clear();
+                this.active_tab_key = None;
+                this.active_detail = None;
+                this.bootstrap_load(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Asks before deleting the site's token and local data, as the Settings button does
+    /// without asking.
+    fn on_sign_out(&mut self, _: &SignOut, window: &mut Window, cx: &mut Context<Self>) {
+        let is_demo = self.connection.as_ref().is_none_or(|c| c.is_demo);
+        let (message, detail) = if is_demo {
+            (
+                "Clear the demo workspace?",
+                "Its cached issues, comments, drafts and search index are deleted, and the \
+                 sample data is restored.",
+            )
+        } else {
+            (
+                "Sign out and delete local data?",
+                "This site's stored API token and its cached issues, comments, drafts and \
+                 search index are deleted from this device. Rusty Jira then returns to the demo \
+                 workspace.",
+            )
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            message,
+            Some(detail),
+            &[
+                PromptButton::ok("Sign Out & Purge"),
+                PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if matches!(answer.await, Ok(0)) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.purge_and_sign_out(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_use_light_theme(
+        &mut self,
+        _: &UseLightTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_theme_preference(ThemePreference::Light, window, cx);
+    }
+
+    fn on_use_dark_theme(&mut self, _: &UseDarkTheme, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme_preference(ThemePreference::Dark, window, cx);
+    }
+
+    fn on_follow_system_theme(
+        &mut self,
+        _: &FollowSystemTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_theme_preference(ThemePreference::System, window, cx);
+    }
+
+    /// Reveals the selected list row's issue, or else the open issue, in its project's
+    /// hierarchy.
+    fn on_open_in_hierarchy(
+        &mut self,
+        _: &OpenInHierarchy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_list = !matches!(
+            self.active_view,
+            ActiveView::Releases(_) | ActiveView::Hierarchy(_)
+        );
+        let issue = self
+            .selected_index
+            .filter(|_| in_list)
+            .and_then(|pos| self.filtered_issue(pos))
+            .or(self.active_detail.as_ref().map(|detail| &detail.issue))
+            .map(|issue| (issue.project_key.clone(), issue.key.clone()));
+        if let Some((project, key)) = issue {
+            self.open_hierarchy(project, Some(key), window, cx);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Chrome: Title Bar (48 px) & Status Bar (28 px)
     // -------------------------------------------------------------------------
@@ -1987,7 +2416,8 @@ impl WorkspaceView {
             .bg(pal.bg_chrome)
             .border_b_1()
             .border_color(pal.border)
-            // Left: Workspace switcher (§2.1)
+            // Left: the application menu, then the workspace switcher (§2.1)
+            .child(self.app_menu.clone())
             .child(
                 div()
                     .id("workspace-switcher")
@@ -2005,17 +2435,14 @@ impl WorkspaceView {
                     }))
                     .child(
                         div()
+                            .id("brand-icon")
+                            .debug_selector(|| "brand-icon".to_owned())
+                            .role(gpui::Role::Image)
+                            .aria_label("Rusty Jira")
                             .w(px(22.0))
                             .h(px(22.0))
-                            .rounded(px(5.0))
-                            .bg(pal.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(pal.accent_on)
-                            .child("R"),
+                            .flex_shrink_0()
+                            .child(gpui::img(self.brand_icon.clone()).size_full()),
                     )
                     .child(
                         div()
@@ -2108,6 +2535,25 @@ impl WorkspaceView {
                             this.sync_active_project(window, cx);
                         }),
                     ))
+                    .child(
+                        div()
+                            .id("hdr-help")
+                            .debug_selector(|| "hdr-help".to_owned())
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_secondary)
+                            .child("?")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_help(window, cx);
+                            })),
+                    )
                     .child(icon_btn(
                         "hdr-settings",
                         StrokeIcon::Settings,
@@ -2291,7 +2737,7 @@ impl WorkspaceView {
                 is_hier,
                 pal,
                 cx.listener(move |this, _, window, cx| {
-                    this.open_hierarchy(pk_hier.clone(), window, cx);
+                    this.open_hierarchy(pk_hier.clone(), None, window, cx);
                 }),
             ))
             .child(rail_btn(
@@ -2546,7 +2992,7 @@ impl WorkspaceView {
                         matches!(&self.active_view, ActiveView::Hierarchy(k) if k == &proj.key),
                         pal,
                         cx.listener(move |this, _, window, cx| {
-                            this.open_hierarchy(pk_hier.clone(), window, cx);
+                            this.open_hierarchy(pk_hier.clone(), None, window, cx);
                         }),
                     ));
             }
@@ -2702,7 +3148,11 @@ impl WorkspaceView {
                     .filter_map(|idx| this.filtered_issue(idx).map(|issue| (idx, issue)))
                     .map(|(idx, issue)| {
                         let is_selected = this.selected_index == Some(idx)
-                            || this.active_tab_key.as_ref() == Some(&issue.key);
+                            || this.active_tab_key.as_ref() == Some(&issue.key)
+                            || this
+                                .row_menu
+                                .as_ref()
+                                .is_some_and(|menu| menu.issue_key == issue.key);
                         let key_click = issue.key.clone();
                         let sum_click = issue.summary.clone();
                         let sc = status_pill_colors(issue.status.category, dark);
@@ -2749,6 +3199,21 @@ impl WorkspaceView {
                                 el.border_l_2().border_color(pal_copy.accent)
                             })
                             .cursor_pointer()
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener({
+                                    let issue = issue.clone();
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_row_menu(
+                                            issue.clone(),
+                                            event.position,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.selected_index = Some(idx);
                                 this.open_issue_in_tab(
@@ -5613,7 +6078,28 @@ impl WorkspaceView {
                                     .child(kbd_cap("Esc", pal, &mono)),
                             ),
                     )
-                    .child(caption_label("JIRA CLOUD CONNECTION (PERSONAL API TOKEN)", pal))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(caption_label("JIRA CLOUD CONNECTION (PERSONAL API TOKEN)", pal))
+                            .child(
+                                div()
+                                    .id("settings-help-link")
+                                    .debug_selector(|| "settings-help-link".to_owned())
+                                    .cursor_pointer()
+                                    .pb(px(4.0))
+                                    .text_size(px(12.0))
+                                    .text_color(pal.accent)
+                                    .underline()
+                                    .child("How to connect")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_help(window, cx);
+                                    })),
+                            ),
+                    )
                     .child(Input::new(&self.settings_url_input))
                     .child(Input::new(&self.settings_email_input))
                     .child(Input::new(&self.settings_token_input))
@@ -5631,6 +6117,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("connect-jira-btn")
+                                    .debug_selector(|| "connect-jira-btn".to_owned())
                                     .h(px(30.0))
                                     .px(px(12.0))
                                     .rounded(px(6.0))
@@ -5641,14 +6128,16 @@ impl WorkspaceView {
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .child("Connect & Verify (/myself)")
+                                    .child("Connect")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.connect_jira_from_settings(window, cx);
                                     })),
                             )
+                            .child(self.render_verify_button(pal, cx))
                             .child(
                                 div()
                                     .id("switch-demo-btn")
+                                    .debug_selector(|| "switch-demo-btn".to_owned())
                                     .h(px(30.0))
                                     .px(px(12.0))
                                     .rounded(px(6.0))
@@ -5661,28 +6150,11 @@ impl WorkspaceView {
                                     .items_center()
                                     .child("Use Demo Workspace")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let svc = this.service.clone();
-                                        let h = this.run_tokio(async move {
-                                            svc.switch_to_demo().await
-                                        });
-                                        cx.spawn_in(window, async move |this, cx| {
-                                            let joined = h.await;
-                                            let _ = this.update_in(cx, |this, window, cx| {
-                                                let Some(Ok(_)) = this.task_output(joined)
-                                                else {
-                                                    return;
-                                                };
-                                                this.close_overlay(window, cx);
-                                                this.open_tabs.clear();
-                                                this.active_tab_key = None;
-                                                this.active_detail = None;
-                                                this.bootstrap_load(window, cx);
-                                            });
-                                        })
-                                        .detach();
+                                        this.switch_to_demo(window, cx);
                                     })),
                             ),
                     )
+                    .children(self.render_verify_result(pal))
                     .child(caption_label("APPEARANCE & OFFLINE", pal))
                     .child(
                         div()
@@ -5819,6 +6291,294 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Verify, beside Connect: checks the form without connecting. While a check runs it reads
+    /// `Verifying…` and ignores clicks.
+    fn render_verify_button(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let button = div()
+            .h(px(30.0))
+            .px(px(12.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(pal.border_control)
+            .text_size(px(12.0))
+            .flex()
+            .items_center();
+        if self.verify == VerifyState::Running {
+            return button
+                .id("verify-jira-btn-running")
+                .debug_selector(|| "verify-jira-btn-running".to_owned())
+                .text_color(pal.text_muted)
+                .child("Verifying…")
+                .into_any_element();
+        }
+        button
+            .id("verify-jira-btn")
+            .debug_selector(|| "verify-jira-btn".to_owned())
+            .text_color(pal.text_secondary)
+            .cursor_pointer()
+            .child("Verify")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.verify_connection(window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// What Verify found: who signed in, how many projects they see, each checked permission with
+    /// a tick or cross and its state in words, and what that adds up to. Nothing while idle.
+    fn render_verify_result(&self, pal: &Palette) -> Option<AnyElement> {
+        use crate::verify::{PERMISSION_SCOPE_NOTE, Readiness};
+        let VerifyState::Done(outcome) = &self.verify else {
+            return None;
+        };
+        let panel = div()
+            .p_3()
+            .rounded(px(8.0))
+            .bg(pal.bg_raised)
+            .border_1()
+            .border_color(pal.border_control)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .text_size(px(12.0));
+        let line = |selector: &'static str, icon: StrokeIcon, colour, text: String| {
+            div()
+                .debug_selector(move || selector.to_owned())
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(6.0))
+                .child(div().pt(px(1.0)).child(stroke_icon(icon, 14.0, colour)))
+                .child(div().flex_1().min_w_0().text_color(colour).child(text))
+        };
+        let panel = match outcome {
+            VerifyOutcome::Failed(message) => panel.child(line(
+                "verify-error",
+                StrokeIcon::Cross,
+                pal.danger,
+                message.clone(),
+            )),
+            VerifyOutcome::Checked {
+                signed_in_as,
+                projects,
+                permissions,
+                readiness,
+                summary,
+            } => {
+                let (summary_icon, summary_colour) = match readiness {
+                    Readiness::Ready => (StrokeIcon::Check, pal.success_text),
+                    Readiness::Limited | Readiness::Unknown => {
+                        (StrokeIcon::Warning, pal.warning_text)
+                    }
+                    Readiness::Blocked => (StrokeIcon::Cross, pal.danger),
+                };
+                let rows = permissions.iter().map(|row| {
+                    let key = row.permission.key();
+                    let (icon, colour, state) = if row.granted {
+                        (StrokeIcon::Check, pal.success_text, "granted")
+                    } else {
+                        (StrokeIcon::Cross, pal.danger, "missing")
+                    };
+                    div()
+                        .debug_selector(move || format!("verify-perm-{key}"))
+                        .w(px(250.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(stroke_icon(icon, 13.0, colour))
+                        .child(
+                            div()
+                                .text_color(pal.text_secondary)
+                                .child(row.permission.label()),
+                        )
+                        .child(div().text_color(colour).child(state))
+                });
+                panel
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .debug_selector(|| "verify-signed-in".to_owned())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_strong)
+                                    .child(signed_in_as.clone()),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "verify-projects".to_owned())
+                                    .text_color(pal.text_secondary)
+                                    .child(projects.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_y(px(4.0))
+                            .children(rows),
+                    )
+                    .child(line(
+                        "verify-summary",
+                        summary_icon,
+                        summary_colour,
+                        summary.clone(),
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "verify-scope-note".to_owned())
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .child(PERMISSION_SCOPE_NOTE),
+                    )
+            }
+        };
+        Some(panel.into_any_element())
+    }
+
+    /// Help on connecting to Jira Cloud: a modal with the sections in [`HELP_SECTIONS`],
+    /// scrolling when they do not fit. The one link opens in the browser only when clicked.
+    fn render_help_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = mono_font(cx);
+        let mut body = div()
+            .id("help-scroll")
+            .debug_selector(|| "help-scroll".to_owned())
+            .track_scroll(&self.help_scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_2()
+            .flex()
+            .flex_col()
+            .gap_3();
+        for (ix, section) in HELP_SECTIONS.iter().enumerate() {
+            let mut block = div().flex().flex_col().gap(px(6.0)).child(
+                div()
+                    .debug_selector(move || format!("help-heading-{ix}"))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_strong)
+                    .child(section.heading),
+            );
+            for line in section.lines {
+                block = block.child(match *line {
+                    HelpLine::Text(text) => div()
+                        .text_size(px(12.5))
+                        .text_color(pal.text_secondary)
+                        .child(text)
+                        .into_any_element(),
+                    HelpLine::Link { label, url } => div()
+                        .id("help-link-api-token")
+                        .debug_selector(|| "help-link-api-token".to_owned())
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(pal.accent)
+                        .underline()
+                        .child(format!("{label} ({url})"))
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                        .into_any_element(),
+                });
+            }
+            body = body.child(block);
+        }
+        // Built from the key-binding table, so it always lists the keys that work.
+        let shortcuts = crate::actions::shortcut_rows()
+            .into_iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                div()
+                    .debug_selector(move || format!("help-shortcut-{ix}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(170.0))
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_size(px(12.0))
+                            .text_color(pal.text_strong)
+                            .child(row.keys),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(pal.text_secondary)
+                            .child(row.description),
+                    )
+            });
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .debug_selector(|| "help-shortcuts".to_owned())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_strong)
+                        .child("Keyboard shortcuts"),
+                )
+                .children(shortcuts),
+        );
+
+        div()
+            .absolute()
+            .inset_0()
+            // Modal: clicks and scrolls must not reach the workspace behind the backdrop.
+            .occlude()
+            .bg(pal.overlay_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(600.0))
+                    .h(gpui::relative(0.85))
+                    .max_h(px(720.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(pal.bg_input)
+                    .border_1()
+                    .border_color(pal.border_control)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_strong)
+                                    .child("Help: Connecting to Jira Cloud"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-help")
+                                    .debug_selector(|| "close-help".to_owned())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overlay(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(kbd_cap("Esc", pal, &mono)),
+                            ),
+                    )
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
     fn cache_policy_chip(
         &self,
         label: &str,
@@ -5868,7 +6628,25 @@ impl Focusable for WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A shortcut can open an overlay while the row menu has focus; the overlay replaces it.
+        // Focus left on the closed menu would stop the workspace shortcuts, so it returns here.
+        if self.overlay != ActiveOverlay::None
+            && let Some(row_menu) = self.row_menu.take()
+            && row_menu.menu.focus_handle(cx).is_focused(window)
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
+        // Likewise an overlay opened while the app menu is open (Settings leaves focus where it
+        // was) replaces the menu.
+        if self.overlay != ActiveOverlay::None && self.app_menu.read(cx).open_menu().is_some() {
+            let app_menu = self.app_menu.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                app_menu.update(cx, |menu, cx| menu.dismiss(window, cx));
+            });
+        }
         let pal = self.palette(cx);
         let dark = pal.dark;
         let site_base_url = self
@@ -5995,6 +6773,17 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_row_menu))
+            .on_action(cx.listener(Self::on_open_help))
+            .on_action(cx.listener(Self::on_connect_to_jira))
+            .on_action(cx.listener(Self::on_verify_connection))
+            .on_action(cx.listener(Self::on_use_demo_workspace))
+            .on_action(cx.listener(Self::on_sign_out))
+            .on_action(cx.listener(Self::on_use_light_theme))
+            .on_action(cx.listener(Self::on_use_dark_theme))
+            .on_action(cx.listener(Self::on_follow_system_theme))
+            .on_action(cx.listener(Self::on_open_in_hierarchy))
+            .on_action(cx.listener(Self::on_show_keyboard_shortcuts))
             .child(self.render_title_bar(&pal, cx))
             .child(
                 div()
@@ -6009,6 +6798,18 @@ impl Render for WorkspaceView {
             )
             .child(self.render_status_bar(&pal, &mono_font(cx)));
 
+        if let Some(row_menu) = &self.row_menu {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(row_menu.position)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(row_menu.menu.clone()),
+                )
+                .with_priority(1),
+            );
+        }
+
         match self.overlay {
             ActiveOverlay::None => {}
             ActiveOverlay::QuickLookup => {
@@ -6019,6 +6820,9 @@ impl Render for WorkspaceView {
             }
             ActiveOverlay::Settings => {
                 root = root.child(self.render_settings_overlay(&pal, cx));
+            }
+            ActiveOverlay::Help => {
+                root = root.child(self.render_help_overlay(&pal, cx));
             }
         }
 
@@ -6365,7 +7169,7 @@ mod tests {
                 crate::appearance::install_themes(cx);
                 cx.set_reduce_motion(true);
                 register_keybindings(cx);
-                crate::actions::set_app_menus(cx);
+                crate::menus::set_app_menus(cx);
             });
 
             let mut view = None;
@@ -7500,5 +8304,1128 @@ mod tests {
         demo.cx.run_until_parked();
 
         assert!(!window_open(&demo), "Discard should quit");
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue row context menu
+    // -------------------------------------------------------------------------
+
+    /// The position of `key` in the filtered issue list.
+    fn list_position(demo: &mut DemoWorkspace, key: &str) -> usize {
+        let key = IssueKey::new(key);
+        demo.read(|view| {
+            (0..view.filtered_len())
+                .find(|&pos| view.filtered_issue(pos).map(|i| &i.key) == Some(&key))
+        })
+        .unwrap_or_else(|| panic!("{key} should be listed"))
+    }
+
+    /// Scrolls the issue list to `key`'s row and presses the right mouse button on it.
+    fn right_click_row(demo: &mut DemoWorkspace, key: &str) {
+        let pos = list_position(demo, key);
+        update_and_redraw(demo, |view| {
+            view.list_scroll
+                .scroll_to_item(pos, gpui::ScrollStrategy::Center)
+        });
+        let selector: &'static str = format!("issue-row-{key}").leak();
+        let bounds = demo
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"));
+        demo.cx.simulate_mouse_down(
+            bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        demo.cx.run_until_parked();
+    }
+
+    /// The issue the open row menu acts on, if a row menu is open.
+    fn row_menu_issue(demo: &mut DemoWorkspace) -> Option<IssueKey> {
+        demo.read(|view| view.row_menu.as_ref().map(|menu| menu.issue_key.clone()))
+    }
+
+    /// Whether keyboard focus is on the workspace itself.
+    fn workspace_focused(demo: &mut DemoWorkspace) -> bool {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|window, cx| view.read(cx).focus_handle.is_focused(window))
+    }
+
+    /// Waits until the hierarchy for `project` has loaded.
+    fn wait_for_hierarchy(demo: &mut DemoWorkspace, project: &str) {
+        let project = ProjectKey::new(project);
+        demo.run_until("the hierarchy to load", |view| {
+            view.active_view == ActiveView::Hierarchy(project.clone())
+                && view.hierarchy_state.fetched_at.is_some()
+                && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn right_clicking_an_issue_row_opens_its_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        right_click_row(&mut demo, "ARCH-131");
+
+        assert_eq!(
+            row_menu_issue(&mut demo),
+            Some(IssueKey::new("ARCH-131")),
+            "right-clicking a row should open the menu for that row's issue"
+        );
+        let menu_focused = demo.read(|view| {
+            view.row_menu
+                .as_ref()
+                .map(|menu| menu.menu.clone())
+                .expect("menu open")
+        });
+        let menu_focused = demo
+            .cx
+            .update(|window, cx| menu_focused.focus_handle(cx).is_focused(window));
+        assert!(menu_focused, "the menu should take keyboard focus");
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_reveals_the_right_clicked_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        right_click_row(&mut demo, "ARCH-131");
+
+        // Items: Open, Open in Hierarchy, Copy link.
+        demo.press("down down enter");
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert!(demo.read(|view| view.row_menu.is_none()), "the menu closes");
+        let state = demo.read(|view| view.hierarchy_state.clone());
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-131")));
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-116")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("ARCH-116")));
+        assert!(
+            demo.cx.debug_bounds("tr-kid-ARCH-131").is_some(),
+            "the issue's tree row should be shown"
+        );
+        assert!(
+            demo.read(|view| view.error_banner.is_none()),
+            "revealing should not report an error"
+        );
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_without_an_epic_says_so_without_an_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        right_click_row(&mut demo, "ARCH-118");
+
+        demo.press("down down enter");
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        let (selected, toast, error) = demo.read(|view| {
+            (
+                view.hierarchy_state.selected_node_key.clone(),
+                view.toast_banner.clone(),
+                view.error_banner.clone(),
+            )
+        });
+        assert_eq!(selected, Some(IssueKey::new("ARCH-118")));
+        assert_eq!(error, None);
+        let toast = toast.expect("a status message should explain where the issue is");
+        assert!(
+            toast.contains("ARCH-118") && toast.contains("No epic"),
+            "{toast}"
+        );
+        assert!(demo.cx.debug_bounds("tr-orphan-ARCH-118").is_some());
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_scrolls_the_tree_to_the_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.cx.simulate_resize(size(px(1440.0), px(420.0)));
+        demo.cx.run_until_parked();
+        right_click_row(&mut demo, "ARCH-118");
+
+        demo.press("down down enter");
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.cx.run_until_parked();
+
+        let tree = demo
+            .cx
+            .debug_bounds("hierarchy-tree-scroll")
+            .expect("tree pane rendered");
+        let row = demo
+            .cx
+            .debug_bounds("tr-orphan-ARCH-118")
+            .expect("row rendered");
+        assert!(
+            row.top() >= tree.top() && row.bottom() <= tree.bottom(),
+            "the revealed row {row:?} should be scrolled into the tree's view {tree:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn shift_f10_opens_the_menu_for_the_selected_row_and_escape_closes_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let before = select_second_row(&mut demo);
+        let selected = demo.read(|view| view.filtered_issue(1).map(|i| i.key.clone()));
+
+        demo.press("shift-f10");
+        assert_eq!(row_menu_issue(&mut demo), selected);
+
+        demo.press("down");
+        assert_eq!(
+            demo.read(|view| (
+                view.selected_index,
+                view.active_tab_key.clone(),
+                view.detail_generation
+            )),
+            (Some(1), before.0.clone(), before.1),
+            "arrow keys in the menu should not move or open issues behind it"
+        );
+
+        demo.press("escape");
+        assert_eq!(
+            row_menu_issue(&mut demo),
+            None,
+            "escape should close the menu"
+        );
+        assert!(
+            workspace_focused(&mut demo),
+            "focus should return to the workspace"
+        );
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn opening_an_overlay_closes_the_row_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        select_second_row(&mut demo);
+        demo.press("shift-f10");
+        assert!(row_menu_issue(&mut demo).is_some());
+
+        demo.press("secondary-k");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+        assert_eq!(
+            row_menu_issue(&mut demo),
+            None,
+            "the menu should not stay open over the overlay"
+        );
+    }
+
+    #[gpui::test]
+    fn settings_opened_over_the_row_menu_still_closes_with_escape(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        select_second_row(&mut demo);
+        demo.press("shift-f10");
+        assert!(row_menu_issue(&mut demo).is_some());
+
+        demo.press("secondary-,");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert_eq!(row_menu_issue(&mut demo), None);
+
+        demo.press("escape");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "shortcuts should still work after the menu was replaced by Settings"
+        );
+    }
+
+    #[gpui::test]
+    fn moving_focus_to_the_filter_closes_the_row_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        // Focus-change events carry focus paths only for an active window, as on a desktop.
+        demo.cx.update(|window, _| window.activate_window());
+        demo.cx.run_until_parked();
+        select_second_row(&mut demo);
+        demo.press("shift-f10");
+        assert!(row_menu_issue(&mut demo).is_some());
+
+        demo.press("secondary-f");
+
+        assert_eq!(row_menu_issue(&mut demo), None);
+    }
+
+    #[gpui::test]
+    fn right_clicking_another_row_moves_the_menu_to_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        right_click_row(&mut demo, "ARCH-131");
+        assert_eq!(row_menu_issue(&mut demo), Some(IssueKey::new("ARCH-131")));
+
+        right_click_row(&mut demo, "ARCH-118");
+
+        assert_eq!(row_menu_issue(&mut demo), Some(IssueKey::new("ARCH-118")));
+        let menu = demo.read(|view| view.row_menu.as_ref().map(|m| m.menu.clone()));
+        let focused = demo
+            .cx
+            .update(|window, cx| menu.is_some_and(|menu| menu.focus_handle(cx).is_focused(window)));
+        assert!(focused, "the new menu should have focus");
+    }
+
+    #[gpui::test]
+    fn the_keyboard_menu_opens_just_below_the_selected_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        select_second_row(&mut demo);
+        let key = demo
+            .read(|view| view.filtered_issue(1).map(|i| i.key.to_string()))
+            .expect("a second row");
+        let selector: &'static str = format!("issue-row-{key}").leak();
+        let row = demo.cx.debug_bounds(selector).expect("row rendered");
+
+        demo.press("shift-f10");
+
+        let position = demo
+            .read(|view| view.row_menu.as_ref().map(|m| m.position))
+            .expect("menu open");
+        assert!(
+            (position.y - row.bottom()).abs() < px(1.0)
+                && position.x > row.left()
+                && position.x < row.right(),
+            "menu at {position:?} should sit just below the row {row:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn menu_key_opens_the_menu_and_open_opens_the_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        select_second_row(&mut demo);
+        let selected = demo.read(|view| view.filtered_issue(1).map(|i| i.key.clone()));
+
+        demo.press("menu");
+        assert_eq!(row_menu_issue(&mut demo), selected);
+
+        demo.press("down enter");
+        assert_eq!(demo.read(|view| view.active_tab_key.clone()), selected);
+        assert_eq!(row_menu_issue(&mut demo), None);
+    }
+
+    #[gpui::test]
+    fn copy_link_copies_the_right_clicked_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        right_click_row(&mut demo, "ARCH-131");
+
+        demo.press("down down down enter");
+
+        let copied = demo
+            .cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("a link should be copied");
+        assert!(
+            copied.contains("ARCH-131") && copied.contains("/browse/ARCH-131"),
+            "{copied}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Help overlay
+    // -------------------------------------------------------------------------
+
+    /// Escape closes Help, focus returns to the workspace, and a shortcut works at once.
+    fn assert_escape_closes_help(demo: &mut DemoWorkspace) {
+        demo.press("escape");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert!(
+            workspace_focused(demo),
+            "focus should return to the workspace"
+        );
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should work straight after closing Help"
+        );
+    }
+
+    #[gpui::test]
+    fn the_help_button_opens_help(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+
+        click(&mut demo, "hdr-help".to_owned());
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+        assert_escape_closes_help(&mut demo);
+    }
+
+    #[gpui::test]
+    fn f1_opens_help_and_escape_closes_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+
+        demo.press("f1");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+        assert!(
+            demo.cx.debug_bounds("help-heading-0").is_some(),
+            "the first section heading should be shown"
+        );
+        assert_escape_closes_help(&mut demo);
+    }
+
+    #[gpui::test]
+    fn secondary_slash_opens_help(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+
+        demo.press("secondary-/");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+    }
+
+    #[gpui::test]
+    fn the_settings_link_opens_help_and_escape_returns_focus(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.press("secondary-,");
+        focus_input(&mut demo, |view| view.settings_url_input.clone());
+
+        click(&mut demo, "settings-help-link".to_owned());
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+        assert_escape_closes_help(&mut demo);
+    }
+
+    #[gpui::test]
+    fn the_help_close_button_closes_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.press("f1");
+
+        click(&mut demo, "close-help".to_owned());
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn the_api_token_link_opens_only_when_clicked(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.press("f1");
+        assert_eq!(
+            demo.cx.opened_url(),
+            None,
+            "opening Help should load nothing"
+        );
+
+        click(&mut demo, "help-link-api-token".to_owned());
+
+        assert_eq!(
+            demo.cx.opened_url().as_deref(),
+            Some(crate::help::API_TOKEN_URL)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Switching to the demo workspace
+    // -------------------------------------------------------------------------
+
+    #[gpui::test]
+    fn use_demo_workspace_lists_the_demo_projects_and_issues_without_another_click(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // As after connecting to a real site: its project, none of the demo's, and no rows.
+        update_and_redraw(&mut demo, |view| {
+            view.projects.clear();
+            view.set_issues(Vec::new());
+            view.open_tabs.clear();
+            view.active_tab_key = None;
+            view.active_detail = None;
+            view.selected_index = None;
+            view.active_view = ActiveView::Project {
+                key: ProjectKey::new("REAL"),
+                preset: ProjectPreset::All,
+            };
+        });
+        assert!(demo.read(|view| view.projects.is_empty() && view.filtered_len() == 0));
+        demo.press("secondary-,");
+
+        click(&mut demo, "switch-demo-btn".to_owned());
+        demo.run_until("the demo projects and issues to be listed", |view| {
+            !view.projects.is_empty() && view.filtered_len() > 0 && view.busy_label.is_none()
+        });
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert!(
+            demo.read(|view| view.projects.iter().any(|p| p.key.as_str() == "ARCH")),
+            "the demo projects should be listed"
+        );
+        let first = demo
+            .read(|view| view.filtered_issue(0).map(|i| i.key.to_string()))
+            .expect("a demo issue");
+        assert!(
+            row_rendered(&mut demo, &first),
+            "the demo issue rows should be shown without another click"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Verify in the Settings connection form
+    // -------------------------------------------------------------------------
+
+    /// A fabricated token; it must never appear in anything Verify shows.
+    const MOCK_TOKEN: &str = "mock-api-token-4711";
+
+    /// A local Jira stand-in answering the three Verify checks: `/myself` with `myself_status`,
+    /// `/mypermissions` granting `granted`, and three visible projects.
+    fn mock_jira(
+        demo: &DemoWorkspace,
+        myself_status: u16,
+        granted: &[rusty_jira_application::RequiredPermission],
+    ) -> wiremock::MockServer {
+        use rusty_jira_application::RequiredPermission;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let granted = granted.to_vec();
+        demo.runtime.block_on(async move {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/myself"))
+                .respond_with(ResponseTemplate::new(myself_status).set_body_json(json!({
+                    "accountId": "acc-live",
+                    "displayName": "Live Developer"
+                })))
+                .mount(&server)
+                .await;
+            let mut permissions = serde_json::Map::new();
+            for p in RequiredPermission::ALL {
+                permissions.insert(
+                    p.key().to_owned(),
+                    json!({ "key": p.key(), "havePermission": granted.contains(&p) }),
+                );
+            }
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/mypermissions"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "permissions": permissions })),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                    "startAt": 0,
+                    "total": 3,
+                    "isLast": false
+                })))
+                .mount(&server)
+                .await;
+            server
+        })
+    }
+
+    /// Opens Settings and fills its connection form without raising input events.
+    fn fill_connection_form(demo: &mut DemoWorkspace, url: &str, email: &str, token: &str) {
+        demo.press("secondary-,");
+        let view = demo.view.clone();
+        demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                for (input, value) in [
+                    (view.settings_url_input.clone(), url),
+                    (view.settings_email_input.clone(), email),
+                    (view.settings_token_input.clone(), token),
+                ] {
+                    input.update(cx, |s, cx| s.set_value(value.to_owned(), window, cx));
+                }
+                cx.notify();
+            })
+        });
+        demo.cx.run_until_parked();
+    }
+
+    fn verify_outcome(demo: &mut DemoWorkspace) -> Option<VerifyOutcome> {
+        demo.read(|view| match &view.verify {
+            VerifyState::Done(outcome) => Some(outcome.clone()),
+            _ => None,
+        })
+    }
+
+    fn wait_for_verify(demo: &mut DemoWorkspace) -> VerifyOutcome {
+        demo.run_until("the Verify result", |view| {
+            matches!(view.verify, VerifyState::Done(_))
+        });
+        verify_outcome(demo).unwrap_or_else(|| panic!("Verify finished"))
+    }
+
+    fn rendered(demo: &mut DemoWorkspace, selector: &'static str) -> bool {
+        demo.cx.debug_bounds(selector).is_some()
+    }
+
+    #[gpui::test]
+    fn verify_shows_who_signed_in_the_project_count_and_each_permission(cx: &mut TestAppContext) {
+        use rusty_jira_application::RequiredPermission;
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_jira(&demo, 200, &RequiredPermission::ALL);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+
+        click(&mut demo, "verify-jira-btn".to_owned());
+        let outcome = wait_for_verify(&mut demo);
+
+        let VerifyOutcome::Checked {
+            signed_in_as,
+            projects,
+            permissions,
+            readiness,
+            summary,
+        } = &outcome
+        else {
+            panic!("expected a checked result, got {outcome:?}");
+        };
+        assert_eq!(signed_in_as, "Signed in as Live Developer");
+        assert_eq!(projects, "3 projects visible");
+        assert_eq!(permissions.len(), RequiredPermission::ALL.len());
+        assert!(permissions.iter().all(|row| row.granted));
+        assert_eq!(*readiness, crate::verify::Readiness::Ready);
+        assert_eq!(summary, "Ready: can read and edit");
+        assert!(!format!("{outcome:?}").contains(MOCK_TOKEN));
+
+        for selector in [
+            "verify-signed-in",
+            "verify-projects",
+            "verify-summary",
+            "verify-scope-note",
+            "verify-perm-BROWSE_PROJECTS",
+            "verify-perm-CREATE_ISSUES",
+            "verify-perm-EDIT_ISSUES",
+            "verify-perm-TRANSITION_ISSUES",
+            "verify-perm-ASSIGN_ISSUES",
+            "verify-perm-ADD_COMMENTS",
+        ] {
+            assert!(rendered(&mut demo, selector), "{selector} should be shown");
+        }
+
+        // Verify stores nothing and leaves the demo session as it was.
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert!(demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)));
+        let service = demo.read(|view| view.service.clone());
+        assert!(demo.runtime.block_on(service.connection_snapshot()).is_demo);
+    }
+
+    #[gpui::test]
+    fn verify_with_browse_only_lists_the_missing_permissions(cx: &mut TestAppContext) {
+        use rusty_jira_application::RequiredPermission;
+        let mut demo = DemoWorkspace::open(cx);
+        let server = mock_jira(&demo, 200, &[RequiredPermission::BrowseProjects]);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+
+        click(&mut demo, "verify-jira-btn".to_owned());
+        let VerifyOutcome::Checked {
+            permissions,
+            summary,
+            ..
+        } = wait_for_verify(&mut demo)
+        else {
+            panic!("expected a checked result");
+        };
+        assert_eq!(
+            summary,
+            "Read-only: missing Create issues, Edit issues, Transition issues, Assign issues, \
+             Add comments"
+        );
+        assert!(permissions[0].granted);
+        assert!(permissions[1..].iter().all(|row| !row.granted));
+        assert!(rendered(&mut demo, "verify-summary"));
+    }
+
+    #[gpui::test]
+    fn verify_with_a_rejected_token_says_to_check_the_email_and_token(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let server = mock_jira(&demo, 401, &[]);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+
+        click(&mut demo, "verify-jira-btn".to_owned());
+        let VerifyOutcome::Failed(message) = wait_for_verify(&mut demo) else {
+            panic!("a rejected token should fail");
+        };
+        assert!(
+            message.contains("Check the email and API token"),
+            "{message}"
+        );
+        assert!(!message.contains(MOCK_TOKEN));
+        assert!(rendered(&mut demo, "verify-error"));
+        assert!(!rendered(&mut demo, "verify-signed-in"));
+        assert_eq!(
+            demo.read(|view| view.error_banner.clone()),
+            None,
+            "Verify reports in the form, not the error banner"
+        );
+    }
+
+    #[gpui::test]
+    fn editing_the_form_clears_the_verify_result(cx: &mut TestAppContext) {
+        use rusty_jira_application::RequiredPermission;
+        let mut demo = DemoWorkspace::open(cx);
+        let server = mock_jira(&demo, 200, &RequiredPermission::ALL);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+        click(&mut demo, "verify-jira-btn".to_owned());
+        wait_for_verify(&mut demo);
+        assert!(rendered(&mut demo, "verify-signed-in"));
+
+        focus_input(&mut demo, |view| view.settings_email_input.clone());
+        demo.cx.simulate_input("x");
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.verify.clone()), VerifyState::Idle);
+        assert!(!rendered(&mut demo, "verify-signed-in"));
+    }
+
+    /// Requests `server` has received so far.
+    fn received(demo: &DemoWorkspace, server: &wiremock::MockServer) -> usize {
+        demo.runtime
+            .block_on(server.received_requests())
+            .map_or(0, |requests| requests.len())
+    }
+
+    #[gpui::test]
+    fn a_superseded_verify_result_is_dropped(cx: &mut TestAppContext) {
+        use rusty_jira_application::RequiredPermission;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        let server = mock_jira(&demo, 200, &RequiredPermission::ALL);
+        // The first check is answered late, and with a rejection, so it would replace the
+        // second check's result if it were not dropped.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/myself"))
+                .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(400)))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&server),
+        );
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+
+        click(&mut demo, "verify-jira-btn".to_owned());
+        assert_eq!(demo.read(|view| view.verify.clone()), VerifyState::Running);
+        let first_task = demo
+            .read(|view| view.verify_task.clone())
+            .expect("the check is recorded as in flight");
+        let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+        while received(&demo, &server) == 0 {
+            assert!(Instant::now() < deadline, "the first check was not sent");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Editing supersedes the check in flight; verifying again starts a new one.
+        focus_input(&mut demo, |view| view.settings_email_input.clone());
+        demo.cx.simulate_input(" ");
+        demo.cx.run_until_parked();
+        assert_eq!(demo.read(|view| view.verify.clone()), VerifyState::Idle);
+        click(&mut demo, "verify-jira-btn".to_owned());
+
+        let outcome = wait_for_verify(&mut demo);
+        assert!(
+            matches!(outcome, VerifyOutcome::Checked { .. }),
+            "{outcome:?}"
+        );
+        demo.run_until("the superseded check to wind down", |_| {
+            first_task.is_finished()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        demo.cx.run_until_parked();
+        assert_eq!(
+            verify_outcome(&mut demo),
+            Some(outcome),
+            "the superseded check must not replace the newer result"
+        );
+    }
+
+    #[gpui::test]
+    fn verify_says_verifying_while_it_runs_and_editing_returns_it_to_idle(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let server = mock_jira(&demo, 401, &[]);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+        let release = hold_tokio_worker(&demo);
+
+        click(&mut demo, "verify-jira-btn".to_owned());
+        assert_eq!(demo.read(|view| view.verify.clone()), VerifyState::Running);
+        assert!(rendered(&mut demo, "verify-jira-btn-running"));
+        // Connect is never gated on Verify.
+        assert!(rendered(&mut demo, "connect-jira-btn"));
+
+        let first_task = demo
+            .read(|view| view.verify_task.clone())
+            .expect("the check is recorded as in flight");
+        focus_input(&mut demo, |view| view.settings_url_input.clone());
+        demo.cx.simulate_input("/");
+        demo.cx.run_until_parked();
+        release.send(()).expect("release tokio worker");
+        demo.run_until("the superseded check to wind down", |_| {
+            first_task.is_finished()
+        });
+        demo.cx.run_until_parked();
+        assert_eq!(demo.read(|view| view.verify.clone()), VerifyState::Idle);
+        assert!(rendered(&mut demo, "verify-jira-btn"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Application menu, brand tile and the commands the menus add
+    // -------------------------------------------------------------------------
+
+    const MENU_NAMES: [&str; 5] = [
+        "app-menu-File",
+        "app-menu-Edit",
+        "app-menu-View",
+        "app-menu-Go",
+        "app-menu-Help",
+    ];
+
+    fn open_menu(demo: &mut DemoWorkspace) -> Option<usize> {
+        let menu = demo.read(|view| view.app_menu.clone());
+        demo.cx.update(|_, cx| menu.read(cx).open_menu())
+    }
+
+    /// Opens the menu called `name` from the menu button.
+    fn open_app_menu(demo: &mut DemoWorkspace, name: &str) {
+        click(demo, "app-menu".to_owned());
+        if name != "File" {
+            click(demo, format!("app-menu-{name}"));
+        }
+    }
+
+    #[gpui::test]
+    fn the_menu_button_opens_the_first_menu_and_shows_every_name(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        assert!(rendered(&mut demo, "app-menu"));
+        assert!(!rendered(&mut demo, "app-menu-File"));
+
+        click(&mut demo, "app-menu".to_owned());
+
+        assert_eq!(open_menu(&mut demo), Some(0), "File opens first");
+        assert!(
+            !rendered(&mut demo, "app-menu"),
+            "the names replace the button"
+        );
+        for name in MENU_NAMES {
+            assert!(rendered(&mut demo, name), "{name} should be shown");
+        }
+    }
+
+    #[gpui::test]
+    fn pointing_at_another_name_opens_its_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        click(&mut demo, "app-menu".to_owned());
+        let view_name = demo.cx.debug_bounds("app-menu-View").expect("View shown");
+
+        demo.cx
+            .simulate_mouse_move(view_name.center(), None, gpui::Modifiers::none());
+        demo.cx.run_until_parked();
+
+        assert_eq!(open_menu(&mut demo), Some(2), "View opens on hover");
+        for name in MENU_NAMES {
+            assert!(rendered(&mut demo, name), "{name} stays shown");
+        }
+    }
+
+    #[gpui::test]
+    fn choosing_help_connecting_to_jira_opens_help(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_app_menu(&mut demo, "Help");
+        assert_eq!(open_menu(&mut demo), Some(4));
+
+        demo.press("down enter");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+        assert_eq!(open_menu(&mut demo), None, "choosing folds the menus");
+        assert!(rendered(&mut demo, "app-menu"));
+        assert_escape_closes_help(&mut demo);
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_menu_and_shortcuts_work_after(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        click(&mut demo, "app-menu".to_owned());
+
+        demo.press("escape");
+
+        assert_eq!(open_menu(&mut demo), None);
+        assert!(rendered(&mut demo, "app-menu"));
+        assert!(
+            workspace_focused(&mut demo),
+            "focus returns to the workspace"
+        );
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn a_menu_command_that_moves_focus_keeps_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_app_menu(&mut demo, "Go");
+
+        // Quick lookup is the Go menu's first item.
+        demo.press("down enter");
+        demo.cx.simulate_input("ARCH");
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+        let typed = demo.read(|view| view.quick_lookup_input.clone());
+        let typed = demo.cx.update(|_, cx| typed.read(cx).value().to_string());
+        assert_eq!(typed, "ARCH", "typing should reach quick lookup's input");
+    }
+
+    #[gpui::test]
+    fn a_shortcut_while_the_menu_is_open_folds_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        // Focus-change events carry focus paths only for an active window, as on a desktop.
+        demo.cx.update(|window, _| window.activate_window());
+        demo.cx.run_until_parked();
+        click(&mut demo, "app-menu".to_owned());
+        demo.press("secondary-f");
+        assert_eq!(
+            open_menu(&mut demo),
+            None,
+            "moving focus to the filter folds it"
+        );
+
+        click(&mut demo, "app-menu".to_owned());
+        demo.press("secondary-k");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+        assert_eq!(open_menu(&mut demo), None);
+        assert!(rendered(&mut demo, "app-menu"));
+    }
+
+    #[gpui::test]
+    fn opening_settings_over_the_menu_folds_it_and_escape_still_closes_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        click(&mut demo, "app-menu".to_owned());
+
+        demo.press("secondary-,");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert_eq!(open_menu(&mut demo), None, "the overlay replaces the menu");
+        demo.press("escape");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn every_menu_item_reaches_a_handler(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let unhandled: Vec<&str> = demo.cx.update(|window, cx| {
+            crate::menus::menus()
+                .iter()
+                .flat_map(|menu| menu.items.iter())
+                .filter_map(|item| match item {
+                    crate::menus::MenuItem::Action { label, action } => {
+                        let available = window.is_action_available(action.as_ref(), cx)
+                            || cx.is_action_available(action.as_ref());
+                        (!available).then_some(*label)
+                    }
+                    crate::menus::MenuItem::Separator => None,
+                })
+                .collect()
+        });
+        assert!(unhandled.is_empty(), "no handler for {unhandled:?}");
+    }
+
+    #[gpui::test]
+    fn the_menu_names_render_in_light_and_dark(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        for (action, dark) in [
+            (Box::new(UseLightTheme) as Box<dyn gpui::Action>, false),
+            (Box::new(UseDarkTheme), true),
+        ] {
+            demo.cx
+                .update(|window, cx| window.dispatch_action(action, cx));
+            demo.cx.run_until_parked();
+            assert_eq!(
+                demo.cx.update(|_, cx| crate::appearance::palette(cx).dark),
+                dark
+            );
+            click(&mut demo, "app-menu".to_owned());
+            for name in MENU_NAMES {
+                assert!(rendered(&mut demo, name), "{name} in dark={dark}");
+            }
+            demo.press("escape");
+            assert!(rendered(&mut demo, "app-menu"), "button in dark={dark}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_brand_tile_shows_the_app_icon(cx: &mut TestAppContext) {
+        let demo = DemoWorkspace::open(cx);
+        let icon = demo
+            .cx
+            .debug_bounds("brand-icon")
+            .expect("brand icon shown");
+        assert_eq!(icon.size, size(px(22.0), px(22.0)));
+        let menu = demo.cx.debug_bounds("app-menu").expect("menu button shown");
+        assert!(menu.right() <= icon.left(), "the menu button comes first");
+    }
+
+    #[gpui::test]
+    fn sign_out_asks_before_purging(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.cx.dispatch_action(SignOut);
+        demo.cx.run_until_parked();
+        assert!(demo.cx.has_pending_prompt(), "signing out asks first");
+        demo.cx.simulate_prompt_answer("Cancel");
+        demo.cx.run_until_parked();
+        assert!(
+            demo.read(|view| view.toast_banner.is_none()),
+            "Cancel purges nothing"
+        );
+
+        demo.cx.dispatch_action(SignOut);
+        demo.cx.run_until_parked();
+        demo.cx.simulate_prompt_answer("Sign Out & Purge");
+        demo.run_until("the purge to finish", |view| {
+            view.toast_banner
+                .as_deref()
+                .is_some_and(|toast| toast.starts_with("Cleared"))
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_shortcuts_opens_help_at_the_shortcut_list(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.press("f1");
+        let scroll = demo.cx.debug_bounds("help-scroll").expect("help shown");
+        let heading = demo
+            .cx
+            .debug_bounds("help-shortcuts")
+            .expect("the shortcut list is part of Help");
+        assert!(heading.top() > scroll.bottom(), "F1 opens Help at the top");
+        let last = crate::actions::shortcut_rows().len() - 1;
+        let last: &'static str = format!("help-shortcut-{last}").leak();
+        assert!(rendered(&mut demo, last), "every shortcut row is listed");
+        demo.press("escape");
+
+        demo.cx.dispatch_action(ShowKeyboardShortcuts);
+        demo.cx.run_until_parked();
+        // Scrolling applies when Help is next drawn.
+        demo.cx.update(|window, cx| window.draw(cx).clear(cx));
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+        let scroll = demo.cx.debug_bounds("help-scroll").expect("help shown");
+        let heading = demo.cx.debug_bounds("help-shortcuts").expect("listed");
+        assert!(
+            heading.top() >= scroll.top() && heading.top() < scroll.bottom(),
+            "the shortcut list is scrolled into view: {heading:?} in {scroll:?}"
+        );
+        assert_escape_closes_help(&mut demo);
+    }
+
+    fn focused(
+        demo: &mut DemoWorkspace,
+        input: impl FnOnce(&WorkspaceView) -> Entity<InputState>,
+    ) -> bool {
+        let input = demo.read(input);
+        demo.cx
+            .update(|window, cx| input.focus_handle(cx).is_focused(window))
+    }
+
+    #[gpui::test]
+    fn connect_to_jira_opens_settings_at_the_site_address(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.dispatch_action(ConnectToJira);
+        demo.cx.run_until_parked();
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert!(focused(&mut demo, |view| view.settings_url_input.clone()));
+    }
+
+    #[gpui::test]
+    fn verify_connection_with_an_empty_form_asks_for_what_is_missing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let view = demo.view.clone();
+        demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.settings_url_input.update(cx, |s, cx| {
+                    s.set_value("https://example.atlassian.net", window, cx)
+                });
+            })
+        });
+        demo.cx.dispatch_action(VerifyConnection);
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert_eq!(demo.read(|view| view.verify.clone()), VerifyState::Idle);
+        assert!(
+            focused(&mut demo, |view| view.settings_email_input.clone()),
+            "the first empty field takes focus"
+        );
+    }
+
+    #[gpui::test]
+    fn verify_connection_with_a_filled_form_runs_verify(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let server = mock_jira(&demo, 401, &[]);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+        demo.press("escape");
+
+        demo.cx.dispatch_action(VerifyConnection);
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert!(matches!(
+            wait_for_verify(&mut demo),
+            VerifyOutcome::Failed(_)
+        ));
+    }
+
+    #[gpui::test]
+    fn theme_commands_switch_and_follow_the_system(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.dispatch_action(UseLightTheme);
+        demo.cx.run_until_parked();
+        assert_eq!(
+            demo.read(|view| view.theme_preference),
+            ThemePreference::Light
+        );
+        demo.cx.dispatch_action(UseDarkTheme);
+        demo.cx.run_until_parked();
+        assert_eq!(
+            demo.read(|view| view.theme_preference),
+            ThemePreference::Dark
+        );
+        demo.cx.dispatch_action(FollowSystemTheme);
+        demo.cx.run_until_parked();
+        assert_eq!(
+            demo.read(|view| view.theme_preference),
+            ThemePreference::System
+        );
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_reveals_the_selected_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = list_position(&mut demo, "ARCH-131");
+        demo.update(|view| view.selected_index = Some(pos));
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-131"))
+        );
+    }
+
+    #[gpui::test]
+    fn use_demo_workspace_from_the_menu_closes_settings(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-,");
+        demo.cx.dispatch_action(UseDemoWorkspace);
+        demo.run_until("settings to close on the demo workspace", |view| {
+            view.overlay == ActiveOverlay::None
+        });
+        assert!(demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)));
     }
 }
