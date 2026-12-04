@@ -1,5 +1,6 @@
 //! Application composition & use-case service layer (PRD Section 6, 9, 10, ADR-008).
 
+use crate::connection_check::{ConnectionCheck, PermissionReport, RequiredPermission};
 use crate::demo::DemoJiraGateway;
 use chrono::Utc;
 use rusty_jira_adf::AdfDocument;
@@ -52,6 +53,8 @@ pub struct WorkspaceService {
     session: Arc<RwLock<ActiveSession>>,
     /// Atlassian API gateway origin for OAuth 2.0 (3LO) sites.
     api_gateway: Arc<str>,
+    /// The in-memory demo Jira, created once so demo edits survive switching sites.
+    demo_gateway: Arc<dyn JiraGateway>,
 }
 
 impl WorkspaceService {
@@ -78,16 +81,7 @@ impl WorkspaceService {
 
         let demo_gateway: Arc<dyn JiraGateway> = Arc::new(DemoJiraGateway::seeded());
         let demo_identity = demo_gateway.myself().await?;
-        let demo_site = AccountSite {
-            account_id: AccountId::new("demo-account"),
-            site_id: SiteId::new("demo-site"),
-            display_name: "Demo Workspace (Local)".into(),
-            base_url: "https://demo.atlassian.net".into(),
-            cloud_id: None,
-            auth_mode: AuthMode::Demo,
-            cache_config: CacheConfig::default(),
-            created_at: Utc::now(),
-        };
+        let demo_site = Self::demo_site(&storage);
         storage.upsert_account_site(&demo_site)?;
 
         let service = Self {
@@ -99,11 +93,12 @@ impl WorkspaceService {
             session: Arc::new(RwLock::new(ActiveSession {
                 site: demo_site.clone(),
                 identity: demo_identity,
-                gateway: demo_gateway,
+                gateway: demo_gateway.clone(),
                 offline: false,
                 is_demo: true,
             })),
             api_gateway: Arc::from(api_gateway),
+            demo_gateway,
         };
 
         // Seed demo projects, issues, comments, and default saved views into SQLite FTS5
@@ -117,6 +112,33 @@ impl WorkspaceService {
         }
 
         Ok(service)
+    }
+
+    /// The demo site record. A previously stored demo site keeps its cache settings and
+    /// creation time, so returning to the demo workspace does not reset them. If the stored
+    /// sites cannot be read, the defaults are used so the demo workspace still opens.
+    fn demo_site(storage: &SqliteStorage) -> AccountSite {
+        let mut site = AccountSite {
+            account_id: AccountId::new("demo-account"),
+            site_id: SiteId::new("demo-site"),
+            display_name: "Demo Workspace (Local)".into(),
+            base_url: "https://demo.atlassian.net".into(),
+            cloud_id: None,
+            auth_mode: AuthMode::Demo,
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        };
+        let tenant = site.tenant_key();
+        match storage.list_account_sites() {
+            Ok(sites) => {
+                if let Some(stored) = sites.into_iter().find(|s| s.tenant_key() == tenant) {
+                    site.cache_config = stored.cache_config;
+                    site.created_at = stored.created_at;
+                }
+            }
+            Err(e) => warn!(error = %e, "could not read stored sites; using demo defaults"),
+        }
+        site
     }
 
     async fn seed_demo_cache(&self) -> Result<(), JiraError> {
@@ -260,30 +282,13 @@ impl WorkspaceService {
         api_token: SecretToken,
         cache_config: CacheConfig,
     ) -> Result<ConnectionSnapshot, JiraError> {
-        let clean_url = site_url.trim().trim_end_matches('/').to_owned();
-        let clean_email = email.trim().to_owned();
-        if clean_email.is_empty() || api_token.is_empty() {
-            return Err(JiraError::InvalidConfiguration(
-                "Email and API token are required".into(),
-            ));
-        }
-
-        let parsed = url::Url::parse(&clean_url)
-            .map_err(|e| JiraError::InvalidConfiguration(format!("Invalid site URL: {e}")))?;
-        let host_id = parsed
-            .host_str()
-            .ok_or_else(|| JiraError::InvalidConfiguration("URL missing host".into()))?
-            .to_lowercase();
-        let site_id = SiteId::new(host_id.clone());
-
-        let cfg = JiraCloudConfig::for_site(site_id.clone(), &clean_url)?;
-        let client = JiraCloudClient::new(
-            cfg,
-            JiraAuth::PersonalBasic {
-                email: clean_email.clone(),
-                token: api_token.clone(),
-            },
-        )?;
+        let PersonalTokenClient {
+            client,
+            site_url: clean_url,
+            email: clean_email,
+            host_id,
+            site_id,
+        } = personal_token_client(site_url, email, &api_token)?;
 
         // Authoritative verification before storing credentials
         let identity = client.myself().await?;
@@ -331,20 +336,51 @@ impl WorkspaceService {
         })
     }
 
+    /// Checks a Jira Cloud site and personal API token without connecting to it.
+    ///
+    /// Applies the same input checks as [`Self::connect_personal_token`], confirms the
+    /// credentials with `GET /myself`, then asks Jira which of the
+    /// [`RequiredPermission`]s the user holds and how many projects they can see.
+    /// Nothing is stored and the active session is left unchanged.
+    ///
+    /// Invalid input and failures of `GET /myself` (rejected token, forbidden, rate
+    /// limited, unreachable) are returned as errors. Once the credentials are accepted,
+    /// a failed permission or project check is reported inside the [`ConnectionCheck`].
+    pub async fn verify_personal_token(
+        &self,
+        site_url: &str,
+        email: &str,
+        api_token: SecretToken,
+    ) -> Result<ConnectionCheck, JiraError> {
+        let target = personal_token_client(site_url, email, &api_token)?;
+        // `/myself` is the only check that requires authentication, so it must come first.
+        let identity = target.client.myself().await?;
+
+        let keys = RequiredPermission::ALL.map(RequiredPermission::key);
+        let (permissions, visible_projects) = tokio::join!(
+            target.client.my_permissions(&keys),
+            target.client.visible_project_count(),
+        );
+        let permissions = permissions
+            .inspect_err(|e| warn!(error = %e, "could not check Jira permissions"))
+            .map(|answers| PermissionReport::from_jira(&answers));
+        let visible_projects = visible_projects
+            .inspect_err(|e| warn!(error = %e, "could not count visible Jira projects"));
+
+        Ok(ConnectionCheck {
+            site_url: target.site_url,
+            site_id: target.site_id,
+            identity,
+            permissions,
+            visible_projects,
+        })
+    }
+
     /// Switches back to the built-in seeded demo workspace.
     pub async fn switch_to_demo(&self) -> Result<ConnectionSnapshot, JiraError> {
-        let demo_gateway: Arc<dyn JiraGateway> = Arc::new(DemoJiraGateway::seeded());
+        let demo_gateway = self.demo_gateway.clone();
         let identity = demo_gateway.myself().await?;
-        let site = AccountSite {
-            account_id: AccountId::new("demo-account"),
-            site_id: SiteId::new("demo-site"),
-            display_name: "Demo Workspace (Local)".into(),
-            base_url: "https://demo.atlassian.net".into(),
-            cloud_id: None,
-            auth_mode: AuthMode::Demo,
-            cache_config: CacheConfig::default(),
-            created_at: Utc::now(),
-        };
+        let site = Self::demo_site(&self.storage);
         self.storage.upsert_account_site(&site)?;
         {
             let mut guard = self.session.write().await;
@@ -392,6 +428,7 @@ impl WorkspaceService {
     }
 
     /// Clears OS credentials, local cache, FTS5 index, and drafts for the active site (FR-15).
+    /// Purging a live site returns to the demo workspace; purging the demo reseeds it.
     pub async fn sign_out_and_purge(&self) -> Result<(), JiraError> {
         let (tenant, is_demo) = {
             let s = self.session.read().await;
@@ -399,7 +436,10 @@ impl WorkspaceService {
         };
         self.credentials.purge_tenant(&tenant)?;
         self.storage.purge_tenant(&tenant, !is_demo)?;
-        if !is_demo {
+        if is_demo {
+            // Reseed so the demo workspace stays usable after its cache is purged.
+            self.seed_demo_cache().await?;
+        } else {
             let _ = self.switch_to_demo().await?;
         }
         Ok(())
@@ -1054,6 +1094,57 @@ impl WorkspaceService {
     }
 }
 
+/// A Jira Cloud client for a personal API token, with the inputs it was built from.
+struct PersonalTokenClient {
+    client: JiraCloudClient,
+    /// Site URL without surrounding whitespace or a trailing slash.
+    site_url: String,
+    email: String,
+    /// Lower-cased host, also used as the site ID.
+    host_id: String,
+    site_id: SiteId,
+}
+
+/// Validates personal-token connection input and builds a client for it, without
+/// contacting Jira. Shared by connecting and verifying so both accept the same input.
+fn personal_token_client(
+    site_url: &str,
+    email: &str,
+    api_token: &SecretToken,
+) -> Result<PersonalTokenClient, JiraError> {
+    let clean_url = site_url.trim().trim_end_matches('/').to_owned();
+    let clean_email = email.trim().to_owned();
+    if clean_email.is_empty() || api_token.is_empty() {
+        return Err(JiraError::InvalidConfiguration(
+            "Email and API token are required".into(),
+        ));
+    }
+
+    let parsed = url::Url::parse(&clean_url)
+        .map_err(|e| JiraError::InvalidConfiguration(format!("Invalid site URL: {e}")))?;
+    let host_id = parsed
+        .host_str()
+        .ok_or_else(|| JiraError::InvalidConfiguration("URL missing host".into()))?
+        .to_lowercase();
+    let site_id = SiteId::new(host_id.clone());
+
+    let cfg = JiraCloudConfig::for_site(site_id.clone(), &clean_url)?;
+    let client = JiraCloudClient::new(
+        cfg,
+        JiraAuth::PersonalBasic {
+            email: clean_email.clone(),
+            token: api_token.clone(),
+        },
+    )?;
+    Ok(PersonalTokenClient {
+        client,
+        site_url: clean_url,
+        email: clean_email,
+        host_id,
+        site_id,
+    })
+}
+
 /// Rejects patch fields that are absent from `editmeta` (not editable for this user and
 /// issue) or whose values fall outside the field's `allowedValues`. Assignee is exempt:
 /// it is written through `PUT /issue/{key}/assignee`, which needs *Assign Issues* rather
@@ -1264,10 +1355,23 @@ mod tests {
                     && d.payload_json.contains("Unsent offline comment"))
         );
 
-        // FR-15: purge clears local cache
+        // FR-15: purging the demo clears its local-only data, then reseeds the cache
         svc.sign_out_and_purge().await.expect("purge ok");
+        let tenant = svc.active_tenant().await;
+        assert!(
+            svc.storage
+                .list_drafts_for_issue(&tenant, &transitioned.id)
+                .expect("drafts")
+                .is_empty()
+        );
+        assert!(
+            svc.list_recent_issues(10)
+                .await
+                .expect("recents")
+                .is_empty()
+        );
         let cov = svc.index_coverage().await.expect("coverage");
-        assert_eq!(cov.indexed_issues, 0);
+        assert!(cov.indexed_issues > 0);
     }
 
     // ---------------------------------------------------------------------
@@ -2490,6 +2594,383 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
+    // Demo workspace survives connecting to a real site
+    // ---------------------------------------------------------------------
+
+    fn demo_tenant() -> TenantKey {
+        TenantKey::new("demo-account", "demo-site")
+    }
+
+    /// Seeded demo content as stored locally, reduced to fields that do not depend on
+    /// the wall clock (the demo gateway stamps its data relative to `Utc::now()`).
+    #[derive(Debug, PartialEq)]
+    struct DemoContent {
+        projects: Vec<(String, String)>,
+        issues: Vec<(String, String, String)>,
+        comments: Vec<(String, String, String)>,
+        saved_views: Vec<(String, String, String)>,
+        indexed_issues: u64,
+        indexed_comments: u64,
+        projects_indexed: Vec<String>,
+        project_states: Vec<(ProjectKey, ProjectIndexState)>,
+        comments_complete: bool,
+    }
+
+    fn demo_content(storage: &SqliteStorage) -> DemoContent {
+        let tenant = demo_tenant();
+        let mut projects: Vec<_> = storage
+            .list_projects(&tenant)
+            .expect("projects")
+            .into_iter()
+            .map(|p| (p.key.as_str().to_owned(), p.name))
+            .collect();
+        projects.sort();
+        let mut issue_rows = storage
+            .list_issues(&tenant, None, None, 10_000, 0)
+            .expect("issues");
+        issue_rows.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+        let mut comments = Vec::new();
+        for issue in &issue_rows {
+            for c in storage.list_comments(&tenant, &issue.id).expect("comments") {
+                comments.push((
+                    issue.key.as_str().to_owned(),
+                    c.id.as_str().to_owned(),
+                    c.body_adf.to_string(),
+                ));
+            }
+        }
+        comments.sort();
+        let issues = issue_rows
+            .into_iter()
+            .map(|i| (i.key.as_str().to_owned(), i.summary, i.status.name))
+            .collect();
+        let mut saved_views: Vec<_> = storage
+            .list_saved_views(&tenant)
+            .expect("views")
+            .into_iter()
+            .map(|v| (v.id.as_str().to_owned(), v.name, v.jql))
+            .collect();
+        saved_views.sort();
+        let cov = storage
+            .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+            .expect("coverage");
+        DemoContent {
+            projects,
+            issues,
+            comments,
+            saved_views,
+            indexed_issues: cov.indexed_issues,
+            indexed_comments: cov.indexed_comments,
+            projects_indexed: cov.projects_indexed,
+            project_states: cov.project_states,
+            comments_complete: cov.comments_complete,
+        }
+    }
+
+    /// Choices the user made while in the demo workspace.
+    #[derive(Debug, PartialEq)]
+    struct DemoUserState {
+        saved_view_names: Vec<String>,
+        favourite_projects: Vec<String>,
+        favourite_issues: Vec<IssueKey>,
+        recent_issues: Vec<IssueKey>,
+        drafts: Vec<(DraftKind, String)>,
+        preferences: WorkspacePreferences,
+        cache_config: CacheConfig,
+    }
+
+    fn demo_user_state(storage: &SqliteStorage) -> DemoUserState {
+        let tenant = demo_tenant();
+        let mut saved_view_names: Vec<_> = storage
+            .list_saved_views(&tenant)
+            .expect("views")
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        saved_view_names.sort();
+        let favourite_projects = storage
+            .list_projects(&tenant)
+            .expect("projects")
+            .into_iter()
+            .filter(|p| p.is_favourite)
+            .map(|p| p.key.as_str().to_owned())
+            .collect();
+        let arch_124 = storage
+            .get_issue_by_key(&tenant, &IssueKey::new("ARCH-124"))
+            .expect("lookup")
+            .expect("ARCH-124 cached");
+        let drafts = storage
+            .list_drafts_for_issue(&tenant, &arch_124.id)
+            .expect("drafts")
+            .into_iter()
+            .map(|d| (d.kind, d.payload_json))
+            .collect();
+        let cache_config = storage
+            .list_account_sites()
+            .expect("sites")
+            .into_iter()
+            .find(|s| s.tenant_key() == tenant)
+            .expect("demo site stored")
+            .cache_config;
+        DemoUserState {
+            saved_view_names,
+            favourite_projects,
+            favourite_issues: storage.list_favourite_issues(&tenant).expect("favs"),
+            recent_issues: storage
+                .list_recent_issues(&tenant, 50)
+                .expect("recents")
+                .into_iter()
+                .map(|r| r.issue_key)
+                .collect(),
+            drafts,
+            preferences: storage.load_preferences(&tenant).expect("prefs"),
+            cache_config,
+        }
+    }
+
+    fn custom_demo_cache_config() -> CacheConfig {
+        CacheConfig {
+            max_age_hours: 24,
+            background_sync_secs: 900,
+            ..CacheConfig::default()
+        }
+    }
+
+    fn custom_preferences() -> WorkspacePreferences {
+        WorkspacePreferences {
+            density: ListDensity::Comfortable,
+            theme: ThemePreference::Light,
+            sidebar_collapsed: true,
+            open_tab_keys: vec![IssueKey::new("ARCH-124")],
+            active_tab_key: Some(IssueKey::new("ARCH-124")),
+            selected_project_key: Some(ProjectKey::new("ARCH")),
+        }
+    }
+
+    /// Makes every kind of user-owned change the demo workspace supports.
+    async fn customise_demo(svc: &WorkspaceService) {
+        assert!(svc.connection_snapshot().await.is_demo);
+        svc.save_view(
+            "My demo view",
+            "project = ARCH",
+            Some(ProjectKey::new("ARCH")),
+        )
+        .await
+        .expect("save view");
+        svc.toggle_project_favourite(&ProjectKey::new("INT"), true)
+            .await
+            .expect("favourite project");
+        let arch_124 = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("detail records a recent issue")
+            .issue;
+        assert!(
+            svc.toggle_favourite_issue(&IssueKey::new("ARCH-124"))
+                .await
+                .expect("favourite issue")
+        );
+        svc.set_offline(true).await;
+        assert!(matches!(
+            svc.add_comment(&arch_124, "Demo draft kept across sites")
+                .await,
+            Err(JiraError::Offline { .. })
+        ));
+        svc.set_offline(false).await;
+        svc.save_preferences(&custom_preferences())
+            .await
+            .expect("prefs");
+        svc.update_cache_config(custom_demo_cache_config())
+            .await
+            .expect("cache config");
+    }
+
+    async fn connect_to(svc: &WorkspaceService, server: &MockServer) {
+        let snap = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                CacheConfig::default(),
+            )
+            .await
+            .expect("connect");
+        assert!(!snap.is_demo);
+    }
+
+    #[tokio::test]
+    async fn seeded_demo_data_survives_connecting_to_a_live_site() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _) = demo_service().await;
+        let before = demo_content(&storage);
+        assert!(!before.projects.is_empty());
+        assert!(!before.issues.is_empty());
+        assert!(!before.comments.is_empty());
+        assert_eq!(before.saved_views.len(), 3);
+        assert!(before.indexed_issues > 0);
+
+        connect_to(&svc, &server).await;
+        assert_eq!(
+            demo_content(&storage),
+            before,
+            "demo rows stay stored while the live site is active"
+        );
+
+        let snap = svc.switch_to_demo().await.expect("switch back");
+        assert!(snap.is_demo);
+        assert_eq!(demo_content(&storage), before);
+        assert_eq!(
+            svc.list_projects().await.expect("projects").len(),
+            before.projects.len()
+        );
+        assert_eq!(svc.list_saved_views().await.expect("views").len(), 3);
+        assert_eq!(
+            svc.index_coverage().await.expect("coverage").indexed_issues,
+            before.indexed_issues
+        );
+        assert!(
+            svc.load_issue_detail(&IssueKey::new("ARCH-124"))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn user_owned_demo_state_survives_switching_and_live_sign_out() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _) = demo_service().await;
+        customise_demo(&svc).await;
+        let before = demo_user_state(&storage);
+        assert_eq!(before.saved_view_names.len(), 4);
+        assert!(before.favourite_projects.contains(&"INT".to_owned()));
+        assert_eq!(before.favourite_issues, vec![IssueKey::new("ARCH-124")]);
+        assert!(before.recent_issues.contains(&IssueKey::new("ARCH-124")));
+        assert_eq!(before.drafts.len(), 1);
+        assert_eq!(before.preferences, custom_preferences());
+        assert_eq!(before.cache_config, custom_demo_cache_config());
+
+        connect_to(&svc, &server).await;
+        let snap = svc.switch_to_demo().await.expect("switch back");
+        assert_eq!(demo_user_state(&storage), before);
+        assert_eq!(snap.site.cache_config, custom_demo_cache_config());
+        assert_eq!(
+            svc.load_preferences().await.expect("prefs"),
+            custom_preferences()
+        );
+
+        connect_to(&svc, &server).await;
+        svc.sign_out_and_purge().await.expect("live sign out");
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(demo_user_state(&storage), before);
+        assert_eq!(
+            svc.connection_snapshot().await.site.cache_config,
+            custom_demo_cache_config()
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_data_and_user_state_survive_an_app_restart_with_a_live_site() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, creds) = demo_service().await;
+        customise_demo(&svc).await;
+        let content_before = demo_content(&storage);
+        let state_before = demo_user_state(&storage);
+        connect_to(&svc, &server).await;
+        drop(svc);
+
+        // Restart: same database and keyring, so the live site is restored.
+        let restarted = WorkspaceService::bootstrap(storage.clone(), creds)
+            .await
+            .expect("restart");
+        assert!(!restarted.connection_snapshot().await.is_demo);
+        assert_eq!(demo_user_state(&storage), state_before);
+
+        let snap = restarted.switch_to_demo().await.expect("switch back");
+        assert_eq!(snap.site.cache_config, custom_demo_cache_config());
+        assert_eq!(demo_content(&storage), content_before);
+        assert_eq!(demo_user_state(&storage), state_before);
+    }
+
+    #[tokio::test]
+    async fn demo_edits_survive_switching_within_a_session() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _) = demo_service().await;
+        let key = IssueKey::new("ARCH-124");
+        let issue = svc.load_issue_detail(&key).await.expect("detail").issue;
+        svc.add_comment(&issue, "Demo note that must survive switching")
+            .await
+            .expect("comment");
+        let done = svc
+            .execute_transition(
+                &key,
+                TransitionRequest {
+                    transition_id: TransitionId::new("31"),
+                    fields: std::collections::BTreeMap::from([(
+                        "resolution".into(),
+                        json!({ "name": "Done" }),
+                    )]),
+                    comment_adf: None,
+                },
+            )
+            .await
+            .expect("transition");
+        assert_eq!(done.status.name, "Done");
+
+        connect_to(&svc, &server).await;
+        svc.switch_to_demo().await.expect("switch back");
+
+        // The cache is checked first: loading the detail rewrites it from the gateway.
+        let tenant = demo_tenant();
+        let cached = storage
+            .get_issue_by_key(&tenant, &key)
+            .expect("lookup")
+            .expect("cached");
+        assert_eq!(cached.status.name, "Done", "cached status");
+        assert!(
+            storage
+                .list_comments(&tenant, &cached.id)
+                .expect("comments")
+                .iter()
+                .any(|c| c.body_adf.to_string().contains("must survive switching")),
+            "cached comment"
+        );
+
+        let detail = svc.load_issue_detail(&key).await.expect("detail");
+        assert_eq!(detail.issue.status.name, "Done", "gateway status");
+        assert!(
+            detail
+                .comments
+                .iter()
+                .any(|c| c.body_adf.to_string().contains("must survive switching")),
+            "gateway comment"
+        );
+    }
+
+    #[tokio::test]
+    async fn purging_the_demo_workspace_reseeds_it() {
+        let (svc, storage, _) = demo_service().await;
+        let before = demo_content(&storage);
+
+        svc.sign_out_and_purge().await.expect("demo purge");
+
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(demo_content(&storage), before);
+        assert_eq!(
+            svc.list_projects().await.expect("projects").len(),
+            before.projects.len()
+        );
+        assert_eq!(svc.list_saved_views().await.expect("views").len(), 3);
+        assert_eq!(
+            svc.index_coverage().await.expect("coverage").indexed_issues,
+            before.indexed_issues
+        );
+    }
+
+    // ---------------------------------------------------------------------
     // Optional MCP
     // ---------------------------------------------------------------------
 
@@ -2534,5 +3015,258 @@ mod tests {
                 other => panic!("without `mcp` a rebuild is required, got {other:?}"),
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Connection verification (verify before connecting)
+    // ---------------------------------------------------------------------
+
+    /// Answers `GET /mypermissions` granting exactly `granted`, reporting every other
+    /// checked permission as refused.
+    async fn mount_permissions(server: &MockServer, granted: &[RequiredPermission]) {
+        let mut permissions = serde_json::Map::new();
+        for p in RequiredPermission::ALL {
+            permissions.insert(
+                p.key().to_owned(),
+                json!({ "key": p.key(), "havePermission": granted.contains(&p) }),
+            );
+        }
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .and(wiremock::matchers::query_param(
+                "permissions",
+                "BROWSE_PROJECTS,CREATE_ISSUES,EDIT_ISSUES,TRANSITION_ISSUES,ASSIGN_ISSUES,ADD_COMMENTS",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "permissions": permissions })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn verify(svc: &WorkspaceService, server: &MockServer) -> ConnectionCheck {
+        svc.verify_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+        )
+        .await
+        .expect("verify")
+    }
+
+    /// Asserts a verification left no trace: still in the demo workspace, no live site
+    /// stored, no credential saved, and only the three read-only checks sent to Jira.
+    async fn assert_verify_changed_nothing(
+        svc: &WorkspaceService,
+        storage: &SqliteStorage,
+        creds: &InMemoryCredentialStore,
+        server: &MockServer,
+    ) {
+        let snap = svc.connection_snapshot().await;
+        assert!(snap.is_demo);
+        assert_eq!(snap.site.site_id.as_str(), "demo-site");
+        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
+        for purpose in [
+            CredentialPurpose::JiraApiToken,
+            CredentialPurpose::JiraOAuthAccess,
+        ] {
+            assert!(
+                creds
+                    .load(&would_be_tenant, purpose)
+                    .expect("load")
+                    .is_none()
+            );
+        }
+        let mut sent: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        // Credentials are confirmed first; the other two checks run concurrently.
+        sent[1..].sort();
+        assert_eq!(
+            sent,
+            vec![
+                "GET /rest/api/3/myself",
+                "GET /rest/api/3/mypermissions",
+                "GET /rest/api/3/project/search",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_reports_full_access_without_connecting() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_permissions(&server, &RequiredPermission::ALL).await;
+        let (svc, storage, creds) = demo_service().await;
+
+        let check = verify(&svc, &server).await;
+
+        assert_eq!(check.site_url, server.uri());
+        assert_eq!(check.site_id.as_str(), "127.0.0.1");
+        assert_eq!(check.identity.account_id.as_str(), LIVE_ACCOUNT);
+        assert_eq!(check.identity.display_name, "Live Developer");
+        assert_eq!(check.visible_projects.as_ref().ok(), Some(&Some(1)));
+        let report = check.permissions.as_ref().expect("permissions checked");
+        assert!(report.can_read);
+        assert!(report.can_write);
+        assert!(report.missing.is_empty());
+        assert_eq!(
+            report
+                .grants
+                .iter()
+                .map(|g| (g.permission, g.granted))
+                .collect::<Vec<_>>(),
+            RequiredPermission::ALL.map(|p| (p, true)).to_vec()
+        );
+        assert_verify_changed_nothing(&svc, &storage, &creds, &server).await;
+    }
+
+    #[tokio::test]
+    async fn verify_with_browse_only_is_read_only_and_lists_what_is_missing() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_permissions(&server, &[RequiredPermission::BrowseProjects]).await;
+        let (svc, storage, creds) = demo_service().await;
+
+        let check = verify(&svc, &server).await;
+
+        let report = check.permissions.as_ref().expect("permissions checked");
+        assert!(report.can_read);
+        assert!(!report.can_write);
+        assert_eq!(
+            report.missing,
+            vec![
+                RequiredPermission::CreateIssues,
+                RequiredPermission::EditIssues,
+                RequiredPermission::TransitionIssues,
+                RequiredPermission::AssignIssues,
+                RequiredPermission::AddComments,
+            ]
+        );
+        assert_verify_changed_nothing(&svc, &storage, &creds, &server).await;
+    }
+
+    #[tokio::test]
+    async fn verify_without_browse_permission_cannot_read() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_permissions(&server, &[RequiredPermission::EditIssues]).await;
+        let (svc, _, _) = demo_service().await;
+
+        let check = verify(&svc, &server).await;
+
+        let report = check.permissions.as_ref().expect("permissions checked");
+        assert!(!report.can_read);
+        assert!(!report.can_write);
+        assert_eq!(
+            report.missing.first(),
+            Some(&RequiredPermission::BrowseProjects)
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_with_rejected_token_fails_before_checking_permissions() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        mount_permissions(&server, &RequiredPermission::ALL).await;
+        let (svc, storage, _) = demo_service().await;
+
+        let err = svc
+            .verify_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("wrong-token"),
+            )
+            .await
+            .expect_err("rejected");
+
+        assert!(matches!(err, JiraError::Unauthorized(_)), "{err:?}");
+        assert_eq!(request_count(&server).await, 1, "only /myself is called");
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_rejects_missing_credentials_and_insecure_urls_without_a_request() {
+        let (svc, storage, _) = demo_service().await;
+        for (url, email, token) in [
+            ("https://example.atlassian.net", "", "tok"),
+            ("https://example.atlassian.net", "dev@example.com", ""),
+            // `.invalid` never resolves, so a validation regression cannot reach a real host.
+            ("http://jira.example.invalid", "dev@example.com", "tok"),
+            ("not a url", "dev@example.com", "tok"),
+        ] {
+            let err = svc
+                .verify_personal_token(url, email, SecretToken::new(token))
+                .await
+                .expect_err("must be rejected");
+            assert!(
+                matches!(err, JiraError::InvalidConfiguration(_)),
+                "{url:?}: {err:?}"
+            );
+        }
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_returns_identity_when_permissions_cannot_be_checked() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let (svc, storage, creds) = demo_service().await;
+
+        let check = verify(&svc, &server).await;
+
+        assert_eq!(check.identity.account_id.as_str(), LIVE_ACCOUNT);
+        assert!(
+            matches!(check.permissions, Err(JiraError::Forbidden(_))),
+            "{:?}",
+            check.permissions
+        );
+        assert_eq!(check.visible_projects.as_ref().ok(), Some(&Some(1)));
+        assert_verify_changed_nothing(&svc, &storage, &creds, &server).await;
+    }
+
+    #[tokio::test]
+    async fn verify_returns_permissions_when_projects_cannot_be_counted() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": LIVE_ACCOUNT,
+                "displayName": "Live Developer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        mount_permissions(&server, &RequiredPermission::ALL).await;
+        let (svc, _, _) = demo_service().await;
+
+        let check = verify(&svc, &server).await;
+
+        assert!(
+            matches!(check.visible_projects, Err(JiraError::NotFound(_))),
+            "{:?}",
+            check.visible_projects
+        );
+        assert!(check.permissions.as_ref().expect("checked").can_write);
     }
 }

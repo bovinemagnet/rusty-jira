@@ -306,6 +306,53 @@ impl JiraCloudClient {
         let raw_body = resp.text().await.unwrap_or_default();
         Err(map_http_error(status, &headers, &raw_body, relative_path))
     }
+
+    /// Reports whether the caller holds each of the given permission `keys`
+    /// (`GET /mypermissions`), in the order requested. A key missing from the
+    /// response, or reported without `havePermission`, counts as not granted.
+    ///
+    /// No project or issue is given, so Jira answers in the global context: a project
+    /// permission is reported as held "if the user has the project permission in any
+    /// project". It may still be refused for particular projects or issues.
+    ///
+    /// Jira rejects an empty key list with 400, so no request is sent for one.
+    pub async fn my_permissions(&self, keys: &[&str]) -> Result<Vec<(String, bool)>, JiraError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = [("permissions", keys.join(","))];
+        let dto: MyPermissionsDto = self
+            .send_read::<(), _>(Method::GET, "mypermissions", &query, None)
+            .await?;
+        Ok(keys
+            .iter()
+            .map(|&key| {
+                let granted = dto
+                    .permissions
+                    .get(key)
+                    .and_then(|p| p.have_permission)
+                    .unwrap_or(false);
+                (key.to_owned(), granted)
+            })
+            .collect())
+    }
+
+    /// Counts the projects visible to the caller by fetching a single-project page of
+    /// `GET /project/search`. Returns `None` when Jira reports no `total` and more
+    /// pages remain, so the count is unknown.
+    pub async fn visible_project_count(&self) -> Result<Option<u32>, JiraError> {
+        let page = self
+            .projects(PageRequest {
+                max_results: 1,
+                ..PageRequest::default()
+            })
+            .await?;
+        let counted_to_end = page.is_last.then(|| {
+            let listed = u32::try_from(page.projects.len()).unwrap_or(u32::MAX);
+            page.start_at.saturating_add(listed)
+        });
+        Ok(page.total.or(counted_to_end))
+    }
 }
 
 #[async_trait]
@@ -2451,5 +2498,162 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .map(|(k, _)| k.into_owned())
             .collect();
         assert_eq!(keys, vec!["fields".to_owned()]);
+    }
+
+    // ---------------------------------------------------------------------
+    // Connection verification: permissions and visible projects
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn my_permissions_sends_keys_in_global_context_and_reads_grants_in_request_order() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .and(query_param(
+                "permissions",
+                "BROWSE_PROJECTS,EDIT_ISSUES,ADD_COMMENTS,ASSIGN_ISSUES",
+            ))
+            .and(query_param_is_missing("projectKey"))
+            .and(query_param_is_missing("issueKey"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "permissions": {
+                    "EDIT_ISSUES": {
+                        "id": "12", "key": "EDIT_ISSUES", "name": "Edit Issues",
+                        "type": "PROJECT", "havePermission": false
+                    },
+                    "BROWSE_PROJECTS": {
+                        "id": "10", "key": "BROWSE_PROJECTS", "name": "Browse Projects",
+                        "type": "PROJECT", "havePermission": true, "deprecatedKey": false
+                    },
+                    "ASSIGN_ISSUES": { "key": "ASSIGN_ISSUES" },
+                    "UNREQUESTED": { "havePermission": true }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let grants = test_client(&server.uri())
+            .my_permissions(&[
+                "BROWSE_PROJECTS",
+                "EDIT_ISSUES",
+                "ADD_COMMENTS",
+                "ASSIGN_ISSUES",
+            ])
+            .await
+            .expect("permissions");
+        assert_eq!(
+            grants,
+            vec![
+                ("BROWSE_PROJECTS".to_owned(), true),
+                ("EDIT_ISSUES".to_owned(), false),
+                // Absent from the response, or without `havePermission`: not granted.
+                ("ADD_COMMENTS".to_owned(), false),
+                ("ASSIGN_ISSUES".to_owned(), false),
+            ]
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn my_permissions_tolerates_an_empty_body_and_skips_the_request_for_no_keys() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+
+        let grants = client.my_permissions(&["EDIT_ISSUES"]).await.expect("ok");
+        assert_eq!(grants, vec![("EDIT_ISSUES".to_owned(), false)]);
+        // Jira rejects an empty `permissions` list with 400, so none is sent.
+        assert!(client.my_permissions(&[]).await.expect("ok").is_empty());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn my_permissions_maps_auth_failures_without_retrying() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errorMessages": ["Client must be authenticated"]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+
+        assert!(matches!(
+            client.my_permissions(&["BROWSE_PROJECTS"]).await,
+            Err(JiraError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            client.my_permissions(&["BROWSE_PROJECTS"]).await,
+            Err(JiraError::Forbidden(_))
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn visible_project_count_requests_one_project_and_reads_the_total() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "1"))
+            .and(query_param_is_missing("query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                "startAt": 0,
+                "maxResults": 1,
+                "total": 42,
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let count = test_client(&server.uri())
+            .visible_project_count()
+            .await
+            .expect("count");
+        assert_eq!(count, Some(42));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn visible_project_count_without_total_is_known_only_on_the_last_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                "isLast": true
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                "isLast": false
+            })))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+
+        assert_eq!(client.visible_project_count().await.expect("ok"), Some(1));
+        assert_eq!(client.visible_project_count().await.expect("ok"), None);
     }
 }

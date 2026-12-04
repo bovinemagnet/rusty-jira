@@ -31,6 +31,20 @@ impl From<MyselfDto> for UserIdentity {
     }
 }
 
+/// `GET /mypermissions` response: permission key → the caller's grant.
+#[derive(Debug, Default, Deserialize)]
+pub struct MyPermissionsDto {
+    #[serde(default)]
+    pub permissions: BTreeMap<String, UserPermissionDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPermissionDto {
+    #[serde(default)]
+    pub have_permission: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSearchDto {
