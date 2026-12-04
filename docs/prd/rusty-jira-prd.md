@@ -31,10 +31,10 @@ Non-goals: reproduce Jira administration, replace Jira storage, support every Ma
 ## 3. Assumptions and decisions
 
 - Cloud first; Data Center adapter later because deployment, API schemas and authentication differ.
-- macOS, Windows and Linux are target platforms; the first development OS is not yet selected. Support claims require platform tests.
+- macOS, Windows and Linux are target platforms. Start the native spike on Linux and validate each platform before claiming support. [ADR-001](../adr/ADR-001-gpui-native-desktop-framework.md)
 - Single account/site in MVP; architecture partitions data by account and site from day one.
 - Offline reads are optional and policy-controlled; offline writes are out of MVP.
-- GPUI and gpui-component are candidates to validate in a compatibility spike, not tested dependencies in this PRD.
+- The GPUI and gpui-component versions are selected in ADR-001. Validate the resolved Rusty Jira stack, including its declared Rust minimum, in the compatibility spike. [ADR-001](../adr/ADR-001-gpui-native-desktop-framework.md)
 - Initial intended use is personal/internal. Distribution to customers requires an approved OAuth architecture and compliance review.
 - Illustrative performance targets are proposals, not measurements.
 
@@ -274,7 +274,7 @@ rusty-jira/
   docs/adr/
 ```
 
-Dependencies flow toward domain/application abstractions. GPUI entities and render state stay on UI runtime; Tokio handles network tasks and worker communication via typed channels; SQLite blocking work uses dedicated worker or spawn_blocking. Deliver results to UI through GPUI-supported scheduling and entity updates, not direct mutation from worker threads. Tag requests with selection/query generation to discard obsolete responses. Keep HTTP DTOs and dynamic JSON out of core UI models. Use feature flags for MCP and Data Center.
+Dependencies flow toward domain and application abstractions. Keep GPUI entities and render state on the UI runtime. Run multi-threaded Tokio in `desktop` for network tasks and use a dedicated SQLite writer with bounded read workers. Deliver typed results through GPUI's foreground executor. Cancel superseded selection and search requests and check their generation before updating UI state. Keep HTTP DTOs and dynamic JSON out of core UI models. Use feature flags for MCP and Data Center. [ADR-006](../adr/ADR-006-async-runtime-and-ui-handoff.md)
 
 Illustrative Rust port (not a compiled implementation):
 ```rust
@@ -292,9 +292,9 @@ pub trait JiraGateway: Send + Sync {
 
 ### 10.1 Libraries
 
-| Candidate | Responsibility |
+| Library | Responsibility |
 |---|---|
-| gpui, gpui_platform as needed | Zed GPU rendering, layout, entities, windows and actions [1] |
+| gpui-pre, gpui-pre-platform | Zed GPU rendering, layout, entities, windows and actions [1] |
 | gpui-component | Third-party GPUI widgets, virtual lists/tables, input and panels [2] |
 | tokio, async-trait | Async worker runtime and object-safe service ports |
 | reqwest, serde, serde_json | REST client and DTOs |
@@ -356,7 +356,7 @@ Test on a documented reference machine (proposed 16 GB RAM, modern four/eight-co
 
 | Phase | Deliverables | Exit gate |
 |---|---|---|
-| 0: Technical spike | GPUI/gpui-component compatibility, sample list, REST auth, ADF samples, SQLite FTS5 | Native build on chosen OS; approved auth; real test-site retrieval |
+| 0: Technical spike | GPUI/gpui-component compatibility, native issue list, REST auth, ADF samples, SQLite FTS5 | Native Linux build, verified Rust minimum, approved auth and real test-site retrieval |
 | 1: Read-only vertical slice | Sidebar, project list, issue inspector, quick lookup, JQL | Browse and find tickets with mocked and test-site APIs |
 | 2: Mutation workflows | Edit metadata, status transitions, assignment, comments, drafts | Correct server state; failure and required-field tests pass |
 | 3: Local search | Cache policies, index, snippets, sync, saved views, tabs | Benchmark and security gates met; offline scope explicit |
@@ -391,20 +391,27 @@ MVP acceptance: a user can authenticate to the approved Jira site, browse projec
 | Server permission changes | Revalidation, expiry, purge, no promise of instant offline revocation |
 | API quotas and indexing lag | Demand-driven reads, backoff, incremental sync, reconciliation |
 | MCP tool changes/credits | Dynamic discovery, optional adapter, usage awareness |
-| Target operating systems unspecified | Validate first development platform before packaging |
+| Platform support and system dependencies | Validate the Linux spike first, then check macOS and Windows before packaging for them |
 | Scope of attachment search | MVP metadata only; binary content indexing requires separate policy and extraction design |
 | Distribution/licence model unknown | Confirm internal vs commercial use; audit all dependencies and product branding |
 
-## 17. Architecture decision records to create
+## 17. Architecture decision records
 
-ADR-001 GPUI native desktop framework; ADR-002 REST-first integration; ADR-003 authentication and distribution boundary; ADR-004 SQLite FTS5 and cache policy; ADR-005 lossless ADF handling; ADR-006 async runtime and UI handoff; ADR-007 optional MCP/AI trust boundary; ADR-008 synchronization and conflict policy.
+- [ADR-001 · GPUI native desktop framework](../adr/ADR-001-gpui-native-desktop-framework.md)
+- [ADR-002 · REST-first integration](../adr/ADR-002-rest-first-integration.md)
+- [ADR-003 · Authentication and distribution boundary](../adr/ADR-003-authentication-and-distribution-boundary.md)
+- [ADR-004 · SQLite FTS5 and cache policy](../adr/ADR-004-sqlite-fts5-and-cache-policy.md)
+- [ADR-005 · Lossless ADF handling](../adr/ADR-005-lossless-adf-handling.md)
+- [ADR-006 · Async runtime and UI handoff](../adr/ADR-006-async-runtime-and-ui-handoff.md)
+- [ADR-007 · Optional MCP and AI trust boundary](../adr/ADR-007-optional-mcp-ai-trust-boundary.md)
+- [ADR-008 · Synchronization and conflict policy](../adr/ADR-008-synchronization-and-conflict-policy.md)
 
 ## 18. Research references
 
 Official documentation reviewed on 4 December 2026 unless noted. The endpoints and supported tools should be rechecked at implementation; no live Jira tenant or compiled Rust spike was available for this document.
 
 1. Zed GPUI README and package manifest: https://github.com/zed-industries/zed/blob/main/crates/gpui/README.md ; https://github.com/zed-industries/zed/blob/main/crates/gpui/Cargo.toml
-2. GPUI component candidate: https://github.com/longbridge/gpui-component (features corroborated by repository README mirror: https://upd.dev/longbridge/gpui-component/src/commit/47978bc50e71c143897174dbaf7e92c86d561c1c/README.md)
+2. [GPUI Component upstream repository](https://github.com/longbridge/gpui-component)
 3. Jira Cloud REST API v3: https://developer.atlassian.com/cloud/jira/platform/rest/v3/
 4. Issue search: https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/
 5. Issue operations: https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/

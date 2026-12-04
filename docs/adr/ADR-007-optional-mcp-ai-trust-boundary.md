@@ -15,4 +15,7 @@ Isolate MCP integration in `crates/mcp-client` behind an optional Cargo feature 
 - Handle MCP auth/quota/outage errors independently of core Jira REST availability.
 
 ## Consequences
-- Zero risk of autonomous AI mutations or core-workflow disruption.
+
+- Core Jira workflows remain available with MCP disabled or unavailable. Test that the tool allowlist is enforced at invocation and that the REST write path requires confirmation.
+
+AdocFoundry's local MCP server tests that discovery hides write tools and that direct calls are refused while writes are disabled. Test that Rusty Jira filters discovered tools and rejects disallowed invocations using a controlled server. Validate Rovo authentication and tool discovery separately. [HTTP discovery test](https://github.com/bovinemagnet/AdocFoundry/blob/e1b068e200ef687fb7f5ee36c84a807d21f37f4e/crates/adoc-mcp/tests/http.rs#L304-L327) · [Write permission tests](https://github.com/bovinemagnet/AdocFoundry/blob/e1b068e200ef687fb7f5ee36c84a807d21f37f4e/crates/adoc-mcp/tests/contracts.rs#L212-L225)

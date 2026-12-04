@@ -17,3 +17,7 @@ Edits only mutate supported nodes or append safe blocks while preserving untouch
 ## Consequences
 - Prevents silent corruption of rich Jira tickets.
 - Separates search indexing from UI rendering and editing.
+
+## Test reference
+
+AdocFoundry keeps source text authoritative and tests that edits preserve untouched content. Use the same test invariant for ADF JSON nodes, attributes and marks outside the edit, including unknown structures. [AdocFoundry round-trip test](https://github.com/bovinemagnet/AdocFoundry/blob/e1b068e200ef687fb7f5ee36c84a807d21f37f4e/crates/adoc-model/tests/roundtrip.rs#L327-L343)
