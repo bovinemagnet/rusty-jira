@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/adf",
+    "crates/credentials",
+    "crates/storage",
+    "crates/search",
+    "crates/jira-cloud",
+    "crates/sync",
+    "crates/application",
+    "crates/mcp-client",
+    "crates/ui",
+    "crates/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+rusty-jira-domain = { path = "crates/domain" }
+rusty-jira-adf = { path = "crates/adf" }
+rusty-jira-credentials = { path = "crates/credentials" }
+rusty-jira-storage = { path = "crates/storage" }
+rusty-jira-search = { path = "crates/search" }
+rusty-jira-jira-cloud = { path = "crates/jira-cloud" }
+rusty-jira-sync = { path = "crates/sync" }
+rusty-jira-application = { path = "crates/application" }
+rusty-jira-mcp-client = { path = "crates/mcp-client" }
+rusty-jira-ui = { path = "crates/ui" }
+
+# Async & core utilities
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+open = "5"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# HTTP & Auth & Storage
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+secrecy = { version = "0.10", features = ["serde"] }
+
+# GPUI & UI components (pinned compatible revisions matching AdocFoundry / ADR-001)
+gpui = { package = "gpui-pre", version = "=0.3.11" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+gpui-component = "=0.9.0"
+gpui-kit-assets = "=0.9.0"
+
+# Optional MCP SDK
+rmcp = { version = "3.9.0", default-features = false, features = ["client"] }
+
+# Dev / testing
+proptest = "1"
+tempfile = "3"
+wiremock = "0.6"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

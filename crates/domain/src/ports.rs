@@ -1,0 +1,52 @@
+use crate::error::JiraError;
+use crate::ids::*;
+use crate::models::*;
+use async_trait::async_trait;
+
+/// Authoritative remote Jira REST v3 gateway port (PRD Section 10).
+#[async_trait]
+pub trait JiraGateway: Send + Sync {
+    async fn myself(&self) -> Result<UserIdentity, JiraError>;
+    async fn projects(&self, page: PageRequest) -> Result<ProjectPage, JiraError>;
+    async fn search(&self, query: IssueQuery) -> Result<IssuePage, JiraError>;
+    async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError>;
+    async fn edit_meta(&self, id_or_key: &str) -> Result<EditMeta, JiraError>;
+    async fn update(&self, id_or_key: &str, patch: IssuePatch) -> Result<(), JiraError>;
+    async fn assign(
+        &self,
+        id_or_key: &str,
+        account_id: Option<&UserAccountId>,
+    ) -> Result<(), JiraError>;
+    async fn transitions(&self, id_or_key: &str) -> Result<Vec<Transition>, JiraError>;
+    async fn transition(
+        &self,
+        id_or_key: &str,
+        request: TransitionRequest,
+    ) -> Result<(), JiraError>;
+    async fn comments(&self, id_or_key: &str, page: PageRequest) -> Result<CommentPage, JiraError>;
+    async fn add_comment(
+        &self,
+        id_or_key: &str,
+        body_adf: serde_json::Value,
+    ) -> Result<Comment, JiraError>;
+    async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError>;
+    async fn assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError>;
+    async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError>;
+    async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError>;
+}
+
+/// Optional semantic search adapter port (Atlassian Rovo MCP — PRD Section 11).
+#[async_trait]
+pub trait SemanticSearchPort: Send + Sync {
+    fn is_enabled(&self) -> bool;
+    async fn discover_tools(&self) -> Result<Vec<String>, JiraError>;
+    async fn semantic_search(
+        &self,
+        query: &str,
+        project_scope: Option<&ProjectKey>,
+    ) -> Result<Vec<SemanticSearchHit>, JiraError>;
+}

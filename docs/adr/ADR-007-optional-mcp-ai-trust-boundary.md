@@ -8,11 +8,13 @@ Atlassian Rovo MCP enables optional semantic search and AI-assisted ticket analy
 
 ## Decision
 Isolate MCP integration in `crates/mcp-client` behind an optional Cargo feature (`mcp`). Core workflows must work identically with MCP disabled. When enabled:
-- Discover tools dynamically via MCP initialization and `tools/list`.
+- Discover tools dynamically via `tools/list` and the discovery flow supported by the server's MCP protocol revision.
 - Operate strictly read-only by default with an explicit tool allowlist.
 - Treat all ticket text and tool output as untrusted data, never executable instructions.
 - Require explicit user confirmation showing destination site, issue key, and field diff before any AI-proposed write is applied via REST.
 - Handle MCP auth/quota/outage errors independently of core Jira REST availability.
+
+The outbound connection and the separate local-server boundary are described in [proposed ADR-009](ADR-009-rovo-mcp-connection-and-session-lifecycle.md).
 
 ## Consequences
 

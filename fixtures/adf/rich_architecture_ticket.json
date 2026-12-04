@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "type": "doc",
+  "content": [
+    {
+      "type": "heading",
+      "attrs": { "level": 2 },
+      "content": [{ "type": "text", "text": "Event-Driven Integration Proposal" }]
+    },
+    {
+      "type": "paragraph",
+      "content": [
+        { "type": "text", "text": "See " },
+        {
+          "type": "text",
+          "text": "RFC-042",
+          "marks": [{ "type": "link", "attrs": { "href": "https://example.atlassian.net/wiki/RFC-042" } }]
+        },
+        { "type": "text", "text": " reviewed by " },
+        { "type": "mention", "attrs": { "id": "557058:alice", "text": "@Alice Chen" } },
+        { "type": "text", "text": "." }
+      ]
+    },
+    {
+      "type": "bulletList",
+      "content": [
+        {
+          "type": "listItem",
+          "content": [{
+            "type": "paragraph",
+            "content": [{ "type": "text", "text": "Zero lost outbox events during failover" }]
+          }]
+        },
+        {
+          "type": "listItem",
+          "content": [{
+            "type": "paragraph",
+            "content": [{ "type": "text", "text": "Preserve idempotency keys in com.example.EventConsumer" }]
+          }]
+        }
+      ]
+    },
+    {
+      "type": "codeBlock",
+      "attrs": { "language": "sql" },
+      "content": [{ "type": "text", "text": "SELECT id, payload FROM outbox WHERE published_at IS NULL FOR UPDATE SKIP LOCKED;" }]
+    },
+    {
+      "type": "table",
+      "content": [
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableHeader", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Component" }] }] },
+            { "type": "tableHeader", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "SLA" }] }] }
+          ]
+        },
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableCell", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Relay Worker" }] }] },
+            { "type": "tableCell", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "p99 < 250ms" }] }] }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "mediaSingle",
+      "attrs": { "layout": "center" },
+      "content": [{
+        "type": "media",
+        "attrs": { "id": "diagram-uuid-1", "type": "file", "collection": "jira-arch" }
+      }]
+    }
+  ]
+}

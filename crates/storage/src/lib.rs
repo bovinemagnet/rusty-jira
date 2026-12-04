@@ -1,0 +1,1986 @@
+//! SQLite + FTS5 local persistence layer (PRD Section 9 & 12, ADR-004).
+//!
+//! Enforces:
+//! - Partitioning by `(account_id, site_id)` on every query and mutation.
+//! - Transactional FTS5 synchronization with `search_documents`.
+//! - Policy-controlled caching (`Disabled`, `MetadataOnly`, `FullSelectedProjects`).
+//! - Full tenant purge on sign-out/cache reset.
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusty_jira_adf::AdfDocument;
+use rusty_jira_domain::*;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
+
+/// Raw hit returned from SQLite FTS5 or literal search before ranking/grouping.
+#[derive(Debug, Clone)]
+pub struct RawSearchMatch {
+    pub issue_id: IssueId,
+    pub issue_key: IssueKey,
+    pub project_key: ProjectKey,
+    pub summary: String,
+    pub status_name: String,
+    pub status_category: StatusCategory,
+    pub issue_updated_at: DateTime<Utc>,
+    pub source_type: SearchFieldKind,
+    pub source_id: String,
+    pub author: Option<String>,
+    pub doc_updated_at: DateTime<Utc>,
+    pub snippet: String,
+    pub raw_rank: f64,
+}
+
+#[derive(Clone)]
+pub struct SqliteStorage {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteStorage {
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, JiraError> {
+        if let Some(parent) = path.as_ref().parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| JiraError::Storage(format!("create db dir: {e}")))?;
+        }
+        let conn = Connection::open(path)
+            .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?;
+        Self::initialize(conn, true)
+    }
+
+    pub fn open_in_memory() -> Result<Self, JiraError> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| JiraError::Storage(format!("open in-memory sqlite: {e}")))?;
+        Self::initialize(conn, false)
+    }
+
+    fn initialize(conn: Connection, enable_wal: bool) -> Result<Self, JiraError> {
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| JiraError::Storage(format!("enable foreign_keys: {e}")))?;
+        conn.pragma_update(None, "busy_timeout", 5000_i64)
+            .map_err(|e| JiraError::Storage(format!("set busy_timeout: {e}")))?;
+        if enable_wal {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+
+        // Run embedded migration idempotently and verify FTS5 support.
+        conn.execute_batch(MIGRATION_0001)
+            .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| JiraError::Storage(format!("record migration: {e}")))?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, JiraError> {
+        self.conn
+            .lock()
+            .map_err(|_| JiraError::Storage("sqlite mutex poisoned".to_owned()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Accounts & Sites
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_account_site(&self, site: &AccountSite) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        let auth_json = serde_json::to_string(&site.auth_mode)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let cache_json = serde_json::to_string(&site.cache_config)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO accounts_sites
+             (account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(account_id, site_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               base_url = excluded.base_url,
+               cloud_id = excluded.cloud_id,
+               auth_mode_json = excluded.auth_mode_json,
+               cache_config_json = excluded.cache_config_json",
+            params![
+                site.account_id.as_str(),
+                site.site_id.as_str(),
+                &site.display_name,
+                &site.base_url,
+                &site.cloud_id,
+                auth_json,
+                cache_json,
+                site.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("upsert account_site: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at
+                 FROM accounts_sites ORDER BY created_at ASC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let auth_json: String = row.get(5)?;
+                let cache_json: String = row.get(6)?;
+                let created_str: String = row.get(7)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    auth_json,
+                    cache_json,
+                    created_str,
+                ))
+            })
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (acc, site, name, url, cloud_id, auth_json, cache_json, created_str) =
+                row.map_err(|e| JiraError::Storage(e.to_string()))?;
+            let auth_mode: AuthMode =
+                serde_json::from_str(&auth_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+            let cache_config: CacheConfig =
+                serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+            let created_at = parse_rfc3339(&created_str);
+            out.push(AccountSite {
+                account_id: AccountId::new(acc),
+                site_id: SiteId::new(site),
+                display_name: name,
+                base_url: url,
+                cloud_id,
+                auth_mode,
+                cache_config,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Projects
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_projects(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        projects: &[Project],
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let now = Utc::now().to_rfc3339();
+        for p in projects {
+            tx.execute(
+                "INSERT INTO projects
+                 (account_id, site_id, project_id, project_key, name, project_type_key, style, avatar_url, is_favourite, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(account_id, site_id, project_id) DO UPDATE SET
+                   project_key = excluded.project_key,
+                   name = excluded.name,
+                   project_type_key = excluded.project_type_key,
+                   style = excluded.style,
+                   avatar_url = excluded.avatar_url,
+                   updated_at = excluded.updated_at",
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    p.id.as_str(),
+                    p.key.as_str(),
+                    &p.name,
+                    &p.project_type_key,
+                    &p.style,
+                    &p.avatar_url,
+                    i32::from(p.is_favourite),
+                    &now,
+                ],
+            )
+            .map_err(|e| JiraError::Storage(format!("upsert project: {e}")))?;
+        }
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_project_favourite(
+        &self,
+        tenant: &TenantKey,
+        project_key: &ProjectKey,
+        favourite: bool,
+    ) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE projects SET is_favourite = ?1 WHERE account_id = ?2 AND site_id = ?3 AND project_key = ?4",
+            params![
+                i32::from(favourite),
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                project_key.as_str()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_projects(&self, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT project_id, project_key, name, project_type_key, style, avatar_url, is_favourite
+                 FROM projects
+                 WHERE account_id = ?1 AND site_id = ?2
+                 ORDER BY is_favourite DESC, name ASC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |row| {
+                    Ok(Project {
+                        id: ProjectId::new(row.get::<_, String>(0)?),
+                        key: ProjectKey::new(row.get::<_, String>(1)?),
+                        name: row.get(2)?,
+                        project_type_key: row.get(3)?,
+                        style: row.get(4)?,
+                        avatar_url: row.get(5)?,
+                        is_favourite: row.get::<_, i32>(6)? != 0,
+                    })
+                },
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Issues + Transactional FTS5 Indexing
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_issues(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        issues: &[Issue],
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled || issues.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        for issue in issues {
+            upsert_issue_tx(&tx, tenant, policy, issue)?;
+        }
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_issue_by_key(
+        &self,
+        tenant: &TenantKey,
+        key: &IssueKey,
+    ) -> Result<Option<Issue>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                        description_adf_json, status_id, status_name, status_category,
+                        issue_type_json, priority_json, assignee_json, reporter_json,
+                        labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                        custom_fields_json, links_json, comment_count, capabilities_json
+                 FROM issues
+                 WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) = UPPER(?3)",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        stmt.query_row(
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                key.as_str()
+            ],
+            row_to_issue,
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    pub fn get_issue_by_id(
+        &self,
+        tenant: &TenantKey,
+        id: &IssueId,
+    ) -> Result<Option<Issue>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                        description_adf_json, status_id, status_name, status_category,
+                        issue_type_json, priority_json, assignee_json, reporter_json,
+                        labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                        custom_fields_json, links_json, comment_count, capabilities_json
+                 FROM issues
+                 WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        stmt.query_row(
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                id.as_str()
+            ],
+            row_to_issue,
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    pub fn list_issues(
+        &self,
+        tenant: &TenantKey,
+        project_key: Option<&ProjectKey>,
+        assignee_account_id: Option<&UserAccountId>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                    description_adf_json, status_id, status_name, status_category,
+                    issue_type_json, priority_json, assignee_json, reporter_json,
+                    labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                    custom_fields_json, links_json, comment_count, capabilities_json
+             FROM issues
+             WHERE account_id = ?1 AND site_id = ?2",
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+        ];
+
+        if let Some(pk) = project_key {
+            values.push(pk.as_str().to_owned().into());
+            sql.push_str(&format!(" AND project_key = ?{}", values.len()));
+        }
+        if let Some(acc) = assignee_account_id {
+            values.push(acc.as_str().to_owned().into());
+            sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
+        }
+
+        values.push((limit as i64).into());
+        let limit_idx = values.len();
+        values.push((offset as i64).into());
+        let offset_idx = values.len();
+        sql.push_str(&format!(
+            " ORDER BY updated_at DESC, issue_key ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        ));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// Evicts issues in a project that are no longer present in a COMPLETE server membership scan.
+    /// Updates `search_documents` and `search_fts` atomically in the same transaction.
+    pub fn reconcile_project_membership(
+        &self,
+        tenant: &TenantKey,
+        project_key: &ProjectKey,
+        live_issue_ids: &HashSet<IssueId>,
+    ) -> Result<usize, JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT issue_id FROM issues WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        tenant.account_id.as_str(),
+                        tenant.site_id.as_str(),
+                        project_key.as_str()
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| JiraError::Storage(e.to_string()))?
+        };
+
+        let mut evicted = 0usize;
+        for id in existing {
+            if !live_issue_ids.contains(&IssueId::new(id.clone())) {
+                delete_search_docs_for_issue_tx(&tx, tenant, &id)?;
+                tx.execute(
+                    "DELETE FROM issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+                    params![tenant.account_id.as_str(), tenant.site_id.as_str(), &id],
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+                evicted += 1;
+            }
+        }
+
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(evicted)
+    }
+
+    // -------------------------------------------------------------------------
+    // Comments + Transactional FTS5 Indexing
+    // -------------------------------------------------------------------------
+
+    /// Replaces the cached comments for an issue when a full comment scan completes,
+    /// ensuring deleted server comments are evicted from both `comments` and `search_fts`.
+    pub fn replace_issue_comments(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        issue_id: &IssueId,
+        issue_key: &IssueKey,
+        project_key: &ProjectKey,
+        comments: &[Comment],
+    ) -> Result<(), JiraError> {
+        if policy != CachePolicy::FullSelectedProjects {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        // Remove stale comment search docs first
+        delete_comment_search_docs_for_issue_tx(&tx, tenant, issue_id.as_str())?;
+        tx.execute(
+            "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id.as_str()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        for c in comments {
+            upsert_comment_tx(&tx, tenant, issue_key, project_key, c)?;
+        }
+
+        tx.execute(
+            "UPDATE issues SET comment_count = ?1 WHERE account_id = ?2 AND site_id = ?3 AND issue_id = ?4",
+            params![
+                comments.len() as i64,
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id.as_str()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_comment(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        issue_key: &IssueKey,
+        project_key: &ProjectKey,
+        comment: &Comment,
+    ) -> Result<(), JiraError> {
+        if policy != CachePolicy::FullSelectedProjects {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_comments(
+        &self,
+        tenant: &TenantKey,
+        issue_id: &IssueId,
+    ) -> Result<Vec<Comment>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT comment_id, issue_id, author_json, body_adf_json, created_at, updated_at, fetched_at
+                 FROM comments
+                 WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    issue_id.as_str()
+                ],
+                |row| {
+                    let author_json: String = row.get(2)?;
+                    let body_json: String = row.get(3)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        author_json,
+                        body_json,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, iid, author_json, body_json, created, updated, fetched) =
+                r.map_err(|e| JiraError::Storage(e.to_string()))?;
+            let author: UserRef = serde_json::from_str(&author_json)
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let body_adf: serde_json::Value =
+                serde_json::from_str(&body_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+            out.push(Comment {
+                id: CommentId::new(id),
+                issue_id: IssueId::new(iid),
+                author,
+                body_adf,
+                created_at: parse_rfc3339(&created),
+                updated_at: parse_rfc3339(&updated),
+                fetched_at: parse_rfc3339(&fetched),
+            });
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Search Queries (FTS5 BM25 + Bounded Literal Substring + Quick Lookup)
+    // -------------------------------------------------------------------------
+
+    pub fn search_fts(
+        &self,
+        tenant: &TenantKey,
+        fts_match_expr: &str,
+        filter: &SearchFilter,
+        raw_limit: usize,
+    ) -> Result<Vec<RawSearchMatch>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "SELECT d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name, i.status_category,
+                    i.updated_at, d.source_type, d.source_id, d.author, d.updated_at,
+                    snippet(search_fts, 0, '«', '»', '…', 20),
+                    bm25(search_fts)
+             FROM search_fts
+             JOIN search_documents d ON d.doc_id = search_fts.rowid
+             JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id
+             WHERE search_fts MATCH ?1
+               AND d.account_id = ?2
+               AND d.site_id = ?3",
+        );
+
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            fts_match_expr.to_owned().into(),
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+        ];
+
+        append_search_filters(&mut sql, &mut values, filter);
+
+        values.push((raw_limit as i64).into());
+        sql.push_str(&format!(
+            " ORDER BY bm25(search_fts) ASC LIMIT ?{}",
+            values.len()
+        ));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| JiraError::Storage(format!("prepare fts query: {e}")))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), row_to_raw_match)
+            .map_err(|e| JiraError::Storage(format!("execute fts query: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// Bounded literal case-insensitive substring search across local search documents
+    /// for technical identifiers that contain arbitrary punctuation.
+    pub fn search_literal(
+        &self,
+        tenant: &TenantKey,
+        needle: &str,
+        filter: &SearchFilter,
+        raw_limit: usize,
+    ) -> Result<Vec<RawSearchMatch>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "SELECT d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name, i.status_category,
+                    i.updated_at, d.source_type, d.source_id, d.author, d.updated_at,
+                    d.extracted_text,
+                    0.0
+             FROM search_documents d
+             JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id
+             WHERE d.account_id = ?1
+               AND d.site_id = ?2
+               AND instr(lower(d.extracted_text), lower(?3)) > 0",
+        );
+
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+            needle.to_owned().into(),
+        ];
+
+        append_search_filters(&mut sql, &mut values, filter);
+
+        values.push((raw_limit as i64).into());
+        sql.push_str(&format!(
+            " ORDER BY i.updated_at DESC LIMIT ?{}",
+            values.len()
+        ));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| JiraError::Storage(format!("prepare literal query: {e}")))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                let mut m = row_to_raw_match(row)?;
+                m.snippet = build_literal_excerpt(&m.snippet, needle, 140);
+                Ok(m)
+            })
+            .map_err(|e| JiraError::Storage(format!("execute literal query: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    pub fn quick_lookup_issues(
+        &self,
+        tenant: &TenantKey,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        let conn = self.lock_conn()?;
+        let q = query.trim();
+        let like_pattern = format!("%{q}%");
+        let prefix_pattern = format!("{q}%");
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                        description_adf_json, status_id, status_name, status_category,
+                        issue_type_json, priority_json, assignee_json, reporter_json,
+                        labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                        custom_fields_json, links_json, comment_count, capabilities_json
+                 FROM issues
+                 WHERE account_id = ?1 AND site_id = ?2
+                   AND (UPPER(issue_key) LIKE UPPER(?3) OR LOWER(summary) LIKE LOWER(?3))
+                 ORDER BY
+                   CASE
+                     WHEN UPPER(issue_key) = UPPER(?4) THEN 0
+                     WHEN UPPER(issue_key) LIKE UPPER(?5) THEN 1
+                     ELSE 2
+                   END,
+                   updated_at DESC
+                 LIMIT ?6",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    like_pattern,
+                    q,
+                    prefix_pattern,
+                    limit as i64,
+                ],
+                row_to_issue,
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Sync State & Index Coverage
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_sync_state(
+        &self,
+        tenant: &TenantKey,
+        state: &SyncState,
+    ) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO sync_state
+             (account_id, site_id, scope, watermark, last_completed_at, indexed_issues, indexed_comments, comments_complete, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(account_id, site_id, scope) DO UPDATE SET
+               watermark = excluded.watermark,
+               last_completed_at = excluded.last_completed_at,
+               indexed_issues = excluded.indexed_issues,
+               indexed_comments = excluded.indexed_comments,
+               comments_complete = excluded.comments_complete,
+               last_error = excluded.last_error",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                &state.scope,
+                state.watermark.map(|d| d.to_rfc3339()),
+                state.last_completed_at.map(|d| d.to_rfc3339()),
+                state.indexed_issues as i64,
+                state.indexed_comments as i64,
+                i32::from(state.comments_complete),
+                &state.last_error,
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_sync_state(
+        &self,
+        tenant: &TenantKey,
+        scope: &str,
+    ) -> Result<Option<SyncState>, JiraError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT scope, watermark, last_completed_at, indexed_issues, indexed_comments, comments_complete, last_error
+             FROM sync_state WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str(), scope],
+            |row| {
+                Ok(SyncState {
+                    scope: row.get(0)?,
+                    watermark: row.get::<_, Option<String>>(1)?.map(|s| parse_rfc3339(&s)),
+                    last_completed_at: row.get::<_, Option<String>>(2)?.map(|s| parse_rfc3339(&s)),
+                    indexed_issues: row.get::<_, i64>(3)?.max(0) as u64,
+                    indexed_comments: row.get::<_, i64>(4)?.max(0) as u64,
+                    comments_complete: row.get::<_, i32>(5)? != 0,
+                    last_error: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    pub fn index_coverage(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+    ) -> Result<IndexCoverage, JiraError> {
+        let conn = self.lock_conn()?;
+        let indexed_issues: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let indexed_comments: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let mut proj_stmt = conn
+            .prepare(
+                "SELECT DISTINCT project_key FROM issues WHERE account_id = ?1 AND site_id = ?2 ORDER BY project_key ASC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let projects_indexed: Vec<String> = proj_stmt
+            .query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let last_sync_str: Option<String> = conn
+            .query_row(
+                "SELECT MAX(last_completed_at) FROM sync_state WHERE account_id = ?1 AND site_id = ?2",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let incomplete_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE account_id = ?1 AND site_id = ?2 AND comments_complete = 0",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        Ok(IndexCoverage {
+            indexed_issues: indexed_issues.max(0) as u64,
+            indexed_comments: indexed_comments.max(0) as u64,
+            projects_indexed,
+            last_sync_at: last_sync_str.map(|s| parse_rfc3339(&s)),
+            comments_complete: indexed_issues > 0 && incomplete_count == 0,
+            policy,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Saved Views, Drafts, Favourites, Recents, Preferences
+    // -------------------------------------------------------------------------
+
+    pub fn save_view(&self, tenant: &TenantKey, view: &SavedView) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        let cols =
+            serde_json::to_string(&view.columns).map_err(|e| JiraError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO saved_views
+             (account_id, site_id, view_id, name, jql, project_key, columns_json, group_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(account_id, site_id, view_id) DO UPDATE SET
+               name = excluded.name,
+               jql = excluded.jql,
+               project_key = excluded.project_key,
+               columns_json = excluded.columns_json,
+               group_by = excluded.group_by",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                view.id.as_str(),
+                &view.name,
+                &view.jql,
+                view.project_key.as_ref().map(|k| k.as_str()),
+                cols,
+                &view.group_by,
+                view.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_saved_views(&self, tenant: &TenantKey) -> Result<Vec<SavedView>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT view_id, name, jql, project_key, columns_json, group_by, created_at
+                 FROM saved_views WHERE account_id = ?1 AND site_id = ?2 ORDER BY name ASC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, name, jql, pk, cols_json, group_by, created) =
+                r.map_err(|e| JiraError::Storage(e.to_string()))?;
+            let columns: Vec<String> = serde_json::from_str(&cols_json).unwrap_or_default();
+            out.push(SavedView {
+                id: SavedViewId::new(id),
+                name,
+                jql,
+                project_key: pk.map(ProjectKey::new),
+                columns,
+                group_by,
+                created_at: parse_rfc3339(&created),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_saved_view(&self, tenant: &TenantKey, id: &SavedViewId) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM saved_views WHERE account_id = ?1 AND site_id = ?2 AND view_id = ?3",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                id.as_str()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn save_draft(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        draft: &Draft,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        let kind = match draft.kind {
+            DraftKind::IssueEdit => "issue_edit",
+            DraftKind::Comment => "comment",
+        };
+        conn.execute(
+            "INSERT INTO drafts
+             (account_id, site_id, draft_id, issue_id, issue_key, kind, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(account_id, site_id, draft_id) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                draft.id.as_str(),
+                draft.issue_id.as_str(),
+                draft.issue_key.as_str(),
+                kind,
+                &draft.payload_json,
+                draft.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_drafts_for_issue(
+        &self,
+        tenant: &TenantKey,
+        issue_id: &IssueId,
+    ) -> Result<Vec<Draft>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT draft_id, issue_id, issue_key, kind, payload_json, updated_at
+                 FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    issue_id.as_str()
+                ],
+                |row| {
+                    let kind_str: String = row.get(3)?;
+                    let kind = if kind_str == "comment" {
+                        DraftKind::Comment
+                    } else {
+                        DraftKind::IssueEdit
+                    };
+                    Ok(Draft {
+                        id: DraftId::new(row.get::<_, String>(0)?),
+                        issue_id: IssueId::new(row.get::<_, String>(1)?),
+                        issue_key: IssueKey::new(row.get::<_, String>(2)?),
+                        kind,
+                        payload_json: row.get(4)?,
+                        updated_at: parse_rfc3339(&row.get::<_, String>(5)?),
+                    })
+                },
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    pub fn delete_draft(&self, tenant: &TenantKey, draft_id: &DraftId) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND draft_id = ?3",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                draft_id.as_str()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn save_preferences(
+        &self,
+        tenant: &TenantKey,
+        prefs: &WorkspacePreferences,
+    ) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        let json = serde_json::to_string(prefs).map_err(|e| JiraError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO preferences (account_id, site_id, prefs_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, site_id) DO UPDATE SET
+               prefs_json = excluded.prefs_json,
+               updated_at = excluded.updated_at",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                json,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_preferences(&self, tenant: &TenantKey) -> Result<WorkspacePreferences, JiraError> {
+        let conn = self.lock_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT prefs_json FROM preferences WHERE account_id = ?1 AND site_id = ?2",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map_err(|e| JiraError::Storage(e.to_string())),
+            None => Ok(WorkspacePreferences::default()),
+        }
+    }
+
+    pub fn record_recent_issue(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        issue: &Issue,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO recent_issues (account_id, site_id, issue_id, issue_key, summary, project_key, viewed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
+               issue_key = excluded.issue_key,
+               summary = excluded.summary,
+               viewed_at = excluded.viewed_at",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue.id.as_str(),
+                issue.key.as_str(),
+                &issue.summary,
+                issue.project_key.as_str(),
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_recent_issues(
+        &self,
+        tenant: &TenantKey,
+        limit: usize,
+    ) -> Result<Vec<RecentIssue>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT issue_id, issue_key, summary, project_key, viewed_at
+                 FROM recent_issues WHERE account_id = ?1 AND site_id = ?2
+                 ORDER BY viewed_at DESC LIMIT ?3",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    limit as i64
+                ],
+                |row| {
+                    Ok(RecentIssue {
+                        issue_id: IssueId::new(row.get::<_, String>(0)?),
+                        issue_key: IssueKey::new(row.get::<_, String>(1)?),
+                        summary: row.get(2)?,
+                        project_key: ProjectKey::new(row.get::<_, String>(3)?),
+                        viewed_at: parse_rfc3339(&row.get::<_, String>(4)?),
+                    })
+                },
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    pub fn toggle_favourite_issue(
+        &self,
+        tenant: &TenantKey,
+        key: &IssueKey,
+    ) -> Result<bool, JiraError> {
+        let conn = self.lock_conn()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str(), key.as_str()],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+            .unwrap_or(false);
+        if exists {
+            conn.execute(
+                "DELETE FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str(), key.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+            Ok(false)
+        } else {
+            conn.execute(
+                "INSERT INTO favourite_issues (account_id, site_id, issue_key, added_at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    key.as_str(),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+            Ok(true)
+        }
+    }
+
+    pub fn list_favourite_issues(&self, tenant: &TenantKey) -> Result<Vec<IssueKey>, JiraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT issue_key FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 ORDER BY added_at DESC",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| Ok(IssueKey::new(r.get::<_, String>(0)?)),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Explicit Sign-Out / Cache Purge (FR-15, PRD Section 12)
+    // -------------------------------------------------------------------------
+
+    /// Purges all cached issues, comments, FTS5 entries, drafts, sync checkpoints,
+    /// and optionally the account/site record itself for the given tenant.
+    pub fn purge_tenant(
+        &self,
+        tenant: &TenantKey,
+        remove_account_record: bool,
+    ) -> Result<(), JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        // Delete FTS5 entries matching tenant's search_documents first
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT doc_id, extracted_text FROM search_documents WHERE account_id = ?1 AND site_id = ?2",
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let docs: Vec<(i64, String)> = stmt
+                .query_map(
+                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            for (doc_id, text) in docs {
+                tx.execute(
+                    "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+                    params![doc_id, text],
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            }
+        }
+
+        for table in [
+            "search_documents",
+            "comments",
+            "issues",
+            "projects",
+            "sync_state",
+            "drafts",
+            "favourite_issues",
+            "recent_issues",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
+        }
+
+        if remove_account_record {
+            for table in ["saved_views", "preferences", "accounts_sites"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                )
+                .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
+            }
+        }
+
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        // Reclaim freed pages / optimize FTS5 structures
+        let _ = conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", []);
+        Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Transactional Helpers
+// -----------------------------------------------------------------------------
+
+fn upsert_issue_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+    issue: &Issue,
+) -> Result<(), JiraError> {
+    let description_json = match policy {
+        CachePolicy::FullSelectedProjects => issue
+            .description_adf
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| JiraError::Storage(e.to_string()))?,
+        CachePolicy::MetadataOnly | CachePolicy::Disabled => None,
+    };
+
+    let issue_type_json =
+        serde_json::to_string(&issue.issue_type).map_err(|e| JiraError::Storage(e.to_string()))?;
+    let priority_json = issue
+        .priority
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let assignee_json = issue
+        .assignee
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let reporter_json = issue
+        .reporter
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let labels_json =
+        serde_json::to_string(&issue.labels).map_err(|e| JiraError::Storage(e.to_string()))?;
+    let custom_fields_json = serde_json::to_string(&issue.custom_fields)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let links_json =
+        serde_json::to_string(&issue.links).map_err(|e| JiraError::Storage(e.to_string()))?;
+    let capabilities_json = serde_json::to_string(&issue.capabilities)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    tx.execute(
+        "INSERT INTO issues (
+            account_id, site_id, issue_id, issue_key, project_id, project_key,
+            summary, description_adf_json, status_id, status_name, status_category,
+            issue_type_json, priority_json, assignee_account_id, assignee_json, reporter_json,
+            labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+            custom_fields_json, links_json, comment_count, capabilities_json
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20, ?21, ?22,
+            ?23, ?24, ?25, ?26
+         )
+         ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
+            issue_key = excluded.issue_key,
+            project_id = excluded.project_id,
+            project_key = excluded.project_key,
+            summary = excluded.summary,
+            description_adf_json = COALESCE(excluded.description_adf_json, issues.description_adf_json),
+            status_id = excluded.status_id,
+            status_name = excluded.status_name,
+            status_category = excluded.status_category,
+            issue_type_json = excluded.issue_type_json,
+            priority_json = excluded.priority_json,
+            assignee_account_id = excluded.assignee_account_id,
+            assignee_json = excluded.assignee_json,
+            reporter_json = excluded.reporter_json,
+            labels_json = excluded.labels_json,
+            parent_key = excluded.parent_key,
+            due_date = excluded.due_date,
+            updated_at = excluded.updated_at,
+            fetched_at = excluded.fetched_at,
+            custom_fields_json = excluded.custom_fields_json,
+            links_json = excluded.links_json,
+            comment_count = excluded.comment_count,
+            capabilities_json = excluded.capabilities_json",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue.id.as_str(),
+            issue.key.as_str(),
+            issue.project_id.as_str(),
+            issue.project_key.as_str(),
+            &issue.summary,
+            description_json,
+            issue.status.id.as_str(),
+            &issue.status.name,
+            status_category_to_str(issue.status.category),
+            issue_type_json,
+            priority_json,
+            issue.assignee.as_ref().map(|a| a.account_id.as_str()),
+            assignee_json,
+            reporter_json,
+            labels_json,
+            issue.parent_key.as_ref().map(|k| k.as_str()),
+            &issue.due_date,
+            issue.created_at.to_rfc3339(),
+            issue.updated_at.to_rfc3339(),
+            issue.fetched_at.to_rfc3339(),
+            custom_fields_json,
+            links_json,
+            issue.comment_count as i64,
+            capabilities_json,
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
+
+    // Update FTS5 documents for key, summary, and (if policy allows) description.
+    let updated_str = issue.updated_at.to_rfc3339();
+    upsert_search_doc_tx(
+        tx,
+        tenant,
+        issue.id.as_str(),
+        issue.key.as_str(),
+        issue.project_key.as_str(),
+        SearchFieldKind::Key,
+        issue.id.as_str(),
+        None,
+        &updated_str,
+        issue.key.as_str(),
+    )?;
+    upsert_search_doc_tx(
+        tx,
+        tenant,
+        issue.id.as_str(),
+        issue.key.as_str(),
+        issue.project_key.as_str(),
+        SearchFieldKind::Summary,
+        issue.id.as_str(),
+        None,
+        &updated_str,
+        &issue.summary,
+    )?;
+
+    if policy == CachePolicy::FullSelectedProjects
+        && let Some(desc_val) = &issue.description_adf
+    {
+        let extracted = AdfDocument::from_value(desc_val.clone())
+            .map(|doc| doc.extract_plain_text())
+            .unwrap_or_default();
+        if !extracted.is_empty() {
+            upsert_search_doc_tx(
+                tx,
+                tenant,
+                issue.id.as_str(),
+                issue.key.as_str(),
+                issue.project_key.as_str(),
+                SearchFieldKind::Description,
+                issue.id.as_str(),
+                None,
+                &updated_str,
+                &extracted,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn upsert_comment_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue_key: &IssueKey,
+    project_key: &ProjectKey,
+    comment: &Comment,
+) -> Result<(), JiraError> {
+    let author_json =
+        serde_json::to_string(&comment.author).map_err(|e| JiraError::Storage(e.to_string()))?;
+    let body_json =
+        serde_json::to_string(&comment.body_adf).map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    tx.execute(
+        "INSERT INTO comments
+         (account_id, site_id, comment_id, issue_id, author_json, body_adf_json, created_at, updated_at, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(account_id, site_id, comment_id) DO UPDATE SET
+           author_json = excluded.author_json,
+           body_adf_json = excluded.body_adf_json,
+           updated_at = excluded.updated_at,
+           fetched_at = excluded.fetched_at",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            comment.id.as_str(),
+            comment.issue_id.as_str(),
+            author_json,
+            body_json,
+            comment.created_at.to_rfc3339(),
+            comment.updated_at.to_rfc3339(),
+            comment.fetched_at.to_rfc3339(),
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("upsert comment: {e}")))?;
+
+    let extracted = AdfDocument::from_value(comment.body_adf.clone())
+        .map(|doc| doc.extract_plain_text())
+        .unwrap_or_default();
+    if !extracted.is_empty() {
+        upsert_search_doc_tx(
+            tx,
+            tenant,
+            comment.issue_id.as_str(),
+            issue_key.as_str(),
+            project_key.as_str(),
+            SearchFieldKind::Comment,
+            comment.id.as_str(),
+            Some(&comment.author.display_name),
+            &comment.updated_at.to_rfc3339(),
+            &extracted,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_search_doc_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue_id: &str,
+    issue_key: &str,
+    project_key: &str,
+    field: SearchFieldKind,
+    source_id: &str,
+    author: Option<&str>,
+    updated_at: &str,
+    extracted_text: &str,
+) -> Result<(), JiraError> {
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT doc_id, extracted_text FROM search_documents
+             WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3 AND source_type = ?4 AND source_id = ?5",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id,
+                field.as_str(),
+                source_id
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    if let Some((old_id, old_text)) = existing {
+        tx.execute(
+            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+            params![old_id, old_text],
+        )
+        .map_err(|e| JiraError::Storage(format!("fts delete old: {e}")))?;
+
+        tx.execute(
+            "UPDATE search_documents
+             SET issue_key = ?1, project_key = ?2, author = ?3, updated_at = ?4, extracted_text = ?5
+             WHERE doc_id = ?6",
+            params![
+                issue_key,
+                project_key,
+                author,
+                updated_at,
+                extracted_text,
+                old_id
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("update search_doc: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO search_fts(rowid, extracted_text) VALUES(?1, ?2)",
+            params![old_id, extracted_text],
+        )
+        .map_err(|e| JiraError::Storage(format!("fts reinsert: {e}")))?;
+    } else {
+        tx.execute(
+            "INSERT INTO search_documents
+             (account_id, site_id, issue_id, issue_key, project_key, source_type, source_id, author, updated_at, extracted_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id,
+                issue_key,
+                project_key,
+                field.as_str(),
+                source_id,
+                author,
+                updated_at,
+                extracted_text,
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("insert search_doc: {e}")))?;
+        let new_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO search_fts(rowid, extracted_text) VALUES(?1, ?2)",
+            params![new_id, extracted_text],
+        )
+        .map_err(|e| JiraError::Storage(format!("fts insert: {e}")))?;
+    }
+    Ok(())
+}
+
+fn delete_search_docs_for_issue_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue_id: &str,
+) -> Result<(), JiraError> {
+    let docs: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT doc_id, extracted_text FROM search_documents
+                 WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    issue_id
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+    };
+
+    for (doc_id, text) in docs {
+        tx.execute(
+            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+            params![doc_id, text],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    }
+    tx.execute(
+        "DELETE FROM search_documents WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue_id
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn delete_comment_search_docs_for_issue_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue_id: &str,
+) -> Result<(), JiraError> {
+    let docs: Vec<(i64, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT doc_id, extracted_text FROM search_documents
+                 WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3 AND source_type = 'comment'",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    issue_id
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+    };
+    for (doc_id, text) in docs {
+        tx.execute(
+            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+            params![doc_id, text],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    }
+    tx.execute(
+        "DELETE FROM search_documents
+         WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3 AND source_type = 'comment'",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue_id
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn append_search_filters(
+    sql: &mut String,
+    values: &mut Vec<rusqlite::types::Value>,
+    filter: &SearchFilter,
+) {
+    if let Some(pk) = &filter.project_key {
+        values.push(pk.as_str().to_owned().into());
+        sql.push_str(&format!(" AND d.project_key = ?{}", values.len()));
+    }
+    if let Some(status) = &filter.status_name {
+        values.push(status.clone().into());
+        sql.push_str(&format!(
+            " AND LOWER(i.status_name) = LOWER(?{})",
+            values.len()
+        ));
+    }
+    if let Some(assignee) = &filter.assignee_account_id {
+        values.push(assignee.as_str().to_owned().into());
+        sql.push_str(&format!(" AND i.assignee_account_id = ?{}", values.len()));
+    }
+    if let Some(field) = filter.field_kind {
+        values.push(field.as_str().to_owned().into());
+        sql.push_str(&format!(" AND d.source_type = ?{}", values.len()));
+    }
+}
+
+fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
+    let desc_json: Option<String> = row.get(6)?;
+    let status_cat_str: String = row.get(9)?;
+    let issue_type_json: String = row.get(10)?;
+    let priority_json: Option<String> = row.get(11)?;
+    let assignee_json: Option<String> = row.get(12)?;
+    let reporter_json: Option<String> = row.get(13)?;
+    let labels_json: String = row.get(14)?;
+    let custom_fields_json: String = row.get(20)?;
+    let links_json: String = row.get(21)?;
+    let capabilities_json: String = row.get(23)?;
+
+    Ok(Issue {
+        site_id: SiteId::new(row.get::<_, String>(0)?),
+        id: IssueId::new(row.get::<_, String>(1)?),
+        key: IssueKey::new(row.get::<_, String>(2)?),
+        project_id: ProjectId::new(row.get::<_, String>(3)?),
+        project_key: ProjectKey::new(row.get::<_, String>(4)?),
+        summary: row.get(5)?,
+        description_adf: desc_json.and_then(|s| serde_json::from_str(&s).ok()),
+        status: Status {
+            id: StatusId::new(row.get::<_, String>(7)?),
+            name: row.get(8)?,
+            category: StatusCategory::from_jira_key(&status_cat_str),
+        },
+        issue_type: serde_json::from_str(&issue_type_json).unwrap_or(IssueType {
+            id: "unknown".into(),
+            name: "Task".into(),
+            subtask: false,
+        }),
+        priority: priority_json.and_then(|s| serde_json::from_str(&s).ok()),
+        assignee: assignee_json.and_then(|s| serde_json::from_str(&s).ok()),
+        reporter: reporter_json.and_then(|s| serde_json::from_str(&s).ok()),
+        labels: serde_json::from_str(&labels_json).unwrap_or_default(),
+        parent_key: row.get::<_, Option<String>>(15)?.map(IssueKey::new),
+        due_date: row.get(16)?,
+        created_at: parse_rfc3339(&row.get::<_, String>(17)?),
+        updated_at: parse_rfc3339(&row.get::<_, String>(18)?),
+        fetched_at: parse_rfc3339(&row.get::<_, String>(19)?),
+        custom_fields: serde_json::from_str::<BTreeMap<String, serde_json::Value>>(
+            &custom_fields_json,
+        )
+        .unwrap_or_default(),
+        links: serde_json::from_str(&links_json).unwrap_or_default(),
+        comment_count: row.get::<_, i64>(22)?.max(0) as u32,
+        capabilities: serde_json::from_str(&capabilities_json).unwrap_or_default(),
+    })
+}
+
+fn row_to_raw_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSearchMatch> {
+    let status_cat_str: String = row.get(5)?;
+    let source_type_str: String = row.get(7)?;
+    Ok(RawSearchMatch {
+        issue_id: IssueId::new(row.get::<_, String>(0)?),
+        issue_key: IssueKey::new(row.get::<_, String>(1)?),
+        project_key: ProjectKey::new(row.get::<_, String>(2)?),
+        summary: row.get(3)?,
+        status_name: row.get(4)?,
+        status_category: StatusCategory::from_jira_key(&status_cat_str),
+        issue_updated_at: parse_rfc3339(&row.get::<_, String>(6)?),
+        source_type: SearchFieldKind::parse(&source_type_str),
+        source_id: row.get(8)?,
+        author: row.get(9)?,
+        doc_updated_at: parse_rfc3339(&row.get::<_, String>(10)?),
+        snippet: row.get(11)?,
+        raw_rank: row.get(12)?,
+    })
+}
+
+fn status_category_to_str(cat: StatusCategory) -> &'static str {
+    match cat {
+        StatusCategory::ToDo => "new",
+        StatusCategory::InProgress => "indeterminate",
+        StatusCategory::Done => "done",
+        StatusCategory::Unknown => "unknown",
+    }
+}
+
+fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn build_literal_excerpt(text: &str, needle: &str, max_len: usize) -> String {
+    let lower_text = text.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    let Some(byte_pos) = lower_text.find(&lower_needle) else {
+        return text.chars().take(max_len).collect();
+    };
+    let start_char = text[..byte_pos].chars().count().saturating_sub(35);
+    let snippet: String = text.chars().skip(start_char).take(max_len).collect();
+    if start_char > 0 {
+        format!("…{snippet}")
+    } else {
+        snippet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusty_jira_adf::AdfDocument;
+
+    fn sample_site(acc: &str, site: &str) -> AccountSite {
+        AccountSite {
+            account_id: AccountId::new(acc),
+            site_id: SiteId::new(site),
+            display_name: "Test Site".into(),
+            base_url: "https://example.atlassian.net".into(),
+            cloud_id: None,
+            auth_mode: AuthMode::Demo,
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        }
+    }
+
+    fn sample_issue(site_id: &str, id: &str, key: &str, summary: &str, desc: &str) -> Issue {
+        let now = Utc::now();
+        Issue {
+            site_id: SiteId::new(site_id),
+            id: IssueId::new(id),
+            key: IssueKey::new(key),
+            project_id: ProjectId::new("10000"),
+            project_key: ProjectKey::new("ARCH"),
+            summary: summary.into(),
+            description_adf: Some(AdfDocument::from_plain_text(desc).into_value()),
+            status: Status {
+                id: StatusId::new("3"),
+                name: "In Progress".into(),
+                category: StatusCategory::InProgress,
+            },
+            issue_type: IssueType {
+                id: "10001".into(),
+                name: "Story".into(),
+                subtask: false,
+            },
+            priority: Some(Priority {
+                id: "2".into(),
+                name: "High".into(),
+                icon_url: None,
+            }),
+            assignee: None,
+            reporter: None,
+            labels: vec!["backend".into()],
+            parent_key: None,
+            due_date: None,
+            created_at: now,
+            updated_at: now,
+            fetched_at: now,
+            custom_fields: BTreeMap::new(),
+            links: Vec::new(),
+            comment_count: 0,
+            capabilities: IssueCapabilities::default(),
+        }
+    }
+
+    #[test]
+    fn fts5_transactional_index_comment_eviction_and_tenant_isolation() {
+        let storage = SqliteStorage::open_in_memory().expect("open mem db");
+        let s1 = sample_site("acc-1", "site-1");
+        let s2 = sample_site("acc-2", "site-2");
+        storage.upsert_account_site(&s1).expect("s1");
+        storage.upsert_account_site(&s2).expect("s2");
+
+        let t1 = s1.tenant_key();
+        let t2 = s2.tenant_key();
+
+        let issue1 = sample_issue(
+            "site-1",
+            "101",
+            "ARCH-124",
+            "GraphQL federation deadlock",
+            "Investigate NullPointerException in com.example.Service",
+        );
+        let issue2 = sample_issue(
+            "site-2",
+            "202",
+            "SEC-99",
+            "Confidential incident",
+            "Should never appear for tenant 1",
+        );
+
+        storage
+            .upsert_issues(
+                &t1,
+                CachePolicy::FullSelectedProjects,
+                std::slice::from_ref(&issue1),
+            )
+            .expect("upsert t1");
+        storage
+            .upsert_issues(&t2, CachePolicy::FullSelectedProjects, &[issue2])
+            .expect("upsert t2");
+
+        // Add comment and verify FTS finds it
+        let comment = Comment {
+            id: CommentId::new("c-1"),
+            issue_id: issue1.id.clone(),
+            author: UserRef {
+                account_id: UserAccountId::new("u-1"),
+                display_name: "Alice".into(),
+                email_address: None,
+                avatar_url: None,
+            },
+            body_adf: AdfDocument::from_plain_text("Found spring.graphql timeout").into_value(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            fetched_at: Utc::now(),
+        };
+        storage
+            .replace_issue_comments(
+                &t1,
+                CachePolicy::FullSelectedProjects,
+                &issue1.id,
+                &issue1.key,
+                &issue1.project_key,
+                &[comment],
+            )
+            .expect("replace comments");
+
+        let hits = storage
+            .search_fts(&t1, "\"spring.graphql\"", &SearchFilter::default(), 20)
+            .expect("fts comment hit");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_type, SearchFieldKind::Comment);
+
+        // Tenant isolation: tenant 1 cannot see tenant 2's Confidential issue
+        let leak = storage
+            .search_fts(&t1, "Confidential", &SearchFilter::default(), 20)
+            .expect("fts isolation");
+        assert!(leak.is_empty());
+
+        // Deleting comment atomically removes it from FTS5
+        storage
+            .replace_issue_comments(
+                &t1,
+                CachePolicy::FullSelectedProjects,
+                &issue1.id,
+                &issue1.key,
+                &issue1.project_key,
+                &[],
+            )
+            .expect("evict comment");
+        let after_delete = storage
+            .search_fts(&t1, "\"spring.graphql\"", &SearchFilter::default(), 20)
+            .expect("fts after delete");
+        assert!(after_delete.is_empty());
+
+        // Purge tenant 1 leaves tenant 2 intact
+        storage.purge_tenant(&t1, false).expect("purge t1");
+        assert!(
+            storage
+                .list_issues(&t1, None, None, 10, 0)
+                .expect("list t1")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .list_issues(&t2, None, None, 10, 0)
+                .expect("list t2")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn cache_policy_disabled_never_writes_issues() {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        let s1 = sample_site("acc-1", "site-1");
+        storage.upsert_account_site(&s1).expect("site");
+        let t1 = s1.tenant_key();
+
+        let issue = sample_issue("site-1", "101", "ARCH-1", "Secret", "Body");
+        storage
+            .upsert_issues(&t1, CachePolicy::Disabled, &[issue])
+            .expect("no-op");
+        assert!(
+            storage
+                .list_issues(&t1, None, None, 10, 0)
+                .expect("empty")
+                .is_empty()
+        );
+    }
+}

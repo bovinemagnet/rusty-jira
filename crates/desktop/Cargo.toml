@@ -1,0 +1,32 @@
+[package]
+name = "rusty-jira-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rusty-jira"
+path = "src/main.rs"
+
+[features]
+default = []
+mcp = ["rusty-jira-mcp-client/mcp"]
+
+[dependencies]
+dirs.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+rusty-jira-application.workspace = true
+rusty-jira-credentials.workspace = true
+rusty-jira-domain.workspace = true
+rusty-jira-mcp-client.workspace = true
+rusty-jira-storage.workspace = true
+rusty-jira-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

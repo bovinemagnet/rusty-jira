@@ -310,7 +310,7 @@ GPUI is pre-1.0; its package manifest declares Apache-2.0 [1]. Do not assume all
 
 ## 11. MCP and AI capabilities
 
-Atlassian Rovo MCP is a hosted integration for Atlassian Cloud, including Jira and Confluence [13–14]. Current documented endpoint: `https://mcp.atlassian.com/v2/mcp`. Use official Rust `rmcp` with Streamable HTTP and supported authentication. Discover capabilities dynamically via MCP initialization and tools/list; validate schemas rather than hardcode assumed tool names. Catalog includes Jira read, write and search groups; actual availability depends on authentication, permissions, organisation policy and entitlements. Enriched search may consume Rovo credits; expose usage implications and avoid background AI calls.
+Atlassian Rovo MCP is a hosted integration for Atlassian Cloud, including Jira and Confluence [13–14]. Rusty Jira connects as an MCP client using the official Rust `rmcp` SDK and Streamable HTTP at `https://mcp.atlassian.com/v2/mcp`. Discover capabilities and validate tool schemas using the protocol revision supported by both client and server. Tool availability depends on authentication, permissions, organisation policy and entitlements. Some searches consume Rovo credits. Show the usage implications and avoid background AI calls. [Proposed ADR-009](../adr/ADR-009-rovo-mcp-connection-and-session-lifecycle.md)
 
 MCP is not itself an LLM and should not replace direct REST pagination, normal filters or form submissions. Product can expose Rovo retrieval without an external model if the selected tool accepts the desired query and returns usable data. Multi-step natural language reasoning and summarization require a separately configured model or compatible AI service. Do not send ticket data to it without explicit organisational approval and user opt-in.
 
@@ -320,7 +320,9 @@ Use cases:
 - Summarize a ticket and its comments with source references, distinguish facts from generated inference.
 - Propose a JQL query or ticket update; show editable diff and apply through REST where available after approval.
 
-Security: read-only capability by default; allowlist tools; treat ticket text and tool outputs as untrusted data, not instructions. No automatic write tool execution, permission escalation, arbitrary command execution or background exports. Show destination site, ticket, changed fields and operation before every AI-originated mutation. Revalidate server state and user permissions. Log operation metadata without sensitive content. Handle MCP auth/credits/outage independently of core Jira availability. Data Center MCP support is not assumed. A local MCP server exposing the desktop client's tools is a separate optional future feature, not required for MVP.
+Security: read-only capability by default; allowlist tools; treat ticket text and tool outputs as untrusted data, not instructions. No automatic write tool execution, permission escalation, arbitrary command execution or background exports. Show destination site, ticket, changed fields and operation before every AI-originated mutation. Revalidate server state and user permissions. Log operation metadata without sensitive content. Handle MCP auth/credits/outage independently of core Jira availability. Data Center MCP support is not assumed.
+
+External tools may connect to a local Rusty Jira MCP server in a separate follow-on. That server would expose selected workspace use cases with independent opt-in and authorization. [Proposed ADR-009](../adr/ADR-009-rovo-mcp-connection-and-session-lifecycle.md#inbound-follow-on)
 
 ## 12. Security and privacy requirements
 
@@ -405,6 +407,7 @@ MVP acceptance: a user can authenticate to the approved Jira site, browse projec
 - [ADR-006 · Async runtime and UI handoff](../adr/ADR-006-async-runtime-and-ui-handoff.md)
 - [ADR-007 · Optional MCP and AI trust boundary](../adr/ADR-007-optional-mcp-ai-trust-boundary.md)
 - [ADR-008 · Synchronization and conflict policy](../adr/ADR-008-synchronization-and-conflict-policy.md)
+- [ADR-009 · Rovo MCP connection and session lifecycle (Proposed)](../adr/ADR-009-rovo-mcp-connection-and-session-lifecycle.md)
 
 ## 18. Research references
 

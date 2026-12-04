@@ -1,0 +1,17 @@
+[package]
+name = "rusty-jira-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+rusty-jira-domain.workspace = true
+rusty-jira-storage.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rusty-jira-adf.workspace = true
+
+[lints]
+workspace = true
