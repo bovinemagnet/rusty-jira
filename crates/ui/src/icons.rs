@@ -17,6 +17,8 @@ pub enum StrokeIcon {
     Star,
     Filter,
     ChevronRight,
+    /// Points left: hides the sidebar panel.
+    ChevronLeft,
     ChevronDown,
     List,
     Hierarchy,
@@ -56,6 +58,7 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                 | StrokeIcon::PrioMedium
                 | StrokeIcon::PrioLow
                 | StrokeIcon::ChevronRight
+                | StrokeIcon::ChevronLeft
                 | StrokeIcon::ChevronDown => px((2.4 * s).max(1.4)),
                 _ => px((2.0 * s).max(1.2)),
             };
@@ -112,30 +115,30 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(9.0, 15.5));
                 }
                 StrokeIcon::Settings => {
-                    // Inner hexagon + outer ring ticks
-                    b.move_to(pt(12.0, 8.5));
-                    b.line_to(pt(15.0, 10.2));
-                    b.line_to(pt(15.0, 13.8));
-                    b.line_to(pt(12.0, 15.5));
-                    b.line_to(pt(9.0, 13.8));
-                    b.line_to(pt(9.0, 10.2));
+                    // A toothed gear outline round a hub: reads as settings, not as a sun.
+                    let mut corners = gear_outline().into_iter();
+                    if let Some((x, y)) = corners.next() {
+                        b.move_to(pt(x, y));
+                        for (x, y) in corners {
+                            b.line_to(pt(x, y));
+                        }
+                        b.close();
+                    }
+                    let hub = (0..12).map(|i| {
+                        let angle = i as f32 * std::f32::consts::TAU / 12.0;
+                        (
+                            12.0 + GEAR_HUB_R * angle.cos(),
+                            12.0 + GEAR_HUB_R * angle.sin(),
+                        )
+                    });
+                    for (i, (x, y)) in hub.enumerate() {
+                        if i == 0 {
+                            b.move_to(pt(x, y));
+                        } else {
+                            b.line_to(pt(x, y));
+                        }
+                    }
                     b.close();
-                    b.move_to(pt(12.0, 3.0));
-                    b.line_to(pt(12.0, 5.5));
-                    b.move_to(pt(12.0, 18.5));
-                    b.line_to(pt(12.0, 21.0));
-                    b.move_to(pt(3.0, 12.0));
-                    b.line_to(pt(5.5, 12.0));
-                    b.move_to(pt(18.5, 12.0));
-                    b.line_to(pt(21.0, 12.0));
-                    b.move_to(pt(5.6, 5.6));
-                    b.line_to(pt(7.4, 7.4));
-                    b.move_to(pt(16.6, 16.6));
-                    b.line_to(pt(18.4, 18.4));
-                    b.move_to(pt(18.4, 5.6));
-                    b.line_to(pt(16.6, 7.4));
-                    b.move_to(pt(7.4, 16.6));
-                    b.line_to(pt(5.6, 18.4));
                 }
                 StrokeIcon::User => {
                     b.move_to(pt(12.0, 4.0));
@@ -191,6 +194,11 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.move_to(pt(9.0, 6.0));
                     b.line_to(pt(15.0, 12.0));
                     b.line_to(pt(9.0, 18.0));
+                }
+                StrokeIcon::ChevronLeft => {
+                    b.move_to(pt(15.0, 6.0));
+                    b.line_to(pt(9.0, 12.0));
+                    b.line_to(pt(15.0, 18.0));
                 }
                 StrokeIcon::ChevronDown => {
                     b.move_to(pt(6.0, 9.0));
@@ -396,6 +404,35 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
     .into_any_element()
 }
 
+/// Teeth on the settings gear.
+const GEAR_TEETH: usize = 8;
+/// Distance from the centre of the 24 px grid to the gear's tips, the valleys between its
+/// teeth and its hub.
+const GEAR_TIP_R: f32 = 10.0;
+const GEAR_ROOT_R: f32 = 7.2;
+const GEAR_HUB_R: f32 = 3.0;
+
+/// The settings gear's outline on the 24 px grid, clockwise from the top tooth: each tooth is
+/// a valley corner, two tip corners and another valley corner.
+fn gear_outline() -> Vec<(f32, f32)> {
+    let step = std::f32::consts::TAU / GEAR_TEETH as f32;
+    let at = |r: f32, angle: f32| {
+        let angle = angle - std::f32::consts::FRAC_PI_2;
+        (12.0 + r * angle.cos(), 12.0 + r * angle.sin())
+    };
+    (0..GEAR_TEETH)
+        .flat_map(|i| {
+            let mid = i as f32 * step;
+            [
+                at(GEAR_ROOT_R, mid - step * 0.32),
+                at(GEAR_TIP_R, mid - step * 0.18),
+                at(GEAR_TIP_R, mid + step * 0.18),
+                at(GEAR_ROOT_R, mid + step * 0.32),
+            ]
+        })
+        .collect()
+}
+
 pub fn issue_type_icon(type_name: &str, subtask: bool, size: f32, dark: bool) -> AnyElement {
     let icon = if subtask {
         StrokeIcon::TypeSubtask
@@ -419,4 +456,33 @@ pub fn priority_icon(priority_name: &str, size: f32, dark: bool) -> AnyElement {
         _ => StrokeIcon::PrioLow,
     };
     stroke_icon(icon, size, priority_color(priority_name, dark))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn radius((x, y): (f32, f32)) -> f32 {
+        (x - 12.0).hypot(y - 12.0)
+    }
+
+    #[test]
+    fn the_settings_gear_is_one_toothed_outline_round_the_centre() {
+        let outline = gear_outline();
+        assert_eq!(outline.len(), GEAR_TEETH * 4, "four corners a tooth");
+        for (i, point) in outline.iter().enumerate() {
+            let expected = match i % 4 {
+                0 | 3 => GEAR_ROOT_R,
+                _ => GEAR_TIP_R,
+            };
+            assert!(
+                (radius(*point) - expected).abs() < 0.01,
+                "corner {i} at {point:?} should be {expected} from the centre"
+            );
+            assert!(
+                (0.0..=24.0).contains(&point.0) && (0.0..=24.0).contains(&point.1),
+                "corner {i} at {point:?} should stay on the 24 px grid"
+            );
+        }
+    }
 }

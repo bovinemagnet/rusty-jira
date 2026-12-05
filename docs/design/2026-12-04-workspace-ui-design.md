@@ -132,7 +132,7 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - sidebar 232 px basis (200 px minimum);
   - issue list 520 px minimum;
   - inspector 560 px minimum;
-  - icon rail 52 px when the sidebar is collapsed.
+  - icon rail 52 px, always shown at the far left, with the sidebar panel to its right when open.
 - **Controls:** list rows 32 px (compact) or 40 px (comfortable); sidebar rows 30 px; radius 6 px on controls and 8 px on cards.
 
 ## 2. Screens
@@ -143,18 +143,25 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - an application menu button (three bars, labelled "Menu") at the far left, as in Zed: it opens the File menu and shows every menu's name (File, Edit, View, Go, Help) in its place; pointing at a name opens that menu, choosing an item or `Esc` folds the names back into the button, and each item shows its shortcut. On macOS the same menus also fill the native menu bar, and Quit lives in its app menu;
   - a workspace switcher showing the app icon (accessible label "Rusty Jira"), the site name and host;
   - a centred search button reading `Search issues, keys, commands…` with `Ctrl K` key caps, which opens Quick lookup;
-  - sync and settings icon buttons with accessible labels;
+  - content search, sync and settings icon buttons, each with an accessible label and a tooltip ("Content search", "Sync", "Settings"); Settings shows a toothed gear, not a sun-like shape that could be read as a theme toggle;
   - a `?` button, also `F1` or `Ctrl/Cmd+/`, opening Help on connecting to Jira Cloud (also linked as `How to connect` beside the Settings connection form); Help ends with a keyboard shortcut list built from the key-binding table, which Help › Keyboard shortcuts opens directly;
   - the signed-in user's initials.
-- **Settings connection form:** `Connect` and, beside it, `Verify`, which checks the site address, email and token without connecting or storing anything. While it runs it reads `Verifying…`; it then shows `Signed in as {name}`, `{n} projects visible` (or `Project count unavailable`), a row per checked permission (Browse projects, Create issues, Edit issues, Transition issues, Assign issues, Add comments) with a tick or cross and the word `granted` or `missing`, and a summary: `Ready: can read and edit`, `Read-only: missing …`, `Can read and make some changes: missing …` or `Cannot browse projects — ask your Jira admin`. A note says permissions are checked across the user's projects and may differ for particular projects or issues. A rejected token, refused access, rate limit or network failure is shown as plain copy, never Jira's own message or the token. Editing any field clears the result.
-- **Sidebar:**
+- **Settings connection form:** `Connect` and, beside it, `Verify`, which checks the site address, email and token without connecting or storing anything. While it runs it reads `Verifying…`; it then shows `Signed in as {name}`, `{n} projects visible` (or `Project count unavailable`), a row per checked permission (Browse projects, Create issues, Edit issues, Transition issues, Assign issues, Add comments) with a tick or cross and the word `granted` or `missing`, and a summary: `Ready: can read and edit`, `Read-only: missing …`, `Can read and make some changes: missing …` or `Cannot browse projects — ask your Jira admin`. A note says permissions are checked across the user's projects and may differ for particular projects or issues. A rejected token, refused access, rate limit or network failure is shown as plain copy, never Jira's own message or the token. Editing any field clears the result. The `APPEARANCE & OFFLINE` chips (theme, follow system appearance, network) wrap onto a second line rather than run past the dialog's edge.
+- **Icon rail (activity bar):**
+  - the button for the screen on show is lit, and Content search is lit as well while its overlay is open; opening Content search never lights another screen's button;
+  - shown on every screen (project lists, presets, My work, saved searches, Releases and Hierarchy), with the same buttons in the same place: Issues, Hierarchy, Releases and Content search, then a chevron at the bottom;
+  - each button has an accessible label and a tooltip ("Issues", "Hierarchy", "Releases", "Content search", and "Hide sidebar" or "Show sidebar" on the chevron);
+  - Hierarchy and Releases open the project on screen, else the last project shown, else the first project; with no projects they stay put and say so in the status message. Issues returns from Hierarchy or Releases to that project's list and leaves an issue list that is already showing;
+  - the chevron points left while the sidebar panel is open and right while it is hidden.
+- **Sidebar panel:**
+  - shown or hidden only by the user, with `Ctrl/Cmd+B`, the rail's chevron or View › Toggle sidebar; moving between screens never changes it, and the choice is stored with the workspace preferences;
   - sections `MY WORK` (Assigned to me, Recent, Favourites), `PROJECTS` and `SAVED SEARCHES`;
   - each project row has a coloured initial tile, a name and its key in mono;
   - an expanded project shows All issues, In progress, Open bugs, Releases and Hierarchy;
   - a `Local index` card at the bottom shows the policy state, an accent progress bar and `{issues} issues · {comments} comments`.
 - **Issue list:**
   - breadcrumb `Project / View`, followed by the loaded-results summary (section 3);
-  - a filter chip row and a `Sort: Updated ↓` control;
+  - a filter chip row and a `Sort: Updated ↓` control; a chip reads `Status ▾` or `Type ▾` while it filters nothing and `Status: {value} ▾` once it does, and the local filter input between the chips and Sort reads `Filter (Ctrl+F)` (`Cmd+F` on macOS), which shows whole beside the open sidebar panel at 1440 px while the chips are unset (longer chip values narrow the input, down to 72 px);
   - a column header row: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.;
   - each row shows the key (mono), type icon, a summary truncated with an ellipsis, the status pill, priority icon, assignee initials and a relative age;
   - the footer shows the loaded summary, `↑ ↓ move · Enter open` and a `Load next page` button;
@@ -227,9 +234,9 @@ The middle pane has the header `{Project} / Releases` and an `Active & recent` /
 
 ### 2.5 Epic hierarchy
 
-The sidebar collapses to the icon rail. The left pane (380 px basis) shows `{Project} / Hierarchy`, `{e} epics · {n} issues`, a tree filter and `Expand all`. The tree has epics at level 1, child issues at level 2 and sub-tasks at level 3; each row shows a chevron, type icon, key, summary and status. A `No epic` group comes last.
+The icon rail stays as on every other screen, and the sidebar panel stays open or hidden as the user left it. The left pane (380 px basis) shows `{Project} / Hierarchy`, `{e} epics · {n} issues`, a tree filter and `Expand all`. The tree has epics at level 1, child issues at level 2 and sub-tasks at level 3; each row shows a chevron, type icon, key, summary and status. A `No epic` group comes last.
 
-The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks.
+The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
 
 The graph's geometry, in logical pixels, is:
 

@@ -7,7 +7,7 @@ A fast, keyboard-first native Rust desktop Jira Cloud client built with Zed's **
 Modular Cargo workspace implementing [docs/prd/rusty-jira-prd.md](docs/prd/rusty-jira-prd.md):
 
 - `crates/desktop`: Binary entry point (`rusty-jira`), GPUI + Tokio composition root.
-- `crates/ui`: Three-pane GPUI workspace (collapsible sidebar, virtualised ticket list, multi-tab issue inspector, quick lookup `Ctrl/Cmd+K`, FTS5/Live content search `Ctrl/Cmd+Shift+F`, Settings modal, lossless ADF renderer).
+- `crates/ui`: Three-pane GPUI workspace (icon rail with a toggleable sidebar panel, virtualised ticket list, multi-tab issue inspector, quick lookup `Ctrl/Cmd+K`, FTS5/Live content search `Ctrl/Cmd+Shift+F`, Settings modal, lossless ADF renderer).
 - `crates/application`: Use-case orchestration, conflict detection, draft retention, offline gating, and seeded local demo workspace.
 - `crates/jira-cloud`: Jira Cloud REST API v3 client (`POST /search/jql` cursor pagination, dynamic transitions/fields, strict HTTPS & redirect safety, jittered read retries honoring `Retry-After`).
 - `crates/storage`: Tenant-partitioned `(account_id, site_id)` SQLite + FTS5 persistence with policy modes (`Disabled`, `MetadataOnly`, `FullSelectedProjects`) and full sign-out purge.
@@ -56,7 +56,7 @@ The icons are generated from the design master `docs/design/icons/app_icon_1.png
 | `Ctrl/Cmd+W` | Close active ticket tab (warns on unsaved edits) |
 | `Ctrl/Cmd+S` | Save active issue edits |
 | `Ctrl/Cmd+Shift+C` | Copy issue key & link |
-| `Ctrl/Cmd+B` | Toggle sidebar |
+| `Ctrl/Cmd+B` | Show or hide the sidebar panel (the icon rail stays) |
 | `Ctrl/Cmd+R` | Sync active project |
 | `Ctrl/Cmd+,` | Open Settings |
 | `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |

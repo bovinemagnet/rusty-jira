@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, point, px, size,
+    ParentElement, PathBuilder, Pixels, Point, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, size,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputState};
@@ -31,6 +31,11 @@ pub struct HierarchyState {
     pub selected_node_key: Option<IssueKey>,
     /// Scroll state of the tree pane's rows.
     pub tree_scroll: ScrollHandle,
+    /// Scroll state of the graph canvas.
+    pub graph_scroll: ScrollHandle,
+    /// The graph offset the user chose, and the epic it was for, as of the last
+    /// [`HierarchyState::keep_graph_scroll`].
+    graph_scroll_kept: Option<(Option<IssueKey>, Point<Pixels>)>,
     /// Set by [`HierarchyState::reveal`]; the next render scrolls the selected row into view and
     /// clears it.
     pub scroll_to_selected: Cell<bool>,
@@ -104,6 +109,30 @@ impl HierarchyState {
         self.selected_node_key = Some(key.clone());
         self.scroll_to_selected.set(true);
         outcome
+    }
+
+    /// Call before the graph pane is resized, as by hiding or showing the sidebar. A pane wide
+    /// enough to need less scrolling pulls the graph's offset towards the start; this gives back
+    /// the offset the user chose once the pane narrows again, unless they have since scrolled
+    /// or changed epic.
+    pub fn keep_graph_scroll(&mut self) {
+        let current = self.graph_scroll.offset();
+        let max = self.graph_scroll.max_offset();
+        let wanted = match &self.graph_scroll_kept {
+            Some((epic, wanted))
+                if *epic == self.selected_epic_key
+                    && point(
+                        wanted.x.clamp(-max.x, px(0.0)),
+                        wanted.y.clamp(-max.y, px(0.0)),
+                    ) == current =>
+            {
+                *wanted
+            }
+            _ => current,
+        };
+        self.graph_scroll_kept = Some((self.selected_epic_key.clone(), wanted));
+        // Drawing clamps this to what the resized pane can scroll.
+        self.graph_scroll.set_offset(wanted);
     }
 
     pub fn expand_all(&mut self) {
@@ -1214,6 +1243,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                         .flex_1()
                         .min_h_0()
                         .overflow_scroll()
+                        .track_scroll(&state.graph_scroll)
                         .child(host),
                 )
                 // Bottom detail panel (§2.5)
@@ -1648,5 +1678,29 @@ mod tests {
             layout.block_edges[1],
             BlockEdgeGeometry::Routed { lane_y, .. } if (lane_y - 404.0).abs() < 0.01
         ));
+    }
+
+    #[test]
+    fn a_kept_graph_scroll_yields_to_a_new_scroll_or_epic() {
+        let mut state = HierarchyState {
+            selected_epic_key: Some(IssueKey::new("ARCH-1")),
+            ..HierarchyState::default()
+        };
+        let chosen = point(px(-100.0), px(0.0));
+        state.graph_scroll.set_offset(chosen);
+        state.keep_graph_scroll();
+        assert_eq!(state.graph_scroll.offset(), chosen);
+
+        // Scrolled by the user since: that offset is kept instead.
+        let scrolled = point(px(-30.0), px(0.0));
+        state.graph_scroll.set_offset(scrolled);
+        state.keep_graph_scroll();
+        assert_eq!(state.graph_scroll.offset(), scrolled);
+
+        // Pulled to the start while another epic is shown: the old offset is not brought back.
+        state.graph_scroll.set_offset(point(px(0.0), px(0.0)));
+        state.selected_epic_key = Some(IssueKey::new("ARCH-2"));
+        state.keep_graph_scroll();
+        assert_eq!(state.graph_scroll.offset(), point(px(0.0), px(0.0)));
     }
 }

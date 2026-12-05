@@ -1,6 +1,6 @@
 //! Five-screen Rusty Jira GPUI workspace implementing
 //! `docs/design/2026-12-04-workspace-ui-design.md`:
-//! 1. Main Workspace (title bar, collapsible sidebar / icon rail, virtualised issue list, inspector)
+//! 1. Main Workspace (title bar, icon rail with a toggleable sidebar panel, virtualised issue list, inspector)
 //! 2. Quick Lookup overlay (`Ctrl/Cmd+K`)
 //! 3. Content Search overlay (`Ctrl/Cmd+Shift+F`)
 //! 4. Releases (project fix versions timeline, list, detail)
@@ -27,6 +27,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{ConnectionSnapshot, IssueDetailBundle, WorkspaceService};
@@ -40,6 +41,13 @@ use tokio::task::AbortHandle;
 
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
+
+/// A per-project screen the icon rail opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailScreen {
+    Hierarchy,
+    Releases,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveView {
@@ -156,7 +164,12 @@ pub struct WorkspaceView {
     // Global state
     connection: Option<ConnectionSnapshot>,
     coverage: Option<IndexCoverage>,
+    /// Whether the sidebar panel beside the icon rail is hidden. Only the user changes it
+    /// (Ctrl+B, the rail's chevron or View › Toggle sidebar); it is stored in the preferences.
     sidebar_collapsed: bool,
+    /// The project most recently shown as a list, Releases or Hierarchy, which the rail's
+    /// Hierarchy and Releases buttons use from views that are not about one project.
+    last_project_key: Option<ProjectKey>,
     expanded_projects: HashSet<ProjectKey>,
     density: ListDensity,
     /// The stored theme preference; the theme shown is read from gpui-component's global theme.
@@ -277,7 +290,7 @@ impl WorkspaceView {
                 .placeholder("Enter JQL (e.g. project = ARCH AND statusCategory != Done)…")
         });
         let local_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded tickets (Ctrl+F)…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(local_filter_placeholder()));
         let tree_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter tree…"));
         let quick_lookup_input =
@@ -449,6 +462,7 @@ impl WorkspaceView {
             connection: None,
             coverage: None,
             sidebar_collapsed: false,
+            last_project_key: None,
             expanded_projects,
             density: ListDensity::Compact,
             theme_preference: ThemePreference::default(),
@@ -656,6 +670,43 @@ impl WorkspaceView {
         }
     }
 
+    /// The project the rail's Hierarchy and Releases buttons open: the one on screen, else the
+    /// last one shown if it is still listed, else the first listed; `None` with no projects.
+    fn rail_project_key(&self) -> Option<ProjectKey> {
+        if let ActiveView::Project { key, .. }
+        | ActiveView::Releases(key)
+        | ActiveView::Hierarchy(key) = &self.active_view
+        {
+            return Some(key.clone());
+        }
+        self.last_project_key
+            .as_ref()
+            .filter(|key| self.projects.iter().any(|p| &p.key == *key))
+            .or_else(|| self.projects.first().map(|p| &p.key))
+            .cloned()
+    }
+
+    /// Shows `screen` (Hierarchy or Releases) for [`Self::rail_project_key`], or says why not.
+    fn open_rail_project_screen(
+        &mut self,
+        screen: RailScreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.rail_project_key() else {
+            self.toast_banner = Some(match screen {
+                RailScreen::Hierarchy => "No projects to show a hierarchy for.".into(),
+                RailScreen::Releases => "No projects to show releases for.".into(),
+            });
+            cx.notify();
+            return;
+        };
+        match screen {
+            RailScreen::Hierarchy => self.open_hierarchy(key, None, window, cx),
+            RailScreen::Releases => self.open_releases(key, window, cx),
+        }
+    }
+
     fn project_display_name(&self, key: &ProjectKey) -> String {
         self.projects
             .iter()
@@ -789,6 +840,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.expanded_projects.insert(project_key.clone());
+        self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Project {
             key: project_key.clone(),
             preset,
@@ -835,6 +887,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Releases(project_key.clone());
         self.releases_state.project_key = Some(project_key.clone());
         self.releases_state.project_name = self.project_display_name(&project_key);
@@ -887,8 +940,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Spec §2.5: sidebar collapses to 52 px icon rail in Hierarchy view
-        self.sidebar_collapsed = true;
+        self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
         self.hierarchy_state.project_key = Some(project_key.clone());
         self.hierarchy_state.project_name = self.project_display_name(&project_key);
@@ -1122,7 +1174,6 @@ impl WorkspaceView {
             ActiveView::Releases(_) | ActiveView::Hierarchy(_)
         ) {
             let pk = self.active_project_key();
-            self.sidebar_collapsed = false;
             self.active_view = ActiveView::Project {
                 key: pk,
                 preset: ProjectPreset::All,
@@ -2185,10 +2236,36 @@ impl WorkspaceView {
     fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_sidebar(window, cx);
+    }
+
+    /// Shows or hides the sidebar panel and stores the choice in the tenant's preferences,
+    /// keeping the rest of them. The save is a write, so it is left to finish rather than
+    /// superseded.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hierarchy_state.keep_graph_scroll();
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        let collapsed = self.sidebar_collapsed;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            let mut prefs = svc.load_preferences().await?;
+            prefs.sidebar_collapsed = collapsed;
+            svc.save_preferences(&prefs).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "sidebar preference was not saved");
+                    this.record_error("The sidebar preference could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2522,6 +2599,7 @@ impl WorkspaceView {
                     .child(icon_btn(
                         "hdr-content-search",
                         StrokeIcon::ContentSearch,
+                        "Content search",
                         pal,
                         cx.listener(|this, _, window, cx| {
                             this.on_open_content_search(&OpenContentSearch, window, cx);
@@ -2530,6 +2608,7 @@ impl WorkspaceView {
                     .child(icon_btn(
                         "hdr-sync",
                         StrokeIcon::Sync,
+                        "Sync",
                         pal,
                         cx.listener(|this, _, window, cx| {
                             this.sync_active_project(window, cx);
@@ -2557,6 +2636,7 @@ impl WorkspaceView {
                     .child(icon_btn(
                         "hdr-settings",
                         StrokeIcon::Settings,
+                        "Settings",
                         pal,
                         cx.listener(|this, _, _, cx| {
                             this.overlay = ActiveOverlay::Settings;
@@ -2695,23 +2775,31 @@ impl WorkspaceView {
     }
 
     // -------------------------------------------------------------------------
-    // Sidebar (232 px) & Collapsed Icon Rail (52 px)
+    // Icon rail (52 px, always shown) & sidebar panel (232 px, user-toggled)
     // -------------------------------------------------------------------------
 
+    /// The activity bar: the same buttons in the same place on every screen. Only its chevron
+    /// (like Ctrl+B and View › Toggle sidebar) shows or hides the sidebar panel.
+    /// Which rail buttons are lit: the screen on show, and Content search while it is open.
+    fn rail_highlight(&self) -> RailHighlight {
+        RailHighlight {
+            issues: !matches!(
+                self.active_view,
+                ActiveView::Releases(_) | ActiveView::Hierarchy(_)
+            ),
+            hierarchy: matches!(self.active_view, ActiveView::Hierarchy(_)),
+            releases: matches!(self.active_view, ActiveView::Releases(_)),
+            content_search: self.overlay == ActiveOverlay::ContentSearch,
+        }
+    }
+
     fn render_icon_rail(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let pk = self.active_project_key();
-        let is_issues = !matches!(
-            self.active_view,
-            ActiveView::Releases(_) | ActiveView::Hierarchy(_)
-        );
-        let is_hier = matches!(self.active_view, ActiveView::Hierarchy(_));
-        let is_rel = matches!(self.active_view, ActiveView::Releases(_));
-        let pk_issues = pk.clone();
-        let pk_hier = pk.clone();
-        let pk_rel = pk;
+        let lit = self.rail_highlight();
+        let (toggle_icon, toggle_label) = sidebar_toggle_look(self.sidebar_collapsed);
 
         div()
             .w(px(52.0))
+            .flex_none()
             .h_full()
             .py(px(10.0))
             .bg(pal.bg_chrome)
@@ -2724,50 +2812,56 @@ impl WorkspaceView {
             .child(rail_btn(
                 "rail-issues",
                 StrokeIcon::List,
-                is_issues,
+                "Issues",
+                lit.issues,
                 pal,
-                cx.listener(move |this, _, window, cx| {
-                    this.sidebar_collapsed = false;
-                    this.select_project(pk_issues.clone(), ProjectPreset::All, window, cx);
+                cx.listener(|this, _, window, cx| {
+                    // An issue list already showing (a project, My work or a saved search) stays.
+                    if let ActiveView::Releases(key) | ActiveView::Hierarchy(key) =
+                        &this.active_view
+                    {
+                        let key = key.clone();
+                        this.select_project(key, ProjectPreset::All, window, cx);
+                    }
                 }),
             ))
             .child(rail_btn(
                 "rail-hierarchy",
                 StrokeIcon::Hierarchy,
-                is_hier,
+                "Hierarchy",
+                lit.hierarchy,
                 pal,
-                cx.listener(move |this, _, window, cx| {
-                    this.open_hierarchy(pk_hier.clone(), None, window, cx);
+                cx.listener(|this, _, window, cx| {
+                    this.open_rail_project_screen(RailScreen::Hierarchy, window, cx);
                 }),
             ))
             .child(rail_btn(
                 "rail-releases",
                 StrokeIcon::Tag,
-                is_rel,
+                "Releases",
+                lit.releases,
                 pal,
-                cx.listener(move |this, _, window, cx| {
-                    this.sidebar_collapsed = false;
-                    this.open_releases(pk_rel.clone(), window, cx);
+                cx.listener(|this, _, window, cx| {
+                    this.open_rail_project_screen(RailScreen::Releases, window, cx);
                 }),
             ))
             .child(rail_btn(
                 "rail-content-search",
                 StrokeIcon::ContentSearch,
-                self.overlay == ActiveOverlay::ContentSearch,
+                "Content search",
+                lit.content_search,
                 pal,
                 cx.listener(|this, _, window, cx| {
                     this.on_open_content_search(&OpenContentSearch, window, cx);
                 }),
             ))
             .child(div().mt_auto().child(rail_btn(
-                "rail-expand",
-                StrokeIcon::ChevronRight,
+                "rail-toggle-sidebar",
+                toggle_icon,
+                toggle_label,
                 false,
                 pal,
-                cx.listener(|this, _, _, cx| {
-                    this.sidebar_collapsed = false;
-                    cx.notify();
-                }),
+                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
             )))
             .into_any_element()
     }
@@ -2776,6 +2870,7 @@ impl WorkspaceView {
         let mono = mono_font(cx);
         let mut sidebar = div()
             .id("workspace-sidebar")
+            .debug_selector(|| "workspace-sidebar".to_owned())
             .w(px(232.0))
             .min_w(px(200.0))
             .h_full()
@@ -3382,7 +3477,7 @@ impl WorkspaceView {
                             .gap(px(6.0))
                             .child(filter_chip(
                                 "chip-status",
-                                &format!("Status: {} ▾", self.status_filter),
+                                &chip_label("Status", &self.status_filter),
                                 self.status_filter != "All",
                                 pal,
                                 cx.listener(|this, _, window, cx| {
@@ -3398,7 +3493,7 @@ impl WorkspaceView {
                             ))
                             .child(filter_chip(
                                 "chip-type",
-                                &format!("Type: {} ▾", self.type_filter),
+                                &chip_label("Type", &self.type_filter),
                                 self.type_filter != "All",
                                 pal,
                                 cx.listener(|this, _, window, cx| {
@@ -3427,7 +3522,7 @@ impl WorkspaceView {
                                 div()
                                     .debug_selector(|| "local-filter".to_owned())
                                     .flex_1()
-                                    .min_w(px(100.0))
+                                    .min_w(px(72.0))
                                     .child(Input::new(&self.local_filter_input).small()),
                             )
                             .child(
@@ -6044,6 +6139,7 @@ impl WorkspaceView {
             .justify_center()
             .child(
                 div()
+                    .debug_selector(|| "settings-dialog".to_owned())
                     .w(px(580.0))
                     .p_5()
                     .rounded(px(12.0))
@@ -6156,10 +6252,12 @@ impl WorkspaceView {
                     )
                     .children(self.render_verify_result(pal))
                     .child(caption_label("APPEARANCE & OFFLINE", pal))
+                    // Wraps, so every chip stays inside the dialog whatever its label's width.
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 div().debug_selector(|| "set-theme-toggle".to_owned()).child(
@@ -6204,35 +6302,39 @@ impl WorkspaceView {
                                     ),
                                 ),
                             )
-                            .child(filter_chip(
-                                "set-offline-toggle",
-                                if is_offline {
-                                    "Network: Offline (go Online)"
-                                } else {
-                                    "Network: Online (simulate Offline)"
-                                },
-                                is_offline,
-                                pal,
-                                cx.listener(move |this, _, window, cx| {
-                                    let target = !is_offline;
-                                    let svc = this.service.clone();
-                                    let h = this.run_tokio(async move {
-                                        svc.set_offline(target).await;
-                                        svc.connection_snapshot().await
-                                    });
-                                    cx.spawn_in(window, async move |this, cx| {
-                                        let joined = h.await;
-                                        let _ = this.update_in(cx, |this, _, cx| {
-                                            let Some(snap) = this.task_output(joined) else {
-                                                return;
-                                            };
-                                            this.connection = Some(snap);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                }),
-                            )),
+                            .child(
+                                div().debug_selector(|| "set-offline-toggle".to_owned()).child(
+                                    filter_chip(
+                                        "set-offline-toggle",
+                                        if is_offline {
+                                            "Network: Offline (go Online)"
+                                        } else {
+                                            "Network: Online (simulate Offline)"
+                                        },
+                                        is_offline,
+                                        pal,
+                                        cx.listener(move |this, _, window, cx| {
+                                            let target = !is_offline;
+                                            let svc = this.service.clone();
+                                            let h = this.run_tokio(async move {
+                                                svc.set_offline(target).await;
+                                                svc.connection_snapshot().await
+                                            });
+                                            cx.spawn_in(window, async move |this, cx| {
+                                                let joined = h.await;
+                                                let _ = this.update_in(cx, |this, _, cx| {
+                                                    let Some(snap) = this.task_output(joined) else {
+                                                        return;
+                                                    };
+                                                    this.connection = Some(snap);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }),
+                                    ),
+                                ),
+                            ),
                     )
                     .child(caption_label("CACHE POLICY", pal))
                     .child(
@@ -6655,11 +6757,14 @@ impl Render for WorkspaceView {
             .map(|c| c.site.base_url.clone())
             .unwrap_or_else(|| "https://demo.atlassian.net".into());
 
-        let left_nav = if self.sidebar_collapsed {
-            self.render_icon_rail(&pal, cx)
-        } else {
-            self.render_sidebar(&pal, cx)
-        };
+        let left_nav = div()
+            .h_full()
+            .flex()
+            .flex_row()
+            .child(self.render_icon_rail(&pal, cx))
+            .when(!self.sidebar_collapsed, |nav| {
+                nav.child(self.render_sidebar(&pal, cx))
+            });
 
         let (mid_pane, right_pane) = match &self.active_view {
             ActiveView::Releases(_) => render_releases_panes(
@@ -6860,14 +6965,20 @@ fn kbd_cap(text: &str, pal: &Palette, mono: &SharedString) -> AnyElement {
         .into_any_element()
 }
 
+/// A title-bar icon button, named by `label` for assistive technology and in its tooltip.
 fn icon_btn(
-    id: impl Into<gpui::ElementId>,
+    id: &'static str,
     icon: StrokeIcon,
+    label: &'static str,
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(|| id.to_owned())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .w(px(34.0))
         .h(px(34.0))
         .rounded(px(6.0))
@@ -6880,15 +6991,39 @@ fn icon_btn(
         .into_any_element()
 }
 
+/// Which icon rail buttons are drawn as active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RailHighlight {
+    issues: bool,
+    hierarchy: bool,
+    releases: bool,
+    content_search: bool,
+}
+
+/// The rail chevron's icon and label: it points the way the panel will move.
+fn sidebar_toggle_look(collapsed: bool) -> (StrokeIcon, &'static str) {
+    if collapsed {
+        (StrokeIcon::ChevronRight, "Show sidebar")
+    } else {
+        (StrokeIcon::ChevronLeft, "Hide sidebar")
+    }
+}
+
+/// An icon rail button, named by `label` for assistive technology and in its tooltip.
 fn rail_btn(
-    id: impl Into<gpui::ElementId>,
+    id: &'static str,
     icon: StrokeIcon,
+    label: &'static str,
     active: bool,
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(|| id.to_owned())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .w(px(36.0))
         .h(px(36.0))
         .rounded(px(8.0))
@@ -6911,7 +7046,7 @@ fn rail_btn(
 }
 
 fn sidebar_nav_row(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<SharedString>,
     icon: Option<StrokeIcon>,
     label: &str,
     count: Option<&str>,
@@ -6919,8 +7054,10 @@ fn sidebar_nav_row(
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let id: SharedString = id.into();
     div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .h(px(30.0))
         .px(px(10.0))
         .rounded(px(6.0))
@@ -6968,14 +7105,16 @@ fn sidebar_nav_row(
 }
 
 fn sidebar_sub_row(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<SharedString>,
     label: &str,
     active: bool,
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let id: SharedString = id.into();
     div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .h(px(30.0))
         .pl(px(46.0))
         .pr(px(10.0))
@@ -7017,6 +7156,22 @@ fn unsaved_edits_detail(keys: &[String]) -> String {
         "{tabs} Edits not yet saved or submitted will be lost. Drafts kept from a failed or \
          offline save stay on this device when the cache policy allows it."
     )
+}
+
+/// The local filter's placeholder, short enough for the chip row: `Filter (Ctrl+F)`, or
+/// `Filter (Cmd+F)` on macOS.
+fn local_filter_placeholder() -> String {
+    format!("Filter ({})", shortcut_label("secondary-f"))
+}
+
+/// A filter chip's label: just `{name} ▾` while it filters nothing, as in the design, and
+/// `{name}: {value} ▾` once it does.
+fn chip_label(name: &str, value: &str) -> String {
+    if value == "All" {
+        format!("{name} ▾")
+    } else {
+        format!("{name}: {value} ▾")
+    }
 }
 
 fn filter_chip(
@@ -7140,6 +7295,19 @@ mod tests {
         /// Like [`DemoWorkspace::open`], but first stores `theme` as the demo tenant's theme
         /// preference, as a previous session would have.
         fn open_with_stored_theme(cx: &mut TestAppContext, theme: Option<ThemePreference>) -> Self {
+            Self::open_with_stored_preferences(cx, |prefs| {
+                if let Some(theme) = theme {
+                    prefs.theme = theme;
+                }
+            })
+        }
+
+        /// Like [`DemoWorkspace::open`], but first lets `edit` change the demo tenant's stored
+        /// preferences, as a previous session would have.
+        fn open_with_stored_preferences(
+            cx: &mut TestAppContext,
+            edit: impl FnOnce(&mut WorkspacePreferences),
+        ) -> Self {
             // Workspace requests finish on Tokio worker threads and wake GPUI tasks from there.
             cx.executor().allow_parking();
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -7154,15 +7322,13 @@ mod tests {
                     .block_on(WorkspaceService::bootstrap(storage, credentials))
                     .expect("bootstrap demo workspace"),
             );
-            if let Some(theme) = theme {
-                runtime
-                    .block_on(async {
-                        let mut prefs = service.load_preferences().await?;
-                        prefs.theme = theme;
-                        service.save_preferences(&prefs).await
-                    })
-                    .expect("store theme preference");
-            }
+            runtime
+                .block_on(async {
+                    let mut prefs = service.load_preferences().await?;
+                    edit(&mut prefs);
+                    service.save_preferences(&prefs).await
+                })
+                .expect("store preferences");
             let handle = runtime.handle().clone();
             cx.update(|cx| {
                 gpui_component::init(cx);
@@ -7201,6 +7367,19 @@ mod tests {
         fn update<R>(&mut self, f: impl FnOnce(&mut WorkspaceView) -> R) -> R {
             let view = self.view.clone();
             self.cx.update(|_, cx| view.update(cx, |view, _| f(view)))
+        }
+
+        /// Mutates the workspace view with its window, for driving view methods that need one.
+        fn update_in<R>(
+            &mut self,
+            f: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>) -> R,
+        ) -> R {
+            let view = self.view.clone();
+            let result = self
+                .cx
+                .update(|window, cx| view.update(cx, |view, cx| f(view, window, cx)));
+            self.cx.run_until_parked();
+            result
         }
 
         /// Runs GPUI tasks until `condition` holds, waiting for Tokio-backed service calls to
@@ -9427,5 +9606,419 @@ mod tests {
             view.overlay == ActiveOverlay::None
         });
         assert!(demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)));
+    }
+
+    /// The activity-bar buttons, top to bottom.
+    const RAIL_BUTTONS: [&str; 4] = [
+        "rail-issues",
+        "rail-hierarchy",
+        "rail-releases",
+        "rail-content-search",
+    ];
+
+    /// Where each rail button is drawn on `screen`; fails if one is missing.
+    fn rail_bounds(demo: &mut DemoWorkspace, screen: &str) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        RAIL_BUTTONS
+            .iter()
+            .map(|selector| {
+                demo.cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} should be shown on {screen}"))
+            })
+            .collect()
+    }
+
+    /// Waits until nothing is loading, so the screen just chosen has been drawn.
+    fn wait_until_idle(demo: &mut DemoWorkspace, screen: &str) {
+        demo.run_until(screen, |view| view.busy_label.is_none());
+    }
+
+    /// Waits until the releases for `project` have loaded.
+    fn wait_for_releases(demo: &mut DemoWorkspace, project: &str) {
+        let project = ProjectKey::new(project);
+        demo.run_until("the releases to load", |view| {
+            view.active_view == ActiveView::Releases(project.clone())
+                && view.releases_state.fetched_at.is_some()
+                && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn the_rail_and_app_menu_stay_in_place_on_every_screen(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let expected = rail_bounds(&mut demo, "the project list");
+        assert!(rendered(&mut demo, "app-menu"), "menu on the project list");
+        let saved_search = demo.read(|view| {
+            view.saved_views
+                .first()
+                .map(|v| format!("sv-{}", v.id))
+                .expect("the demo has a saved search")
+        });
+
+        for (screen, selector) in [
+            ("In progress", "proj-prog-ARCH".to_owned()),
+            ("Assigned to me", "nav-my-work".to_owned()),
+            ("a saved search", saved_search),
+            ("Releases", "proj-rel-ARCH".to_owned()),
+            ("Hierarchy", "proj-hier-ARCH".to_owned()),
+        ] {
+            let before = demo.read(|view| view.active_view.clone());
+            click(&mut demo, selector);
+            wait_until_idle(&mut demo, screen);
+            assert_ne!(
+                demo.read(|view| view.active_view.clone()),
+                before,
+                "the click should have shown {screen}"
+            );
+            assert_eq!(
+                rail_bounds(&mut demo, screen),
+                expected,
+                "the rail should not move on {screen}"
+            );
+            assert!(rendered(&mut demo, "app-menu"), "menu on {screen}");
+        }
+
+        demo.press("secondary-b");
+        assert!(
+            demo.read(|view| view.sidebar_collapsed),
+            "ctrl-b closes the panel"
+        );
+        assert_eq!(
+            rail_bounds(&mut demo, "Hierarchy with the panel toggled"),
+            expected,
+            "toggling the panel should not move the rail"
+        );
+    }
+
+    /// Visits the list, Hierarchy and Releases through the rail, opens an issue from Hierarchy,
+    /// goes back to Hierarchy and then to the list, checking the panel keeps `collapsed`.
+    fn tour_screens_through_the_rail(demo: &mut DemoWorkspace, collapsed: bool) {
+        let check = |demo: &mut DemoWorkspace, screen: &str| {
+            assert_eq!(
+                demo.read(|view| view.sidebar_collapsed),
+                collapsed,
+                "the panel state changed on {screen}"
+            );
+            assert_eq!(
+                rendered(demo, "workspace-sidebar"),
+                !collapsed,
+                "the panel should be shown only while open, on {screen}"
+            );
+        };
+        check(demo, "the project list");
+        click(demo, "rail-hierarchy".to_owned());
+        wait_for_hierarchy(demo, "ARCH");
+        check(demo, "Hierarchy");
+        click(demo, "rail-releases".to_owned());
+        wait_for_releases(demo, "ARCH");
+        check(demo, "Releases");
+        click(demo, "rail-hierarchy".to_owned());
+        wait_for_hierarchy(demo, "ARCH");
+        let opened = IssueKey::new("ARCH-131");
+        let key = opened.clone();
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(key, None, window, cx));
+        demo.run_until("the issue from Hierarchy to open", |view| {
+            view.active_tab_key.as_ref() == Some(&opened) && view.busy_label.is_none()
+        });
+        check(demo, "an issue opened from Hierarchy");
+        click(demo, "rail-hierarchy".to_owned());
+        wait_for_hierarchy(demo, "ARCH");
+        check(demo, "Hierarchy again");
+        click(demo, "rail-issues".to_owned());
+        wait_until_idle(demo, "the list again");
+        check(demo, "the list again");
+    }
+
+    #[gpui::test]
+    fn an_open_panel_stays_open_across_screens(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        tour_screens_through_the_rail(&mut demo, false);
+    }
+
+    #[gpui::test]
+    fn a_closed_panel_stays_closed_across_screens(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-b");
+        tour_screens_through_the_rail(&mut demo, true);
+    }
+
+    #[gpui::test]
+    fn rail_buttons_switch_between_the_projects_screens(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        click(&mut demo, "rail-hierarchy".to_owned());
+        wait_for_hierarchy(&mut demo, "ARCH");
+        click(&mut demo, "rail-issues".to_owned());
+        wait_until_idle(&mut demo, "the list");
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::Project {
+                key: ProjectKey::new("ARCH"),
+                preset: ProjectPreset::All,
+            }
+        );
+        click(&mut demo, "rail-releases".to_owned());
+        wait_for_releases(&mut demo, "ARCH");
+
+        click(&mut demo, "nav-my-work".to_owned());
+        wait_until_idle(&mut demo, "Assigned to me");
+        click(&mut demo, "rail-issues".to_owned());
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::MyWork,
+            "Issues should keep an issue list that is already showing"
+        );
+    }
+
+    #[gpui::test]
+    fn rail_hierarchy_from_assigned_to_me_opens_the_last_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.select_project(ProjectKey::new("PLAT"), ProjectPreset::All, window, cx)
+        });
+        wait_until_idle(&mut demo, "the PLAT list");
+        click(&mut demo, "nav-my-work".to_owned());
+        wait_until_idle(&mut demo, "Assigned to me");
+        demo.press("secondary-b");
+
+        click(&mut demo, "rail-hierarchy".to_owned());
+
+        wait_for_hierarchy(&mut demo, "PLAT");
+    }
+
+    #[gpui::test]
+    fn rail_project_screens_without_projects_say_so_and_stay_put(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "nav-my-work".to_owned());
+        wait_until_idle(&mut demo, "Assigned to me");
+        demo.press("secondary-b");
+        demo.update(|view| view.projects.clear());
+
+        for button in ["rail-hierarchy", "rail-releases"] {
+            demo.update(|view| view.toast_banner = None);
+            click(&mut demo, button.to_owned());
+            let (active, toast) =
+                demo.read(|view| (view.active_view.clone(), view.toast_banner.clone()));
+            assert_eq!(active, ActiveView::MyWork, "{button} should stay put");
+            let toast = toast.unwrap_or_else(|| panic!("{button} should explain why"));
+            assert!(toast.contains("No projects"), "{button}: {toast}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_rail_chevron_and_ctrl_b_toggle_the_panel_and_store_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(rendered(&mut demo, "workspace-sidebar"));
+
+        click(&mut demo, "rail-toggle-sidebar".to_owned());
+        assert!(demo.read(|view| view.sidebar_collapsed), "chevron closes");
+        assert!(!rendered(&mut demo, "workspace-sidebar"));
+        assert!(rendered(&mut demo, "rail-issues"));
+        stored_preferences_when(&mut demo, "a closed panel to be stored", |prefs| {
+            prefs.sidebar_collapsed
+        });
+
+        demo.press("secondary-b");
+        assert!(!demo.read(|view| view.sidebar_collapsed), "ctrl-b opens");
+        assert!(rendered(&mut demo, "workspace-sidebar"));
+        stored_preferences_when(&mut demo, "an open panel to be stored", |prefs| {
+            !prefs.sidebar_collapsed
+        });
+
+        demo.press("secondary-b");
+        assert!(demo.read(|view| view.sidebar_collapsed), "ctrl-b closes");
+        click(&mut demo, "rail-toggle-sidebar".to_owned());
+        assert!(!demo.read(|view| view.sidebar_collapsed), "chevron opens");
+        assert!(rendered(&mut demo, "workspace-sidebar"));
+    }
+
+    #[gpui::test]
+    fn a_stored_closed_panel_opens_closed_with_the_rail(cx: &mut TestAppContext) {
+        let mut demo =
+            DemoWorkspace::open_with_stored_preferences(cx, |prefs| prefs.sidebar_collapsed = true);
+        wait_for_workspace_loaded(&mut demo);
+
+        assert!(demo.read(|view| view.sidebar_collapsed));
+        assert!(!rendered(&mut demo, "workspace-sidebar"));
+        rail_bounds(&mut demo, "start-up with a closed panel");
+    }
+
+    #[test]
+    fn the_sidebar_toggle_points_the_way_the_panel_will_move() {
+        assert_eq!(
+            sidebar_toggle_look(false),
+            (StrokeIcon::ChevronLeft, "Hide sidebar")
+        );
+        assert_eq!(
+            sidebar_toggle_look(true),
+            (StrokeIcon::ChevronRight, "Show sidebar")
+        );
+    }
+
+    #[gpui::test]
+    fn local_filter_is_wide_enough_for_its_placeholder(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            !demo.read(|view| view.sidebar_collapsed),
+            "the panel is open"
+        );
+
+        let input = demo.read(|view| view.local_filter_input.clone());
+        let (placeholder, needed) = demo.cx.update(|window, cx| {
+            let placeholder = input.read(cx).presentation().placeholder().clone();
+            // `Input::small()` draws `text_sm` (0.875 rem) inside 8 px padding and a 1 px
+            // border on each side.
+            let font_size = window.rem_size() * 0.875;
+            let run = window.text_style().to_run(placeholder.len());
+            let text = window
+                .text_system()
+                .shape_line(placeholder.clone(), font_size, &[run], None)
+                .width;
+            (placeholder, text + px(2.0 * (8.0 + 1.0)))
+        });
+        assert!(
+            placeholder.contains(&shortcut_label("secondary-f")),
+            "the placeholder should name the shortcut as the platform does: {placeholder}"
+        );
+
+        let filter = demo
+            .cx
+            .debug_bounds("local-filter")
+            .expect("local filter drawn");
+        assert!(
+            filter.size.width >= needed,
+            "the filter is {:?} wide, but {placeholder:?} needs {needed:?}",
+            filter.size.width
+        );
+        let row = demo
+            .cx
+            .debug_bounds("list-chip-row")
+            .expect("chip row drawn");
+        assert!(
+            row.size.height < px(40.0),
+            "the chip row should stay on one line, not {:?}",
+            row.size.height
+        );
+    }
+
+    #[gpui::test]
+    fn settings_appearance_controls_stay_inside_the_dialog(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-,");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+
+        let dialog = demo
+            .cx
+            .debug_bounds("settings-dialog")
+            .expect("settings dialog drawn");
+        for selector in ["set-theme-toggle", "set-theme-system", "set-offline-toggle"] {
+            let control = demo
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} drawn"));
+            assert!(
+                control.left() >= dialog.left()
+                    && control.right() <= dialog.right()
+                    && control.top() >= dialog.top()
+                    && control.bottom() <= dialog.bottom(),
+                "{selector} at {control:?} should sit inside the dialog at {dialog:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn content_search_lights_its_rail_icon_beside_the_current_screen(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.press("secondary-shift-f");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::ContentSearch);
+        assert_eq!(
+            demo.read(|view| view.rail_highlight()),
+            RailHighlight {
+                issues: true,
+                hierarchy: false,
+                releases: false,
+                content_search: true,
+            },
+            "from the list: Issues and Content search only"
+        );
+
+        demo.press("escape");
+        click(&mut demo, "rail-releases".to_owned());
+        wait_for_releases(&mut demo, "ARCH");
+        demo.press("secondary-shift-f");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::ContentSearch);
+        assert_eq!(
+            demo.read(|view| view.rail_highlight()),
+            RailHighlight {
+                issues: false,
+                hierarchy: false,
+                releases: true,
+                content_search: true,
+            },
+            "from Releases: Releases and Content search only"
+        );
+    }
+
+    #[gpui::test]
+    fn the_title_bar_settings_button_opens_settings(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        click(&mut demo, "hdr-settings".to_owned());
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+    }
+
+    #[gpui::test]
+    fn toggling_the_sidebar_keeps_the_hierarchy_graph_scroll(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "rail-hierarchy".to_owned());
+        wait_for_hierarchy(&mut demo, "ARCH");
+        let graph = demo.read(|view| view.hierarchy_state.graph_scroll.clone());
+        let overflow = graph.max_offset().x;
+        assert!(
+            overflow > px(0.0),
+            "with the panel open the graph should overflow its pane"
+        );
+
+        let scrolled = gpui::point(-overflow.min(px(120.0)), px(0.0));
+        graph.set_offset(scrolled);
+        demo.update_in(|_, _, cx| cx.notify());
+        assert_eq!(graph.offset(), scrolled, "a redraw keeps the offset");
+
+        demo.press("secondary-b");
+        assert!(
+            demo.read(|view| view.sidebar_collapsed),
+            "ctrl-b hides the panel"
+        );
+        let hidden_overflow = graph.max_offset().x;
+        assert_eq!(
+            graph.offset().x,
+            scrolled.x.max(-hidden_overflow),
+            "hiding the panel should move the graph only as far as it no longer overflows \
+             (it overflows by {hidden_overflow:?})"
+        );
+
+        demo.press("secondary-b");
+        assert!(
+            !demo.read(|view| view.sidebar_collapsed),
+            "ctrl-b shows the panel"
+        );
+        assert_eq!(
+            graph.offset(),
+            scrolled,
+            "showing the panel again should bring back the graph's scroll"
+        );
     }
 }
