@@ -1,0 +1,165 @@
+name: Release
+
+# Pushing a version tag builds the app for each supported platform and publishes a GitHub
+# release with the binaries attached. A pull request that changes this workflow builds the same
+# binaries, so the workflow is tested before a tag relies on it, but publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+
+# Read-only by default; only the publish job may write, and only to create the release.
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the run it supersedes; a tag's run always finishes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # A release build is never rebuilt in place, so incremental artefacts only cost time.
+  CARGO_INCREMENTAL: 0
+
+# Every job's toolchain, components included, is rust-toolchain.toml's: `rustup toolchain
+# install` with no name reads it.
+jobs:
+  # The version the binaries report is Cargo.toml's, so a tag must name that version and the
+  # changelog must describe it. Checked before anything is built.
+  version:
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --profile minimal
+      - id: version
+        name: Read the version from Cargo.toml
+        run: |
+          id="$(cargo pkgid -p rusty-jira-desktop)"
+          echo "version=${id##*@}" >> "$GITHUB_OUTPUT"
+      - name: The tag matches the version and the changelog describes it
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "::error::Tag $TAG does not match version $VERSION in Cargo.toml"
+            exit 1
+          fi
+          if ! grep -qF "## [$VERSION]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no entry for $VERSION"
+            exit 1
+          fi
+
+  build:
+    needs: version
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE: rusty-jira-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        shell: bash
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add "$TARGET"
+      # GPUI's windowing, rendering and font libraries, and D-Bus for the Secret Service
+      # credential store, which libdbus-sys finds through pkg-config.
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p rusty-jira-desktop --target "$TARGET"
+      # The Linux archive also carries the desktop entry, AppStream metadata and icons.
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "stage/$PACKAGE" dist
+          cp LICENSE README.md CHANGELOG.md "target/$TARGET/release/rusty-jira" "stage/$PACKAGE/"
+          cp -R packaging/linux packaging/icons "stage/$PACKAGE/"
+          tar -czf "dist/$PACKAGE.tar.gz" -C stage "$PACKAGE"
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "stage/$PACKAGE" dist
+          cp LICENSE README.md CHANGELOG.md "target/$TARGET/release/rusty-jira" "stage/$PACKAGE/"
+          tar -czf "dist/$PACKAGE.tar.gz" -C stage "$PACKAGE"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "stage/$env:PACKAGE", dist | Out-Null
+          Copy-Item LICENSE, README.md, CHANGELOG.md, "target/$env:TARGET/release/rusty-jira.exe" "stage/$env:PACKAGE/"
+          Compress-Archive -Path "stage/$env:PACKAGE" -DestinationPath "dist/$env:PACKAGE.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  # Only a tag publishes, and only once every platform has built.
+  publish:
+    needs: [version, build]
+    if: startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      # The changelog's section for this version, matched as text rather than a pattern.
+      - name: Release notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { f = 1; next }
+            /^## \[/ || index($0, "[" v "]:") == 1 { f = 0 }
+            f
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
+      - name: Checksums
+        run: (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$TAG" dist/* --verify-tag --title "Rusty Jira $VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

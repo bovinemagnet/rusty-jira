@@ -47,7 +47,23 @@ The icons are generated from the design master `docs/design/icons/app_icon_1.png
 
 ## Releasing
 
-The version is set once, in `[workspace.package]` in `Cargo.toml`; the HTTP user agent follows it, and a test checks that the newest `<release>` in the AppStream metadata matches it. Record each release in `CHANGELOG.md`. For 0.0.1:
+The version is set once, in `[workspace.package]` in `Cargo.toml`; the HTTP user agent follows it, and a test checks that the newest `<release>` in the AppStream metadata matches it. Record each release in `CHANGELOG.md` under a `## [X.Y.Z] - YYYY-MM-DD` heading.
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which:
+
+1. fails before building if the tag does not match the version in `Cargo.toml`, or if `CHANGELOG.md` has no entry for it;
+2. builds the release binary for Linux x86_64, macOS on Apple silicon and Windows x86_64;
+3. once all three have built, publishes a GitHub release with that version's changelog entry as its notes, the packages below and a `SHA256SUMS` file.
+
+| Package | Contents |
+| --- | --- |
+| `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` | `rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files described under Packaging |
+| `rusty-jira-X.Y.Z-macos-aarch64.tar.gz` | `rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md` |
+| `rusty-jira-X.Y.Z-windows-x86_64.zip` | `rusty-jira.exe` (with its icon embedded), `LICENSE`, `README.md`, `CHANGELOG.md` |
+
+The binaries are not signed. macOS quarantines a downloaded unsigned binary; clear it with `xattr -d com.apple.quarantine rusty-jira` before running it. Windows SmartScreen may warn before the first run.
+
+A pull request that changes the workflow builds all three packages without publishing anything, so the workflow is tested before a tag relies on it.
 
 ```bash
 # 1. Run the quality gates (see CHANGELOG.md for the known `cargo deny check` findings)
@@ -56,22 +72,10 @@ cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# 2. Bring main up to date, then tag the release
-git switch main && git merge --ff-only initial && git push origin main
-git tag -a v0.0.1 -m "Rusty Jira 0.0.1"
-git push origin v0.0.1
-
-# 3. Build the release binary and package it with the files described under Packaging
-cargo build --release -p rusty-jira-desktop --locked
-tar -czf rusty-jira-0.0.1-linux-x86_64.tar.gz LICENSE README.md CHANGELOG.md \
-  -C target/release rusty-jira -C ../../packaging linux icons
-# macOS only: fill in the bundle version (then make RustyJira.icns as described above)
-sed 's/@VERSION@/0.0.1/g' packaging/macos/Info.plist > Info.plist
-
-# 4. Publish the GitHub release with this version's changelog entry as its notes
-awk '/^## \[0.0.1\]/{f=1; next} /^## \[|^\[0.0.1\]:/{f=0} f' CHANGELOG.md > release-notes.md
-gh release create v0.0.1 --title "Rusty Jira 0.0.1" --notes-file release-notes.md \
-  rusty-jira-0.0.1-linux-x86_64.tar.gz
+# 2. Tag the release on main and push the tag; the workflow does the rest
+git switch main && git pull --ff-only
+git tag -a vX.Y.Z -m "Rusty Jira X.Y.Z"
+git push origin vX.Y.Z
 ```
 
 ## Keyboard Shortcuts
