@@ -129,6 +129,7 @@ impl AdfDocument {
     /// The extracted text separates top-level blocks with a single `\n`, the same character a
     /// hard break produces, so the edit is mapped back onto the existing blocks by line position:
     ///
+    /// - Whitespace at the start and end of `new_text` is ignored, as extraction trims it.
     /// - Unchanged text is a no-op: the JSON stays byte-for-byte identical.
     /// - Text added after the existing text is appended as new paragraphs, as
     ///   [`AdfDocument::append_paragraph`] does.
@@ -142,6 +143,9 @@ impl AdfDocument {
     /// [`AdfError::UnsupportedNodesForFullEdit`] or [`AdfError::UnmappableEdit`] and the
     /// document is left untouched. The document is never rebuilt from the text.
     pub fn replace_plain_text_lossless(&mut self, new_text: &str) -> Result<(), AdfError> {
+        // The extracted text is trimmed, so trim the edit the same way: whitespace at the edges
+        // can neither be shown nor be attributed to a block.
+        let new_text = new_text.trim();
         let old_text = self.extract_plain_text();
         if new_text == old_text {
             return Ok(());
@@ -1632,6 +1636,43 @@ mod plain_text_edit_tests {
             vec!["hardBreak.attrs", "invalid"]
         );
         assert!(!doc.is_plain_editable());
+
+        let doc = AdfDocument::from_value(json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": "not an array"}
+        ]}))
+        .expect("valid");
+        assert_eq!(doc.unsupported_editable_nodes(), vec!["paragraph.content"]);
+        let doc =
+            AdfDocument::from_value(json!({"type": "doc", "content": "oops"})).expect("valid");
+        assert_eq!(doc.unsupported_editable_nodes(), vec!["doc.content"]);
+    }
+
+    #[test]
+    fn edge_whitespace_and_trailing_newlines_are_trimmed_like_the_extracted_text() {
+        let raw = plain_paragraphs(&["First", "Second", "Third"]);
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        doc.replace_plain_text_lossless("First\nSecond\nThird \n\n")
+            .expect("only edge whitespace added");
+        assert_eq!(doc.as_value(), &raw);
+
+        doc.replace_plain_text_lossless("First\nChanged  \n")
+            .expect_err("still one line fewer");
+        doc.replace_plain_text_lossless("First\nChanged\nThird\n")
+            .expect("in-place edit with a trailing newline");
+        let content = doc.as_value()["content"].as_array().expect("content");
+        assert_eq!(content[0], raw["content"][0]);
+        assert_eq!(content[1], plain_paragraphs(&["Changed"])["content"][0]);
+        assert_eq!(content[2], raw["content"][2]);
+
+        doc.replace_plain_text_lossless(" First\nChanged\nThird changed \n")
+            .expect("in-place edit with edge whitespace");
+        assert_eq!(
+            doc.extract_plain_text(),
+            "First\nChanged\nThird changed",
+            "saved text stays editable in place"
+        );
+        assert_eq!(doc.as_value()["content"][0], raw["content"][0]);
     }
 
     #[test]

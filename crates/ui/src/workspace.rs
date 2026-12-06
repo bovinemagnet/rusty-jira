@@ -7005,18 +7005,24 @@ impl Render for WorkspaceView {
 ///
 /// A plain-editable description treats `text` as an edit of its extracted text, which leaves
 /// untouched paragraphs byte-for-byte identical, and the whole document when the text is
-/// unchanged; any other description gets `text` appended as a note. Without a readable
-/// description, blank text keeps the baseline and other text becomes a new description. An edit
-/// that cannot be applied without loss is returned as an error, never dropped.
+/// unchanged; any other description gets `text` appended as a note. Without a description, blank
+/// text keeps it absent and other text becomes a new description. A description that is not a
+/// readable ADF document is kept for blank text and never overwritten. An edit that cannot be
+/// applied without loss is returned as an error, never dropped.
 fn edited_description_adf(
     baseline: Option<&serde_json::Value>,
     text: &str,
 ) -> Result<Option<serde_json::Value>, rusty_jira_adf::AdfError> {
-    let Some(mut existing) = baseline.and_then(|v| AdfDocument::from_value(v.clone()).ok()) else {
+    let Some(baseline) = baseline else {
         if text.trim().is_empty() {
-            return Ok(baseline.cloned());
+            return Ok(None);
         }
         return Ok(Some(AdfDocument::from_plain_text(text).into_value()));
+    };
+    let mut existing = match AdfDocument::from_value(baseline.clone()) {
+        Ok(doc) => doc,
+        Err(_) if text.trim().is_empty() => return Ok(Some(baseline.clone())),
+        Err(e) => return Err(e),
     };
     if existing.is_plain_editable() {
         existing.replace_plain_text_lossless(text)?;
@@ -10366,5 +10372,26 @@ mod tests {
             "the editor stays open"
         );
         assert_eq!(description_text(&mut demo), edited, "the draft is kept");
+    }
+
+    #[test]
+    fn an_unreadable_description_is_never_overwritten_by_editor_text() {
+        let unreadable = serde_json::json!({"type": "paragraph", "content": []});
+
+        assert!(
+            edited_description_adf(Some(&unreadable), "New text").is_err(),
+            "replacing a description that cannot be read would lose it"
+        );
+        assert_eq!(
+            edited_description_adf(Some(&unreadable), "").expect("blank text"),
+            Some(unreadable)
+        );
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_appended_is_reported() {
+        let broken = serde_json::json!({"type": "doc", "content": "oops"});
+
+        assert!(edited_description_adf(Some(&broken), "Note").is_err());
     }
 }
