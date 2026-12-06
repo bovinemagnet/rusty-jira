@@ -1326,6 +1326,347 @@ fn list_issues_filters_and_paginates_newest_first() {
 }
 
 // -----------------------------------------------------------------------------
+// Structured cached issue queries (offline lists, issue #7)
+// -----------------------------------------------------------------------------
+
+fn query_keys(
+    storage: &SqliteStorage,
+    t: &TenantKey,
+    query: &CachedIssueQuery,
+    limit: usize,
+) -> Vec<String> {
+    storage
+        .query_cached_issues(t, query, limit, 0)
+        .expect("cached query")
+        .into_iter()
+        .map(|i| i.key.as_str().to_owned())
+        .collect()
+}
+
+fn all_cached_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+    let mut keys: Vec<String> = storage
+        .list_issues(t, None, None, 10_000, 0)
+        .expect("list")
+        .into_iter()
+        .map(|i| i.key.as_str().to_owned())
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn sorted(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort();
+    keys
+}
+
+fn with_status(mut i: Issue, name: &str, category: StatusCategory) -> Issue {
+    i.status = Status {
+        id: StatusId::new(name),
+        name: name.into(),
+        category,
+    };
+    i
+}
+
+fn with_type(mut i: Issue, name: &str) -> Issue {
+    i.issue_type = IssueType {
+        id: name.to_lowercase(),
+        name: name.into(),
+        subtask: false,
+    };
+    i
+}
+
+#[test]
+fn cached_query_filters_by_project() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "S", None),
+            issue("2", "OPS-2", "OPS", "S", None),
+        ],
+    );
+    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1", "OPS-2"]);
+
+    let query = CachedIssueQuery {
+        project_key: Some(ProjectKey::new("ARCH")),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+}
+
+#[test]
+fn cached_query_filters_by_assignee() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut mine = issue("1", "ARCH-1", "ARCH", "S", None);
+    mine.assignee = Some(user("user:me", "Me"));
+    let mut theirs = issue("2", "ARCH-2", "ARCH", "S", None);
+    theirs.assignee = Some(user("user:other", "Other"));
+    let unassigned = issue("3", "ARCH-3", "ARCH", "S", None);
+    upsert(&storage, &t, &[mine, theirs, unassigned]);
+    assert_eq!(all_cached_keys(&storage, &t).len(), 3);
+
+    let query = CachedIssueQuery {
+        assignee: Some(UserAccountId::new("user:me")),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+}
+
+#[test]
+fn cached_query_matches_status_name_ignoring_case() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            with_status(
+                issue("1", "ARCH-1", "ARCH", "S", None),
+                "In Progress",
+                StatusCategory::InProgress,
+            ),
+            with_status(
+                issue("2", "ARCH-2", "ARCH", "S", None),
+                "In Review",
+                StatusCategory::InProgress,
+            ),
+        ],
+    );
+    assert_eq!(all_cached_keys(&storage, &t).len(), 2);
+
+    let query = CachedIssueQuery {
+        status_name: Some("in PROGRESS".into()),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+}
+
+#[test]
+fn cached_query_can_exclude_done_issues() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            with_status(
+                issue("1", "ARCH-1", "ARCH", "S", None),
+                "To Do",
+                StatusCategory::ToDo,
+            ),
+            with_status(
+                issue("2", "ARCH-2", "ARCH", "S", None),
+                "Done",
+                StatusCategory::Done,
+            ),
+            with_status(
+                issue("3", "ARCH-3", "ARCH", "S", None),
+                "Closed",
+                StatusCategory::Done,
+            ),
+            with_status(
+                issue("4", "ARCH-4", "ARCH", "S", None),
+                "Building",
+                StatusCategory::InProgress,
+            ),
+        ],
+    );
+    assert_eq!(all_cached_keys(&storage, &t).len(), 4);
+
+    let query = CachedIssueQuery {
+        exclude_done: true,
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(
+        sorted(query_keys(&storage, &t, &query, 50)),
+        vec!["ARCH-1", "ARCH-4"]
+    );
+}
+
+#[test]
+fn cached_query_matches_issue_type_ignoring_case() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            with_type(issue("1", "ARCH-1", "ARCH", "S", None), "Bug"),
+            with_type(issue("2", "ARCH-2", "ARCH", "S", None), "Story"),
+        ],
+    );
+    assert_eq!(all_cached_keys(&storage, &t).len(), 2);
+
+    let query = CachedIssueQuery {
+        issue_type_name: Some("bUG".into()),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+}
+
+#[test]
+fn cached_query_filters_before_applying_the_limit() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut old_bug = with_type(issue("1", "ARCH-1", "ARCH", "S", None), "Bug");
+    old_bug.updated_at = ts("2026-01-01T00:00:00Z");
+    let mut issues = vec![old_bug];
+    // More newer non-matching issues than the limit.
+    for n in 2..=6 {
+        let mut task = issue(&n.to_string(), &format!("ARCH-{n}"), "ARCH", "S", None);
+        task.updated_at = ts(&format!("2026-03-0{n}T00:00:00Z"));
+        issues.push(task);
+    }
+    upsert(&storage, &t, &issues);
+    assert_eq!(
+        query_keys(&storage, &t, &CachedIssueQuery::default(), 3),
+        vec!["ARCH-6", "ARCH-5", "ARCH-4"],
+        "the newest rows do not match, so a filter applied after the limit finds nothing"
+    );
+
+    let query = CachedIssueQuery {
+        issue_type_name: Some("Bug".into()),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(query_keys(&storage, &t, &query, 3), vec!["ARCH-1"]);
+}
+
+#[test]
+fn cached_query_sorts_keys_numerically_both_ways() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut issues = Vec::new();
+    // Most recently updated first would give ARCH-100, ARCH-9, OPS-2, ARCH-99.
+    for (n, (id, key, project)) in [
+        ("1", "ARCH-99", "ARCH"),
+        ("2", "OPS-2", "OPS"),
+        ("3", "ARCH-9", "ARCH"),
+        ("4", "ARCH-100", "ARCH"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut i = issue(id, key, project, "S", None);
+        i.updated_at = ts(&format!("2026-02-0{}T00:00:00Z", n + 1));
+        issues.push(i);
+    }
+    upsert(&storage, &t, &issues);
+
+    let by_key = |dir| CachedIssueQuery {
+        sort: (SortField::Key, dir),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(
+        query_keys(&storage, &t, &by_key(SortDirection::Asc), 50),
+        vec!["ARCH-9", "ARCH-99", "ARCH-100", "OPS-2"]
+    );
+    assert_eq!(
+        query_keys(&storage, &t, &by_key(SortDirection::Desc), 50),
+        vec!["OPS-2", "ARCH-100", "ARCH-99", "ARCH-9"]
+    );
+}
+
+#[test]
+fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut a = issue("1", "ARCH-100", "ARCH", "S", None);
+    a.created_at = ts("2026-01-01T00:00:00Z");
+    a.updated_at = ts("2026-02-03T00:00:00Z");
+    let mut b = issue("2", "ARCH-99", "ARCH", "S", None);
+    b.created_at = ts("2026-01-01T00:00:00Z");
+    b.updated_at = ts("2026-02-01T00:00:00Z");
+    let mut c = issue("3", "ARCH-5", "ARCH", "S", None);
+    c.created_at = ts("2026-01-03T00:00:00Z");
+    c.updated_at = ts("2026-02-02T00:00:00Z");
+    upsert(&storage, &t, &[a, b, c]);
+
+    let by = |field, dir| CachedIssueQuery {
+        sort: (field, dir),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(
+        query_keys(
+            &storage,
+            &t,
+            &by(SortField::Updated, SortDirection::Desc),
+            50
+        ),
+        vec!["ARCH-100", "ARCH-5", "ARCH-99"]
+    );
+    assert_eq!(
+        query_keys(
+            &storage,
+            &t,
+            &by(SortField::Updated, SortDirection::Asc),
+            50
+        ),
+        vec!["ARCH-99", "ARCH-5", "ARCH-100"]
+    );
+    // ARCH-99 and ARCH-100 were created together: the key breaks the tie, in numeric order.
+    assert_eq!(
+        query_keys(
+            &storage,
+            &t,
+            &by(SortField::Created, SortDirection::Desc),
+            50
+        ),
+        vec!["ARCH-5", "ARCH-99", "ARCH-100"]
+    );
+    assert_eq!(
+        query_keys(
+            &storage,
+            &t,
+            &by(SortField::Created, SortDirection::Asc),
+            50
+        ),
+        vec!["ARCH-99", "ARCH-100", "ARCH-5"]
+    );
+}
+
+#[test]
+fn cached_query_refuses_priority_and_status_sort() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "S", None)]);
+
+    for (field, operation) in [
+        (SortField::Priority, "sort by priority"),
+        (SortField::Status, "sort by status"),
+    ] {
+        let query = CachedIssueQuery {
+            sort: (field, SortDirection::Asc),
+            ..CachedIssueQuery::default()
+        };
+        match storage.query_cached_issues(&t, &query, 50, 0) {
+            Err(JiraError::Offline { operation: op }) => assert_eq!(op, operation),
+            other => panic!("{field:?} sort must be refused offline, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cached_query_is_scoped_to_the_tenant() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t1 = tenant(&storage, "acc-1", "site");
+    let t2 = tenant(&storage, "acc-2", "site");
+    upsert(&storage, &t1, &[issue("1", "ARCH-1", "ARCH", "S", None)]);
+    upsert(&storage, &t2, &[issue("2", "ARCH-2", "ARCH", "S", None)]);
+
+    let query = CachedIssueQuery {
+        project_key: Some(ProjectKey::new("ARCH")),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(query_keys(&storage, &t1, &query, 50), vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t2, &query, 50), vec!["ARCH-2"]);
+}
+
+// -----------------------------------------------------------------------------
 // Checkpoints and coverage
 // -----------------------------------------------------------------------------
 

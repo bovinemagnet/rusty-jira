@@ -392,6 +392,37 @@ pub enum SortDirection {
     Desc,
 }
 
+/// The structured form of an issue list's filter and sort, applied to the local cache when Jira
+/// cannot be reached. Raw JQL is never evaluated against the cache; each list that can be served
+/// offline describes itself with this instead.
+///
+/// Text comparisons (`status_name`, `issue_type_name`) ignore ASCII case, as Jira does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedIssueQuery {
+    pub project_key: Option<ProjectKey>,
+    /// Only issues assigned to this user (a user account ID, not the tenant's account ID).
+    pub assignee: Option<UserAccountId>,
+    pub status_name: Option<String>,
+    /// Leave out issues whose status category is Done.
+    pub exclude_done: bool,
+    pub issue_type_name: Option<String>,
+    pub sort: (SortField, SortDirection),
+}
+
+impl Default for CachedIssueQuery {
+    /// No filters, most recently updated first.
+    fn default() -> Self {
+        Self {
+            project_key: None,
+            assignee: None,
+            status_name: None,
+            exclude_done: false,
+            issue_type_name: None,
+            sort: (SortField::Updated, SortDirection::Desc),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueQuery {
     pub jql: String,

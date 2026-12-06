@@ -68,6 +68,16 @@ enum ActiveView {
     CustomJql(String),
 }
 
+/// What a list load asked for: the view, and the chips and sort that narrow a project view.
+/// Rows listed for one request must not stay on screen when a load for another one fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListRequest {
+    view: ActiveView,
+    status_filter: String,
+    type_filter: String,
+    sort: (SortField, SortDirection),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProjectPreset {
     All,
@@ -176,6 +186,10 @@ pub struct WorkspaceView {
     theme_preference: ThemePreference,
     busy_label: Option<String>,
     error_banner: Option<String>,
+    /// Why the issue list is empty, when its last (non-append) load failed.
+    list_error: Option<String>,
+    /// The request the listed rows were loaded for, if any.
+    listed_request: Option<ListRequest>,
     error_count: u32,
     toast_banner: Option<String>,
     close_tab_warning: Option<IssueKey>,
@@ -249,6 +263,8 @@ pub struct WorkspaceView {
     selected_excerpt_id: Option<(IssueKey, usize)>,
     live_search_issues: Vec<Issue>,
     live_search_jql: String,
+    /// Why the last live (JQL) content search failed, shown in place of its results.
+    live_search_error: Option<String>,
 
     // Settings draft state
     settings_cache_policy: CachePolicy,
@@ -468,6 +484,8 @@ impl WorkspaceView {
             theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
             error_banner: None,
+            list_error: None,
+            listed_request: None,
             error_count: 0,
             toast_banner: None,
             close_tab_warning: None,
@@ -529,6 +547,7 @@ impl WorkspaceView {
             selected_excerpt_id: None,
             live_search_issues: Vec::new(),
             live_search_jql: String::new(),
+            live_search_error: None,
             settings_cache_policy: CachePolicy::FullSelectedProjects,
             settings_allow_offline: true,
             verify: VerifyState::Idle,
@@ -1029,6 +1048,12 @@ impl WorkspaceView {
         let status_filter = self.status_filter.clone();
         let type_filter = self.type_filter.clone();
         let sort = self.sort;
+        let request = ListRequest {
+            view: view.clone(),
+            status_filter: status_filter.clone(),
+            type_filter: type_filter.clone(),
+            sort,
+        };
 
         let handle = self.run_tokio(async move {
             let page_res = match view {
@@ -1056,7 +1081,7 @@ impl WorkspaceView {
                 }
                 ActiveView::MyWork => svc.load_my_work(next_page_token).await,
                 ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => {
-                    svc.load_issues_by_jql(&jql, None, next_page_token).await
+                    svc.load_issues_by_jql(&jql, next_page_token).await
                 }
                 ActiveView::Recent => match svc.list_recent_issues(50).await {
                     Ok(recents) => {
@@ -1122,6 +1147,7 @@ impl WorkspaceView {
                 this.coverage = cov;
                 match res {
                     Ok(page) => {
+                        this.list_error = None;
                         this.issues_source = page.source;
                         this.total_approx = page.total_approx;
                         this.next_page_token = if page.is_last {
@@ -1134,6 +1160,7 @@ impl WorkspaceView {
                             this.recompute_filter();
                         } else {
                             this.set_issues(page.issues);
+                            this.listed_request = Some(request);
                             if this.active_tab_key.is_none()
                                 && let Some(first) = this.filtered_issue(0).cloned()
                             {
@@ -1142,7 +1169,20 @@ impl WorkspaceView {
                             }
                         }
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Err(e) => {
+                        let msg = e.actionable_message();
+                        // A failed page load or refresh keeps the rows already listed; a failed
+                        // load of another view (or other chips or sort) must not leave rows that
+                        // do not match it on screen.
+                        if !append && this.listed_request.as_ref() != Some(&request) {
+                            this.set_issues(Vec::new());
+                            this.listed_request = None;
+                            this.next_page_token = None;
+                            this.total_approx = None;
+                            this.list_error = Some(msg.clone());
+                        }
+                        this.record_error(msg);
+                    }
                 }
                 cx.notify();
             });
@@ -1598,7 +1638,7 @@ impl WorkspaceView {
                         b = b.status(st);
                     }
                     let jql = b.order_by(SortField::Updated, SortDirection::Desc).build();
-                    svc.load_issues_by_jql(&jql, filter.project_key.as_ref(), None)
+                    svc.load_issues_by_jql(&jql, None)
                         .await
                         .map(|page| (None, page.issues, jql))
                 }
@@ -1626,8 +1666,19 @@ impl WorkspaceView {
                         this.content_search_response = fts_opt;
                         this.live_search_issues = live;
                         this.live_search_jql = jql;
+                        this.live_search_error = None;
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Err(e) => {
+                        let msg = e.actionable_message();
+                        // The status bar is behind the content search dialog, so the dialog also
+                        // shows the error, in place of results from an earlier search.
+                        if mode == ContentSearchMode::LiveJql {
+                            this.live_search_issues.clear();
+                            this.live_search_jql.clear();
+                            this.live_search_error = Some(msg.clone());
+                        }
+                        this.record_error(msg);
+                    }
                 }
                 cx.notify();
             });
@@ -1784,6 +1835,7 @@ impl WorkspaceView {
                         this.active_tab_key = None;
                         this.active_detail = None;
                         this.set_issues(Vec::new());
+                        this.listed_request = None;
                         this.close_overlay(window, cx);
                         this.toast_banner =
                             Some("Cleared local cache, FTS5 index, and OS credentials.".into());
@@ -3686,15 +3738,22 @@ impl WorkspaceView {
             )
             // Virtualised list body
             .child(if row_count == 0 {
-                div()
+                let empty = div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(13.0))
-                    .text_color(pal.text_muted)
-                    .child("No tickets match the current view or filter.")
-                    .into_any_element()
+                    .text_color(pal.text_muted);
+                match &self.list_error {
+                    Some(msg) => empty
+                        .debug_selector(|| "issue-list-error".to_owned())
+                        .px_4()
+                        .text_color(pal.danger)
+                        .child(msg.clone()),
+                    None => empty.child("No tickets match the current view or filter."),
+                }
+                .into_any_element()
             } else {
                 virtual_list.into_any_element()
             })
@@ -5508,6 +5567,8 @@ impl WorkspaceView {
             } else {
                 "Type to search local SQLite FTS5 index".to_owned()
             }
+        } else if self.live_search_error.is_some() {
+            "Live search failed".to_owned()
         } else {
             format!(
                 "{} server results · Jira text rules apply",
@@ -5863,6 +5924,15 @@ impl WorkspaceView {
                         )),
                 );
 
+            if let Some(msg) = &self.live_search_error {
+                live_col = live_col.child(
+                    div()
+                        .debug_selector(|| "cs-live-error".to_owned())
+                        .text_size(px(13.0))
+                        .text_color(pal.danger)
+                        .child(msg.clone()),
+                );
+            }
             for issue in &self.live_search_issues {
                 let k = issue.key.clone();
                 let s = issue.summary.clone();
@@ -7835,6 +7905,162 @@ mod tests {
                 earlier.is_finished() && latest.is_finished()
             });
         }
+    }
+
+    /// Puts the demo workspace's service offline, as the Settings toggle does.
+    fn go_offline(demo: &mut DemoWorkspace) {
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime.block_on(service.set_offline(true));
+    }
+
+    #[gpui::test]
+    fn a_failed_list_load_clears_the_previous_views_rows(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.next_page_token = Some("50".into()));
+        go_offline(&mut demo);
+        let errors = demo.read(|view| view.error_count);
+
+        // Offline, raw JQL cannot be evaluated, so this load fails.
+        demo.update_in(|view, window, cx| {
+            view.load_custom_jql("labels = backend".into(), None, window, cx);
+        });
+        demo.run_until("the custom JQL load to fail", |view| {
+            view.error_count > errors && view.busy_label.is_none()
+        });
+
+        demo.read(|view| {
+            assert!(
+                view.issues.is_empty() && view.filtered_rows.is_empty(),
+                "the previous view's rows must not be shown under the failed view"
+            );
+            assert!(view.next_page_token.is_none());
+            assert!(view.error_banner.is_some());
+        });
+        assert!(
+            rendered(&mut demo, "issue-list-error"),
+            "the empty list says why it is empty"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_refresh_of_the_same_view_keeps_its_rows(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let errors = demo.read(|view| view.error_count);
+        demo.update_in(|view, window, cx| {
+            view.load_custom_jql("project = ARCH".into(), None, window, cx);
+        });
+        demo.run_until("the custom JQL view to load", |view| {
+            view.busy_label.is_none()
+        });
+        demo.update(|view| view.selected_index = Some(1));
+        let listed = demo.read(|view| {
+            assert_eq!(view.error_count, errors, "the online load succeeds");
+            assert!(!view.issues.is_empty());
+            view.issues
+                .iter()
+                .map(|i| i.key.clone())
+                .collect::<Vec<_>>()
+        });
+        go_offline(&mut demo);
+
+        // Offline, raw JQL cannot be evaluated, so refreshing the view fails.
+        demo.update_in(|view, window, cx| view.load_active_view(None, window, cx));
+        demo.run_until("the refresh to fail", |view| {
+            view.error_count > errors && view.busy_label.is_none()
+        });
+
+        demo.read(|view| {
+            let keys: Vec<IssueKey> = view.issues.iter().map(|i| i.key.clone()).collect();
+            assert_eq!(keys, listed, "a failed refresh keeps the view's rows");
+            assert_eq!(view.selected_index, Some(1), "and the selection");
+            assert!(view.list_error.is_none());
+            assert!(view.error_banner.is_some(), "the error is still reported");
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_load_with_another_sort_clears_the_rows_of_the_same_view(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(demo.read(|view| matches!(view.active_view, ActiveView::Project { .. })));
+        go_offline(&mut demo);
+        let errors = demo.read(|view| view.error_count);
+
+        // The cache has no priority rank, so this sort is refused offline.
+        demo.update_in(|view, window, cx| {
+            view.sort = (SortField::Priority, SortDirection::Asc);
+            view.load_active_view(None, window, cx);
+        });
+        demo.run_until("the sorted load to fail", |view| {
+            view.error_count > errors && view.busy_label.is_none()
+        });
+
+        demo.read(|view| {
+            assert!(
+                view.issues.is_empty(),
+                "rows in another order must not be shown as sorted by priority"
+            );
+            assert!(view.list_error.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_next_page_load_keeps_the_rows_already_listed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        go_offline(&mut demo);
+        let (errors, listed) = demo.read(|view| (view.error_count, view.issues.len()));
+
+        // Offline, raw JQL cannot be evaluated, so fetching its next page fails.
+        demo.update(|view| view.active_view = ActiveView::CustomJql("labels = backend".into()));
+        demo.update_in(|view, window, cx| {
+            view.load_active_view(Some("50".into()), window, cx);
+        });
+        demo.run_until("the next page load to fail", |view| {
+            view.error_count > errors && view.busy_label.is_none()
+        });
+
+        demo.read(|view| {
+            assert_eq!(view.issues.len(), listed, "rows already listed are kept");
+            assert!(view.list_error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_live_search_clears_its_previous_results_and_shows_the_error(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-shift-f");
+        demo.update_in(|view, window, cx| {
+            view.content_search_mode = ContentSearchMode::LiveJql;
+            view.run_content_search("event".into(), window, cx);
+        });
+        demo.run_until("live search results", |view| {
+            !view.live_search_issues.is_empty()
+        });
+        go_offline(&mut demo);
+        let errors = demo.read(|view| view.error_count);
+
+        demo.update_in(|view, window, cx| {
+            view.run_content_search("event".into(), window, cx);
+        });
+        demo.run_until("the live search to fail", |view| view.error_count > errors);
+
+        demo.read(|view| {
+            assert!(
+                view.live_search_issues.is_empty() && view.live_search_jql.is_empty(),
+                "earlier live results must not be shown as results of the failed search"
+            );
+            assert_eq!(view.overlay, ActiveOverlay::ContentSearch);
+        });
+        assert!(
+            rendered(&mut demo, "cs-live-error"),
+            "the error is shown in the content search dialog"
+        );
     }
 
     /// Mutates the workspace view and redraws it, for arranging state that changes what renders.
