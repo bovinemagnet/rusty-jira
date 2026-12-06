@@ -21,6 +21,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   JQL, live content search, and sorting by priority or status) say that they need a connection
   and show no issues, instead of an unfiltered list
   ([#7](https://github.com/bovinemagnet/rusty-jira/issues/7)).
+- Saving a description no longer flattens it into one paragraph or drops paragraph formatting.
+  Saving unchanged text sends no description change, and an edit rewrites only the paragraphs
+  whose text changed, leaving every other node, mark and attribute exactly as it was. Text added
+  at the end becomes new paragraphs. Edits that cannot be applied without rewriting the
+  description's structure, such as removing or inserting lines or changing formatted text, are
+  refused with an error and the draft is kept. Paragraph-level marks and attributes now count as
+  rich content, so such descriptions offer **Append note** instead of **Edit**
+  ([#10](https://github.com/bovinemagnet/rusty-jira/issues/10)).
 
 ## [0.0.1] - 2026-12-07
 

@@ -1344,21 +1344,13 @@ impl WorkspaceView {
 
         let new_desc_adf = if self.editing_description {
             let text = self.description_input.read(cx).value().to_string();
-            match baseline
-                .description_adf
-                .as_ref()
-                .and_then(|v| AdfDocument::from_value(v.clone()).ok())
-            {
-                Some(mut existing) => {
-                    if existing.is_plain_editable() {
-                        let _ = existing.replace_plain_text_lossless(&text);
-                        Some(existing.into_value())
-                    } else {
-                        let _ = existing.append_paragraph(&text);
-                        Some(existing.into_value())
-                    }
+            match edited_description_adf(baseline.description_adf.as_ref(), &text) {
+                Ok(description) => description,
+                Err(e) => {
+                    self.record_error(e.to_string());
+                    cx.notify();
+                    return;
                 }
-                None => Some(AdfDocument::from_plain_text(&text).into_value()),
             }
         } else {
             baseline.description_adf.clone()
@@ -7009,6 +7001,31 @@ impl Render for WorkspaceView {
 // Reusable Chrome & Typography Helpers
 // -----------------------------------------------------------------------------
 
+/// The description to save once the description editor holds `text` (ADR-005).
+///
+/// A plain-editable description treats `text` as an edit of its extracted text, which leaves
+/// untouched paragraphs byte-for-byte identical, and the whole document when the text is
+/// unchanged; any other description gets `text` appended as a note. Without a readable
+/// description, blank text keeps the baseline and other text becomes a new description. An edit
+/// that cannot be applied without loss is returned as an error, never dropped.
+fn edited_description_adf(
+    baseline: Option<&serde_json::Value>,
+    text: &str,
+) -> Result<Option<serde_json::Value>, rusty_jira_adf::AdfError> {
+    let Some(mut existing) = baseline.and_then(|v| AdfDocument::from_value(v.clone()).ok()) else {
+        if text.trim().is_empty() {
+            return Ok(baseline.cloned());
+        }
+        return Ok(Some(AdfDocument::from_plain_text(text).into_value()));
+    };
+    if existing.is_plain_editable() {
+        existing.replace_plain_text_lossless(text)?;
+    } else {
+        existing.append_paragraph(text)?;
+    }
+    Ok(Some(existing.into_value()))
+}
+
 fn caption_label(text: &str, pal: &Palette) -> AnyElement {
     div()
         .px(px(10.0))
@@ -10246,5 +10263,108 @@ mod tests {
             scrolled,
             "showing the panel again should bring back the graph's scroll"
         );
+    }
+
+    /// Synthetic three-paragraph description (one paragraph has a hard break), the shape that
+    /// saving used to flatten into one paragraph (issue #10).
+    fn multi_paragraph_description() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "First"}]},
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Second"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "continued"}
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Third"}]}
+            ]
+        })
+    }
+
+    /// Opens the loaded issue's description editor as if Jira had returned `description`: the
+    /// detail's description is replaced and the inspector inputs are refilled from it.
+    fn edit_description_of_loaded_issue(
+        demo: &mut DemoWorkspace,
+        description: Option<serde_json::Value>,
+    ) {
+        demo.update_in(|view, window, cx| {
+            let mut bundle = view.active_detail.clone().expect("an issue is loaded");
+            bundle.issue.description_adf = description;
+            view.populate_inspector_inputs(&bundle, window, cx);
+            view.active_detail = Some(bundle);
+            view.editing_description = true;
+        });
+    }
+
+    fn description_text(demo: &mut DemoWorkspace) -> String {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|_, cx| view.read(cx).description_input.read(cx).value().to_string())
+    }
+
+    fn save_outcome(demo: &mut DemoWorkspace) -> (Option<String>, Option<String>, Option<String>) {
+        demo.update_in(|view, window, cx| view.save_active_edits(false, window, cx));
+        demo.read(|view| {
+            (
+                view.toast_banner.clone(),
+                view.busy_label.clone(),
+                view.error_banner.clone(),
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn saving_an_unchanged_multi_paragraph_description_sends_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        edit_description_of_loaded_issue(&mut demo, Some(multi_paragraph_description()));
+        assert_eq!(
+            description_text(&mut demo),
+            "First\nSecond\ncontinued\nThird"
+        );
+
+        let (toast, busy, error) = save_outcome(&mut demo);
+
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "nothing should be submitted to Jira");
+        assert_eq!(error, None);
+    }
+
+    #[gpui::test]
+    fn saving_an_untouched_empty_description_sends_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        edit_description_of_loaded_issue(&mut demo, None);
+
+        let (toast, busy, error) = save_outcome(&mut demo);
+
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "an empty document should not be sent");
+        assert_eq!(error, None);
+    }
+
+    #[gpui::test]
+    fn a_description_edit_that_cannot_be_mapped_is_refused_with_an_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        edit_description_of_loaded_issue(&mut demo, Some(multi_paragraph_description()));
+        let edited = "First\nThird";
+        demo.update_in(|view, window, cx| {
+            view.description_input
+                .update(cx, |s, cx| s.set_value(edited, window, cx));
+        });
+
+        let (_, busy, error) = save_outcome(&mut demo);
+
+        assert_eq!(busy, None, "nothing should be submitted to Jira");
+        let error = error.expect("the refusal should be shown");
+        assert!(error.contains("cannot be saved"), "{error}");
+        assert!(
+            demo.read(|view| view.editing_description),
+            "the editor stays open"
+        );
+        assert_eq!(description_text(&mut demo), edited, "the draft is kept");
     }
 }
