@@ -517,18 +517,28 @@ impl WorkspaceService {
         sort: (SortField, SortDirection),
         next_page_token: Option<String>,
     ) -> Result<IssuePage, JiraError> {
+        let status = status_filter.filter(|s| !s.is_empty() && *s != "All");
+        let issue_type = issue_type_filter.filter(|s| !s.is_empty() && *s != "All");
         let mut builder = JqlBuilder::new().project(project_key);
         if only_open {
             builder = builder.status_not_done();
         }
-        if let Some(st) = status_filter.filter(|s| !s.is_empty() && *s != "All") {
+        if let Some(st) = status {
             builder = builder.status(st);
         }
-        if let Some(it) = issue_type_filter.filter(|s| !s.is_empty() && *s != "All") {
+        if let Some(it) = issue_type {
             builder = builder.issue_type(it);
         }
         let jql = builder.order_by(sort.0, sort.1).build();
-        self.load_issues_by_jql(&jql, Some(project_key), next_page_token)
+        let cached = CachedIssueQuery {
+            project_key: Some(project_key.clone()),
+            assignee: None,
+            status_name: status.map(str::to_owned),
+            exclude_done: only_open,
+            issue_type_name: issue_type.map(str::to_owned),
+            sort,
+        };
+        self.load_issue_list(&jql, |_| Ok(cached), next_page_token)
             .await
     }
 
@@ -590,33 +600,73 @@ impl WorkspaceService {
         Ok((page.issues, Utc::now()))
     }
 
+    /// Lists the signed-in user's unresolved issues, most recently updated first.
+    ///
+    /// Offline, the cache has no resolution column, so "unresolved" is approximated as a status
+    /// whose category is not Done. The two differ only for issues resolved without reaching a
+    /// Done status, or in a Done status without a resolution.
     pub async fn load_my_work(
         &self,
         next_page_token: Option<String>,
     ) -> Result<IssuePage, JiraError> {
+        let sort = (SortField::Updated, SortDirection::Desc);
         let jql = JqlBuilder::new()
             .assigned_to_current_user()
-            .order_by(SortField::Updated, SortDirection::Desc)
+            .order_by(sort.0, sort.1)
             .build();
-        self.load_issues_by_jql(&jql, None, next_page_token).await
+        self.load_issue_list(
+            &jql,
+            |me| {
+                Ok(CachedIssueQuery {
+                    assignee: Some(me.clone()),
+                    exclude_done: true,
+                    sort,
+                    ..CachedIssueQuery::default()
+                })
+            },
+            next_page_token,
+        )
+        .await
     }
 
+    /// Runs `jql` against Jira. Raw JQL is never evaluated against the cache, so offline this
+    /// returns [`JiraError::Offline`]; lists that can be served offline have their own methods.
     pub async fn load_issues_by_jql(
         &self,
         jql: &str,
-        fallback_project: Option<&ProjectKey>,
         next_page_token: Option<String>,
     ) -> Result<IssuePage, JiraError> {
-        let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
+        self.load_issue_list(
+            jql,
+            |_| {
+                Err(JiraError::Offline {
+                    operation: "search Jira with JQL".into(),
+                })
+            },
+            next_page_token,
+        )
+        .await
+    }
+
+    /// Searches Jira with `jql` when online. Offline, when the policy allows cached reads, it
+    /// lists the cached issues matching the query `cached_query` builds for the signed-in user,
+    /// or returns that function's error when the list cannot be filtered locally.
+    async fn load_issue_list(
+        &self,
+        jql: &str,
+        cached_query: impl FnOnce(&UserAccountId) -> Result<CachedIssueQuery, JiraError>,
+        next_page_token: Option<String>,
+    ) -> Result<IssuePage, JiraError> {
+        let ((tenant, policy, offline, allow_offline, gateway), me) =
+            self.session_parts_with_user().await;
         if offline {
             if !allow_offline || policy == CachePolicy::Disabled {
                 return Err(JiraError::Offline {
                     operation: "load tickets".into(),
                 });
             }
-            let cached = self
-                .storage
-                .list_issues(&tenant, fallback_project, None, 200, 0)?;
+            let query = cached_query(&me)?;
+            let cached = self.storage.query_cached_issues(&tenant, &query, 200, 0)?;
             return Ok(IssuePage {
                 issues: cached,
                 next_page_token: None,
@@ -1092,6 +1142,26 @@ impl WorkspaceService {
             s.gateway.clone(),
         )
     }
+
+    /// [`Self::session_parts`] plus the signed-in user's account ID, read under the same lock.
+    async fn session_parts_with_user(
+        &self,
+    ) -> (
+        (TenantKey, CachePolicy, bool, bool, Arc<dyn JiraGateway>),
+        UserAccountId,
+    ) {
+        let s = self.session.read().await;
+        (
+            (
+                s.site.tenant_key(),
+                s.site.cache_config.policy,
+                s.offline,
+                s.site.cache_config.allow_offline_reads,
+                s.gateway.clone(),
+            ),
+            s.identity.account_id.clone(),
+        )
+    }
 }
 
 /// A Jira Cloud client for a personal API token, with the inputs it was built from.
@@ -1488,7 +1558,7 @@ mod tests {
     /// Loads the live baseline through the service so it is cached locally.
     async fn live_baseline(svc: &WorkspaceService) -> Issue {
         let page = svc
-            .load_issues_by_jql("project = ARCH", None, None)
+            .load_issues_by_jql("project = ARCH", None)
             .await
             .expect("live search");
         page.issues.into_iter().next().expect("one issue")
@@ -1948,11 +2018,18 @@ mod tests {
             svc.load_issue_detail(&IssueKey::new("ARCH-124")).await,
             Err(JiraError::Offline { .. })
         ));
-        assert!(matches!(
-            svc.load_issues_by_jql("project = ARCH", Some(&arch), None)
+        let updated_desc = (SortField::Updated, SortDirection::Desc);
+        for res in [
+            svc.load_project_issues(&arch, None, false, updated_desc, None)
                 .await,
-            Err(JiraError::Offline { .. })
-        ));
+            svc.load_my_work(None).await,
+            svc.load_issues_by_jql("project = ARCH", None).await,
+        ] {
+            match res {
+                Err(JiraError::Offline { operation }) => assert_eq!(operation, "load tickets"),
+                other => panic!("cached lists must be refused by the policy: {other:?}"),
+            }
+        }
         assert!(matches!(
             svc.load_project_versions(&arch).await,
             Err(JiraError::Offline { .. })
@@ -1976,7 +2053,13 @@ mod tests {
                 .is_empty()
         );
         let page = svc
-            .load_issues_by_jql("project = ARCH", Some(&arch), None)
+            .load_project_issues(
+                &arch,
+                None,
+                false,
+                (SortField::Updated, SortDirection::Desc),
+                None,
+            )
             .await
             .expect("cached issues");
         assert_eq!(page.source, DataSource::LocalCache);
@@ -1998,10 +2081,258 @@ mod tests {
         assert_eq!(coverage.indexed_comments, 0);
 
         svc.set_offline(true).await;
-        assert!(matches!(
-            svc.load_issues_by_jql("project = ARCH", None, None).await,
-            Err(JiraError::Offline { .. })
-        ));
+        for res in [
+            svc.load_project_issues(
+                &ProjectKey::new("ARCH"),
+                None,
+                false,
+                (SortField::Updated, SortDirection::Desc),
+                None,
+            )
+            .await,
+            svc.load_my_work(None).await,
+            svc.load_issues_by_jql("project = ARCH", None).await,
+        ] {
+            match res {
+                Err(JiraError::Offline { operation }) => assert_eq!(operation, "load tickets"),
+                other => panic!("a disabled cache must not be listed: {other:?}"),
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Offline issue lists honour their filters and sort (issue #7)
+    // ---------------------------------------------------------------------
+
+    /// Every issue in the demo tenant's cache.
+    async fn all_cached(svc: &WorkspaceService) -> Vec<Issue> {
+        let tenant = svc.active_tenant().await;
+        svc.storage
+            .list_issues(&tenant, None, None, 10_000, 0)
+            .expect("cached issues")
+    }
+
+    fn key_set<'a>(issues: impl IntoIterator<Item = &'a Issue>) -> Vec<String> {
+        let mut keys: Vec<String> = issues
+            .into_iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn key_number(issue: &Issue) -> u64 {
+        issue
+            .key
+            .as_str()
+            .rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn offline_my_work_lists_only_the_signed_in_users_unresolved_issues() {
+        let (svc, storage, _) = demo_service().await;
+        let snap = svc.connection_snapshot().await;
+        let me = snap.identity.account_id.clone();
+        assert_ne!(
+            snap.site.account_id.as_str(),
+            me.as_str(),
+            "the tenant account is not the signed-in user in the demo"
+        );
+        let assigned_to_me = |i: &Issue| i.assignee.as_ref().is_some_and(|a| a.account_id == me);
+
+        // Make sure the cache holds a resolved issue of mine as well as other people's issues.
+        let cached = all_cached(&svc).await;
+        let mut resolved_mine = cached
+            .iter()
+            .find(|i| assigned_to_me(i) && i.status.category != StatusCategory::Done)
+            .cloned()
+            .expect("an open issue assigned to me");
+        resolved_mine.id = IssueId::new("my-done-1");
+        resolved_mine.key = IssueKey::new("ARCH-9001");
+        resolved_mine.status = Status {
+            id: StatusId::new("5"),
+            name: "Done".into(),
+            category: StatusCategory::Done,
+        };
+        storage
+            .upsert_issues(
+                &snap.site.tenant_key(),
+                snap.site.cache_config.policy,
+                &[resolved_mine],
+            )
+            .expect("seed resolved issue");
+        let cached = all_cached(&svc).await;
+        assert!(cached.iter().any(|i| !assigned_to_me(i)));
+        assert!(
+            cached
+                .iter()
+                .any(|i| assigned_to_me(i) && i.status.category == StatusCategory::Done)
+        );
+        let expected = key_set(
+            cached
+                .iter()
+                .filter(|i| assigned_to_me(i) && i.status.category != StatusCategory::Done),
+        );
+        assert!(!expected.is_empty());
+
+        svc.set_offline(true).await;
+        let page = svc.load_my_work(None).await.expect("offline my work");
+
+        assert_eq!(page.source, DataSource::LocalCache);
+        assert_eq!(key_set(&page.issues), expected);
+    }
+
+    #[tokio::test]
+    async fn offline_project_list_honours_status_type_and_preset_filters() {
+        let (svc, _, _) = demo_service().await;
+        let arch = ProjectKey::new("ARCH");
+        let cached: Vec<Issue> = all_cached(&svc)
+            .await
+            .into_iter()
+            .filter(|i| i.project_key == arch)
+            .collect();
+        svc.set_offline(true).await;
+
+        // (status chip, type chip, only open (Open bugs preset), expected predicate)
+        type Case<'a> = (Option<&'a str>, Option<&'a str>, bool, fn(&Issue) -> bool);
+        let cases: [Case; 4] = [
+            (Some("in progress"), None, false, |i| {
+                i.status.name.eq_ignore_ascii_case("In Progress")
+            }),
+            (None, Some("story"), false, |i| {
+                i.issue_type.name.eq_ignore_ascii_case("Story")
+            }),
+            (None, Some("Bug"), true, |i| {
+                i.issue_type.name.eq_ignore_ascii_case("Bug")
+                    && i.status.category != StatusCategory::Done
+            }),
+            (None, None, true, |i| {
+                i.status.category != StatusCategory::Done
+            }),
+        ];
+        for (status, issue_type, only_open, matches) in cases {
+            let context = format!("status {status:?}, type {issue_type:?}, open {only_open}");
+            let expected = key_set(cached.iter().filter(|i| matches(i)));
+            assert!(!expected.is_empty(), "{context}: some cached issues match");
+            assert!(
+                cached.iter().any(|i| !matches(i)),
+                "{context}: some cached issues do not match"
+            );
+
+            let page = svc
+                .load_project_issues_with_type(
+                    &arch,
+                    status,
+                    issue_type,
+                    only_open,
+                    (SortField::Updated, SortDirection::Desc),
+                    None,
+                )
+                .await
+                .expect("offline project list");
+
+            assert_eq!(key_set(&page.issues), expected, "{context}");
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_project_list_honours_the_sort() {
+        let (svc, _, _) = demo_service().await;
+        let arch = ProjectKey::new("ARCH");
+        let cached: Vec<Issue> = all_cached(&svc)
+            .await
+            .into_iter()
+            .filter(|i| i.project_key == arch)
+            .collect();
+        let mut by_key = cached.clone();
+        by_key.sort_by_key(key_number);
+        let by_key: Vec<String> = by_key.iter().map(|i| i.key.as_str().to_owned()).collect();
+        svc.set_offline(true).await;
+
+        let load = |dir| svc.load_project_issues(&arch, None, false, (SortField::Key, dir), None);
+        let keys = |page: IssuePage| -> Vec<String> {
+            page.issues
+                .iter()
+                .map(|i| i.key.as_str().to_owned())
+                .collect()
+        };
+        let newest_first = keys(
+            svc.load_project_issues(
+                &arch,
+                None,
+                false,
+                (SortField::Updated, SortDirection::Desc),
+                None,
+            )
+            .await
+            .expect("updated order"),
+        );
+        assert_ne!(
+            newest_first, by_key,
+            "the default order differs from key order"
+        );
+
+        assert_eq!(
+            keys(load(SortDirection::Asc).await.expect("key asc")),
+            by_key
+        );
+        let mut descending = by_key.clone();
+        descending.reverse();
+        assert_eq!(
+            keys(load(SortDirection::Desc).await.expect("key desc")),
+            descending
+        );
+
+        for field in [SortField::Priority, SortField::Status] {
+            let res = svc
+                .load_project_issues(&arch, None, false, (field, SortDirection::Asc), None)
+                .await;
+            assert!(
+                matches!(res, Err(JiraError::Offline { .. })),
+                "{field:?} sort cannot be applied to the cache: {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_saved_view_or_custom_jql_needs_a_connection() {
+        let (svc, _, _) = demo_service().await;
+        assert!(!all_cached(&svc).await.is_empty());
+        svc.set_offline(true).await;
+
+        let res = svc
+            .load_issues_by_jql("labels = backend ORDER BY updated DESC", None)
+            .await;
+
+        match res {
+            Err(JiraError::Offline { operation }) => {
+                assert_eq!(operation, "search Jira with JQL");
+            }
+            other => panic!("raw JQL must not be served from the cache: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_live_content_search_needs_a_connection() {
+        let (svc, _, _) = demo_service().await;
+        let arch = ProjectKey::new("ARCH");
+        assert!(all_cached(&svc).await.iter().any(|i| i.project_key == arch));
+        svc.set_offline(true).await;
+
+        let jql = JqlBuilder::new()
+            .text_contains("no issue contains this text")
+            .project(&arch)
+            .order_by(SortField::Updated, SortDirection::Desc)
+            .build();
+        let res = svc.load_issues_by_jql(&jql, None).await;
+
+        assert!(
+            matches!(res, Err(JiraError::Offline { .. })),
+            "live search must not list cached issues regardless of the text: {res:?}"
+        );
     }
 
     // ---------------------------------------------------------------------

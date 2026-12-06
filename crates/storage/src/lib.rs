@@ -410,6 +410,110 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(e.to_string()))
     }
 
+    /// Lists cached issues matching `query`, sorted as it asks, for offline issue lists.
+    ///
+    /// Every filter is applied in SQL before `LIMIT`. Key order is numeric within a project
+    /// (`ARCH-99` before `ARCH-100`), and date sorts break ties by key ascending, as the online
+    /// `ORDER BY …, key ASC` does. The cache holds no Jira rank for priority or status, so those
+    /// sorts are refused with [`JiraError::Offline`] rather than replaced by another order.
+    pub fn query_cached_issues(
+        &self,
+        tenant: &TenantKey,
+        query: &CachedIssueQuery,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        const KEY_NUMBER: &str = "CAST(substr(issue_key, instr(issue_key, '-') + 1) AS INTEGER)";
+        let (field, direction) = query.sort;
+        let dir = match direction {
+            SortDirection::Asc => "ASC",
+            SortDirection::Desc => "DESC",
+        };
+        let order_by = match field {
+            SortField::Updated => {
+                format!("updated_at {dir}, project_key ASC, {KEY_NUMBER} ASC")
+            }
+            SortField::Created => {
+                format!("created_at {dir}, project_key ASC, {KEY_NUMBER} ASC")
+            }
+            SortField::Key => format!("project_key {dir}, {KEY_NUMBER} {dir}"),
+            SortField::Priority => {
+                return Err(JiraError::Offline {
+                    operation: "sort by priority".into(),
+                });
+            }
+            SortField::Status => {
+                return Err(JiraError::Offline {
+                    operation: "sort by status".into(),
+                });
+            }
+        };
+
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                    description_adf_json, status_id, status_name, status_category,
+                    issue_type_json, priority_json, assignee_json, reporter_json,
+                    labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                    custom_fields_json, links_json, comment_count, capabilities_json,
+                    fix_versions_json
+             FROM issues
+             WHERE account_id = ?1 AND site_id = ?2",
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+        ];
+
+        if let Some(pk) = &query.project_key {
+            values.push(pk.as_str().to_owned().into());
+            sql.push_str(&format!(" AND project_key = ?{}", values.len()));
+        }
+        if let Some(acc) = &query.assignee {
+            values.push(acc.as_str().to_owned().into());
+            sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
+        }
+        if let Some(status) = &query.status_name {
+            values.push(status.clone().into());
+            sql.push_str(&format!(
+                " AND status_name = ?{} COLLATE NOCASE",
+                values.len()
+            ));
+        }
+        if query.exclude_done {
+            values.push(
+                status_category_to_str(StatusCategory::Done)
+                    .to_owned()
+                    .into(),
+            );
+            sql.push_str(&format!(" AND status_category <> ?{}", values.len()));
+        }
+        if let Some(issue_type) = &query.issue_type_name {
+            values.push(issue_type.clone().into());
+            sql.push_str(&format!(
+                " AND json_extract(issue_type_json, '$.name') = ?{} COLLATE NOCASE",
+                values.len()
+            ));
+        }
+
+        values.push((limit as i64).into());
+        let limit_idx = values.len();
+        values.push((offset as i64).into());
+        let offset_idx = values.len();
+        sql.push_str(&format!(
+            " ORDER BY {order_by} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        ));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
     /// Evicts issues in a project that are no longer present in a COMPLETE server membership scan.
     /// Updates `search_documents` and `search_fts` atomically in the same transaction.
     pub fn reconcile_project_membership(

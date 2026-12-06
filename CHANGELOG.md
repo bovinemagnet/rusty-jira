@@ -13,6 +13,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Windows x86_64, and publishes them as a GitHub release with checksums
   ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).
 
+### Fixed
+
+- Offline issue lists no longer show cached issues that do not match the view. Project lists
+  apply their preset, Status and Type filters and sort to the cache, and **My Work** lists only the
+  signed-in user's unresolved issues. Views that cannot be filtered locally (saved views, custom
+  JQL, live content search, and sorting by priority or status) say that they need a connection
+  and show no issues, instead of an unfiltered list
+  ([#7](https://github.com/bovinemagnet/rusty-jira/issues/7)).
+
 ## [0.0.1] - 2026-12-07
 
 The first release: a native, keyboard-first desktop client for Jira Cloud built with GPUI.
