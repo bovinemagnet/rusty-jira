@@ -34,7 +34,9 @@ pub enum JiraError {
         message: String,
     },
 
-    #[error("Request outcome uncertain after timeout; refresh before retrying: {0}")]
+    #[error(
+        "Jira may have applied the change, but the outcome is unknown; refresh before retrying: {0}"
+    )]
     AmbiguousMutation(String),
 
     #[error("Offline: '{operation}' requires an online connection to Jira")]
@@ -97,7 +99,7 @@ impl JiraError {
                 None => format!("Network error contacting Jira: {message}."),
             },
             Self::AmbiguousMutation(msg) => format!(
-                "Mutation timed out ({msg}). Refresh the ticket to verify whether Jira applied the change before retrying."
+                "Jira may have applied the change, but the outcome is unknown ({msg}). Refresh the ticket to check whether it was applied before retrying."
             ),
             Self::Offline { operation } => format!(
                 "You are currently offline. '{operation}' is disabled until connection is restored. Cached reads remain available."
@@ -215,5 +217,17 @@ mod tests {
         let msg = JiraError::AmbiguousMutation("timeout".into()).actionable_message();
         assert!(msg.contains("Refresh"));
         assert!(msg.contains("before retrying"));
+    }
+
+    #[test]
+    fn ambiguous_mutation_does_not_claim_a_timeout_or_invite_a_blind_retry() {
+        // Ambiguity also arises from 5xx responses, dropped connections and
+        // undecodable success bodies, so neither text may blame a timeout.
+        let err = JiraError::AmbiguousMutation("HTTP 502 from issue/ARCH-1".into());
+        for text in [err.to_string(), err.actionable_message()] {
+            assert!(!text.contains("timed out"), "{text}");
+            assert!(!text.contains("Please try again"), "{text}");
+            assert!(text.contains("may have"), "{text}");
+        }
     }
 }
