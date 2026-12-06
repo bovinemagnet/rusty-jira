@@ -5,6 +5,14 @@ All notable changes to Rusty Jira are recorded in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Pushing a version tag builds release binaries for Linux x86_64, macOS on Apple silicon and
+  Windows x86_64, and publishes them as a GitHub release with checksums
+  ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).
+
 ## [0.0.1] - 2026-12-07
 
 The first release: a native, keyboard-first desktop client for Jira Cloud built with GPUI.
