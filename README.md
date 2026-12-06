@@ -45,6 +45,35 @@ The app id `io.github.bovinemagnet.RustyJira` names the window (Wayland app id a
 
 The icons are generated from the design master `docs/design/icons/app_icon_1.png` with ImageMagick 7; regenerate them with `packaging/icons/build-icons.sh`.
 
+## Releasing
+
+The version is set once, in `[workspace.package]` in `Cargo.toml`; the HTTP user agent follows it, and a test checks that the newest `<release>` in the AppStream metadata matches it. Record each release in `CHANGELOG.md`. For 0.0.1:
+
+```bash
+# 1. Run the quality gates (see CHANGELOG.md for the known `cargo deny check` findings)
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# 2. Bring main up to date, then tag the release
+git switch main && git merge --ff-only initial && git push origin main
+git tag -a v0.0.1 -m "Rusty Jira 0.0.1"
+git push origin v0.0.1
+
+# 3. Build the release binary and package it with the files described under Packaging
+cargo build --release -p rusty-jira-desktop --locked
+tar -czf rusty-jira-0.0.1-linux-x86_64.tar.gz LICENSE README.md CHANGELOG.md \
+  -C target/release rusty-jira -C ../../packaging linux icons
+# macOS only: fill in the bundle version (then make RustyJira.icns as described above)
+sed 's/@VERSION@/0.0.1/g' packaging/macos/Info.plist > Info.plist
+
+# 4. Publish the GitHub release with this version's changelog entry as its notes
+awk '/^## \[0.0.1\]/{f=1; next} /^## \[|^\[0.0.1\]:/{f=0} f' CHANGELOG.md > release-notes.md
+gh release create v0.0.1 --title "Rusty Jira 0.0.1" --notes-file release-notes.md \
+  rusty-jira-0.0.1-linux-x86_64.tar.gz
+```
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -67,3 +96,7 @@ The icons are generated from the design master `docs/design/icons/app_icon_1.png
 Every command is also in the application menu: the button at the left of the title bar opens File, Edit, View, Go and Help, and each item shows its shortcut. Help › Keyboard shortcuts lists the shortcuts in the app, built from the same key-binding table.
 
 In Settings, `Verify` checks the site address, email and API token without connecting or storing anything: it shows who you are signed in as, how many projects you can see, and which of the permissions Rusty Jira uses (browse projects, create, edit, transition and assign issues, add comments) your account holds in at least one project.
+
+## Licence
+
+Rusty Jira is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.

@@ -6122,7 +6122,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-adf"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "proptest",
  "serde",
@@ -6133,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-application"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6158,7 +6158,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-credentials"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "keyring",
  "rusty-jira-domain",
@@ -6169,7 +6169,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-desktop"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "dirs 6.0.0",
  "embed-resource",
@@ -6190,7 +6190,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-domain"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6201,7 +6201,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-jira-cloud"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6220,7 +6220,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-mcp-client"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "rmcp",
@@ -6233,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-search"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6247,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-storage"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -6261,7 +6261,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-sync"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6276,7 +6276,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-jira-ui"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "chrono",
  "gpui-component",

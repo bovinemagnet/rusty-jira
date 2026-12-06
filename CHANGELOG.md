@@ -1,0 +1,79 @@
+# Changelog
+
+All notable changes to Rusty Jira are recorded in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.0.1] - 2026-12-07
+
+The first release: a native, keyboard-first desktop client for Jira Cloud built with GPUI.
+
+### Added
+
+- **Workspace**: a three-pane layout with a permanent icon rail (Issues, Hierarchy, Releases,
+  Content search), a sidebar panel that can be shown or hidden with `Ctrl/Cmd+B` and remembers
+  its state, a virtualised issue list and an issue inspector.
+- **Issue tabs**: several issues open at once; closing a tab with unsaved edits asks first.
+- **Keyboard navigation**: arrow keys and `Enter` in the issue list, quick lookup by key
+  (`Ctrl/Cmd+K`), a local filter (`Ctrl/Cmd+F`), copy key and link (`Ctrl/Cmd+Shift+C`) and focus
+  that returns to the workspace when an overlay closes.
+- **Search**: content search (`Ctrl/Cmd+Shift+F`) across summaries, descriptions and comments in a
+  local SQLite FTS5 index, ranked with field boosts, and live JQL search against the server using
+  the enhanced `POST /search/jql` endpoint with cursor pagination.
+- **Editing**: issue field edits checked against `editmeta`, assignment, workflow transitions
+  fetched fresh before each change, and comments. Saving refreshes the issue first and reports
+  conflicts against the loaded baseline while keeping the draft.
+- **Descriptions and comments**: Atlassian Document Format is kept losslessly for round trips and
+  rendered through a safe model, with unsupported content shown as placeholders.
+- **Local cache**: a SQLite cache scoped to each site and account, with `Disabled`,
+  `MetadataOnly` and `FullSelectedProjects` policies, cached offline reads with freshness shown,
+  and a full purge of cached data and stored credentials on sign-out.
+- **Synchronisation**: incremental sync (`Ctrl/Cmd+R`) with overlapping windows, paginated
+  comment backfill and reconciliation after complete scans; checkpoints advance only after a full
+  traversal.
+- **Hierarchy view**: epics and their child issues as a graph; "Open in Hierarchy" reveals and
+  selects an issue.
+- **Releases view**: a project's fix versions as a timeline, list and detail.
+- **Themes**: dark and light themes built from the design palette, with a System option; the
+  choice is stored.
+- **Demo workspace**: the app starts in a seeded demo workspace with synthetic data, and demo
+  edits survive switching to a live site and back.
+- **Connection**: Settings connects to a Jira Cloud site with an email address and personal API
+  token kept in the operating system's credential store. `Verify` checks the site address,
+  identity, visible projects and the permissions Rusty Jira uses without storing anything.
+- **Application menu**: File, Edit, View, Go and Help, each item showing its shortcut, built from
+  the same table as the key bindings and the macOS menu bar.
+- **Row menu**: right-click, `Shift+F10` or the Menu key on an issue row offers Open, Open in
+  Hierarchy and Copy link.
+- **Help**: an overlay (`F1`, `Ctrl/Cmd+/`) on connecting to Jira, local data, offline use and
+  troubleshooting, and a keyboard shortcut list.
+- **Jira Cloud adapter**: strict HTTPS, no automatic redirects so credentials never reach another
+  origin, encoded path segments, distinct handling of 401, 403, 404 and 429 responses, and
+  jittered read retries that honour `Retry-After`. Writes are never retried blindly.
+- **Packaging**: an app icon set (PNG and Windows ICO), a Linux desktop entry and AppStream
+  metadata, a macOS `Info.plist` template, and the icon embedded in the Windows executable. The
+  window uses the app id `io.github.bovinemagnet.RustyJira`.
+- **Licence**: Apache License 2.0.
+
+### Known limitations
+
+- Jira Cloud only; Jira Data Center is not supported.
+- Personal API tokens only; there is no OAuth 2.0 sign-in yet.
+- Atlassian Rovo MCP semantic search is a stub: it sits behind the optional `mcp` Cargo feature
+  and returns `Unauthorized`, as there is no OAuth session to call it with.
+- The Windows build is unverified, and the icon embedding in the Windows executable is untested.
+- There is no macOS `RustyJira.icns` yet; it has to be built on macOS.
+- Offline access to cached data can outlast revocation of access on the server.
+- `cargo deny check` fails on findings that predate this release:
+  - licences not in `deny.toml`'s allow list: 0BSD (`enum-iterator` and `enum-iterator-derive`,
+    through `gpui-component`) and CDLA-Permissive-2.0 (`webpki-roots`);
+  - advisory RUSTSEC-2026-0459 (CVE-2026-119375) in the SQLite bundled by `libsqlite3-sys`
+    0.33.0, through `rusqlite` 0.35. A crafted database and `-wal` file pair with different page
+    sizes can return uninitialised memory; the attack is local and needs the app to open files a
+    less trusted party wrote. The fix needs `rusqlite` 0.41;
+  - nine unmaintained-crate advisories through dependencies (`chrono`, `instant`, `paste`,
+    `rustls-pemfile`, `rustybuzz`, `ttf-parser`, `zbus_names`, `zvariant`, `zvariant_derive`);
+  - wildcard bans on the workspace's own path dependencies, which declare no version.
+
+[0.0.1]: https://github.com/bovinemagnet/rusty-jira/releases/tag/v0.0.1

@@ -159,6 +159,31 @@ mod tests {
         assert!(text.lines().any(|line| line == format!("Icon={APP_ID}")));
     }
 
+    /// Software centres show the AppStream metadata's newest release, which comes first in
+    /// `<releases>`; it must match the version being built.
+    #[test]
+    fn metainfo_latest_release_is_the_crate_version() {
+        let metainfo = packaging()
+            .join("linux")
+            .join(format!("{APP_ID}.metainfo.xml"));
+        let text =
+            std::fs::read_to_string(&metainfo).expect("the metainfo is named for the app id");
+        let releases = text
+            .split_once("<releases>")
+            .expect("the metainfo lists releases")
+            .1;
+        let latest = releases
+            .split_once("<release ")
+            .expect("at least one release")
+            .1;
+        let version = latest
+            .split_once("version=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .expect("the release has a version")
+            .0;
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+
     /// The width, height, bit depth and colour type from a PNG's IHDR chunk.
     fn png_header(bytes: &[u8]) -> (u32, u32, u8, u8) {
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");

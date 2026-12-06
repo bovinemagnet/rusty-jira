@@ -152,7 +152,7 @@ impl JiraCloudClient {
         let http = Client::builder()
             .timeout(config.request_timeout)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("rusty-jira/0.1.0")
+            .user_agent(concat!("rusty-jira/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| JiraError::Internal(format!("build HTTP client: {e}")))?;
 
@@ -2291,6 +2291,27 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         .expect("client");
         let oauth_me = oauth.myself().await.expect("oauth");
         assert_eq!(oauth_me.account_id.as_str(), "acc-oauth");
+        server.verify().await;
+    }
+
+    /// The User-Agent names the client and follows the crate version, so a release cannot ship
+    /// with a stale version string.
+    #[tokio::test]
+    async fn user_agent_carries_the_crate_version() {
+        let server = MockServer::start().await;
+        let user_agent = format!("rusty-jira/{}", env!("CARGO_PKG_VERSION"));
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .and(header("User-Agent", user_agent.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-ua", "displayName": "Agent"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let me = test_client(&server.uri()).myself().await.expect("myself");
+        assert_eq!(me.account_id.as_str(), "acc-ua");
         server.verify().await;
     }
 
