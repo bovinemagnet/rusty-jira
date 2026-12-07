@@ -69,6 +69,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **Open in Jira**. A value is never guessed. Transitions without required fields still run
   straight away. The demo's **In Review** transition now needs a **Review team**
   ([#14](https://github.com/bovinemagnet/rusty-jira/issues/14)).
+- Signing out no longer stops when the OS keyring cannot delete the stored token: the site is
+  left and its cached issues, comments, drafts and search index are deleted first, and the
+  error then says the token may remain in the keyring. Signing out, connecting to a site or
+  switching to the demo now clears everything shown for the previous site: tabs and their
+  drafts, the open issue, the list, Releases, Hierarchy, search results, a save conflict and
+  the transition prompt; signing out also clears the site URL and email in Settings. An issue,
+  list, search, Releases or Hierarchy load for the previous site that finishes later is
+  dropped, as is the result of a save, comment or transition sent for it. A save, comment or
+  transition for an issue loaded from a site other than the active one is refused before
+  anything is sent, so it can no longer reach the issue with the same key on another site
+  ([#15](https://github.com/bovinemagnet/rusty-jira/issues/15)).
 
 ## [0.0.1] - 2026-12-07
 
