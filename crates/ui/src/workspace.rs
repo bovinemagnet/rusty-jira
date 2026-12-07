@@ -28,7 +28,9 @@ use gpui::{
     UniformListScrollHandle, Window, anchored, deferred, div, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::input::{
+    Enter as InputEnter, Input, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Sizable};
@@ -812,12 +814,13 @@ impl WorkspaceView {
             .unwrap_or_else(|| key.as_str().to_owned())
     }
 
-    /// Closes the open overlay and returns focus to the workspace, since focus may have been in
-    /// the overlay, which is no longer rendered; without this the `Workspace` shortcuts stop
-    /// working until something is clicked. Does nothing if no overlay is open.
+    /// Closes the open overlay and returns focus to the workspace (the tree on Hierarchy), since
+    /// focus may have been in the overlay, which is no longer rendered; without this the
+    /// `Workspace` shortcuts stop working until something is clicked. Does nothing if no
+    /// overlay is open.
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay != ActiveOverlay::None {
-            window.focus(&self.focus_handle, cx);
+            window.focus(self.home_focus(), cx);
             self.overlay = ActiveOverlay::None;
         }
     }
@@ -1159,6 +1162,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let opening = self.active_view != ActiveView::Hierarchy(project_key.clone());
+        if opening && !self.dialog_open() {
+            // The tree takes focus, so its arrow keys work without a click first. A reload of
+            // the hierarchy shown leaves focus where it is, such as in the tree filter.
+            window.focus(&self.tree_focus_handle, cx);
+        }
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
         self.hierarchy_state.project_key = Some(project_key.clone());
@@ -2659,14 +2668,56 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Whether a dialog (Settings, Help, quick lookup or content search) is open over the
+    /// workspace, which then ignores the shortcuts that act on what is behind it.
+    fn dialog_open(&self) -> bool {
+        self.overlay != ActiveOverlay::None
+    }
+
+    /// Where keyboard focus goes when nothing more specific holds it, as when a dialog closes:
+    /// the tree on Hierarchy, so its arrow keys work at once, and the workspace elsewhere.
+    fn home_focus(&self) -> &FocusHandle {
+        if matches!(self.active_view, ActiveView::Hierarchy(_)) {
+            &self.tree_focus_handle
+        } else {
+            &self.focus_handle
+        }
+    }
+
+    /// Focuses the filter of the screen shown: the tree filter on Hierarchy and the issue list
+    /// filter on list screens. Releases has no filter. Focusing a filter that is not drawn would
+    /// leave focus outside the workspace, where none of its shortcuts work.
     fn on_focus_local_filter(
         &mut self,
         _: &FocusLocalFilter,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fh = self.local_filter_input.focus_handle(cx);
+        if self.dialog_open() {
+            return;
+        }
+        let filter = match self.active_view {
+            ActiveView::Releases(_) => return,
+            ActiveView::Hierarchy(_) => &self.tree_filter_input,
+            _ => &self.local_filter_input,
+        };
+        let fh = filter.focus_handle(cx);
         window.focus(&fh, cx);
+    }
+
+    /// Moves the Hierarchy tree or Releases list selection a row down, or up when `forward` is
+    /// false, and says whether the screen shown was one of those.
+    fn step_view_selection(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        match self.active_view {
+            ActiveView::Hierarchy(_) => {
+                let filter = self.tree_filter_input.read(cx).value().to_string();
+                self.hierarchy_state.step_selection(&filter, forward);
+            }
+            ActiveView::Releases(_) => self.releases_state.step_selection(forward),
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     fn on_select_next(&mut self, _: &SelectNextIssue, window: &mut Window, cx: &mut Context<Self>) {
@@ -2680,6 +2731,9 @@ impl WorkspaceView {
         }
         if self.overlay != ActiveOverlay::None {
             // Another overlay has focus; do not move or open issues hidden behind it.
+            return;
+        }
+        if self.step_view_selection(true, cx) {
             return;
         }
         let len = self.filtered_len();
@@ -2705,6 +2759,9 @@ impl WorkspaceView {
             return;
         }
         if self.overlay != ActiveOverlay::None {
+            return;
+        }
+        if self.step_view_selection(false, cx) {
             return;
         }
         if self.filtered_len() == 0 {
@@ -2747,6 +2804,10 @@ impl WorkspaceView {
                     .map(|i| i.summary.clone());
                 self.open_issue_in_tab(key, sum, window, cx);
             }
+            return;
+        }
+        if matches!(self.active_view, ActiveView::Releases(_)) {
+            // The issue list is not shown; do not open the issue selected in it.
             return;
         }
         if let Some(idx) = self.selected_index
@@ -2794,6 +2855,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open() {
+            return;
+        }
         if let Some(key) = self.active_tab_key.clone() {
             self.close_tab(key, false, window, cx);
         }
@@ -2805,6 +2869,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open() {
+            return;
+        }
         self.save_active_edits(false, window, cx);
     }
 
@@ -2814,6 +2881,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open() {
+            return;
+        }
         self.submit_comment(window, cx);
     }
 
@@ -2823,6 +2893,9 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open() {
+            return;
+        }
         self.copy_active_issue_link(cx);
     }
 
@@ -2835,7 +2908,7 @@ impl WorkspaceView {
         if self.overlay != ActiveOverlay::None {
             // Focus was inside the overlay, which is no longer rendered; without this the
             // `Workspace` shortcuts stop working until something is clicked.
-            window.focus(&self.focus_handle, cx);
+            window.focus(self.home_focus(), cx);
         }
         self.overlay = ActiveOverlay::None;
         self.open_dropdown = ActiveDropdown::None;
@@ -2852,6 +2925,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open() {
+            return;
+        }
         self.toggle_sidebar(window, cx);
     }
 
@@ -2883,11 +2959,21 @@ impl WorkspaceView {
     }
 
     fn on_refresh(&mut self, _: &RefreshWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
         self.sync_active_project(window, cx);
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+    }
+
+    /// Shows Settings with focus in its first field, the site address, so typing and the
+    /// shortcuts that act on the workspace no longer reach what is behind it.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = ActiveOverlay::Settings;
+        window.focus(&self.settings_url_input.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -3117,9 +3203,8 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.overlay = ActiveOverlay::Settings;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
                     }))
                     .child(
                         div()
@@ -3249,9 +3334,8 @@ impl WorkspaceView {
                         StrokeIcon::Settings,
                         "Settings",
                         pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.overlay = ActiveOverlay::Settings;
-                            cx.notify();
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings(window, cx);
                         }),
                     ))
                     .child(
@@ -4932,7 +5016,21 @@ impl WorkspaceView {
                                 .text_color(pal.text_secondary)
                                 .child("Add a comment"),
                         )
-                        .child(Textarea::new(&self.comment_input))
+                        .child(
+                            // The text area handles Ctrl/Cmd+Enter itself as a new line and
+                            // stops it there, so it is taken here first and submits instead.
+                            div()
+                                .w_full()
+                                .capture_action(cx.listener(
+                                    |this, enter: &InputEnter, window, cx| {
+                                        if enter.secondary {
+                                            cx.stop_propagation();
+                                            this.submit_comment(window, cx);
+                                        }
+                                    },
+                                ))
+                                .child(Textarea::new(&self.comment_input)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -7443,8 +7541,17 @@ impl Render for WorkspaceView {
                 window.focus(&this.focus_handle, cx);
             });
         }
-        // Likewise an overlay opened while the app menu is open (Settings leaves focus where it
-        // was) replaces the menu.
+        // Likewise focus left in the Hierarchy tree or its filter once another screen has
+        // replaced it, as when an issue opens from the tree.
+        if !matches!(self.active_view, ActiveView::Hierarchy(_))
+            && (self.tree_focus_handle.is_focused(window)
+                || self.tree_filter_input.focus_handle(cx).is_focused(window))
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
+        // Likewise an overlay opened while the app menu is still open replaces the menu.
         if self.overlay != ActiveOverlay::None && self.app_menu.read(cx).open_menu().is_some() {
             let app_menu = self.app_menu.clone();
             cx.defer_in(window, move |_, window, cx| {
@@ -11780,7 +11887,7 @@ mod tests {
         let gate = hold_writes(&mut demo);
         type_comment(&mut demo, "Only once");
 
-        // Ctrl+Enter inside the comment box types a new line, so the action is sent directly.
+        // The action is sent twice before the first post can finish.
         demo.cx.dispatch_action(SubmitComment);
         demo.cx.dispatch_action(SubmitComment);
         demo.cx.run_until_parked();
@@ -12925,5 +13032,653 @@ mod tests {
             assert_eq!(view.releases_state.project_key, None, "Releases kept");
             assert_eq!(view.hierarchy_state.project_key, None, "Hierarchy kept");
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Keyboard focus on Hierarchy, Releases and dialogs (issues #25 and #44)
+    // -------------------------------------------------------------------------
+
+    /// Whether keyboard focus is on the hierarchy tree.
+    fn tree_focused(demo: &mut DemoWorkspace) -> bool {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|window, cx| view.read(cx).tree_focus_handle.is_focused(window))
+    }
+
+    /// Opens the ARCH hierarchy from the sidebar and waits for it to load.
+    fn open_hierarchy_from_the_sidebar(demo: &mut DemoWorkspace) {
+        wait_for_workspace_loaded(demo);
+        click(demo, "proj-hier-ARCH".to_owned());
+        wait_for_hierarchy(demo, "ARCH");
+    }
+
+    /// Opens the ARCH releases from the sidebar and waits for them to load.
+    fn open_releases_from_the_sidebar(demo: &mut DemoWorkspace) {
+        wait_for_workspace_loaded(demo);
+        click(demo, "proj-rel-ARCH".to_owned());
+        wait_for_releases(demo, "ARCH");
+    }
+
+    /// The issue list's selection, open tab and detail request, which Hierarchy and Releases
+    /// keys must leave alone.
+    fn issue_list_state(demo: &mut DemoWorkspace) -> (Option<usize>, Option<IssueKey>, Generation) {
+        demo.read(|view| {
+            (
+                view.selected_index,
+                view.active_tab_key.clone(),
+                view.detail_generation,
+            )
+        })
+    }
+
+    /// The hierarchy tree's issue rows as drawn, from top to bottom.
+    fn drawn_tree_rows(demo: &mut DemoWorkspace) -> Vec<IssueKey> {
+        let keys = demo.read(|view| {
+            view.hierarchy_state
+                .issues
+                .iter()
+                .map(|i| i.key.clone())
+                .collect::<Vec<_>>()
+        });
+        let mut rows = Vec::new();
+        for key in keys {
+            for prefix in ["tr-epic-", "tr-kid-", "tr-sub-", "tr-orphan-"] {
+                let selector: &'static str = format!("{prefix}{key}").leak();
+                if let Some(bounds) = demo.cx.debug_bounds(selector) {
+                    rows.push((bounds.top(), key.clone()));
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        rows.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// The releases listed for the archived setting shown, in list order.
+    fn listed_release_ids(demo: &mut DemoWorkspace) -> Vec<String> {
+        demo.read(|view| {
+            let state = &view.releases_state;
+            state
+                .versions
+                .iter()
+                .filter(|v| v.archived == state.show_archived)
+                .map(|v| v.id.clone())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn after_the_filter_shortcut_on_hierarchy_workspace_shortcuts_still_work(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+
+        demo.press("secondary-f");
+        demo.press("secondary-k");
+
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should open quick lookup after secondary-f on Hierarchy"
+        );
+    }
+
+    #[gpui::test]
+    fn the_filter_shortcut_on_hierarchy_focuses_the_tree_filter(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+
+        demo.press("secondary-f");
+        demo.cx.simulate_input("plat");
+        demo.cx.run_until_parked();
+
+        assert_eq!(
+            input_text(&mut demo, |view| view.tree_filter_input.clone()),
+            "plat",
+            "secondary-f on Hierarchy should focus the tree filter"
+        );
+    }
+
+    #[gpui::test]
+    fn after_the_filter_shortcut_on_releases_workspace_shortcuts_still_work(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+
+        demo.press("secondary-f");
+        demo.press("secondary-k");
+
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should open quick lookup after secondary-f on Releases"
+        );
+    }
+
+    #[gpui::test]
+    fn the_filter_shortcut_is_ignored_while_settings_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-,");
+
+        demo.press("secondary-f");
+        demo.cx.simulate_input("x");
+        demo.cx.run_until_parked();
+
+        assert!(
+            !focused(&mut demo, |view| view.local_filter_input.clone()),
+            "secondary-f should not move focus behind Settings"
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.local_filter_input.clone()),
+            "",
+            "typing should not reach the filter behind Settings"
+        );
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+    }
+
+    #[gpui::test]
+    fn down_and_up_on_hierarchy_move_through_the_tree(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let before = issue_list_state(&mut demo);
+        let rows = drawn_tree_rows(&mut demo);
+        let start = demo
+            .read(|view| view.hierarchy_state.selected_node_key.clone())
+            .expect("the hierarchy selects a row when it loads");
+        let at = rows
+            .iter()
+            .position(|key| key == &start)
+            .expect("the selected row is drawn");
+        assert!(at + 1 < rows.len(), "a row follows the selected one");
+
+        demo.press("down");
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(rows[at + 1].clone()),
+            "down should select the next tree row"
+        );
+        assert_eq!(
+            issue_list_state(&mut demo),
+            before,
+            "down on Hierarchy should not move or open issues in the list"
+        );
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::Hierarchy(ProjectKey::new("ARCH"))
+        );
+
+        demo.press("up");
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(start),
+            "up should select the previous tree row"
+        );
+        assert_eq!(issue_list_state(&mut demo), before);
+    }
+
+    #[gpui::test]
+    fn down_and_up_on_releases_move_through_the_releases(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        let before = issue_list_state(&mut demo);
+        let listed = listed_release_ids(&mut demo);
+        let start = demo
+            .read(|view| view.releases_state.selected_version_id.clone())
+            .or_else(|| listed.first().cloned())
+            .expect("a release is shown");
+        let at = listed
+            .iter()
+            .position(|id| id == &start)
+            .expect("the selected release is listed");
+        assert!(at + 1 < listed.len(), "a release follows the selected one");
+
+        demo.press("down");
+        assert_eq!(
+            demo.read(|view| view.releases_state.selected_version_id.clone()),
+            Some(listed[at + 1].clone()),
+            "down should select the next release"
+        );
+        assert_eq!(
+            issue_list_state(&mut demo),
+            before,
+            "down on Releases should not move or open issues in the list"
+        );
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::Releases(ProjectKey::new("ARCH"))
+        );
+
+        demo.press("up");
+        assert_eq!(
+            demo.read(|view| view.releases_state.selected_version_id.clone()),
+            Some(start),
+            "up should select the previous release"
+        );
+        assert_eq!(issue_list_state(&mut demo), before);
+    }
+
+    #[gpui::test]
+    fn enter_on_releases_leaves_the_issue_list_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        demo.update(|view| view.selected_index = Some(1));
+        let before = issue_list_state(&mut demo);
+
+        demo.press("enter");
+
+        assert_eq!(
+            issue_list_state(&mut demo),
+            before,
+            "enter on Releases should not open the issue selected in the hidden list"
+        );
+    }
+
+    /// Selects the hierarchy's first epic, which the loaded tree shows expanded.
+    fn select_expanded_epic(demo: &mut DemoWorkspace) -> IssueKey {
+        update_and_redraw(demo, |view| {
+            let state = &mut view.hierarchy_state;
+            if let Some(epic) = crate::hierarchy_view::collect_epics(&state.issues)
+                .first()
+                .map(|e| e.key.clone())
+            {
+                state.expanded_epics.insert(epic.clone());
+                state.selected_node_key = Some(epic);
+            }
+        });
+        demo.read(|view| view.hierarchy_state.selected_node_key.clone())
+            .expect("the demo hierarchy has an epic")
+    }
+
+    /// Left collapses the selected epic and right expands it again, by key alone.
+    fn assert_left_and_right_work_on_the_tree(demo: &mut DemoWorkspace) {
+        let epic = select_expanded_epic(demo);
+        demo.press("left");
+        assert!(
+            demo.read(|view| !view.hierarchy_state.expanded_epics.contains(&epic)),
+            "left should collapse the selected epic without a click"
+        );
+        demo.press("right");
+        assert!(
+            demo.read(|view| view.hierarchy_state.expanded_epics.contains(&epic)),
+            "right should expand the selected epic"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_the_hierarchy_from_the_sidebar_focuses_the_tree(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+
+        assert!(tree_focused(&mut demo), "the tree should take focus");
+        assert_left_and_right_work_on_the_tree(&mut demo);
+    }
+
+    #[gpui::test]
+    fn opening_the_hierarchy_from_the_row_menu_focuses_the_tree(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        select_second_row(&mut demo);
+        demo.press("shift-f10");
+        assert!(row_menu_issue(&mut demo).is_some());
+
+        // Items: Open, Open in Hierarchy, Copy link.
+        demo.press("down down enter");
+        demo.run_until("the hierarchy to load", |view| {
+            matches!(view.active_view, ActiveView::Hierarchy(_))
+                && view.hierarchy_state.fetched_at.is_some()
+                && view.busy_label.is_none()
+        });
+
+        assert!(tree_focused(&mut demo), "the tree should take focus");
+        assert_left_and_right_work_on_the_tree(&mut demo);
+    }
+
+    #[gpui::test]
+    fn closing_settings_on_hierarchy_gives_focus_back_to_the_tree(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-,");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+
+        demo.press("escape");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert!(tree_focused(&mut demo), "focus should return to the tree");
+        assert_left_and_right_work_on_the_tree(&mut demo);
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn settings_takes_focus_so_typing_stays_out_of_the_comment_box(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        type_comment(&mut demo, "Draft");
+
+        demo.press("secondary-,");
+        demo.cx.simulate_input("x");
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert_eq!(
+            comment_text(&mut demo),
+            "Draft",
+            "typing with Settings open should not reach the comment box behind it"
+        );
+        assert!(
+            focused(&mut demo, |view| view.settings_url_input.clone()),
+            "Settings should focus its first field"
+        );
+
+        demo.press("escape");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert!(
+            workspace_focused(&mut demo),
+            "focus should return to the workspace"
+        );
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn settings_opened_over_the_app_menu_takes_focus(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        // Focus-change events carry focus paths only for an active window, as on a desktop.
+        demo.cx.update(|window, _| window.activate_window());
+        demo.cx.run_until_parked();
+        click(&mut demo, "app-menu".to_owned());
+
+        demo.press("secondary-,");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        assert_eq!(open_menu(&mut demo), None, "Settings replaces the menu");
+        assert!(
+            focused(&mut demo, |view| view.settings_url_input.clone()),
+            "Settings should keep focus once the menu has gone"
+        );
+    }
+
+    #[gpui::test]
+    fn the_title_bar_settings_buttons_give_settings_focus(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        for button in ["hdr-settings", "brand-icon"] {
+            click(&mut demo, button.to_owned());
+            assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+            assert!(
+                focused(&mut demo, |view| view.settings_url_input.clone()),
+                "{button} should open Settings with focus in its first field"
+            );
+            demo.press("escape");
+            assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        }
+    }
+
+    #[gpui::test]
+    fn the_close_tab_shortcut_is_ignored_while_settings_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let open_tabs = |view: &WorkspaceView| {
+            (
+                view.open_tabs
+                    .iter()
+                    .map(|t| t.key.clone())
+                    .collect::<Vec<_>>(),
+                view.active_tab_key.clone(),
+            )
+        };
+        let tabs = demo.read(open_tabs);
+        demo.press("secondary-,");
+
+        demo.press("secondary-w");
+
+        assert_eq!(
+            demo.read(open_tabs),
+            tabs,
+            "secondary-w with Settings open should not close the tab behind it"
+        );
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+    }
+
+    #[gpui::test]
+    fn the_save_shortcut_is_ignored_while_settings_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _gate = hold_writes(&mut demo);
+        type_into_summary(&mut demo, " edited");
+        demo.press("secondary-,");
+
+        demo.press("secondary-s");
+
+        assert_eq!(
+            writes_sent(&mut demo),
+            0,
+            "secondary-s with Settings open should not save the edit behind it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_submit_shortcut_is_ignored_in_a_settings_field(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "Not yet");
+        demo.press("secondary-,");
+        focus_input(&mut demo, |view| view.settings_url_input.clone());
+
+        demo.press("secondary-enter");
+
+        assert_eq!(
+            writes_sent(&mut demo),
+            0,
+            "secondary-enter in Settings should not submit the comment behind it"
+        );
+    }
+
+    #[gpui::test]
+    fn secondary_enter_in_the_comment_box_submits_it_once_without_a_new_line(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = shown_comments(&mut demo).len();
+        let gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "Ship it");
+
+        demo.press("secondary-enter");
+
+        assert_eq!(writes_sent(&mut demo), 1, "the comment is submitted once");
+        assert_eq!(
+            comment_text(&mut demo),
+            "Ship it",
+            "secondary-enter should not add a new line"
+        );
+        gate.add_permits(1);
+        demo.run_until("the comment to be posted", comment_posted);
+        assert_eq!(shown_comments(&mut demo).len(), before + 1);
+    }
+
+    #[gpui::test]
+    fn enter_in_the_comment_box_adds_a_new_line_without_submitting(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "First");
+
+        demo.press("enter");
+        demo.cx.simulate_input("Second");
+        demo.cx.run_until_parked();
+
+        assert_eq!(comment_text(&mut demo), "First\nSecond");
+        assert_eq!(writes_sent(&mut demo), 0, "enter should not submit");
+    }
+
+    #[gpui::test]
+    fn secondary_enter_in_an_empty_comment_box_does_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _gate = hold_writes(&mut demo);
+        focus_textarea(&mut demo, |view| view.comment_input.clone());
+
+        demo.press("secondary-enter");
+
+        assert_eq!(comment_text(&mut demo), "", "no new line is added");
+        assert_eq!(writes_sent(&mut demo), 0, "nothing is submitted");
+    }
+
+    /// Presses `secondary-k` and checks quick lookup opens, so the workspace shortcuts work.
+    fn assert_shortcuts_work(demo: &mut DemoWorkspace, after: &str) {
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should open quick lookup after {after}"
+        );
+    }
+
+    #[gpui::test]
+    fn enter_on_a_hierarchy_row_opens_it_and_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+
+        demo.press("enter");
+        assert!(
+            matches!(
+                demo.read(|view| view.active_view.clone()),
+                ActiveView::Project { .. }
+            ),
+            "the issue opens on the issue list"
+        );
+
+        assert_shortcuts_work(&mut demo, "enter opened a hierarchy row");
+    }
+
+    #[gpui::test]
+    fn enter_in_the_tree_filter_opens_the_row_and_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-f");
+
+        demo.press("enter");
+        assert!(
+            matches!(
+                demo.read(|view| view.active_view.clone()),
+                ActiveView::Project { .. }
+            ),
+            "the issue opens on the issue list"
+        );
+
+        assert_shortcuts_work(&mut demo, "enter in the tree filter opened a row");
+    }
+
+    #[gpui::test]
+    fn a_quick_lookup_project_from_hierarchy_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        open_quick_lookup_with_hits(&mut demo);
+
+        click(&mut demo, "ql-proj-PLAT".to_owned());
+        assert!(
+            matches!(
+                demo.read(|view| view.active_view.clone()),
+                ActiveView::Project { .. }
+            ),
+            "the project's issue list is shown"
+        );
+
+        assert_shortcuts_work(&mut demo, "quick lookup left Hierarchy for a project");
+    }
+
+    #[gpui::test]
+    fn using_the_demo_from_settings_on_hierarchy_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-,");
+
+        demo.cx.dispatch_action(UseDemoWorkspace);
+        demo.run_until("the demo workspace to load", |view| {
+            view.overlay == ActiveOverlay::None
+                && !matches!(view.active_view, ActiveView::Hierarchy(_))
+                && view.busy_label.is_none()
+        });
+
+        assert_shortcuts_work(&mut demo, "the demo replaced Hierarchy");
+    }
+
+    #[gpui::test]
+    fn the_filter_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+
+        demo.press("secondary-f");
+
+        assert!(
+            !focused(&mut demo, |view| view.local_filter_input.clone()),
+            "secondary-f should not move focus behind Help"
+        );
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+    }
+
+    #[gpui::test]
+    fn the_copy_link_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+
+        demo.press("secondary-shift-c");
+
+        assert_eq!(
+            demo.cx.read_from_clipboard().and_then(|item| item.text()),
+            None,
+            "secondary-shift-c with Help open should not copy the issue behind it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_sidebar_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = demo.read(|view| view.sidebar_collapsed);
+        demo.press("f1");
+
+        demo.press("secondary-b");
+
+        assert_eq!(
+            demo.read(|view| view.sidebar_collapsed),
+            before,
+            "secondary-b with Help open should not change the sidebar behind it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_refresh_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+
+        demo.press("secondary-r");
+
+        // A sync of the demo finishes well within this, so give one the time to report.
+        let synced = |view: &WorkspaceView| {
+            view.busy_label
+                .as_deref()
+                .is_some_and(|b| b.starts_with("Syncing"))
+                || view
+                    .toast_banner
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Synced"))
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !demo.read(synced) {
+            std::thread::sleep(Duration::from_millis(10));
+            demo.cx.run_until_parked();
+        }
+        assert!(
+            !demo.read(synced),
+            "secondary-r with Help open should not sync behind it"
+        );
     }
 }

@@ -128,6 +128,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is tried again on the next sync. Drafts of evicted issues are kept, and evicted content is
   scrubbed from the database files
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
+- Keyboard focus no longer gets stuck. Ctrl/Cmd+F on Hierarchy focuses the tree filter, and on
+  Releases does nothing, instead of leaving every shortcut dead until a click. Up and Down move
+  through the Hierarchy tree and the Releases list rather than the hidden issue list, and Enter
+  on Releases no longer opens an issue from it. Opening Hierarchy focuses its tree, so Left and
+  Right work without a click, and closing a dialog there gives focus back to the tree.
+  Settings takes focus when it opens. While Settings, Help, quick lookup or content search is
+  open, the shortcuts that act on the workspace behind it (filter, save, close tab, submit
+  comment, copy link, sidebar and refresh) are ignored
+  ([#25](https://github.com/bovinemagnet/rusty-jira/issues/25)).
+- Ctrl/Cmd+Enter in the comment box submits the comment instead of adding a new line; Enter
+  still adds a new line, and an empty comment is not sent
+  ([#44](https://github.com/bovinemagnet/rusty-jira/issues/44)).
 - Lists no longer stop early and look complete
   ([#20](https://github.com/bovinemagnet/rusty-jira/issues/20)):
   - An issue's comments are read page by page, up to 50 pages, instead of the first 100. The
