@@ -469,11 +469,16 @@ pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {
                 .unwrap_or("Task")
                 .to_owned(),
             subtask: it.get("subtask").and_then(Value::as_bool).unwrap_or(false),
+            hierarchy_level: it
+                .get("hierarchyLevel")
+                .and_then(Value::as_i64)
+                .and_then(|level| i32::try_from(level).ok()),
         })
         .unwrap_or(IssueType {
             id: "unknown".into(),
             name: "Task".into(),
             subtask: false,
+            hierarchy_level: None,
         });
 
     let priority = f.get("priority").and_then(|p| {

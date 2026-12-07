@@ -1587,6 +1587,7 @@ mod tests {
                 id: kind.into(),
                 name: kind.into(),
                 subtask: false,
+                hierarchy_level: None,
             },
             priority: None,
             assignee: None,
