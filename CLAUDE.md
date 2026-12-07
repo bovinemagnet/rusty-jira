@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 @AGENTS.md
 
-AGENTS.md (imported above) holds the mission, engineering rules, security constraints and quality gates. This file adds commands and the architecture as it is actually implemented. Product requirements live in `docs/prd/rusty-jira-prd.md`; design decisions are recorded in `docs/adr/ADR-001` to `ADR-009`.
+AGENTS.md (imported above) holds the mission, engineering rules, security constraints and quality gates. This file adds commands and the architecture as it is actually implemented. Product requirements live in `docs/prd/rusty-jira-prd.md`; design decisions are recorded in `docs/adr/ADR-001` to `ADR-011`.
 
 ## Commands
 

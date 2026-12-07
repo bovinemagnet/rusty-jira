@@ -1,6 +1,6 @@
 # ADR-011: Storage Writer, Read Pool and Blocking Calls
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-07
 
 ## Context
