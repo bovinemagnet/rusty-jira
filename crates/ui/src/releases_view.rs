@@ -3,7 +3,7 @@
 
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
-use crate::tokens::{Palette, status_pill_colors, version_state_colors};
+use crate::tokens::{Palette, incomplete_snapshot_note, status_pill_colors, version_state_colors};
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -20,6 +20,9 @@ pub struct ReleasesState {
     pub versions: Vec<ProjectVersion>,
     pub project_issues: Vec<Issue>,
     pub fetched_at: Option<DateTime<Utc>>,
+    /// Whether `project_issues` holds only the first part of the project's issues, cut off at
+    /// the read's bound.
+    pub incomplete: bool,
     pub show_archived: bool,
     pub selected_version_id: Option<String>,
     pub show_done_issues: bool,
@@ -599,6 +602,19 @@ pub fn render_releases_panes<V: 'static>(
         .bg(pal.bg_list)
         .border_r_1()
         .border_color(pal.border)
+        .when(state.incomplete, |pane| {
+            pane.child(
+                div()
+                    .debug_selector(|| "releases-incomplete".to_owned())
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .text_size(px(12.0))
+                    .text_color(pal.warning_text)
+                    .child(incomplete_snapshot_note(state.project_issues.len())),
+            )
+        })
         .child(
             // Header: {Project} / Releases + Active & recent / Archived {n}
             div()

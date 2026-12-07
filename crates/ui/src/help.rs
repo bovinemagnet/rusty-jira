@@ -114,6 +114,14 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                  and on Linux and macOS its folder and files can be read only by your user \
                  account.",
             ),
+            HelpLine::Text(
+                "Refresh (Ctrl+R or Cmd+R on macOS) fetches what changed in the active project. \
+                 Full resync (Ctrl+Shift+R or Cmd+Shift+R, or View › Full resync) lists the \
+                 projects again and re-reads every issue of the active project, removing from \
+                 this device the projects and issues Jira no longer has. A removed issue's tab \
+                 is closed, unless it holds unsaved text: it then stays open, marked \
+                 Unavailable, so you can copy the text.",
+            ),
         ],
     },
     HelpSection {
