@@ -54,6 +54,10 @@ const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_mil
 const NO_PROJECT_TO_SYNC: &str =
     "No project is selected, and none is listed, so no issues were synced.";
 
+/// Said when Sync or Full resync is asked for while a sync is still running.
+const SYNC_ALREADY_RUNNING: &str =
+    "A sync is already running. Wait for it to finish before starting another.";
+
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
 
@@ -325,6 +329,9 @@ pub struct WorkspaceView {
     /// only when a site's workspace is loaded, never from a later snapshot, so issues still
     /// shown from the previous session cannot borrow the next session's value.
     service_session: Generation,
+    /// The session a sync is running for, if one is. A sync left behind by a site switch
+    /// no longer counts, since `session_generation` has moved on.
+    sync_session: Option<Generation>,
     /// In-flight read for each generation above, aborted when a newer request supersedes it.
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
@@ -437,6 +444,9 @@ pub struct WorkspaceView {
     /// How many writes have been handed to the service.
     #[cfg(test)]
     writes_sent: usize,
+    /// How many syncs (incremental or full) have been handed to the service.
+    #[cfg(test)]
+    syncs_started: usize,
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
@@ -693,6 +703,7 @@ impl WorkspaceView {
             total_approx: None,
             next_page_token: None,
             selected_index: None,
+            sync_session: None,
             list_generation: Generation::default(),
             detail_generation: Generation::default(),
             search_generation: Generation::default(),
@@ -775,6 +786,8 @@ impl WorkspaceView {
             write_gate: None,
             #[cfg(test)]
             writes_sent: 0,
+            #[cfg(test)]
+            syncs_started: 0,
             #[cfg(test)]
             stale_writes_dropped: 0,
             #[cfg(test)]
@@ -2789,8 +2802,14 @@ impl WorkspaceView {
     /// listing the projects again. Removed issues open in tabs, and a removed active project,
     /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
     /// say. With no project listed nothing is synced, and says so; `full` still lists the
-    /// projects again.
+    /// projects again. While a sync runs for this session another is not started, only
+    /// reported, so two never run at once.
     fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_session == Some(self.session_generation) {
+            self.toast_banner = Some(SYNC_ALREADY_RUNNING.to_owned());
+            cx.notify();
+            return;
+        }
         let project_key = self.active_project_key();
         if project_key.is_none() && !full {
             self.toast_banner = Some(NO_PROJECT_TO_SYNC.to_owned());
@@ -2806,6 +2825,11 @@ impl WorkspaceView {
         cx.notify();
 
         let session = self.session_generation;
+        self.sync_session = Some(session);
+        #[cfg(test)]
+        {
+            self.syncs_started += 1;
+        }
         let svc = self.service.clone();
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
@@ -2847,6 +2871,10 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Only this sync's own marker is cleared, not that of a sync started since.
+                if this.sync_session == Some(session) {
+                    this.sync_session = None;
+                }
                 if this.left_site_since(session) {
                     this.drop_stale_read();
                     return;
@@ -17138,6 +17166,61 @@ mod tests {
             );
             assert!(!state.show_done_issues, "done issues are shown for PLAT");
         });
+    }
+
+    #[gpui::test]
+    fn a_second_sync_while_one_runs_is_reported_and_not_started(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.toast_banner = None);
+
+        // Both requests arrive before the first sync's result can, as two quick presses do.
+        // The notice is read in the same update: the first sync's own toast replaces it later.
+        let notices = demo.update_in(|view, window, cx| {
+            view.sync_active_project(window, cx);
+            let mut notices = Vec::new();
+            view.sync_active_project(window, cx);
+            notices.push(view.toast_banner.clone());
+            view.full_resync(window, cx);
+            notices.push(view.toast_banner.clone());
+            notices
+        });
+        assert_eq!(demo.read(|view| view.syncs_started), 1);
+        assert_eq!(
+            notices,
+            vec![Some(SYNC_ALREADY_RUNNING.to_owned()); 2],
+            "each ignored request is reported"
+        );
+
+        demo.run_until("the sync to end", |view| {
+            view.sync_session.is_none() && view.busy_label.is_none()
+        });
+        demo.update_in(|view, window, cx| view.sync_active_project(window, cx));
+        assert_eq!(
+            demo.read(|view| view.syncs_started),
+            2,
+            "a sync can start again once the last one has ended"
+        );
+        demo.run_until("the second sync to end", |view| {
+            view.sync_session.is_none() && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn a_sync_left_behind_by_a_site_switch_does_not_block_the_next_one(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.sync_active_project(window, cx);
+            view.leave_site(window, cx);
+        });
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        assert_eq!(
+            demo.read(|view| view.syncs_started),
+            2,
+            "the old site's sync does not count as running on the next one"
+        );
+        demo.run_until("both syncs to end", |view| view.sync_session.is_none());
     }
 
     /// Runs `start`, a read, then leaves the site in the same update, as a site switch that
