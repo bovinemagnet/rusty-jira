@@ -160,7 +160,6 @@ pub struct WorkspaceService {
     credentials: Arc<dyn CredentialStore>,
     search: SearchService,
     sync: SyncCoordinator,
-    mcp: Arc<RwLock<RovoMcpAdapter>>,
     session: Arc<RwLock<ActiveSession>>,
     /// Atlassian API gateway origin for OAuth 2.0 (3LO) sites.
     api_gateway: Arc<str>,
@@ -211,7 +210,6 @@ impl WorkspaceService {
             credentials,
             search,
             sync,
-            mcp: Arc::new(RwLock::new(RovoMcpAdapter::disabled())),
             session: Arc::new(RwLock::new(ActiveSession {
                 site: demo_site.clone(),
                 identity: demo_identity,
@@ -1771,13 +1769,27 @@ impl WorkspaceService {
         self.storage.save_preferences(&tenant, prefs)
     }
 
+    /// Stores the MCP settings of the active tenant (account and site). They apply to that
+    /// tenant only, and signing out of it removes them.
     pub async fn configure_mcp(&self, config: McpConfig) -> Result<(), JiraError> {
         if config.enabled {
             config.validate()?;
         }
-        let mut guard = self.mcp.write().await;
-        *guard = RovoMcpAdapter::new(config);
-        Ok(())
+        let json = serde_json::to_string(&config)
+            .map_err(|e| JiraError::Storage(format!("MCP settings: {e}")))?;
+        let tenant = self.active_tenant().await;
+        self.storage.save_mcp_settings(&tenant, &json)
+    }
+
+    /// The active tenant's MCP settings: the defaults, with MCP disabled, until it stores its
+    /// own. Settings that cannot be read are an error, never treated as enabled.
+    pub async fn mcp_config(&self) -> Result<McpConfig, JiraError> {
+        let tenant = self.active_tenant().await;
+        match self.storage.load_mcp_settings(&tenant)? {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|e| JiraError::Storage(format!("MCP settings: {e}"))),
+            None => Ok(McpConfig::default()),
+        }
     }
 
     pub async fn semantic_search(
@@ -1785,8 +1797,8 @@ impl WorkspaceService {
         query: &str,
         project_scope: Option<&ProjectKey>,
     ) -> Result<Vec<SemanticSearchHit>, JiraError> {
-        let guard = self.mcp.read().await;
-        guard.semantic_search(query, project_scope).await
+        let adapter = RovoMcpAdapter::new(self.mcp_config().await?);
+        adapter.semantic_search(query, project_scope).await
     }
 
     // -------------------------------------------------------------------------
@@ -7645,6 +7657,69 @@ mod tests {
     // ---------------------------------------------------------------------
     // Optional MCP
     // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn enabling_mcp_for_one_tenant_does_not_enable_it_for_another() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _) = demo_service().await;
+        svc.configure_mcp(McpConfig {
+            enabled: true,
+            ..McpConfig::default()
+        })
+        .await
+        .expect("enable MCP for the demo workspace");
+        assert!(svc.mcp_config().await.expect("demo settings").enabled);
+
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            None,
+        )
+        .await
+        .expect("connect");
+        assert!(
+            !svc.mcp_config().await.expect("live settings").enabled,
+            "the live site has its own MCP settings"
+        );
+        match svc.semantic_search("events", None).await {
+            Err(JiraError::InvalidConfiguration(msg)) => {
+                assert!(msg.contains("disabled"), "{msg}");
+            }
+            other => panic!("MCP must be disabled on the live site, got {other:?}"),
+        }
+
+        svc.switch_to_demo().await.expect("back to demo");
+        assert!(
+            svc.mcp_config().await.expect("demo settings").enabled,
+            "the demo workspace keeps its own opt-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_withdraws_the_tenants_mcp_opt_in() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.configure_mcp(McpConfig {
+            enabled: true,
+            ..McpConfig::default()
+        })
+        .await
+        .expect("enable MCP for the live site");
+
+        svc.sign_out_and_purge().await.expect("sign out");
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            None,
+        )
+        .await
+        .expect("connect again");
+        assert!(!svc.mcp_config().await.expect("live settings").enabled);
+    }
 
     #[tokio::test]
     async fn semantic_search_is_disabled_by_default_and_config_is_validated() {
