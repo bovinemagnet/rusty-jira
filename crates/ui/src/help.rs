@@ -74,8 +74,7 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             ),
             HelpLine::Text(
                 "Select Connect to start using the site. Rusty Jira asks Jira who you are before \
-                 it stores anything. The address must start with https:// (plain http:// is \
-                 accepted only for a test server on this computer).",
+                 it stores anything. The address must start with https://.",
             ),
         ],
     },

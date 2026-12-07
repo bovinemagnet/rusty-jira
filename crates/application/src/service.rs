@@ -6152,9 +6152,9 @@ mod tests {
         let baseline = live_baseline(&svc).await;
 
         // Swap in a client with a short timeout so the write times out quickly.
-        let mut cfg =
-            JiraCloudConfig::for_site(tenant.site_id.clone(), &server.uri()).expect("cfg");
-        cfg.request_timeout = Duration::from_millis(300);
+        let cfg = JiraCloudConfig::for_site(tenant.site_id.clone(), &server.uri())
+            .expect("cfg")
+            .with_request_timeout(Duration::from_millis(300));
         let fast = JiraCloudClient::new(
             cfg,
             JiraAuth::PersonalBasic {

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Accepts plain `http://` to a loopback address in debug builds, so other crates' tests can
+# reach a local mock server. Enable it only from `[dev-dependencies]`, never from a normal
+# dependency: release builds refuse plain HTTP whatever the features.
+test-loopback-http = []
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

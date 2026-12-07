@@ -1,7 +1,9 @@
 //! Jira Cloud REST API v3 client (PRD Section 7, ADR-002 & ADR-003).
 //!
 //! Security & Resilience guarantees:
-//! - Validates base URL (`https://` required except `http://127.0.0.1` / `localhost` for tests).
+//! - Validates base URL: `https://` is required. Plain `http://` to a loopback address is
+//!   accepted only by this crate's own tests and, in debug builds, by tests that enable the
+//!   `test-loopback-http` feature; never in a release build.
 //! - Disables automatic cross-origin redirects so Authorization headers can NEVER leak.
 //! - Uses relative paths under `/rest/api/3` (supporting both site URLs for personal tokens
 //!   and `https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3` for OAuth 3LO).
@@ -63,14 +65,51 @@ const ASSIGNABLE_USERS_PAGE_SIZE: u32 = 50;
 /// Production Atlassian API gateway used for OAuth 2.0 (3LO) requests.
 pub const ATLASSIAN_API_GATEWAY: &str = "https://api.atlassian.com";
 
+/// Validated client configuration. Its fields are private, so every config comes from
+/// [`Self::for_site`] or [`Self::for_oauth_cloud_id`], which check the URL:
+///
+/// ```compile_fail
+/// use rusty_jira_domain::SiteId;
+/// use rusty_jira_jira_cloud::JiraCloudConfig;
+/// let mut cfg = JiraCloudConfig::for_site(SiteId::new("s"), "https://acme.example.net").unwrap();
+/// cfg.rest_base_url = url::Url::parse("http://acme.example.net").unwrap();
+/// ```
 #[derive(Debug, Clone)]
 pub struct JiraCloudConfig {
-    pub site_id: SiteId,
+    site_id: SiteId,
     /// Authenticated REST base ending at `/rest/api/3` (auto-normalized).
-    pub rest_base_url: Url,
-    pub max_concurrency: usize,
-    pub max_read_retries: u32,
-    pub request_timeout: Duration,
+    rest_base_url: Url,
+    max_concurrency: usize,
+    max_read_retries: u32,
+    request_timeout: Duration,
+}
+
+/// Whether plain `http://` to a loopback address is accepted, so tests can talk to a local
+/// mock server. True in this crate's own tests, and in debug builds with the
+/// `test-loopback-http` feature, which only other crates' `[dev-dependencies]` enable.
+/// Requiring `debug_assertions` keeps it off in a release build even if feature unification
+/// (for example `cargo build --release --workspace --all-features`) turns the feature on.
+const LOOPBACK_HTTP_ALLOWED: bool =
+    cfg!(test) || (cfg!(feature = "test-loopback-http") && cfg!(debug_assertions));
+
+/// Refuses any scheme but `https`, except plain `http` to a loopback host when
+/// `allow_loopback_http` is set.
+fn require_https(url: &Url, allow_loopback_http: bool) -> Result<(), JiraError> {
+    // Match on the parsed host: `host_str()` renders IPv6 as "[::1]", never "::1".
+    let is_loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let loopback_http = allow_loopback_http && url.scheme() == "http" && is_loopback;
+    if url.scheme() == "https" || loopback_http {
+        Ok(())
+    } else {
+        Err(JiraError::InvalidConfiguration(
+            "Jira site URL must use HTTPS".to_owned(),
+        ))
+    }
 }
 
 impl JiraCloudConfig {
@@ -79,18 +118,7 @@ impl JiraCloudConfig {
         let mut parsed = Url::parse(raw_site_url.trim())
             .map_err(|e| JiraError::InvalidConfiguration(format!("invalid site URL: {e}")))?;
 
-        // Match on the parsed host: `host_str()` renders IPv6 as "[::1]", never "::1".
-        let is_loopback = match parsed.host() {
-            Some(url::Host::Domain(domain)) => domain == "localhost",
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
-        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
-            return Err(JiraError::InvalidConfiguration(
-                "Jira site URL must use HTTPS".to_owned(),
-            ));
-        }
+        require_https(&parsed, LOOPBACK_HTTP_ALLOWED)?;
 
         let trimmed_path = parsed.path().trim_end_matches('/');
         let api_path = if trimmed_path.ends_with("/rest/api/3") {
@@ -135,6 +163,12 @@ impl JiraCloudConfig {
         }
         let base = gateway_base.trim().trim_end_matches('/');
         Self::for_site(site_id, &format!("{base}/ex/jira/{clean_id}/rest/api/3"))
+    }
+
+    /// Replaces the per-request timeout (20 seconds by default).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
     }
 }
 
@@ -4028,6 +4062,30 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 "{rejected:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn without_the_test_allowance_plain_http_is_refused_even_for_loopback() {
+        let check = |raw: &str, allow| {
+            let url = Url::parse(raw).expect("parsable URL");
+            require_https(&url, allow)
+        };
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                matches!(
+                    check(loopback, false),
+                    Err(JiraError::InvalidConfiguration(_))
+                ),
+                "{loopback:?} must be refused"
+            );
+            assert!(check(loopback, true).is_ok(), "{loopback:?} in tests");
+        }
+        assert!(check("http://example.atlassian.net", true).is_err());
+        assert!(check("https://example.atlassian.net", false).is_ok());
     }
 
     #[test]
