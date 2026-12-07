@@ -2,7 +2,6 @@
 
 use super::*;
 use async_trait::async_trait;
-use chrono::DateTime;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -97,6 +96,8 @@ struct FakeJira {
     issue_pages: Vec<Vec<Issue>>,
     fail_issue_page: Option<usize>,
     cancel_at_issue_page: Option<(usize, CancellationToken)>,
+    /// Cancels the token when the first page of this issue's comments is requested.
+    cancel_at_comments_of: Option<(String, CancellationToken)>,
     comments: HashMap<String, Vec<Comment>>,
     comment_page_size: usize,
     fail_comment_page: HashMap<String, usize>,
@@ -305,7 +306,13 @@ impl JiraGateway for FakeJira {
             .lock()
             .expect("lock")
             .push((id_or_key.to_owned(), page.start_at));
-        let all = self.comments.get(id_or_key).cloned().unwrap_or_default();
+        if let Some((key, token)) = &self.cancel_at_comments_of
+            && key == id_or_key
+            && page.start_at == 0
+        {
+            token.cancel();
+        }
+        let all =self.comments.get(id_or_key).cloned().unwrap_or_default();
         let start = page.start_at as usize;
         if self.fail_comment_page.get(id_or_key) == Some(&(start / self.comment_page_size)) {
             return Err(transient());
@@ -1708,4 +1715,91 @@ async fn disabled_policy_never_runs_a_separate_membership_scan() {
     assert_eq!(fake.jqls().len(), 2, "one full scan per sync");
     assert_eq!(h.state(), None);
     assert_eq!(h.reconciled_at(), None);
+}
+
+// -----------------------------------------------------------------------------
+// Clock steps and cancelled comment backfills (#75)
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_clock_stepped_back_ten_minutes_still_queries_the_overlap_window() {
+    let h = harness();
+    // The watermark was recorded before the clock stepped back by ten minutes, so it now
+    // lies ahead of the clock.
+    h.seed_checkpoint(Utc::now() + Duration::minutes(10));
+    let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
+        "1", "ARCH-1", "edited",
+    )]]));
+
+    h.sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    let jqls = fake.jqls();
+    assert_eq!(jqls.len(), 1);
+    assert!(
+        jqls[0].contains(&format!(" updated >= \"-{WATERMARK_OVERLAP_MINS}m\" ")),
+        "the window keeps the overlap rather than collapsing to nothing: {}",
+        jqls[0]
+    );
+}
+
+#[test]
+fn the_incremental_window_never_starts_after_now_less_the_overlap() {
+    let now = ts("2026-03-10T12:00:00Z");
+    let overlap = Duration::minutes(WATERMARK_OVERLAP_MINS);
+    assert_eq!(
+        incremental_window_start(now + Duration::minutes(10), now),
+        now - overlap
+    );
+    assert_eq!(
+        incremental_window_start(now - Duration::hours(1), now),
+        now - Duration::hours(1) - overlap
+    );
+}
+
+/// Runs an incremental sync of ARCH-1 and ARCH-2 that is cancelled while ARCH-1's comments
+/// are fetched, and checks the checkpoint is left exactly as it was.
+async fn assert_cancelled_backfill_keeps_the_checkpoint(arch1_comments: usize) {
+    let h = harness();
+    h.seed(&[issue("1", "ARCH-1", "a"), issue("2", "ARCH-2", "b")]);
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let cancel = CancellationToken::new();
+    let mut comments = HashMap::new();
+    comments.insert(
+        "ARCH-1".to_owned(),
+        (1..=arch1_comments)
+            .map(|n| comment(&format!("c-{n}"), "1", &format!("note {n}")))
+            .collect(),
+    );
+    comments.insert("ARCH-2".to_owned(), vec![comment("c-9", "2", "later")]);
+    let fake = Arc::new(FakeJira {
+        comments,
+        comment_page_size: 1,
+        cancel_at_comments_of: Some(("ARCH-1".to_owned(), cancel.clone())),
+        ..FakeJira::with_pages(vec![vec![
+            issue("1", "ARCH-1", "a edited"),
+            issue("2", "ARCH-2", "b edited"),
+        ]])
+    });
+
+    let result = h.sync(&fake, COMPLETE, &cancel).await;
+
+    assert!(
+        matches!(result, Err(JiraError::Cancelled)),
+        "a cancelled backfill is reported as cancelled: {result:?}"
+    );
+    assert_eq!(h.state(), Some(prior), "the checkpoint is left where it was");
+}
+
+#[tokio::test]
+async fn a_backfill_cancelled_between_issues_leaves_the_watermark_where_it_was() {
+    // ARCH-1's single page completes; the cancellation is seen before ARCH-2.
+    assert_cancelled_backfill_keeps_the_checkpoint(1).await;
+}
+
+#[tokio::test]
+async fn a_backfill_cancelled_within_an_issue_leaves_the_watermark_where_it_was() {
+    // ARCH-1 has a second page, so its own fetch stops with `Cancelled`.
+    assert_cancelled_backfill_keeps_the_checkpoint(2).await;
 }
