@@ -1383,12 +1383,22 @@ impl WorkspaceView {
     }
 
     /// Whether `tab` has anything unsaved, reading the shared inputs live when they hold its
-    /// values (a value set without a change event still counts).
+    /// values (a value set without a change event still counts). While the inputs are detached,
+    /// as after a failed load, a comment typed into the issue still on screen counts for it.
     fn tab_unsaved(&self, tab: &OpenIssueTab, cx: &App) -> bool {
+        let detached_comment = || {
+            self.inputs_issue.is_none()
+                && self
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.key == tab.key)
+                && !self.comment_input.read(cx).value().trim().is_empty()
+        };
         tab.dirty
             || self
                 .inputs_baseline(&tab.key)
                 .is_some_and(|baseline| self.inputs_unsaved(baseline, cx))
+            || detached_comment()
     }
 
     /// Re-works out whether `key`'s tab is unsaved, when the shared inputs hold its values.
@@ -1579,6 +1589,15 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    /// Answers a save conflict by reloading `key` from the server. The conflicting field edits
+    /// are dropped, so a later Save cannot overwrite the server's change without
+    /// **Overwrite Server**; a typed comment is kept.
+    fn reload_server_state(&mut self, key: IssueKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.conflict_state = None;
+        self.open_issue_in_tab(key.clone(), None, window, cx);
+        self.discard_field_drafts(&key);
     }
 
     fn trigger_transition(
@@ -4833,10 +4852,8 @@ impl WorkspaceView {
                                                 .small()
                                                 .label("Reload Server State")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.conflict_state = None;
-                                                    this.open_issue_in_tab(
+                                                    this.reload_server_state(
                                                         key_reload.clone(),
-                                                        None,
                                                         window,
                                                         cx,
                                                     );
@@ -10763,6 +10780,101 @@ mod tests {
         );
         assert_eq!(comment_text(&mut demo), "Still typing");
         assert!(tab_dirty(&mut demo, &a), "the comment is still unsaved");
+    }
+
+    #[gpui::test]
+    fn a_summary_edit_survives_the_reload_after_a_transition(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        type_into_summary(&mut demo, " moving");
+        let edited = input_text(&mut demo, |view| view.summary_input.clone());
+        let transition = demo.read(|view| {
+            let detail = view.active_detail.as_ref().expect("an issue is loaded");
+            detail
+                .transitions
+                .iter()
+                .find(|t| {
+                    t.required_fields().is_empty() && t.to_status.name != detail.issue.status.name
+                })
+                .cloned()
+                .expect("a transition without required fields")
+        });
+        let target = transition.to_status.name.clone();
+
+        let key = a.clone();
+        demo.update_in(|view, window, cx| {
+            let request = TransitionRequest {
+                transition_id: transition.id,
+                fields: BTreeMap::new(),
+                comment_adf: None,
+            };
+            view.execute_transition_request(key, request, window, cx);
+        });
+        demo.run_until("the transitioned issue to reload", move |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.status.name == target)
+        });
+
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            edited
+        );
+        assert!(
+            demo.read(|view| view.editing_summary),
+            "the editor stays open"
+        );
+        assert!(tab_dirty(&mut demo, &a));
+    }
+
+    #[gpui::test]
+    fn reloading_server_state_after_a_conflict_drops_the_edit_but_keeps_the_comment(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.summary_input.clone());
+        type_into_summary(&mut demo, " conflicting");
+        type_comment(&mut demo, "Still typing");
+
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.reload_server_state(key, window, cx));
+        let key = a.clone();
+        demo.run_until("the issue to reload", move |view| {
+            view.busy_label.is_none() && view.inputs_issue.as_ref() == Some(&key)
+        });
+
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            original,
+            "the server's summary replaces the conflicting edit"
+        );
+        assert!(!demo.read(|view| view.editing_summary));
+        assert_eq!(comment_text(&mut demo), "Still typing");
+    }
+
+    #[gpui::test]
+    fn quit_asks_about_a_comment_typed_after_a_failed_load(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // A failed load leaves the previous issue on screen with the inputs detached from it.
+        demo.update(|view| view.inputs_issue = None);
+        let comment_input = demo.read(|view| view.comment_input.clone());
+        demo.cx.update(|window, cx| {
+            comment_input.update(cx, |input, cx| {
+                input.set_value("Typed after the failure", window, cx)
+            })
+        });
+        demo.cx.run_until_parked();
+
+        demo.press("secondary-q");
+
+        assert!(
+            demo.cx.has_pending_prompt(),
+            "the comment on screen should not be lost unasked"
+        );
     }
 
     /// A description with a panel, which cannot be edited as plain text, so the editor appends

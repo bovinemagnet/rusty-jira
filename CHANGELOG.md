@@ -39,7 +39,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#10](https://github.com/bovinemagnet/rusty-jira/issues/10)).
 - Unsaved summary, label and description edits and a typed comment are no longer lost when
   switching issue tabs: each tab keeps its own until it is saved, submitted or closed, including
-  across a reload after a transition or conflict. A typed comment now counts as unsaved, so
+  across the reload after a transition. **Reload Server State** after a save conflict still
+  replaces the conflicting edits but keeps a typed comment. A typed comment now counts as unsaved, so
   closing its tab asks first, and the comment box no longer claims the draft is kept locally.
   A tab's unsaved mark is worked out against the loaded issue, so changing a field back to its
   original value clears it. Switching from **Preview ADF** back to **Append note** keeps the
