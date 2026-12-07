@@ -408,6 +408,7 @@ MVP acceptance: a user can authenticate to the approved Jira site, browse projec
 - [ADR-007 · Optional MCP and AI trust boundary](../adr/ADR-007-optional-mcp-ai-trust-boundary.md)
 - [ADR-008 · Synchronization and conflict policy](../adr/ADR-008-synchronization-and-conflict-policy.md)
 - [ADR-009 · Rovo MCP connection and session lifecycle (Proposed)](../adr/ADR-009-rovo-mcp-connection-and-session-lifecycle.md)
+- [ADR-010 · Single running instance per data directory (Proposed)](../adr/ADR-010-single-running-instance.md)
 
 ## 18. Research references
 
