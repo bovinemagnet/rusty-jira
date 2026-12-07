@@ -20,7 +20,7 @@ use dto::*;
 use rand::Rng;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode};
-use rusty_jira_credentials::SecretToken;
+use rusty_jira_credentials::{SecretToken, redact_sensitive_text};
 use rusty_jira_domain::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1028,13 +1028,22 @@ fn map_http_error(
     raw_body: &str,
     path: &str,
 ) -> JiraError {
+    // The body is untrusted text that is logged and shown, so any credential echoed in it
+    // (for example by a proxy that repeats the request) is redacted.
     let parsed = serde_json::from_str::<JiraErrorBodyDto>(raw_body).ok();
     let msg = parsed
         .as_ref()
-        .map(|p| p.error_messages.join("; "))
+        .map(|p| redact_sensitive_text(&p.error_messages.join("; ")))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    let field_errors = parsed.map(|p| p.errors).unwrap_or_default();
+    let field_errors = parsed
+        .map(|p| {
+            p.errors
+                .into_iter()
+                .map(|(field, error)| (field, redact_sensitive_text(&error)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     match status {
         StatusCode::BAD_REQUEST => JiraError::Validation {
@@ -1784,6 +1793,41 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     // ---------------------------------------------------------------------
     // Error mapping and retry policy
     // ---------------------------------------------------------------------
+
+    #[test]
+    fn credentials_echoed_in_a_jira_error_body_are_redacted() {
+        let body = json!({
+            "errorMessages": ["Rejected Authorization: Bearer\tsecret-access-token"],
+            "errors": { "summary": "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln" }
+        })
+        .to_string();
+        let error = map_http_error(StatusCode::BAD_REQUEST, &HeaderMap::new(), &body, "issue");
+        let JiraError::Validation {
+            message,
+            field_errors,
+        } = &error
+        else {
+            panic!("expected validation error, got {error:?}");
+        };
+        assert!(!message.contains("secret-access-token"), "{message:?}");
+        assert!(
+            message.starts_with("Rejected Authorization: "),
+            "{message:?}"
+        );
+        assert!(
+            !field_errors["summary"].contains("eyJzdWIiOiJ4In0"),
+            "{field_errors:?}"
+        );
+
+        // Jira's own guidance about basic authentication is left readable.
+        let guidance = "Basic authentication with passwords is deprecated.";
+        let body = json!({ "errorMessages": [guidance] }).to_string();
+        let error = map_http_error(StatusCode::UNAUTHORIZED, &HeaderMap::new(), &body, "myself");
+        assert!(
+            matches!(&error, JiraError::Unauthorized(msg) if msg == guidance),
+            "{error:?}"
+        );
+    }
 
     #[tokio::test]
     async fn auth_permission_and_missing_errors_are_distinct_and_not_retried() {

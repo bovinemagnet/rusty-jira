@@ -345,18 +345,83 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 }
 
-/// Sanitizes arbitrary text before logging to strip accidental bearer/basic auth headers.
-/// Markers are matched case-insensitively (HTTP auth schemes are case-insensitive).
+const REDACTED_CREDENTIAL: &str = "[REDACTED_CREDENTIAL]";
+
+/// Sanitises untrusted text, such as an error body from Jira or a proxy in front of it, before
+/// it is logged or shown: everything from the first credential on is replaced with
+/// `[REDACTED_CREDENTIAL]`.
+///
+/// A credential is a `Basic` or `Bearer` scheme followed by spaces or tabs and a token (the
+/// scheme matched case-insensitively, as HTTP auth schemes are), an Atlassian API token
+/// (`ATATT3x…`), or a JSON Web Token (`eyJ…` with at least two dot-separated parts). After
+/// `Basic`, a word in lower-case letters only is prose ("Basic authentication is…"), never
+/// base64 credentials, so it is left alone.
 pub fn redact_sensitive_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    for marker in ["basic ", "bearer ", "atatt3x"] {
-        // ASCII lowercasing keeps byte offsets identical, so `idx` is valid in `out`.
-        if let Some(idx) = out.to_ascii_lowercase().find(marker) {
-            out.truncate(idx);
-            out.push_str("[REDACTED_CREDENTIAL]");
-        }
+    let text = input.as_bytes();
+    // Every match starts at an ASCII byte, which is always a `char` boundary.
+    match (0..text.len()).find(|&i| credential_starts_at(text, i)) {
+        Some(idx) => format!("{}{REDACTED_CREDENTIAL}", &input[..idx]),
+        None => input.to_owned(),
     }
-    out
+}
+
+fn credential_starts_at(text: &[u8], i: usize) -> bool {
+    let rest = &text[i..];
+    starts_with_ignoring_case(rest, b"atatt3x")
+        || is_json_web_token(rest)
+        || scheme_credential(text, i, b"basic", |token| {
+            let base64 = token
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                .count();
+            base64 > 0 && token[..base64].iter().any(|b| !b.is_ascii_lowercase())
+        })
+        || scheme_credential(text, i, b"bearer", |token| !token.is_empty())
+}
+
+fn starts_with_ignoring_case(text: &[u8], prefix: &[u8]) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether `scheme` starts a word at `i` and is followed by spaces or tabs and a token that
+/// `is_credential` accepts.
+fn scheme_credential(
+    text: &[u8],
+    i: usize,
+    scheme: &[u8],
+    is_credential: impl Fn(&[u8]) -> bool,
+) -> bool {
+    let starts_word = i == 0 || !text[i - 1].is_ascii_alphanumeric();
+    if !starts_word || !starts_with_ignoring_case(&text[i..], scheme) {
+        return false;
+    }
+    let after = &text[i + scheme.len()..];
+    let gap = after
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    let token = &after[gap..];
+    let token_len = token
+        .iter()
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    gap > 0 && is_credential(&token[..token_len])
+}
+
+/// Whether `text` starts with a JSON Web Token: base64url segments joined by dots, the first
+/// starting `eyJ` (the encoding of `{"`).
+fn is_json_web_token(text: &[u8]) -> bool {
+    let segment = |part: &[u8]| {
+        part.iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count()
+    };
+    if !text.starts_with(b"eyJ") {
+        return false;
+    }
+    let header = segment(text);
+    text.get(header) == Some(&b'.') && segment(&text[header + 1..]) > 0
 }
 
 #[cfg(test)]
@@ -647,6 +712,50 @@ mod tests {
             redact_sensitive_text("Échec: BEARER abc"),
             "Échec: [REDACTED_CREDENTIAL]"
         );
+    }
+
+    #[test]
+    fn redacts_credentials_separated_by_tabs() {
+        for raw in [
+            "Authorization:\tBearer\tsecret-access-token",
+            "Authorization: Basic\tdXNlcjpzZWNyZXQ=",
+            "failed: bearer \t secret-access-token",
+        ] {
+            let redacted = redact_sensitive_text(raw);
+            assert!(
+                !redacted.contains("secret-access-token") && !redacted.contains("dXNlcjpzZWNyZXQ"),
+                "{raw:?} -> {redacted:?}"
+            );
+            assert!(redacted.ends_with("[REDACTED_CREDENTIAL]"), "{redacted:?}");
+        }
+    }
+
+    #[test]
+    fn redacts_json_web_tokens_without_a_scheme() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl";
+        for raw in [
+            format!("token={jwt}"),
+            format!("rejected {jwt} after expiry"),
+            format!("access_token\t{jwt}"),
+        ] {
+            let redacted = redact_sensitive_text(&raw);
+            assert!(
+                !redacted.contains("eyJzdWIiOiJ4In0"),
+                "{raw:?} -> {redacted:?}"
+            );
+            assert!(redacted.contains("[REDACTED_CREDENTIAL]"), "{redacted:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_about_authentication_is_left_alone() {
+        for clean in [
+            "Basic authentication with passwords is deprecated. See the deprecation notice.",
+            "Use basic auth or an API token.",
+            "The key eyJ is not a token.",
+        ] {
+            assert_eq!(redact_sensitive_text(clean), clean);
+        }
     }
 
     #[test]
