@@ -13,7 +13,8 @@ use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
-use crate::releases_view::{ReleasesState, render_releases_panes};
+use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
+use crate::timeline_zoom::TimelineZoom;
 use crate::tokens::*;
 use crate::transition_prompt::{
     FieldInput, PromptField, TransitionPlan, blocked_message, plan_transition, transition_fields,
@@ -40,7 +41,7 @@ use rusty_jira_application::{
 };
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
@@ -352,6 +353,9 @@ pub struct WorkspaceView {
 
     // Releases & Hierarchy screen states
     releases_state: ReleasesState,
+    /// Each project's Releases timeline zoom while the app runs, other than the project shown,
+    /// whose zoom is in `releases_state` (#9).
+    release_zooms: HashMap<ProjectKey, TimelineZoom>,
     hierarchy_state: HierarchyState,
 
     // Multi-tab Inspector
@@ -725,6 +729,7 @@ impl WorkspaceView {
             releases_task: None,
             hierarchy_task: None,
             releases_state: ReleasesState::default(),
+            release_zooms: HashMap::new(),
             hierarchy_state: HierarchyState::default(),
             open_tabs: Vec::new(),
             active_tab_key: None,
@@ -1120,6 +1125,7 @@ impl WorkspaceView {
         self.selected_index = None;
         self.row_menu = None;
         self.releases_state = ReleasesState::default();
+        self.release_zooms.clear();
         self.hierarchy_state = HierarchyState::default();
         self.last_project_key = None;
 
@@ -1456,8 +1462,18 @@ impl WorkspaceView {
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Releases(project_key.clone());
         if self.releases_state.project_key.as_ref() != Some(&project_key) {
-            // Nothing selected or loaded for the project shown before carries over to this one.
+            // Nothing selected or loaded for the project shown before carries over to this one,
+            // but each project's timeline zoom is kept while the app runs.
+            if let Some(previous) = self.releases_state.project_key.take() {
+                self.release_zooms
+                    .insert(previous, self.releases_state.zoom);
+            }
             self.releases_state = ReleasesState::default();
+            self.releases_state.zoom = self
+                .release_zooms
+                .get(&project_key)
+                .copied()
+                .unwrap_or_default();
         }
         self.releases_state.project_key = Some(project_key.clone());
         self.releases_state.project_name = self.project_display_name(&project_key);
@@ -3555,7 +3571,7 @@ impl WorkspaceView {
                 let filter = self.tree_filter_input.read(cx).value().to_string();
                 self.hierarchy_state.step_selection(&filter, forward);
             }
-            ActiveView::Releases(_) => self.releases_state.step_selection(forward),
+            ActiveView::Releases(_) => self.releases_state.step_selection(forward, local_today()),
             _ => return false,
         }
         cx.notify();
@@ -3869,6 +3885,66 @@ impl WorkspaceView {
     }
 
     /// Shows Help scrolled to its keyboard shortcut list, which follows the help sections.
+    /// Applies `command` to the Releases timeline. Elsewhere the timeline's menu items do nothing.
+    fn apply_timeline(&mut self, command: TimelineCommand, cx: &mut Context<Self>) {
+        if !matches!(self.active_view, ActiveView::Releases(_)) {
+            return;
+        }
+        self.releases_state.apply_timeline(command, local_today());
+        cx.notify();
+    }
+
+    fn on_zoom_timeline_in(&mut self, _: &ZoomTimelineIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_timeline(TimelineCommand::ZoomIn { anchor: 0.5 }, cx);
+    }
+
+    fn on_zoom_timeline_out(
+        &mut self,
+        _: &ZoomTimelineOut,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_timeline(TimelineCommand::ZoomOut { anchor: 0.5 }, cx);
+    }
+
+    fn on_fit_timeline(&mut self, _: &FitTimeline, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_timeline(TimelineCommand::FitAll, cx);
+    }
+
+    fn on_zoom_to_release(&mut self, _: &ZoomToRelease, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_timeline(TimelineCommand::ZoomToSelected, cx);
+    }
+
+    fn on_show_today_on_timeline(
+        &mut self,
+        _: &ShowTodayOnTimeline,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_timeline(TimelineCommand::Today, cx);
+    }
+
+    /// How far Left and Right move a zoomed timeline: a fifth of the dates shown.
+    const TIMELINE_KEY_PAN: f32 = 0.2;
+
+    fn on_pan_timeline_earlier(
+        &mut self,
+        _: &PanTimelineEarlier,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_timeline(TimelineCommand::Pan(-Self::TIMELINE_KEY_PAN), cx);
+    }
+
+    fn on_pan_timeline_later(
+        &mut self,
+        _: &PanTimelineLater,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_timeline(TimelineCommand::Pan(Self::TIMELINE_KEY_PAN), cx);
+    }
+
     fn on_show_keyboard_shortcuts(
         &mut self,
         _: &ShowKeyboardShortcuts,
@@ -8846,6 +8922,7 @@ impl Render for WorkspaceView {
                 |link, this, _, cx| {
                     this.open_link(link, cx);
                 },
+                |command, this, _, cx| this.apply_timeline(command, cx),
             ),
             ActiveView::Hierarchy(_) => {
                 let tree_filter_text = self.tree_filter_input.read(cx).value().to_string();
@@ -8904,7 +8981,12 @@ impl Render for WorkspaceView {
             .flex_col()
             .bg(pal.bg_window)
             .text_color(pal.text_primary)
-            .key_context("Workspace")
+            // `Releases` scopes the timeline's keys, Left and Right among them, to that screen.
+            .key_context(if matches!(self.active_view, ActiveView::Releases(_)) {
+                "Workspace Releases"
+            } else {
+                "Workspace"
+            })
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_quick_lookup))
             .on_action(cx.listener(Self::on_open_content_search))
@@ -8935,6 +9017,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_follow_system_theme))
             .on_action(cx.listener(Self::on_open_in_hierarchy))
             .on_action(cx.listener(Self::on_show_keyboard_shortcuts))
+            .on_action(cx.listener(Self::on_zoom_timeline_in))
+            .on_action(cx.listener(Self::on_zoom_timeline_out))
+            .on_action(cx.listener(Self::on_fit_timeline))
+            .on_action(cx.listener(Self::on_zoom_to_release))
+            .on_action(cx.listener(Self::on_show_today_on_timeline))
+            .on_action(cx.listener(Self::on_pan_timeline_earlier))
+            .on_action(cx.listener(Self::on_pan_timeline_later))
             .child(self.render_title_bar(&pal, cx))
             .child(
                 div()
@@ -9544,6 +9633,7 @@ fn render_highlighted_snippet(snippet: &str, pal: &Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
     use gpui_component::{Root, Theme, ThemeMode};
     use rusty_jira_credentials::InMemoryCredentialStore;
@@ -15737,14 +15827,195 @@ mod tests {
     /// The releases listed for the archived setting shown, in list order.
     fn listed_release_ids(demo: &mut DemoWorkspace) -> Vec<String> {
         demo.read(|view| {
-            let state = &view.releases_state;
-            state
-                .versions
-                .iter()
-                .filter(|v| v.archived == state.show_archived)
+            view.releases_state
+                .listed_versions(local_today())
+                .into_iter()
                 .map(|v| v.id.clone())
                 .collect()
         })
+    }
+
+    fn timeline_zoom(demo: &mut DemoWorkspace) -> TimelineZoom {
+        demo.read(|view| view.releases_state.zoom)
+    }
+
+    /// The dates the Releases timeline shows.
+    fn timeline_view(demo: &mut DemoWorkspace) -> DateRange {
+        demo.read(|view| {
+            let state = &view.releases_state;
+            state.zoom.view(state.timeline_data_range(local_today()))
+        })
+    }
+
+    /// Cmd/Ctrl with =, - and 0 zoom the timeline in, out and to fit (#9).
+    #[gpui::test]
+    fn zoom_keys_on_releases_zoom_the_timeline_in_out_and_to_fit(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll);
+
+        demo.press("secondary-=");
+        assert!(timeline_zoom(&mut demo).is_zoomed(), "zoomed in");
+        demo.press("secondary--");
+        assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll, "zoomed out");
+
+        demo.press("secondary-= secondary-=");
+        assert!(timeline_zoom(&mut demo).is_zoomed());
+        demo.press("secondary-0");
+        assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll, "fitted");
+    }
+
+    /// Cmd/Ctrl-9 fits the timeline to the selected release, and the list then shows only the
+    /// releases with dates in view.
+    #[gpui::test]
+    fn zoom_to_release_fits_the_selected_release_and_filters_the_list(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        let all = listed_release_ids(&mut demo);
+        let selected = demo
+            .read(|view| view.releases_state.selected_version_id.clone())
+            .or_else(|| all.first().cloned())
+            .expect("a release is shown");
+
+        demo.press("secondary-9");
+
+        let range = demo
+            .read(|view| {
+                view.releases_state
+                    .versions
+                    .iter()
+                    .find(|v| v.id == selected)
+                    .and_then(crate::timeline_zoom::version_range)
+            })
+            .expect("the selected release has dates");
+        let view = timeline_view(&mut demo);
+        assert!(
+            view.contains(range.start) && view.contains(range.end),
+            "{view:?} shows {range:?}"
+        );
+        let listed = listed_release_ids(&mut demo);
+        assert!(listed.contains(&selected), "{listed:?}");
+        assert!(listed.len() < all.len(), "{listed:?} of {all:?}");
+    }
+
+    /// The screen follows the zoom: releases outside the dates shown lose their row and bar, the
+    /// header names the zoom, and a note offers Fit all, which brings them back.
+    #[gpui::test]
+    fn a_zoomed_releases_screen_draws_only_the_releases_in_view(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        let all = listed_release_ids(&mut demo);
+        for id in &all {
+            assert!(
+                demo.cx
+                    .debug_bounds(format!("ver-row-{id}").leak())
+                    .is_some(),
+                "{id}"
+            );
+        }
+        assert!(demo.cx.debug_bounds("releases-zoom-note").is_none());
+
+        demo.press("secondary-9");
+        let listed = listed_release_ids(&mut demo);
+        for id in &all {
+            let shown = listed.contains(id);
+            assert_eq!(
+                demo.cx
+                    .debug_bounds(format!("ver-row-{id}").leak())
+                    .is_some(),
+                shown,
+                "row {id}"
+            );
+            assert_eq!(
+                demo.cx
+                    .debug_bounds(format!("tl-bar-{id}").leak())
+                    .is_some(),
+                shown,
+                "bar {id}"
+            );
+        }
+        assert!(demo.cx.debug_bounds("timeline-zoom-label").is_some());
+
+        click(&mut demo, "releases-zoom-note-fit".to_owned());
+        assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll);
+        assert!(demo.cx.debug_bounds("releases-zoom-note").is_none());
+    }
+
+    /// The timeline header's buttons zoom without the keyboard.
+    #[gpui::test]
+    fn the_timeline_header_buttons_zoom_and_fit(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+
+        click(&mut demo, "timeline-zoom-in".to_owned());
+        assert!(timeline_zoom(&mut demo).is_zoomed());
+        click(&mut demo, "timeline-today".to_owned());
+        assert!(timeline_view(&mut demo).contains(local_today()));
+        click(&mut demo, "timeline-zoom-out".to_owned());
+        assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll);
+        click(&mut demo, "timeline-zoom-in".to_owned());
+        click(&mut demo, "timeline-fit".to_owned());
+        assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll);
+    }
+
+    #[gpui::test]
+    fn left_and_right_pan_a_zoomed_releases_timeline(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-=");
+        let before = timeline_view(&mut demo);
+
+        demo.press("right");
+        assert!(
+            timeline_view(&mut demo).start > before.start,
+            "panned later"
+        );
+        demo.press("left");
+        assert_eq!(timeline_view(&mut demo), before, "panned back");
+    }
+
+    /// The timeline's Left and Right keys leave a text field on Releases alone.
+    #[gpui::test]
+    fn left_and_right_still_move_the_cursor_in_quick_lookup_on_releases(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-=");
+        let zoom = timeline_zoom(&mut demo);
+
+        demo.press("secondary-k");
+        demo.cx.simulate_input("ab");
+        demo.press("left");
+        demo.cx.simulate_input("X");
+        demo.cx.run_until_parked();
+
+        let input = demo.read(|view| view.quick_lookup_input.clone());
+        assert_eq!(
+            demo.cx.update(|_, cx| input.read(cx).value().to_string()),
+            "aXb"
+        );
+        assert_eq!(timeline_zoom(&mut demo), zoom, "the timeline did not pan");
+    }
+
+    /// Each project keeps its own zoom while the app runs.
+    #[gpui::test]
+    fn each_project_keeps_its_own_timeline_zoom(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-9");
+        let arch = timeline_zoom(&mut demo);
+        assert!(arch.is_zoomed());
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("PLAT"), window, cx));
+        wait_for_releases(&mut demo, "PLAT");
+        assert_eq!(
+            timeline_zoom(&mut demo),
+            TimelineZoom::FitAll,
+            "PLAT starts fitted"
+        );
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("ARCH"), window, cx));
+        wait_for_releases(&mut demo, "ARCH");
+        assert_eq!(timeline_zoom(&mut demo), arch, "ARCH keeps its zoom");
     }
 
     #[gpui::test]

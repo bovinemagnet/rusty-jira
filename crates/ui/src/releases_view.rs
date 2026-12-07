@@ -1,9 +1,12 @@
 //! Screen 4 — Releases: project fix versions timeline, list, and detail pane
 //! (docs/design/2026-12-04-workspace-ui-design.md §2.4 & §5).
 
+use crate::actions::{
+    FitTimeline, ZoomTimelineIn, ZoomTimelineOut, ZoomToRelease, default_bindings, shortcut_label,
+};
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
-use crate::timeline_zoom::{DateRange, TimelineZoom};
+use crate::timeline_zoom::{DateRange, TimelineZoom, version_range};
 use crate::tokens::{
     Palette, format_clock_time, incomplete_snapshot_note, local_date, local_offset,
     status_pill_colors, version_state_colors,
@@ -14,6 +17,8 @@ use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
+use gpui_component::Sizable;
+use gpui_component::button::{Button, ButtonVariants};
 use rusty_jira_domain::*;
 use std::collections::BTreeMap;
 
@@ -30,30 +35,128 @@ pub struct ReleasesState {
     pub show_archived: bool,
     pub selected_version_id: Option<String>,
     pub show_done_issues: bool,
+    /// What part of the timeline's dates is shown (#9).
+    pub zoom: TimelineZoom,
+}
+
+/// A change to the Releases timeline's zoom, from a key, menu item, button or mouse gesture.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimelineCommand {
+    /// One level closer, around the date `anchor` (0 to 1) of the way across.
+    ZoomIn { anchor: f32 },
+    /// One level further out, around the date `anchor` of the way across.
+    ZoomOut { anchor: f32 },
+    /// Show every date.
+    FitAll,
+    /// Select the release with this id and fit the timeline to its dates.
+    ZoomToRelease(String),
+    /// Fit the timeline to the selected release, or the first listed one.
+    ZoomToSelected,
+    /// Centre the zoomed timeline on today.
+    Today,
+    /// Move the zoomed timeline by this fraction of what is shown; negative is earlier.
+    Pan(f32),
+}
+
+/// Today's date where the user is, as the Releases screen counts it.
+pub fn local_today() -> NaiveDate {
+    let now = Utc::now();
+    local_date(now, local_offset(now))
+}
+
+/// Whether `version` has a bar among the dates `view` shows, with dates outside `data` counted
+/// at its edge, as the timeline draws them.
+fn shows_in(version: &ProjectVersion, data: DateRange, view: DateRange) -> bool {
+    version_range(version).is_some_and(|range| {
+        data.clamp(range.end) >= view.start && data.clamp(range.start) <= view.end
+    })
 }
 
 impl ReleasesState {
-    /// Selects the listed release after the selected one, or before it when `forward` is false,
-    /// staying put at either end, as clicking it would. A selection that is not listed counts
-    /// as the first listed release, which is the one shown for it.
-    pub fn step_selection(&mut self, forward: bool) {
-        let listed: Vec<&ProjectVersion> = self
-            .versions
+    /// The releases in the tab shown: archived ones or the rest.
+    fn tab_versions(&self) -> impl Iterator<Item = &ProjectVersion> {
+        self.versions
             .iter()
             .filter(|v| v.archived == self.show_archived)
-            .collect();
-        let at = self
-            .selected_version_id
-            .as_deref()
-            .and_then(|id| listed.iter().position(|v| v.id == id))
-            .unwrap_or(0);
-        let next = if forward {
-            (at + 1).min(listed.len().saturating_sub(1))
-        } else {
-            at.saturating_sub(1)
+    }
+
+    /// The dates the whole timeline covers for the tab shown (see [`timeline_data_range`]).
+    pub fn timeline_data_range(&self, today: NaiveDate) -> DateRange {
+        let tab: Vec<ProjectVersion> = self.tab_versions().cloned().collect();
+        timeline_data_range(&tab, today)
+    }
+
+    /// The releases the list shows: the tab's releases, and while the timeline is zoomed only
+    /// those with a bar among the dates shown.
+    pub fn listed_versions(&self, today: NaiveDate) -> Vec<&ProjectVersion> {
+        if !self.zoom.is_zoomed() {
+            return self.tab_versions().collect();
+        }
+        let data = self.timeline_data_range(today);
+        let view = self.zoom.view(data);
+        self.tab_versions()
+            .filter(|v| shows_in(v, data, view))
+            .collect()
+    }
+
+    /// Applies `command` to the timeline's zoom. Zooming to a release selects it, as clicking
+    /// it would; a release without a release date has nothing to zoom to and changes nothing.
+    pub fn apply_timeline(&mut self, command: TimelineCommand, today: NaiveDate) {
+        let data = self.timeline_data_range(today);
+        self.zoom = match command {
+            TimelineCommand::ZoomIn { anchor } => self.zoom.zoom_in(data, anchor),
+            TimelineCommand::ZoomOut { anchor } => self.zoom.zoom_out(data, anchor),
+            TimelineCommand::FitAll => TimelineZoom::FitAll,
+            TimelineCommand::Today => self.zoom.centred_on(data, today),
+            TimelineCommand::Pan(frac) => self.zoom.pan_frac(data, frac),
+            TimelineCommand::ZoomToSelected => {
+                let listed = self.listed_versions(today);
+                let id = self
+                    .selected_version_id
+                    .as_deref()
+                    .and_then(|id| self.tab_versions().find(|v| v.id == id))
+                    .or_else(|| listed.first().copied())
+                    .map(|v| v.id.clone());
+                if let Some(id) = id {
+                    self.apply_timeline(TimelineCommand::ZoomToRelease(id), today);
+                }
+                return;
+            }
+            TimelineCommand::ZoomToRelease(id) => {
+                let Some(range) = self
+                    .tab_versions()
+                    .find(|v| v.id == id)
+                    .and_then(version_range)
+                else {
+                    return;
+                };
+                self.selected_version_id = Some(id);
+                self.show_done_issues = false;
+                TimelineZoom::fitted_to(range, data)
+            }
         };
-        if let Some(version) = listed.get(next) {
-            self.selected_version_id = Some(version.id.clone());
+    }
+
+    /// Selects the listed release after the selected one, or before it when `forward` is false,
+    /// staying put at either end, as clicking it would. A selection outside the tab counts as the
+    /// first listed release, which is the one shown for it; a selection in the tab that a zoomed
+    /// timeline leaves out of the list moves to the first listed release.
+    pub fn step_selection(&mut self, forward: bool, today: NaiveDate) {
+        let listed: Vec<String> = self
+            .listed_versions(today)
+            .into_iter()
+            .map(|v| v.id.clone())
+            .collect();
+        let selected = self.selected_version_id.as_deref();
+        let next = match selected.and_then(|id| listed.iter().position(|l| l == id)) {
+            Some(at) if forward => (at + 1).min(listed.len().saturating_sub(1)),
+            Some(at) => at.saturating_sub(1),
+            None if selected.is_some_and(|id| self.tab_versions().any(|v| v.id == id)) => 0,
+            None if forward => 1.min(listed.len().saturating_sub(1)),
+            None => 0,
+        };
+        if let Some(id) = listed.get(next) {
+            self.selected_version_id = Some(id.clone());
             self.show_done_issues = false;
         }
     }
@@ -261,11 +364,11 @@ pub fn compute_timeline_in(
         let sd = v
             .start_date
             .unwrap_or_else(|| rd.checked_sub_signed(Duration::days(14)).unwrap_or(rd));
-        // Dates outside the data range are drawn at its edge.
-        let (shown_start, shown_end) = (data.clamp(sd), data.clamp(rd));
-        if shown_start.max(shown_end) < view.start || shown_start.min(shown_end) > view.end {
+        if !shows_in(v, data, view) {
             continue;
         }
+        // Dates outside the data range are drawn at its edge.
+        let (shown_start, shown_end) = (data.clamp(sd), data.clamp(rd));
         let left_frac = frac(shown_start).min(1.0 - MIN_BAR_FRAC);
         let right_frac = frac(shown_end).max(left_frac + MIN_BAR_FRAC).min(1.0);
 
@@ -393,6 +496,29 @@ pub fn month_ticks(start: NaiveDate, end: NaiveDate) -> Vec<(String, NaiveDate)>
     ticks
 }
 
+/// A timeline button's tooltip: its name, and its key from the binding table when it has one.
+fn timeline_tooltip(label: &str, command: &TimelineCommand) -> String {
+    let action: Option<Box<dyn gpui::Action>> = match command {
+        TimelineCommand::ZoomIn { .. } => Some(Box::new(ZoomTimelineIn)),
+        TimelineCommand::ZoomOut { .. } => Some(Box::new(ZoomTimelineOut)),
+        TimelineCommand::FitAll => Some(Box::new(FitTimeline)),
+        TimelineCommand::ZoomToSelected | TimelineCommand::ZoomToRelease(_) => {
+            Some(Box::new(ZoomToRelease))
+        }
+        TimelineCommand::Today | TimelineCommand::Pan(_) => None,
+    };
+    let keys = action.and_then(|action| {
+        default_bindings()
+            .into_iter()
+            .find(|binding| binding.action.partial_eq(action.as_ref()))
+            .map(|binding| shortcut_label(binding.keys))
+    });
+    match keys {
+        Some(keys) => format!("{label} ({keys})"),
+        None => label.to_owned(),
+    }
+}
+
 /// The detail pane's start date, release date and the time the issues were counted. Start and
 /// release are calendar dates and shown as they are; the count time is an instant, shown at
 /// `offset`.
@@ -431,6 +557,7 @@ pub fn render_releases_panes<V: 'static>(
     on_open_url: impl Fn(Result<String, JiraError>, &mut V, &mut Window, &mut Context<V>)
     + Clone
     + 'static,
+    on_timeline: impl Fn(TimelineCommand, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
     let now = Utc::now();
@@ -443,14 +570,74 @@ pub fn render_releases_panes<V: 'static>(
         .filter(|v| v.archived == state.show_archived)
         .collect();
 
+    // The list follows the timeline's zoom; the detail pane keeps showing a selected release
+    // that panning has moved out of the list.
+    let listed_versions = state.listed_versions(today);
     let selected = state
         .selected_version_id
         .as_deref()
         .and_then(|id| visible_versions.iter().copied().find(|v| v.id == id))
+        .or_else(|| listed_versions.first().copied())
         .or_else(|| visible_versions.first().copied());
 
     let visible_owned: Vec<ProjectVersion> = visible_versions.iter().copied().cloned().collect();
-    let timeline = compute_timeline(&visible_owned, today);
+    let timeline = compute_timeline_in(&visible_owned, today, &state.zoom);
+    let zoom_label = state.zoom.label(state.timeline_data_range(today));
+
+    // The timeline header: what is shown, and buttons for every zoom key.
+    let timeline_button = |id: &'static str, label: &'static str, command: TimelineCommand| {
+        let on_timeline = on_timeline.clone();
+        div().debug_selector(move || id.to_owned()).child(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .label(label)
+                .tooltip(timeline_tooltip(label, &command))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_timeline(command.clone(), this, window, cx);
+                })),
+        )
+    };
+    let timeline_header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .debug_selector(|| "timeline-zoom-label".to_owned())
+                .text_size(px(12.0))
+                .text_color(pal.text_secondary)
+                .child(zoom_label),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(timeline_button(
+                    "timeline-zoom-out",
+                    "Zoom out",
+                    TimelineCommand::ZoomOut { anchor: 0.5 },
+                ))
+                .child(timeline_button(
+                    "timeline-zoom-in",
+                    "Zoom in",
+                    TimelineCommand::ZoomIn { anchor: 0.5 },
+                ))
+                .child(timeline_button(
+                    "timeline-fit",
+                    "Fit all",
+                    TimelineCommand::FitAll,
+                ))
+                .child(timeline_button(
+                    "timeline-today",
+                    "Today",
+                    TimelineCommand::Today,
+                )),
+        );
     let lane_h = 22.0_f32;
     let timeline_h = (timeline.bars.len().max(2) as f32 * lane_h + 24.0).max(96.0);
 
@@ -536,6 +723,10 @@ pub fn render_releases_panes<V: 'static>(
             .child(
                 div()
                     .id(SharedString::from(format!("tl-bar-{}", bar.version_id)))
+                    .debug_selector({
+                        let id = bar.version_id.clone();
+                        move || format!("tl-bar-{id}")
+                    })
                     .absolute()
                     .left(relative(bar.left_frac))
                     .top(px(by))
@@ -576,7 +767,7 @@ pub fn render_releases_panes<V: 'static>(
         .flex()
         .flex_col();
 
-    for ver in &visible_versions {
+    for ver in &listed_versions {
         let stats = compute_version_stats(ver, &state.project_issues, today);
         let total = stats.total();
         let is_sel = selected.is_some_and(|s| s.id == ver.id);
@@ -609,6 +800,10 @@ pub fn render_releases_panes<V: 'static>(
         rows_col = rows_col.child(
             div()
                 .id(SharedString::from(format!("ver-row-{}", ver.id)))
+                .debug_selector({
+                    let id = ver.id.clone();
+                    move || format!("ver-row-{id}")
+                })
                 .w_full()
                 .px_4()
                 .py_3()
@@ -847,9 +1042,53 @@ pub fn render_releases_panes<V: 'static>(
                 .flex()
                 .flex_col()
                 .gap_1()
+                .child(timeline_header)
                 .child(tick_labels)
                 .child(timeline_canvas),
         )
+        .when(listed_versions.len() < visible_versions.len(), |pane| {
+            // A zoomed timeline lists only the releases with dates in view; say so, and offer
+            // the way back to every release.
+            let note = if listed_versions.is_empty() {
+                "No releases have dates in view.".to_owned()
+            } else {
+                format!(
+                    "Showing {} of {} releases, those with dates in view.",
+                    listed_versions.len(),
+                    visible_versions.len()
+                )
+            };
+            let on_fit = on_timeline.clone();
+            pane.child(
+                div()
+                    .debug_selector(|| "releases-zoom-note".to_owned())
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .text_size(px(12.0))
+                    .text_color(pal.text_muted)
+                    .child(note)
+                    .child(
+                        div()
+                            .debug_selector(|| "releases-zoom-note-fit".to_owned())
+                            .child(
+                                Button::new("releases-zoom-note-fit")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Fit all")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        on_fit(TimelineCommand::FitAll, this, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+        })
         .child(
             // Column headers
             div()
@@ -1409,7 +1648,7 @@ mod tests {
         let mut state = releases(Some("1"));
         state.show_done_issues = true;
 
-        state.step_selection(true);
+        state.step_selection(true, TODAY);
         assert_eq!(
             state.selected_version_id.as_deref(),
             Some("3"),
@@ -1417,17 +1656,17 @@ mod tests {
         );
         assert!(!state.show_done_issues, "as when a release is clicked");
 
-        state.step_selection(true);
-        state.step_selection(true);
+        state.step_selection(true, TODAY);
+        state.step_selection(true, TODAY);
         assert_eq!(
             state.selected_version_id.as_deref(),
             Some("4"),
             "the last stays selected"
         );
 
-        state.step_selection(false);
-        state.step_selection(false);
-        state.step_selection(false);
+        state.step_selection(false, TODAY);
+        state.step_selection(false, TODAY);
+        state.step_selection(false, TODAY);
         assert_eq!(
             state.selected_version_id.as_deref(),
             Some("1"),
@@ -1438,11 +1677,11 @@ mod tests {
     #[test]
     fn stepping_without_a_listed_selection_starts_from_the_first_shown() {
         let mut state = releases(None);
-        state.step_selection(true);
+        state.step_selection(true, TODAY);
         assert_eq!(state.selected_version_id.as_deref(), Some("3"));
 
         let mut state = releases(Some("2"));
-        state.step_selection(true);
+        state.step_selection(true, TODAY);
         assert_eq!(
             state.selected_version_id.as_deref(),
             Some("3"),
@@ -1451,7 +1690,7 @@ mod tests {
 
         let mut state = releases(Some("2"));
         state.show_archived = true;
-        state.step_selection(true);
+        state.step_selection(true, TODAY);
         assert_eq!(
             state.selected_version_id.as_deref(),
             Some("2"),
@@ -1819,6 +2058,133 @@ mod tests {
             .map(|(l, _)| l)
             .collect();
         assert_eq!(labels, ["Nov 2026", "Dec", "Jan 2027", "Feb", "Mar"]);
+    }
+
+    /// The date the state tests are seen on.
+    const TODAY: NaiveDate = match NaiveDate::from_ymd_opt(2026, 12, 7) {
+        Some(d) => d,
+        None => panic!("a valid date"),
+    };
+
+    /// [`normal_versions`], an undated release and C (20 to 25 Nov), with A selected.
+    fn zoomable() -> ReleasesState {
+        let mut versions = normal_versions();
+        versions.push(dated("U", None, None));
+        versions.push(dated(
+            "C",
+            Some(date(2026, 11, 20)),
+            Some(date(2026, 11, 25)),
+        ));
+        ReleasesState {
+            versions,
+            selected_version_id: Some("A".into()),
+            ..ReleasesState::default()
+        }
+    }
+
+    fn listed_ids(state: &ReleasesState) -> Vec<String> {
+        state
+            .listed_versions(TODAY)
+            .iter()
+            .map(|v| v.id.clone())
+            .collect()
+    }
+
+    /// Fitted, the list shows every release in the tab; zoomed, only those with dates in view,
+    /// which leaves out undated releases (#9).
+    #[test]
+    fn a_zoomed_list_shows_only_the_releases_with_dates_in_view() {
+        let mut state = zoomable();
+        assert_eq!(listed_ids(&state), ["A", "B", "U", "C"]);
+        state.zoom = november();
+        assert_eq!(listed_ids(&state), ["A", "C"]);
+    }
+
+    #[test]
+    fn up_and_down_move_through_the_listed_releases_only() {
+        let mut state = zoomable();
+        state.zoom = november();
+        state.step_selection(true, TODAY);
+        assert_eq!(state.selected_version_id.as_deref(), Some("C"));
+        state.step_selection(true, TODAY);
+        assert_eq!(
+            state.selected_version_id.as_deref(),
+            Some("C"),
+            "C is the last listed"
+        );
+        state.step_selection(false, TODAY);
+        assert_eq!(state.selected_version_id.as_deref(), Some("A"));
+    }
+
+    /// Panning can leave the selected release out of the list while the detail pane still shows
+    /// it; Up or Down then selects the first listed release rather than skipping it.
+    #[test]
+    fn stepping_from_a_release_outside_the_view_selects_the_first_listed() {
+        for forward in [true, false] {
+            let mut state = zoomable();
+            state.zoom = november();
+            state.selected_version_id = Some("B".into());
+            state.step_selection(forward, TODAY);
+            assert_eq!(
+                state.selected_version_id.as_deref(),
+                Some("A"),
+                "forward: {forward}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_commands_zoom_fit_and_pan() {
+        let mut state = zoomable();
+        state.apply_timeline(TimelineCommand::ZoomIn { anchor: 0.5 }, TODAY);
+        assert!(state.zoom.is_zoomed());
+        let data = state.timeline_data_range(TODAY);
+        let before = state.zoom.view(data);
+
+        state.apply_timeline(TimelineCommand::Pan(0.25), TODAY);
+        assert!(state.zoom.view(data).start > before.start, "panned later");
+        state.apply_timeline(TimelineCommand::Pan(-0.25), TODAY);
+        assert_eq!(state.zoom.view(data), before);
+
+        state.apply_timeline(TimelineCommand::ZoomOut { anchor: 0.5 }, TODAY);
+        assert_eq!(state.zoom, TimelineZoom::FitAll);
+        state.apply_timeline(TimelineCommand::ZoomIn { anchor: 0.5 }, TODAY);
+        state.apply_timeline(TimelineCommand::FitAll, TODAY);
+        assert_eq!(state.zoom, TimelineZoom::FitAll);
+    }
+
+    /// Zooming to a release selects it and fits the timeline to its dates; a release without
+    /// a release date has nothing to zoom to.
+    #[test]
+    fn zooming_to_a_release_selects_it_and_fits_its_dates() {
+        let mut state = zoomable();
+        state.show_done_issues = true;
+        state.apply_timeline(TimelineCommand::ZoomToRelease("C".into()), TODAY);
+        assert_eq!(state.selected_version_id.as_deref(), Some("C"));
+        assert!(!state.show_done_issues);
+        let view = state.zoom.view(state.timeline_data_range(TODAY));
+        assert!(view.contains(date(2026, 11, 20)) && view.contains(date(2026, 11, 25)));
+        assert!(view.days() < 30, "{view:?}");
+
+        state.apply_timeline(TimelineCommand::ZoomToSelected, TODAY);
+        assert_eq!(state.zoom.view(state.timeline_data_range(TODAY)), view);
+
+        let zoomed = state.zoom;
+        state.apply_timeline(TimelineCommand::ZoomToRelease("U".into()), TODAY);
+        assert_eq!(
+            state.zoom, zoomed,
+            "an undated release leaves the zoom alone"
+        );
+        assert_eq!(state.selected_version_id.as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn today_centres_a_zoomed_timeline_on_today() {
+        let mut state = zoomable();
+        state.zoom = november();
+        state.apply_timeline(TimelineCommand::Today, TODAY);
+        let view = state.zoom.view(state.timeline_data_range(TODAY));
+        assert!(view.contains(TODAY), "{view:?}");
     }
 
     #[test]
