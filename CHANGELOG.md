@@ -16,6 +16,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every issue of the active project, removing from this device the projects and issues Jira no
   longer has, instead of waiting for the weekly reconcile
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
+- The Releases timeline fills its pane and can be zoomed and panned
+  ([#9](https://github.com/bovinemagnet/rusty-jira/issues/9)). Zoom in and out through Year,
+  Quarter and Month (`Ctrl/Cmd+=`, `Ctrl/Cmd+-`), fit every release (`Ctrl/Cmd+0`), zoom to the
+  selected release (`Ctrl/Cmd+9`, double-click its bar, or right-click its bar or row) and pan with
+  `Left` and `Right`, the scroll wheel or by dragging; `Ctrl/Cmd` and the scroll wheel zoom around
+  the pointer. Today centres the timeline on today. Date labels follow the zoom and show the year
+  where it changes. While zoomed, the list shows only the releases with dates in view. **Focus
+  timeline** (`Ctrl/Cmd+Shift+T`) hides the Release Detail pane to give the timeline its width.
+  Each project keeps its zoom until the app quits.
 
 ### Changed
 
