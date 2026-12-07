@@ -7541,6 +7541,16 @@ impl Render for WorkspaceView {
                 window.focus(&this.focus_handle, cx);
             });
         }
+        // Likewise focus left in the Hierarchy tree or its filter once another screen has
+        // replaced it, as when an issue opens from the tree.
+        if !matches!(self.active_view, ActiveView::Hierarchy(_))
+            && (self.tree_focus_handle.is_focused(window)
+                || self.tree_filter_input.focus_handle(cx).is_focused(window))
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
         // Likewise an overlay opened while the app menu is still open replaces the menu.
         if self.overlay != ActiveOverlay::None && self.app_menu.read(cx).open_menu().is_some() {
             let app_menu = self.app_menu.clone();
@@ -13390,6 +13400,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_title_bar_settings_buttons_give_settings_focus(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        for button in ["hdr-settings", "brand-icon"] {
+            click(&mut demo, button.to_owned());
+            assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+            assert!(
+                focused(&mut demo, |view| view.settings_url_input.clone()),
+                "{button} should open Settings with focus in its first field"
+            );
+            demo.press("escape");
+            assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        }
+    }
+
+    #[gpui::test]
     fn the_close_tab_shortcut_is_ignored_while_settings_is_open(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
@@ -13499,5 +13526,159 @@ mod tests {
 
         assert_eq!(comment_text(&mut demo), "", "no new line is added");
         assert_eq!(writes_sent(&mut demo), 0, "nothing is submitted");
+    }
+
+    /// Presses `secondary-k` and checks quick lookup opens, so the workspace shortcuts work.
+    fn assert_shortcuts_work(demo: &mut DemoWorkspace, after: &str) {
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "secondary-k should open quick lookup after {after}"
+        );
+    }
+
+    #[gpui::test]
+    fn enter_on_a_hierarchy_row_opens_it_and_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+
+        demo.press("enter");
+        assert!(
+            matches!(
+                demo.read(|view| view.active_view.clone()),
+                ActiveView::Project { .. }
+            ),
+            "the issue opens on the issue list"
+        );
+
+        assert_shortcuts_work(&mut demo, "enter opened a hierarchy row");
+    }
+
+    #[gpui::test]
+    fn enter_in_the_tree_filter_opens_the_row_and_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-f");
+
+        demo.press("enter");
+        assert!(
+            matches!(
+                demo.read(|view| view.active_view.clone()),
+                ActiveView::Project { .. }
+            ),
+            "the issue opens on the issue list"
+        );
+
+        assert_shortcuts_work(&mut demo, "enter in the tree filter opened a row");
+    }
+
+    #[gpui::test]
+    fn a_quick_lookup_project_from_hierarchy_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        open_quick_lookup_with_hits(&mut demo);
+
+        click(&mut demo, "ql-proj-PLAT".to_owned());
+        assert!(
+            matches!(
+                demo.read(|view| view.active_view.clone()),
+                ActiveView::Project { .. }
+            ),
+            "the project's issue list is shown"
+        );
+
+        assert_shortcuts_work(&mut demo, "quick lookup left Hierarchy for a project");
+    }
+
+    #[gpui::test]
+    fn using_the_demo_from_settings_on_hierarchy_keeps_shortcuts_working(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-,");
+
+        demo.cx.dispatch_action(UseDemoWorkspace);
+        demo.run_until("the demo workspace to load", |view| {
+            view.overlay == ActiveOverlay::None
+                && !matches!(view.active_view, ActiveView::Hierarchy(_))
+                && view.busy_label.is_none()
+        });
+
+        assert_shortcuts_work(&mut demo, "the demo replaced Hierarchy");
+    }
+
+    #[gpui::test]
+    fn the_filter_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+
+        demo.press("secondary-f");
+
+        assert!(
+            !focused(&mut demo, |view| view.local_filter_input.clone()),
+            "secondary-f should not move focus behind Help"
+        );
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+    }
+
+    #[gpui::test]
+    fn the_copy_link_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+
+        demo.press("secondary-shift-c");
+
+        assert_eq!(
+            demo.cx.read_from_clipboard().and_then(|item| item.text()),
+            None,
+            "secondary-shift-c with Help open should not copy the issue behind it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_sidebar_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = demo.read(|view| view.sidebar_collapsed);
+        demo.press("f1");
+
+        demo.press("secondary-b");
+
+        assert_eq!(
+            demo.read(|view| view.sidebar_collapsed),
+            before,
+            "secondary-b with Help open should not change the sidebar behind it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_refresh_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+
+        demo.press("secondary-r");
+
+        // A sync of the demo finishes well within this, so give one the time to report.
+        let synced = |view: &WorkspaceView| {
+            view.busy_label
+                .as_deref()
+                .is_some_and(|b| b.starts_with("Syncing"))
+                || view
+                    .toast_banner
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Synced"))
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !demo.read(synced) {
+            std::thread::sleep(Duration::from_millis(10));
+            demo.cx.run_until_parked();
+        }
+        assert!(
+            !demo.read(synced),
+            "secondary-r with Help open should not sync behind it"
+        );
     }
 }
