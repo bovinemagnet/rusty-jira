@@ -20,3 +20,14 @@ Default to the policy-approved minimum. Track freshness, index coverage and expi
 - Persistent sensitive content requires policy-approved encryption at rest, including indexes, WAL files, temporary files and backups. Use approved OS-backed protection or an evaluated encrypted SQLite build. Disable persistence if the required protection is unavailable.
 
 AdocFoundry's cancellable file search provides a reference for bounded result batches. Benchmark Rusty Jira's SQLite FTS5 implementation and test account isolation against its own fixtures. [AdocFoundry search worker](https://github.com/bovinemagnet/AdocFoundry/blob/e1b068e200ef687fb7f5ee36c84a807d21f37f4e/crates/adoc-engine/src/search.rs#L229-L234)
+
+## Decision update (2026-12-07)
+
+Encryption at rest is not implemented yet; it is tracked in [#35](https://github.com/bovinemagnet/rusty-jira/issues/35). Until it lands, these interim measures apply ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)):
+
+- The default policy is `MetadataOnly`, so no issue content is persisted unless the user chooses `FullSelectedProjects`, which stores it unencrypted. Stored per-site policies are kept.
+- Databases open with `secure_delete = ON` and `temp_store = MEMORY`.
+- A purge that removes anything merges the FTS5 index (`optimize`), then, for a file database, checkpoints and truncates the WAL, runs `VACUUM` and truncates the WAL again. Index merge errors are reported. `VACUUM` rewrites the whole database, so it runs only after a purge that removed something, not on every start-up.
+- On Unix the data directory is `0700` and the database, `-wal` and `-shm` files are `0600`. Without a local data directory the app exits rather than falling back to the current directory.
+
+This does not meet the encryption requirement in the consequences above.

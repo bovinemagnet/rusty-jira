@@ -61,6 +61,14 @@ struct Fixture {
     tenant: TenantKey,
 }
 
+/// The fixture indexes full content, so it searches under `FullSelectedProjects`.
+fn full_content() -> CacheConfig {
+    CacheConfig {
+        policy: CachePolicy::FullSelectedProjects,
+        ..CacheConfig::default()
+    }
+}
+
 fn fixture(issues: &[Issue]) -> Fixture {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let site = AccountSite {
@@ -70,7 +78,7 @@ fn fixture(issues: &[Issue]) -> Fixture {
         base_url: "https://example.atlassian.net".into(),
         cloud_id: None,
         auth_mode: AuthMode::Demo,
-        cache_config: CacheConfig::default(),
+        cache_config: full_content(),
         created_at: ts("2026-01-01T00:00:00Z"),
     };
     storage.upsert_account_site(&site).expect("site");
@@ -104,7 +112,7 @@ fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
 
 fn search(fx: &Fixture, query: &str, filter: &SearchFilter) -> SearchResponse {
     fx.service
-        .local_content_search(&fx.tenant, query, filter, &CacheConfig::default())
+        .local_content_search(&fx.tenant, query, filter, &full_content())
         .expect("search")
 }
 
@@ -441,6 +449,74 @@ fn disabled_policy_never_returns_cached_hits() {
         .expect("search");
     assert!(resp.hits.is_empty());
     assert_eq!(resp.coverage.policy, CachePolicy::Disabled);
+}
+
+#[test]
+fn metadata_only_policy_never_returns_description_or_comment_hits() {
+    // Content indexed under a fuller policy must not be served once the policy is
+    // MetadataOnly, even before any purge has run.
+    let fx = fixture(&[issue(
+        "1",
+        "ARCH-1",
+        "Visible headline",
+        Some("confidential rollout"),
+    )]);
+    let i = issue("1", "ARCH-1", "", None);
+    fx.storage
+        .replace_issue_comments(
+            &fx.tenant,
+            CachePolicy::FullSelectedProjects,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[Comment {
+                id: CommentId::new("c-1"),
+                issue_id: i.id.clone(),
+                author: UserRef {
+                    account_id: UserAccountId::new("u-1"),
+                    display_name: "Alice".into(),
+                    email_address: None,
+                    avatar_url: None,
+                },
+                body_adf: AdfDocument::from_plain_text("private remark").into_value(),
+                created_at: ts("2026-02-02T00:00:00Z"),
+                updated_at: ts("2026-02-02T00:00:00Z"),
+                fetched_at: ts("2026-02-02T00:00:00Z"),
+            }],
+        )
+        .expect("comments");
+    let cfg = CacheConfig {
+        policy: CachePolicy::MetadataOnly,
+        ..CacheConfig::default()
+    };
+    let run = |query: &str, literal: bool| {
+        let filter = SearchFilter {
+            literal_substring: literal,
+            ..SearchFilter::default()
+        };
+        fx.service
+            .local_content_search(&fx.tenant, query, &filter, &cfg)
+            .expect("search")
+    };
+
+    for literal in [false, true] {
+        for query in ["confidential", "private"] {
+            let resp = run(query, literal);
+            assert!(
+                resp.hits.is_empty(),
+                "{query} (literal: {literal}) must not match withheld content"
+            );
+            assert_eq!(resp.total_matched, 0);
+        }
+        let summary = run("headline", literal);
+        assert_eq!(keys(&summary), vec!["ARCH-1"]);
+        assert!(
+            summary.hits[0]
+                .excerpts
+                .iter()
+                .all(|e| matches!(e.field, SearchFieldKind::Key | SearchFieldKind::Summary))
+        );
+    }
 }
 
 #[test]

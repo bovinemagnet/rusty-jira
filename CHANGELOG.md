@@ -13,6 +13,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Windows x86_64, and publishes them as a GitHub release with checksums
   ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).
 
+### Changed
+
+- The default cache policy is now `MetadataOnly`, so new sites, and a new demo workspace, keep no
+  descriptions, comments or custom fields on disk. Sites that already had a policy keep it. The
+  local cache is not encrypted yet
+  ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)), and choosing
+  `FullSelectedProjects` stores issue content on disk unencrypted. Content search in a new demo
+  workspace finds keys and summaries only
+  ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
+
 ### Fixed
 
 - Offline issue lists no longer show cached issues that do not match the view. Project lists
@@ -59,6 +69,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transition for that issue is ignored with a notice, from the buttons and from `Ctrl/Cmd+S`,
   and the **Comment** button shows **Sending…**
   ([#12](https://github.com/bovinemagnet/rusty-jira/issues/12)).
+- The `MetadataOnly` cache policy now keeps no issue content. Switching to it from
+  `FullSelectedProjects`, or reconnecting a site with it, removes cached descriptions, custom
+  fields, comments and their search entries in one step, while projects and issue metadata (key,
+  summary, status, assignee and so on) stay. Content an earlier version left in a `MetadataOnly`
+  cache is removed at start-up. Later syncs no longer keep an old description or
+  store custom fields or comments, and content search no longer returns description or comment
+  matches under this policy. Key and summary entries stay searchable. Drafts are unchanged
+  ([#17](https://github.com/bovinemagnet/rusty-jira/issues/17)).
+
+### Security
+
+- The cache database overwrites deleted content and keeps temporary tables in memory. A purge on
+  sign-out or when lowering the cache policy merges the search index, empties the write-ahead log
+  and rebuilds the database file, so purged descriptions and comments no longer remain in
+  `cache.db` or `cache.db-wal`. A failed search index merge during a purge is now reported instead
+  of ignored. On Linux and macOS the data folder is created, or tightened, to `0700` and the
+  database files to `0600`. If the local data directory cannot be found, the app exits with an
+  error instead of keeping its cache in the current directory
+  ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
 
 ## [0.0.1] - 2026-12-07
 

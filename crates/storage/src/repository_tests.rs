@@ -694,13 +694,15 @@ fn description_removed_on_server_is_cleared_from_cache_and_index() {
 }
 
 #[test]
-fn metadata_only_upsert_does_not_treat_withheld_description_as_cleared() {
+fn metadata_only_upsert_drops_a_previously_cached_description_and_custom_fields() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
-    let i = issue("1", "ARCH-1", "ARCH", "Summary", Some("retained rollout"));
+    let mut i = issue("1", "ARCH-1", "ARCH", "Summary", Some("retained rollout"));
+    i.custom_fields
+        .insert("customfield_10010".into(), serde_json::json!({"value": 5}));
     upsert(&storage, &t, std::slice::from_ref(&i));
 
-    // Under MetadataOnly the description is withheld by policy, not cleared on the server.
+    // MetadataOnly never keeps issue content, even content cached under a fuller policy.
     storage
         .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
         .expect("metadata upsert");
@@ -708,8 +710,169 @@ fn metadata_only_upsert_does_not_treat_withheld_description_as_cleared() {
         .get_issue_by_id(&t, &i.id)
         .expect("read")
         .expect("present");
-    assert_eq!(stored.description_adf, i.description_adf);
-    assert_eq!(hit_keys(&storage, &t, "\"retained\""), vec!["ARCH-1"]);
+    assert!(
+        stored.description_adf.is_none(),
+        "a cached description must not survive a MetadataOnly sync"
+    );
+    assert!(
+        stored.custom_fields.is_empty(),
+        "cached custom fields must not survive a MetadataOnly sync"
+    );
+    assert!(hits(&storage, &t, "\"retained\"").is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"summary\""), vec!["ARCH-1"]);
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn metadata_only_insert_never_stores_custom_fields() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue("1", "ARCH-1", "ARCH", "Summary", None);
+    i.custom_fields.insert(
+        "customfield_10010".into(),
+        serde_json::json!("secret estimate"),
+    );
+    storage
+        .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .expect("metadata upsert");
+    let stored = storage
+        .get_issue_by_id(&t, &i.id)
+        .expect("read")
+        .expect("present");
+    assert!(stored.custom_fields.is_empty());
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2 AND custom_fields_json = '{}'",
+            &t,
+        ),
+        1
+    );
+}
+
+#[test]
+fn metadata_only_comment_writes_remove_previously_cached_comments() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "Summary", None);
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    let old = comment("c-1", "1", "stalecomment", "Alice", "2026-02-02T00:00:00Z");
+    let other = comment("c-2", "1", "othercomment", "Bob", "2026-02-02T01:00:00Z");
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[old, other.clone()],
+        )
+        .expect("full comments");
+    assert_eq!(storage.list_comments(&t, &i.id).expect("comments").len(), 2);
+
+    // A single comment write under MetadataOnly removes that comment's cached copy.
+    storage
+        .upsert_comment(
+            &t,
+            CachePolicy::MetadataOnly,
+            &i.key,
+            &i.project_key,
+            &other,
+        )
+        .expect("metadata upsert");
+    assert!(hits(&storage, &t, "\"othercomment\"").is_empty());
+    assert_eq!(storage.list_comments(&t, &i.id).expect("comments").len(), 1);
+    assert_fts_consistent(&storage);
+
+    // A complete comment scan under MetadataOnly removes everything cached for the issue.
+    let fresh = comment("c-3", "1", "freshcomment", "Carol", "2026-02-03T00:00:00Z");
+    storage
+        .replace_issue_comments(
+            &t,
+            CachePolicy::MetadataOnly,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            std::slice::from_ref(&fresh),
+        )
+        .expect("metadata replace");
+    assert!(
+        storage
+            .list_comments(&t, &i.id)
+            .expect("comments")
+            .is_empty()
+    );
+    assert!(hits(&storage, &t, "\"stalecomment\"").is_empty());
+    assert!(hits(&storage, &t, "\"freshcomment\"").is_empty());
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2 AND source_type = 'comment'",
+            &t,
+        ),
+        0
+    );
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn purging_issue_content_keeps_metadata_and_other_tenants() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha");
+    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
+    for s in [&a1, &a2] {
+        let mut i = issue(
+            "100",
+            "ARCH-1",
+            "ARCH",
+            &format!("{} summary", s.word),
+            Some(s.word),
+        );
+        i.assignee = Some(user("u-shared", "Shared User"));
+        i.custom_fields
+            .insert("customfield_10010".into(), serde_json::json!(s.word));
+        upsert(&storage, &s.tenant, std::slice::from_ref(&i));
+    }
+    let t = &a1.tenant;
+
+    storage.purge_issue_content(t).expect("purge content");
+
+    let stored = storage
+        .get_issue_by_key(t, &IssueKey::new("ARCH-1"))
+        .expect("read")
+        .expect("issue metadata remains");
+    assert!(stored.description_adf.is_none());
+    assert!(stored.custom_fields.is_empty());
+    assert_eq!(stored.summary, "alpha summary");
+    assert_eq!(stored.status.name, "Open");
+    assert_eq!(
+        stored.assignee.map(|a| a.account_id),
+        Some(UserAccountId::new("u-shared"))
+    );
+    assert!(storage.list_comments(t, &stored.id).expect("c").is_empty());
+    assert_eq!(storage.list_projects(t).expect("projects").len(), 1);
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2 AND source_type IN ('description', 'comment')",
+            t,
+        ),
+        0
+    );
+    assert!(hits(&storage, t, "\"alphacomment\"").is_empty());
+    // Key and summary index entries are issue metadata and stay searchable.
+    assert_eq!(hit_keys(&storage, t, "\"summary\""), vec!["ARCH-1"]);
+    assert_eq!(doc_count(&storage, t), 2);
+
+    // The other tenant keeps its content.
+    assert_sees_only_own_data(&storage, &a2, &["alpha"]);
+    let other = storage
+        .get_issue_by_key(&a2.tenant, &IssueKey::new("ARCH-1"))
+        .expect("read")
+        .expect("present");
+    assert!(other.description_adf.is_some());
+    assert_eq!(other.custom_fields.len(), 1);
+    assert_eq!(hit_keys(&storage, &a2.tenant, "\"bravo\""), vec!["ARCH-1"]);
     assert_fts_consistent(&storage);
 }
 
@@ -1991,4 +2154,242 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
         "index must not retain text that is no longer in the stored comment"
     );
     assert_fts_consistent(&storage);
+}
+
+// -----------------------------------------------------------------------------
+// Hardening: pragmas, scrubbing purged content and file permissions (#16)
+// -----------------------------------------------------------------------------
+
+fn pragma_value(storage: &SqliteStorage, name: &str) -> String {
+    let conn = storage.lock_conn().expect("lock");
+    conn.query_row(&format!("PRAGMA {name}"), [], |r| {
+        r.get::<_, rusqlite::types::Value>(0)
+    })
+    .map(|v| match v {
+        rusqlite::types::Value::Integer(i) => i.to_string(),
+        rusqlite::types::Value::Text(t) => t,
+        other => format!("{other:?}"),
+    })
+    .expect("pragma")
+}
+
+#[test]
+fn opened_databases_overwrite_deleted_content_and_keep_temporary_data_in_memory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("file db");
+    assert_eq!(pragma_value(&file, "secure_delete"), "1");
+    assert_eq!(pragma_value(&file, "temp_store"), "2", "MEMORY");
+    assert_eq!(pragma_value(&file, "journal_mode"), "wal");
+
+    let memory = SqliteStorage::open_in_memory().expect("memory db");
+    assert_eq!(pragma_value(&memory, "secure_delete"), "1");
+    assert_eq!(pragma_value(&memory, "temp_store"), "2", "MEMORY");
+}
+
+/// A token no other test data contains, lower case so a leftover FTS5 term matches too.
+const SENTINEL: &str = "quokkasentinel7731";
+
+/// Whether the sentinel appears, in any case, in the bytes of `path`. A missing file holds
+/// nothing.
+fn file_contains_sentinel(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let needle = SENTINEL.as_bytes();
+    bytes
+        .to_ascii_lowercase()
+        .windows(needle.len())
+        .any(|w| w == needle)
+}
+
+/// Opens a file database holding the sentinel in a description, a comment and their search
+/// entries, and checks that the sentinel reached the files on disk.
+fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::PathBuf; 2]) {
+    let path = dir.join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("file db");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Harmless summary",
+        Some(&format!("Confidential {SENTINEL} rollout")),
+    );
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[comment(
+                "c-1",
+                "1",
+                &format!("Private {SENTINEL} remark"),
+                "Alice",
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+    let files = [path.clone(), dir.join("cache.db-wal")];
+    assert!(
+        files.iter().any(|f| file_contains_sentinel(f)),
+        "the sentinel must reach disk before the purge"
+    );
+    (storage, t, files)
+}
+
+#[test]
+fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+
+    storage.purge_tenant(&t, true).expect("purge");
+
+    // Read while the database is open: closing it would checkpoint and delete the WAL.
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    // Rebuilding the file keeps the index in step and another tenant's data intact.
+    assert_fts_consistent(&storage);
+    assert_eq!(
+        hit_keys(&storage, &other.tenant, "\"bravo\""),
+        vec!["ARCH-1"]
+    );
+    assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
+    drop(storage);
+}
+
+#[test]
+fn purging_issue_content_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+
+    storage.purge_issue_content(&t).expect("purge content");
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    assert_eq!(hit_keys(&storage, &t, "\"harmless\""), vec!["ARCH-1"]);
+    assert_eq!(
+        hit_keys(&storage, &other.tenant, "\"bravo\""),
+        vec!["ARCH-1"]
+    );
+    assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
+    assert!(
+        storage
+            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .is_some(),
+        "issue metadata remains"
+    );
+    drop(storage);
+}
+
+#[test]
+fn a_failed_fts_optimise_on_purge_is_reported() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    storage
+        .upsert_projects(
+            &t,
+            FULL,
+            &[Project {
+                id: ProjectId::new("p-1"),
+                key: ProjectKey::new("ARCH"),
+                name: "Architecture".into(),
+                project_type_key: None,
+                style: None,
+                avatar_url: None,
+                is_favourite: false,
+            }],
+        )
+        .expect("project");
+    // Without the index the optimise step cannot run; the tenant has no search entries,
+    // so nothing before it touches the index.
+    storage
+        .lock_conn()
+        .expect("lock")
+        .execute_batch("DROP TABLE search_fts")
+        .expect("drop index");
+
+    let result = storage.purge_tenant(&t, false);
+
+    assert!(
+        matches!(&result, Err(JiraError::Storage(m)) if m.contains("optimise")),
+        "{result:?}"
+    );
+    assert!(storage.list_projects(&t).expect("projects").is_empty());
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_database_and_its_directory_are_private_to_the_user() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    let path = data_dir.join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Summary", None)],
+    );
+
+    assert_eq!(mode(&data_dir), 0o700, "data directory");
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+        assert_eq!(mode(&data_dir.join(name)), 0o600, "{name}");
+    }
+    drop(storage);
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_tightens_an_existing_database_and_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    let path = data_dir.join("cache.db");
+    {
+        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let t = tenant(&storage, "acc", "site");
+        upsert(
+            &storage,
+            &t,
+            &[issue("1", "ARCH-1", "ARCH", "Summary", None)],
+        );
+    }
+    let loosen = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod")
+    };
+    loosen(&data_dir, 0o755);
+    loosen(&path, 0o644);
+
+    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let t = site("acc", "site").tenant_key();
+    upsert(
+        &storage,
+        &t,
+        &[issue("2", "ARCH-2", "ARCH", "Summary", None)],
+    );
+
+    assert_eq!(mode(&data_dir), 0o700, "data directory");
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+        assert_eq!(mode(&data_dir.join(name)), 0o600, "{name}");
+    }
+    drop(storage);
 }
