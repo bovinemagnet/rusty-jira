@@ -2985,8 +2985,8 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Asks before deleting the site's token and local data, as the Settings button does
-    /// without asking.
+    /// Asks before deleting the site's token and local data. The menu's Sign out and the
+    /// Settings **Sign Out & Purge Local Data** button both come here.
     fn on_sign_out(&mut self, _: &SignOut, window: &mut Window, cx: &mut Context<Self>) {
         let is_demo = self.connection.as_ref().is_none_or(|c| c.is_demo);
         let (message, detail) = if is_demo {
@@ -7082,11 +7082,12 @@ impl WorkspaceView {
                             )
                             .child(
                                 Button::new("purge-signout")
+                                    .debug_selector(|| "purge-signout".to_owned())
                                     .danger()
                                     .small()
                                     .label("Sign Out & Purge Local Data")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.purge_and_sign_out(window, cx);
+                                        this.on_sign_out(&SignOut, window, cx);
                                     })),
                             ),
                     ),
@@ -12537,6 +12538,79 @@ mod tests {
         ) -> Result<(), JiraError> {
             Err(JiraError::Credential("secret service locked".into()))
         }
+    }
+
+    #[gpui::test]
+    fn the_settings_purge_button_asks_before_signing_out(cx: &mut TestAppContext) {
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let mut demo = DemoWorkspace::open_with_credentials(cx, credentials.clone());
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let live_tenant = demo.read(|view| {
+            view.connection
+                .as_ref()
+                .map(|c| c.site.tenant_key())
+                .expect("connected")
+        });
+        let token_kept = |credentials: &InMemoryCredentialStore| {
+            rusty_jira_credentials::CredentialStore::load(
+                credentials,
+                &live_tenant,
+                rusty_jira_credentials::CredentialPurpose::JiraApiToken,
+            )
+            .expect("load token")
+            .is_some()
+        };
+        assert!(token_kept(&credentials), "connecting stores the token");
+        assert!(
+            !demo
+                .storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty(),
+            "connecting caches the site's projects"
+        );
+
+        demo.press("secondary-,");
+        click(&mut demo, "purge-signout".to_owned());
+        assert!(demo.cx.has_pending_prompt(), "the button asks first");
+        demo.cx.simulate_prompt_answer("Cancel");
+        demo.cx.run_until_parked();
+
+        assert!(token_kept(&credentials), "Cancel keeps the token");
+        assert!(
+            !demo
+                .storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty(),
+            "Cancel keeps the cache"
+        );
+        assert!(
+            demo.read(|view| view.connection.as_ref().is_some_and(|c| !c.is_demo)),
+            "Cancel stays on the site"
+        );
+
+        demo.press("secondary-,");
+        click(&mut demo, "purge-signout".to_owned());
+        demo.cx.simulate_prompt_answer("Sign Out & Purge");
+        wait_for_demo_loaded(&mut demo);
+
+        assert!(!token_kept(&credentials), "confirming deletes the token");
+        assert!(
+            demo.storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty(),
+            "confirming purges the cache"
+        );
     }
 
     #[gpui::test]
