@@ -2910,7 +2910,10 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
 // -----------------------------------------------------------------------------
 
 fn pragma_value(storage: &SqliteStorage, name: &str) -> String {
-    let conn = storage.lock_conn().expect("lock");
+    connection_pragma(&storage.lock_conn().expect("lock"), name)
+}
+
+fn connection_pragma(conn: &Connection, name: &str) -> String {
     conn.query_row(&format!("PRAGMA {name}"), [], |r| {
         r.get::<_, rusqlite::types::Value>(0)
     })
@@ -3702,4 +3705,57 @@ fn a_lock_left_by_a_killed_process_does_not_block_the_next_open() {
     child.0.wait().expect("wait for the child");
 
     SqliteStorage::open_file(&path).expect("open after the holder was killed");
+}
+
+// -----------------------------------------------------------------------------
+// Connection set-up (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// Asserts the settings every connection to a storage's database gets, whichever opened it.
+fn assert_connection_settings(conn: &Connection, file: bool) {
+    assert_eq!(connection_pragma(conn, "foreign_keys"), "1", "foreign_keys");
+    assert_eq!(
+        connection_pragma(conn, "busy_timeout"),
+        "5000",
+        "busy_timeout"
+    );
+    assert_eq!(
+        connection_pragma(conn, "secure_delete"),
+        "1",
+        "secure_delete"
+    );
+    assert_eq!(connection_pragma(conn, "temp_store"), "2", "temp_store");
+    let folded: String = conn
+        .query_row("SELECT rj_casefold('ÉCLAIR')", [], |r| r.get(0))
+        .expect("rj_casefold is registered");
+    assert_eq!(folded, "éclair");
+    if file {
+        assert_eq!(connection_pragma(conn, "journal_mode"), "wal");
+        assert_eq!(connection_pragma(conn, "synchronous"), "1", "NORMAL");
+    }
+}
+
+#[test]
+fn every_connection_to_a_file_database_gets_the_same_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    assert_connection_settings(&storage.lock_conn().expect("lock"), true);
+
+    let second = storage
+        .location
+        .open_connection()
+        .expect("second connection");
+    assert_connection_settings(&second, true);
+}
+
+#[test]
+fn every_connection_to_a_memory_database_gets_the_same_settings() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    assert_connection_settings(&storage.lock_conn().expect("lock"), false);
+
+    let second = storage
+        .location
+        .open_connection()
+        .expect("second connection");
+    assert_connection_settings(&second, false);
 }
