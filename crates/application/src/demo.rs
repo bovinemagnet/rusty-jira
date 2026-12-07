@@ -1740,10 +1740,70 @@ fn is_allowed_choice(field: &FieldMeta, value: &serde_json::Value) -> bool {
     }
 }
 
+/// A few synthetic notifications for the demo workspace, so the panel can be tried without
+/// a Jira site. They name demo issues and people, and are dated just before `now`.
+pub fn demo_notifications(now: chrono::DateTime<Utc>) -> Vec<IssueNotification> {
+    let notification = |key: &str,
+                        summary: &str,
+                        kinds: &[NotificationKind],
+                        (actor, name): (&str, &str),
+                        detail: Option<&str>,
+                        minutes_ago: i64| IssueNotification {
+        issue_key: IssueKey::new(key),
+        summary: summary.into(),
+        kinds: kinds.iter().copied().collect(),
+        actor_account_id: Some(UserAccountId::new(actor)),
+        actor_name: Some(name.into()),
+        detail: detail.map(str::to_owned),
+        changed_at: now - chrono::Duration::minutes(minutes_ago),
+        read_at: None,
+        updated_since_read: false,
+    };
+    vec![
+        notification(
+            "ARCH-119",
+            "Deadlock in outbox relay under load",
+            &[NotificationKind::Assigned, NotificationKind::Mentioned],
+            ("demo:mei", "Mei Lin"),
+            None,
+            4,
+        ),
+        notification(
+            "ARCH-124",
+            "Design event integration for the order lifecycle",
+            &[NotificationKind::Commented],
+            ("demo:priya", "Priya Nair"),
+            None,
+            18,
+        ),
+        notification(
+            "ARCH-116",
+            "GraphQL federation rollout",
+            &[NotificationKind::StatusChanged],
+            ("demo:tom", "Tom Okafor"),
+            Some("Status: To Do → In Progress"),
+            65,
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// Each demo notification names an issue the demo workspace has, by its summary.
+    #[tokio::test]
+    async fn demo_notifications_name_demo_issues() {
+        let demo = DemoJiraGateway::seeded();
+        for n in demo_notifications(Utc::now()) {
+            let issue = demo
+                .issue(n.issue_key.as_str())
+                .await
+                .expect("a demo issue");
+            assert_eq!(issue.summary, n.summary, "{}", n.issue_key);
+        }
+    }
 
     fn all_issues_query(jql: &str) -> IssueQuery {
         let mut q = IssueQuery::for_jql(jql);

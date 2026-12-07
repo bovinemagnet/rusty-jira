@@ -50,7 +50,7 @@ pub trait JiraGateway: Send + Sync {
             )
             .await?;
         let mut comments = page.comments;
-        comments.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        comments.sort_by_key(|c| std::cmp::Reverse(c.created_at));
         comments.truncate(max as usize);
         Ok(comments)
     }
