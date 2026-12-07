@@ -50,6 +50,10 @@ use tokio::task::AbortHandle;
 /// sends one search rather than one per letter.
 const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// What a sync says when no project is on screen or listed to stand in for one.
+const NO_PROJECT_TO_SYNC: &str =
+    "No project is selected, and none is listed, so no issues were synced.";
+
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
 
@@ -2785,19 +2789,19 @@ impl WorkspaceView {
     /// Syncs the active project: incrementally, or with `full` every issue re-read, after
     /// listing the projects again. Removed issues open in tabs, and a removed active project,
     /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
-    /// say.
+    /// say. With no project listed nothing is synced, and says so; `full` still lists the
+    /// projects again.
     fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_key) = self.active_project_key() else {
-            self.toast_banner = Some(
-                "No project is selected, so there is nothing to sync. Open a project first.".into(),
-            );
+        let project_key = self.active_project_key();
+        if project_key.is_none() && !full {
+            self.toast_banner = Some(NO_PROJECT_TO_SYNC.to_owned());
             cx.notify();
             return;
-        };
-        self.busy_label = Some(if full {
-            format!("Full resync of {project_key}…")
-        } else {
-            format!("Syncing {project_key}…")
+        }
+        self.busy_label = Some(match &project_key {
+            Some(key) if full => format!("Full resync of {key}…"),
+            Some(key) => format!("Syncing {key}…"),
+            None => "Listing projects again…".to_owned(),
         });
         self.error_banner = None;
         cx.notify();
@@ -2808,7 +2812,9 @@ impl WorkspaceView {
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
         // Away from a project's screens the key synced is a stand-in, the first one listed;
         // only a project listed before can have been removed.
-        let listed_before = self.projects.iter().any(|p| p.key == project_key);
+        let listed_before = project_key
+            .as_ref()
+            .is_some_and(|key| self.projects.iter().any(|p| &p.key == key));
         let handle = self.run_tokio(async move {
             // A complete listing removes from this device the projects Jira no longer lists,
             // the active one included; only the stored projects are returned.
@@ -2820,12 +2826,12 @@ impl WorkspaceView {
             let project_gone = listed_before
                 && matches!(
                     &listing,
-                    Some(Ok((projects, _))) if !projects.iter().any(|p| p.key == pk)
+                    Some(Ok((projects, _)))
+                        if !projects.iter().any(|p| Some(&p.key) == pk.as_ref())
                 );
-            let report = if project_gone {
-                None
-            } else {
-                Some(svc.sync_project_now(&pk, full).await)
+            let report = match &pk {
+                Some(pk) if !project_gone => Some(svc.sync_project_now(pk, full).await),
+                _ => None,
             };
             let evicted = project_gone || matches!(&report, Some(Ok(r)) if r.issues_evicted > 0);
             let removed = if evicted {
@@ -2864,6 +2870,11 @@ impl WorkspaceView {
                     None => {}
                 }
                 let tabs_notice = this.drop_removed_tabs(&removed, window, cx);
+                let Some(project_key) = project_key else {
+                    this.toast_banner = Some(format!("{NO_PROJECT_TO_SYNC}{tabs_notice}"));
+                    cx.notify();
+                    return;
+                };
                 match report {
                     None => this.leave_removed_project(&project_key, tabs_notice, window, cx),
                     Some(Ok(report)) => {
@@ -5015,6 +5026,7 @@ impl WorkspaceView {
                                     div()
                                         .id("list-chips-project-only")
                                         .debug_selector(|| "list-chips-project-only".to_owned())
+                                        .role(gpui::Role::Note)
                                         .aria_label("Status, type and sort")
                                         .aria_description(reason)
                                         .tooltip(move |window, cx| {
@@ -16492,13 +16504,17 @@ mod tests {
         );
         connect_from_settings(&mut demo, &server);
         assert_eq!(demo.read(|view| view.active_project_key()), None);
-        let requests = |demo: &DemoWorkspace| {
+        let requests = |demo: &DemoWorkspace, wanted: (&str, &str)| {
             demo.runtime
                 .block_on(server.received_requests())
                 .unwrap_or_default()
-                .len()
+                .iter()
+                .filter(|r| r.method.as_str() == wanted.0 && r.url.path() == wanted.1)
+                .count()
         };
-        let before = requests(&demo);
+        let searches = ("POST", "/rest/api/3/search/jql");
+        let listings = ("GET", "/rest/api/3/project/search");
+        let (searched, listed) = (requests(&demo, searches), requests(&demo, listings));
 
         for full in [false, true] {
             demo.update(|view| view.toast_banner = None);
@@ -16508,7 +16524,16 @@ mod tests {
             let toast = demo.read(|view| view.toast_banner.clone().unwrap_or_default());
             assert!(toast.contains("No project is selected"), "{toast}");
         }
-        assert_eq!(requests(&demo), before, "Jira was asked to sync a project");
+        assert_eq!(
+            requests(&demo, searches),
+            searched,
+            "Jira was asked to sync a project"
+        );
+        assert_eq!(
+            requests(&demo, listings),
+            listed + 1,
+            "a full resync still lists the projects again"
+        );
     }
 
     #[gpui::test]
