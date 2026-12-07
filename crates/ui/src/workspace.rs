@@ -13,7 +13,7 @@ use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
-use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, tomorrow_morning};
+use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
 use crate::notification_schedule::{CheckOutcome, CheckSchedule};
 use crate::pane_layout::{self, Pane, Row, Screen};
 use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
@@ -9513,10 +9513,10 @@ impl WorkspaceView {
                 cx,
             ))
             .child(chip(
-                "set-pause-tomorrow",
-                "Until 08:00 tomorrow",
+                "set-pause-morning",
+                "Until 08:00",
                 false,
-                |s| s.pause = NotificationPause::Until(tomorrow_morning(chrono::Local::now())),
+                |s| s.pause = NotificationPause::Until(next_morning(chrono::Local::now())),
                 cx,
             ))
             .child(chip(
@@ -18897,6 +18897,19 @@ mod tests {
         assert!(!unread_keys(&mut demo).contains(&"ARCH-124".to_owned()));
     }
 
+    /// A check stopped by a rate limit still alerts what it kept, and says it is delayed.
+    #[gpui::test]
+    fn a_failed_check_still_alerts_what_it_kept(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+        let found = demo_activity(&mut demo, "ARCH-124");
+        let limited = checked(rate_limited(), vec![found]);
+        demo.update_in(|view, _, cx| view.apply_notification_check(Ok(limited), cx));
+        assert_eq!(demo.cx.shown_system_notifications().len(), 1);
+        assert!(demo.read(|view| view.notification_status.is_some()));
+    }
+
     /// No alerts while desktop alerts are off, not yet asked about, paused, or the kind is
     /// not ticked; the panel still lists the activity.
     #[gpui::test]
@@ -18981,7 +18994,7 @@ mod tests {
     }
 
     /// The Settings › Notifications options are stored as they are clicked: desktop alerts,
-    /// the kinds, what alerts show and a pause until tomorrow morning.
+    /// the kinds, what alerts show and a pause until 08:00.
     #[gpui::test]
     fn the_notification_settings_are_stored(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
@@ -18990,7 +19003,7 @@ mod tests {
         click(&mut demo, "set-desktop-alerts-on".to_owned());
         click(&mut demo, "toggle-alert-commented".to_owned());
         click(&mut demo, "set-alert-content-key-only".to_owned());
-        click(&mut demo, "set-pause-tomorrow".to_owned());
+        click(&mut demo, "set-pause-morning".to_owned());
         let prefs = stored_preferences_when(&mut demo, "the notification settings", |prefs| {
             prefs.notifications.desktop_alerts == Some(true)
                 && !prefs.notifications.alert_kinds.commented
@@ -19151,6 +19164,23 @@ mod tests {
             .map(|tag| tag.to_string())
             .collect();
         assert_eq!(dismissed, vec!["ARCH-124"]);
+    }
+
+    /// Closing the bar leaves desktop alerts off, as Not now does.
+    #[gpui::test]
+    fn closing_the_bar_leaves_desktop_alerts_off(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_live_site(&mut demo);
+        click(&mut demo, "desktop-alert-prompt-close".to_owned());
+        assert!(demo.cx.debug_bounds("desktop-alert-prompt").is_none());
+        assert_eq!(
+            demo.read(|view| view.notification_settings.desktop_alerts),
+            Some(false)
+        );
     }
 
     /// Not now closes the bar and leaves desktop alerts off, and loading the site again does

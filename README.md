@@ -137,8 +137,8 @@ Rusty Jira checks Jira in the background, every minute by default; Settings › 
 New activity can also raise a **desktop notification**, which opens the issue when clicked. They are off until you turn them on: the first time a Jira site loads, a bar under the title bar asks once, and Settings › Notifications changes the answer. Settings also chooses:
 
 - **Notify me about:** assigned (and unassigned), mentions, comments, status changes and other updates. The panel lists every kind either way.
-- **Show in notifications:** the issue key only, the key and summary (the default), or also who made the change. Desktop notifications can appear on a locked screen, so this is a privacy choice.
-- **Pause notifications:** for an hour, until 08:00 tomorrow, or until resumed. While paused, Rusty Jira does not check Jira or show desktop notifications, and the bell is struck through. Resuming catches up on up to 24 hours.
+- **Show in notifications:** the issue key only, the key and summary (the default), or also who made the change. Desktop notifications can appear on a locked screen, so this is a privacy choice. A notification that also covers a kind you left out shows neither the detail nor who made the change.
+- **Pause notifications:** for an hour, until 08:00, or until resumed. While paused, Rusty Jira does not check Jira or show desktop notifications, and the bell is struck through. Resuming catches up on up to 24 hours.
 
 On macOS, desktop notifications only work when Rusty Jira runs from an app bundle (`Rusty Jira.app`); the release's bare binary cannot show them, and Settings says so.
 

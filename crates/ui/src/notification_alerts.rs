@@ -43,17 +43,20 @@ fn alert(activity: &NewActivity, settings: &NotificationSettings) -> Option<Desk
     if kinds.is_empty() {
         return None;
     }
+    // The detail and actor describe the newest change, which may be of a kind left out.
+    let whole = kinds.len() == activity.kinds.len();
     let n = &activity.notification;
     let key = n.issue_key.as_str();
     let mut body = vec![kinds.join(", ")];
     let title = match settings.alert_content {
         AlertContent::KeyOnly => key.to_owned(),
         AlertContent::KeyAndSummary | AlertContent::KeySummaryAndActor => {
-            body.extend(n.detail.clone());
+            body.extend(n.detail.clone().filter(|_| whole));
             format!("{key}: {}", n.summary)
         }
     };
     if settings.alert_content == AlertContent::KeySummaryAndActor
+        && whole
         && let Some(actor) = &n.actor_name
     {
         body.push(format!("by {actor}"));
@@ -65,17 +68,22 @@ fn alert(activity: &NewActivity, settings: &NotificationSettings) -> Option<Desk
     })
 }
 
-/// When a pause "until tomorrow" ends: 08:00 on the day after `now`, in `now`'s time zone.
-/// Should that time not exist (a clock change), it ends a day after `now`.
-pub fn tomorrow_morning<Tz: TimeZone>(now: DateTime<Tz>) -> DateTime<Utc> {
-    now.date_naive()
-        .succ_opt()
-        .and_then(|day| day.and_hms_opt(8, 0, 0))
-        .and_then(|morning| now.timezone().from_local_datetime(&morning).earliest())
-        .map_or_else(
-            || now.with_timezone(&Utc) + Duration::days(1),
-            |morning| morning.with_timezone(&Utc),
-        )
+/// When a pause "until 08:00" ends: the next 08:00 after `now`, in `now`'s time zone. Should
+/// that time not exist (a clock change), it ends a day after `now`.
+pub fn next_morning<Tz: TimeZone>(now: DateTime<Tz>) -> DateTime<Utc> {
+    let at_eight = |day: chrono::NaiveDate| {
+        day.and_hms_opt(8, 0, 0)
+            .and_then(|morning| now.timezone().from_local_datetime(&morning).earliest())
+    };
+    let today = now.date_naive();
+    let next = match at_eight(today) {
+        Some(morning) if morning > now => Some(morning),
+        _ => today.succ_opt().and_then(at_eight),
+    };
+    next.map_or_else(
+        || now.with_timezone(&Utc) + Duration::days(1),
+        |morning| morning.with_timezone(&Utc),
+    )
 }
 
 /// Whether desktop alerts can be shown. macOS shows them only for an app run from its
@@ -167,6 +175,20 @@ mod tests {
         );
     }
 
+    /// An alert whose activity includes an unticked kind shows no detail or actor, since they
+    /// may describe that kind: unticking status changes hides the statuses too.
+    #[test]
+    fn an_unticked_kind_hides_the_detail() {
+        let mut settings = on(AlertContent::KeySummaryAndActor);
+        settings.alert_kinds.status_changed = false;
+        let found = [activity(&[
+            NotificationKind::StatusChanged,
+            NotificationKind::Commented,
+        ])];
+        let alerts = desktop_alerts(&found, &settings, Utc::now());
+        assert_eq!(alerts[0].body, "Commented");
+    }
+
     /// Only the kinds ticked raise an alert, and the alert names only those.
     #[test]
     fn only_the_kinds_ticked_raise_an_alert() {
@@ -205,9 +227,10 @@ mod tests {
         assert_eq!(desktop_alerts(&found, &resumed, now).len(), 1);
     }
 
-    /// "Until tomorrow" pauses until 08:00 the next day, local time.
+    /// "Until 08:00" pauses until the next 08:00, local time: the next day's in the evening,
+    /// the same day's after midnight.
     #[test]
-    fn until_tomorrow_means_eight_the_next_morning() {
+    fn until_eight_means_the_next_eight_oclock() {
         let sydney = FixedOffset::east_opt(10 * 3600).expect("offset");
         let evening = sydney
             .with_ymd_and_hms(2026, 12, 8, 21, 30, 0)
@@ -217,19 +240,18 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 9, 8, 0, 0)
             .single()
             .expect("time");
-        assert_eq!(tomorrow_morning(evening), morning.with_timezone(&Utc));
+        assert_eq!(next_morning(evening), morning.with_timezone(&Utc));
         let after_midnight = sydney
             .with_ymd_and_hms(2026, 12, 9, 0, 30, 0)
             .single()
             .expect("time");
-        let next_morning = sydney
+        assert_eq!(next_morning(after_midnight), morning.with_timezone(&Utc));
+        let at_eight = morning;
+        let following = sydney
             .with_ymd_and_hms(2026, 12, 10, 8, 0, 0)
             .single()
             .expect("time");
-        assert_eq!(
-            tomorrow_morning(after_midnight),
-            next_morning.with_timezone(&Utc)
-        );
+        assert_eq!(next_morning(at_eight), following.with_timezone(&Utc));
     }
 
     /// macOS shows notifications only for an app run from its bundle; elsewhere they are

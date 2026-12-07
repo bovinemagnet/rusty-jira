@@ -50,7 +50,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#32](https://github.com/bovinemagnet/rusty-jira/issues/32), ADR-012). They are off until
   turned on: a bar asks once when a Jira site first loads. Settings › Notifications chooses which
   kinds raise one, whether they show the issue key only, the key and summary, or also who made the
-  change, and pauses notifications for an hour, until 08:00 tomorrow or until resumed, which stops
+  change, and pauses notifications for an hour, until 08:00 or until resumed, which stops
   checks too. On macOS they need Rusty Jira to run from an app bundle.
 
 ### Changed
