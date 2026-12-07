@@ -42,6 +42,15 @@ The endpoints, `nextPageToken` paging, the changelog's oldest-first order with `
 - The `[~accountid:…]` form of a mention in a description's changelog text is not documented. Detection of description mentions depends on it; comment mentions use the ADF and do not.
 - Because each check reads at most 200 issues, and the window is capped at 24 hours, activity beyond either bound is not reported.
 
+## Decision update: desktop alerts and pausing (2026-12-08)
+
+- **Alerts.** New activity can raise a desktop alert through gpui's system notifications (`App::show_system_notification`), one per issue, tagged with the issue key so later activity on the issue replaces its alert. Clicking an alert opens the issue, but only if it is among the current site's notifications. Leaving a site withdraws the alerts posted for it.
+- **What raises one.** A check reports the activity it kept with the kinds that check found, not every kind gathered while the notification was unread, so an alert names only what is new. A check stopped by a failure still reports what it kept, since the next check will not find it again. The panel lists every kind; Settings › Notifications chooses which kinds raise an alert (assigned, which includes unassigned; mentions; comments; status changes; other updates).
+- **Content.** Alerts can appear on a locked screen, so Settings chooses what they show: the issue key and the kinds only; the key, summary and what changed (the default); or all of that and who changed it. Alert text is never logged.
+- **Asking first.** Desktop alerts are off until the user turns them on. The first time a live site loads online, a non-modal bar asks; asking is recorded as off, so the bar shows once per site and ignoring it leaves alerts off. The demo workspace never asks.
+- **Availability.** gpui shows macOS notifications only for an app run from its `.app` bundle, and the release ships a bare binary. Where alerts cannot show, Rusty Jira neither asks nor posts, and Settings says why. Windows and Linux delivery have not yet been verified on those platforms. The app sets its identity (`App::set_app_identity`) at start-up, which Windows needs for notifications.
+- **Pausing.** Notifications can be paused for an hour, until 08:00 the next morning (local time; a day later if that time does not exist), or until resumed. While paused, the check loop sends no checks and leaves any back-off as it is, and no alerts are posted. After the pause the next check covers the time since the last complete check, so activity during a pause of up to 24 hours is caught up, and may raise several alerts at once.
+
 ## Consequences
 
 - Notifications arrive within one interval of the change while checks succeed, not at once.
