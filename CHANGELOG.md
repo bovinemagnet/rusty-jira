@@ -249,6 +249,44 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   issue's id from Jira's answer, not the issue key, and issues read from Jira no longer claim
   that every action is permitted
   ([#67](https://github.com/bovinemagnet/rusty-jira/issues/67)).
+- A cache policy or saved view that could not be stored is no longer shown as saved
+  ([#28](https://github.com/bovinemagnet/rusty-jira/issues/28)). Settings shows a picked policy,
+  and the next connection uses it, only once it has been stored; if storing fails, the error is
+  shown and Settings keeps the previous policy. A view is listed in the sidebar only once it has
+  been stored; if storing fails, the error is shown and the name typed is kept for a retry.
+- Switching Releases or Hierarchy quickly from one project to another no longer lets the
+  slower load of the first project replace the second's
+  ([#26](https://github.com/bovinemagnet/rusty-jira/issues/26)). Each load is dropped once a
+  newer one starts. Opening either screen for another project also starts it afresh: Hierarchy
+  expands that project's first epic instead of keeping the previous project's, and Releases
+  selects that project's release, shows its unarchived releases and hides its done issues.
+  Reloading the project already shown keeps its selection.
+- Hierarchy finds epics by the hierarchy level Jira gives their issue type, not by the English
+  name "Epic", so sites in other languages, or with renamed types, get a hierarchy
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). A type at level 1 is an epic
+  whatever it is called. Issues cached before this change have no level stored, and are taken
+  as epics by the name "Epic" until they are next read from Jira.
+- The priority picker offers the priorities the issue's edit screen allows, read from Jira when
+  the picker opens, rather than a fixed list of five
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). A site's own priorities can
+  now be chosen. If the edit screen has no priority, or the priorities cannot be read, the
+  picker says so instead of offering any. The check against the edit screen before saving is
+  unchanged.
+- The Status, Type and Sort chips are shown only on project lists, the only lists they change
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). On My Work, saved views,
+  custom JQL, Recent and Favourites they could be clicked but did nothing; there, the chip row
+  now says "Status, type and sort: project lists only", with the reason in its tooltip and
+  accessible description. The JQL chip and the local filter still work on every list.
+- Sync no longer falls back to a project called "ARCH" when no project is listed
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). Away from a project, Sync and
+  Full resync still act on the first project listed. With none listed, or before the projects
+  have loaded at start-up, they say that no project is selected and sync no issues; Full
+  resync still lists the projects again.
+- At start-up, before the workspace has loaded, the title bar no longer shows a made-up demo
+  site and person, and the status bar no longer says "Connected"
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). The title bar names the saved
+  site being connected to, or the app, with no avatar, and the status bar says "Loading…" until
+  the first workspace is shown.
 - Local search is bounded, splits words as the index does, and ranks before it limits
   ([#72](https://github.com/bovinemagnet/rusty-jira/issues/72)):
   - Only the first 256 characters and 16 terms of a query are searched, so a pasted wall of

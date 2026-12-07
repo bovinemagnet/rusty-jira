@@ -1247,6 +1247,23 @@ impl WorkspaceService {
             .await
     }
 
+    /// The priorities `key` may be set to, in Jira's order: the allowed values of `priority`
+    /// on the issue's edit screen (`editmeta`). `None` when the edit screen has no priority,
+    /// so it cannot be changed. Not read offline, where edits are not sent.
+    pub async fn priority_choices(&self, key: &IssueKey) -> Result<Option<Vec<String>>, JiraError> {
+        let (_, _, offline, _, gateway) = self.session_parts().await;
+        if offline {
+            return Err(JiraError::Offline {
+                operation: format!("read the priorities of {key}"),
+            });
+        }
+        let mut meta = gateway.edit_meta(key.as_str()).await?;
+        Ok(meta
+            .fields
+            .remove("priority")
+            .map(|field| field.allowed_values))
+    }
+
     /// Saves changed fields to Jira with best-effort conflict detection (ADR-008)
     /// and refreshes the authoritative issue afterwards (PRD Section 7.2).
     ///
@@ -5937,6 +5954,90 @@ mod tests {
         )
         .await
         .expect("valid edit");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn priority_choices_are_the_sites_editmeta_allowed_values() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fields": {
+                    "priority": {
+                        "name": "Priority",
+                        "allowedValues": [
+                            { "id": "10", "name": "P0 - Drop everything" },
+                            { "id": "11", "name": "P1" },
+                            { "id": "12", "name": "Whenever" }
+                        ]
+                    }
+                }
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+
+        let choices = svc
+            .priority_choices(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("editmeta read");
+
+        assert_eq!(
+            choices,
+            Some(vec![
+                "P0 - Drop everything".to_owned(),
+                "P1".to_owned(),
+                "Whenever".to_owned()
+            ]),
+            "in Jira's order"
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_choices_are_none_when_priority_is_not_editable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fields": { "summary": { "name": "Summary", "required": true } }
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+
+        let choices = svc
+            .priority_choices(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("editmeta read");
+
+        assert_eq!(choices, None);
+    }
+
+    #[tokio::test]
+    async fn priority_choices_are_not_read_offline() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "fields": {} })))
+            .with_priority(1)
+            .expect(0)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.set_offline(true).await;
+
+        let err = svc
+            .priority_choices(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect_err("offline");
+
+        assert!(matches!(err, JiraError::Offline { .. }), "{err:?}");
         server.verify().await;
     }
 

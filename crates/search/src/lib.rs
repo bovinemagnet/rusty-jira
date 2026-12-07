@@ -466,6 +466,7 @@ mod tests {
                 id: "1".into(),
                 name: "Task".into(),
                 subtask: false,
+                hierarchy_level: None,
             },
             priority: None,
             assignee: None,

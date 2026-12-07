@@ -56,6 +56,7 @@ fn issue(id: &str, key: &str, project: &str, summary: &str, desc: Option<&str>) 
             id: "10001".into(),
             name: "Task".into(),
             subtask: false,
+            hierarchy_level: None,
         },
         priority: None,
         assignee: None,
@@ -1587,6 +1588,45 @@ fn search_filters_narrow_by_project_status_assignee_and_field() {
 }
 
 #[test]
+fn cached_issue_types_keep_their_hierarchy_level_and_older_rows_still_read() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut epic = issue("1", "ARCH-1", "ARCH", "Épica de pagos", None);
+    epic.issue_type = IssueType {
+        id: "10000".into(),
+        name: "Épica".into(),
+        subtask: false,
+        hierarchy_level: Some(1),
+    };
+    let older = issue("2", "ARCH-2", "ARCH", "Cached earlier", None);
+    upsert(&storage, &t, &[epic, older]);
+    // A row stored before hierarchy levels were recorded.
+    storage
+        .lock_conn()
+        .expect("lock")
+        .execute(
+            "UPDATE issues SET issue_type_json = ?1 WHERE issue_key = 'ARCH-2'",
+            params![r#"{"id":"10000","name":"Epic","subtask":false}"#],
+        )
+        .expect("store an older row");
+
+    let read = |key: &str| {
+        storage
+            .get_issue_by_key(&t, &IssueKey::new(key))
+            .expect("read")
+            .expect("cached")
+            .issue_type
+    };
+    let epic = read("ARCH-1");
+    assert_eq!(epic.hierarchy_level, Some(1));
+    assert!(epic.is_epic());
+    let older = read("ARCH-2");
+    assert_eq!(older.name, "Epic", "not replaced by the Task stand-in");
+    assert_eq!(older.hierarchy_level, None);
+    assert!(older.is_epic());
+}
+
+#[test]
 fn search_filter_narrows_by_issue_type_name() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
@@ -1596,6 +1636,7 @@ fn search_filter_narrows_by_issue_type_name() {
         id: "10004".into(),
         name: "Bug".into(),
         subtask: false,
+        hierarchy_level: None,
     };
     upsert(&storage, &t, &[task, bug]);
 
@@ -1898,6 +1939,7 @@ fn with_type(mut i: Issue, name: &str) -> Issue {
         id: name.to_lowercase(),
         name: name.into(),
         subtask: false,
+        hierarchy_level: None,
     };
     i
 }
