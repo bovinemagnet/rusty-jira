@@ -531,7 +531,10 @@ impl Drop for PooledReader<'_> {
 }
 
 /// The local cache database. Clones share one database, its connections and, for a file
-/// database, its instance lock, which are all closed when the last clone is dropped.
+/// database, its instance lock. Dropping the last clone finishes the queued writes, joins
+/// the writer thread and closes the connections, then releases the lock. An async read that
+/// was dropped but is still stopping holds a clone of its own, so the storage then closes
+/// when that read ends (ADR-011).
 #[derive(Clone)]
 pub struct SqliteStorage {
     inner: Arc<StorageInner>,

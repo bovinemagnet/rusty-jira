@@ -4417,6 +4417,11 @@ async fn dropping_a_running_async_read_interrupts_it_and_the_next_read_on_its_co
     gate.arrivals(1).await;
     running.abort();
     assert!(running.await.is_err_and(|e| e.is_cancelled()));
+    assert_eq!(
+        storage.inner.readers.permits.available_permits(),
+        READERS - 1,
+        "the dropped read keeps its permit until its statement has stopped"
+    );
     gate.open();
 
     let held = tokio::time::timeout(HANG_GUARD, outcomes.recv())
@@ -4837,11 +4842,67 @@ fn writes_fail_once_the_writer_has_stopped() {
             .await;
         assert!(matches!(crashed, Err(JiraError::Storage(_))), "{crashed:?}");
 
-        let next = tokio::time::timeout(HANG_GUARD, storage.write(|_tx| Ok(())))
+        // Spawned, as the UI spawns storage calls, so its future must be `Send`.
+        let next = tokio::spawn({
+            let storage = storage.clone();
+            async move { storage.write(|_tx| Ok(())).await }
+        });
+        let next = tokio::time::timeout(HANG_GUARD, next)
             .await
-            .expect("a later write is answered");
+            .expect("a later write is answered")
+            .expect("write task");
         assert!(matches!(next, Err(JiraError::Storage(_))), "{next:?}");
     });
+}
+
+#[test]
+fn dropping_the_writer_waits_for_its_thread_to_stop() {
+    let conn = Arc::new(Mutex::new(
+        Connection::open_in_memory().expect("connection"),
+    ));
+    let writer = Writer::start(Arc::clone(&conn)).expect("start the writer");
+    drop(writer);
+    assert_eq!(
+        Arc::strong_count(&conn),
+        1,
+        "the thread had stopped and let go of the connection when the drop returned"
+    );
+}
+
+/// A dropped read that is still stopping holds the storage open, instance lock included,
+/// until it ends; it is never cut short.
+#[test]
+fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("open");
+    tenant(&storage, "acc", "site");
+    let gate = Gate::new();
+    install_hold(&storage, &gate);
+    let runtime = current_thread_runtime(READERS + 1);
+    runtime.block_on(async {
+        let running = tokio::spawn({
+            let storage = storage.clone();
+            async move { storage.read(held_query).await }
+        });
+        gate.arrivals(1).await;
+        running.abort();
+        assert!(running.await.is_err_and(|e| e.is_cancelled()));
+    });
+
+    drop(storage);
+    assert!(
+        matches!(
+            SqliteStorage::open_file(&path),
+            Err(JiraError::AlreadyRunning { .. })
+        ),
+        "the read that is still stopping holds the storage open"
+    );
+    gate.open();
+    // Dropping the runtime waits for its blocking jobs, the stopping read among them.
+    drop(runtime);
+    SqliteStorage::open_file(&path).expect("the file reopens once the read has ended");
+    assert!(!gate.gave_up());
 }
 
 /// The scrub after a sync purge waits for a running async read too, then scrubs.
