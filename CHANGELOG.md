@@ -31,6 +31,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Double-clicking a divider restores its pane's default width, and View › Reset layout restores
   them all. Widths stay within each pane's limits and are saved for each site and account
   ([#21](https://github.com/bovinemagnet/rusty-jira/issues/21)).
+- Settings › Layout has three options for the resizable panes
+  ([#21](https://github.com/bovinemagnet/rusty-jira/issues/21)). **Sidebar width** is the same on
+  every screen or kept per screen. **Remember pane widths between sessions** can be turned off, so
+  every start uses the default layout. **Collapse panes dragged past their minimum**, off by default,
+  lets a pane collapse to its divider when dragged, or narrowed from the keyboard, past its minimum;
+  double-clicking the divider, dragging it back out or View › Reset layout opens it again, and
+  `Ctrl/Cmd+B` does so for the sidebar.
 
 ### Changed
 

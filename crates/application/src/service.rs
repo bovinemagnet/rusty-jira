@@ -7427,6 +7427,7 @@ mod tests {
                 issue_panel: 640,
                 ..PaneWidths::default()
             },
+            layout: rusty_jira_domain::LayoutSettings::default(),
         }
     }
 

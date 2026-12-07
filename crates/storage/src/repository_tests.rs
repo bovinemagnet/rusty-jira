@@ -2681,6 +2681,11 @@ fn preferences_default_until_saved() {
             issue_panel: 640,
             ..PaneWidths::default()
         },
+        layout: rusty_jira_domain::LayoutSettings {
+            sidebar_width: rusty_jira_domain::SidebarWidth::PerScreen,
+            remember_pane_widths: false,
+            collapse_past_minimum: true,
+        },
     };
     storage.save_preferences(&t, &prefs).expect("save");
     assert_eq!(storage.load_preferences(&t).expect("load"), prefs);

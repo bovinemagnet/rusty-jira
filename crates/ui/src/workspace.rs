@@ -298,6 +298,8 @@ pub struct WorkspaceView {
     sidebar_collapsed: bool,
     /// The widths the user gave the resizable panes, as stored in the preferences (#21).
     pane_widths: PaneWidths,
+    /// The Settings › Layout options for the resizable panes.
+    layout: LayoutSettings,
     /// Whether a pane divider is being dragged, so the release that ends it saves the widths.
     pane_drag_active: bool,
     /// The project most recently shown as a list, Releases or Hierarchy, which the rail's
@@ -709,6 +711,7 @@ impl WorkspaceView {
             coverage: None,
             sidebar_collapsed: false,
             pane_widths: PaneWidths::default(),
+            layout: LayoutSettings::default(),
             pane_drag_active: false,
             last_project_key: None,
             expanded_projects: HashSet::new(),
@@ -949,6 +952,41 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Sets the Settings › Layout sidebar option, keeping the sidebar's width on screen, and
+    /// stores it.
+    fn set_sidebar_width_setting(
+        &mut self,
+        setting: SidebarWidth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_widths =
+            pane_layout::with_sidebar_width(&self.pane_widths, setting, self.pane_screen());
+        self.layout.sidebar_width = setting;
+        self.save_layout(window, cx);
+        cx.notify();
+    }
+
+    /// Sets whether pane widths are remembered between sessions, and stores it; turning it on
+    /// stores the widths on screen.
+    fn set_remember_pane_widths(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.remember_pane_widths = on;
+        self.save_layout(window, cx);
+        cx.notify();
+    }
+
+    /// Sets whether panes collapse when dragged past their minimum, and stores it; turning it
+    /// off opens every collapsed pane at its default width.
+    fn set_collapse_past_minimum(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.collapse_past_minimum = on;
+        if !on {
+            self.pane_widths = pane_layout::expanded(&self.pane_widths);
+        }
+        self.hierarchy_state.keep_graph_scroll();
+        self.save_layout(window, cx);
+        cx.notify();
+    }
+
     /// The project a sync acts on: the one on screen, else the first listed as a stand-in;
     /// `None` when no project is listed.
     fn active_project_key(&self) -> Option<ProjectKey> {
@@ -1155,6 +1193,7 @@ impl WorkspaceView {
         self.row_menu = None;
         self.release_menu = None;
         self.pane_widths = PaneWidths::default();
+        self.layout = LayoutSettings::default();
         self.releases_state = ReleasesState::default();
         self.release_zooms.clear();
         self.hierarchy_state = HierarchyState::default();
@@ -1300,7 +1339,12 @@ impl WorkspaceView {
                 this.coverage = coverage;
                 this.density = prefs.density;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
-                this.pane_widths = prefs.pane_widths;
+                this.layout = prefs.layout;
+                this.pane_widths = if prefs.layout.remember_pane_widths {
+                    prefs.pane_widths
+                } else {
+                    PaneWidths::default()
+                };
                 this.theme_preference = prefs.theme;
                 apply_theme_preference(prefs.theme, Some(window), cx);
                 this.busy_label = None;
@@ -1572,9 +1616,15 @@ impl WorkspaceView {
     ) {
         let opening = self.active_view != ActiveView::Hierarchy(project_key.clone());
         if opening && !self.dialog_open() {
-            // The tree takes focus, so its arrow keys work without a click first. A reload of
-            // the hierarchy shown leaves focus where it is, such as in the tree filter.
-            window.focus(&self.tree_focus_handle, cx);
+            // The tree takes focus, so its arrow keys work without a click first, unless it is
+            // collapsed. A reload of the hierarchy shown leaves focus where it is, such as in
+            // the tree filter.
+            let target = if self.hierarchy_tree_collapsed() {
+                &self.focus_handle
+            } else {
+                &self.tree_focus_handle
+            };
+            window.focus(target, cx);
         }
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
@@ -3569,7 +3619,8 @@ impl WorkspaceView {
     /// Where keyboard focus goes when nothing more specific holds it, as when a dialog closes:
     /// the tree on Hierarchy, so its arrow keys work at once, and the workspace elsewhere.
     fn home_focus(&self) -> &FocusHandle {
-        if matches!(self.active_view, ActiveView::Hierarchy(_)) {
+        if matches!(self.active_view, ActiveView::Hierarchy(_)) && !self.hierarchy_tree_collapsed()
+        {
             &self.tree_focus_handle
         } else {
             &self.focus_handle
@@ -3587,6 +3638,10 @@ impl WorkspaceView {
     ) {
         if self.dialog_open() {
             return;
+        }
+        if matches!(self.active_view, ActiveView::Hierarchy(_)) && self.hierarchy_tree_collapsed() {
+            // The filter is in the tree, which opens so the filter can take focus.
+            self.reset_pane(Pane::Side, window, cx);
         }
         let filter = match self.active_view {
             ActiveView::Releases(_) => return,
@@ -3823,9 +3878,6 @@ impl WorkspaceView {
         self.toggle_sidebar(window, cx);
     }
 
-    /// Shows or hides the sidebar panel and stores the choice in the tenant's preferences,
-    /// keeping the rest of them. The save is a write, so it is left to finish rather than
-    /// superseded.
     /// The screen whose panes are shown, for their widths.
     fn pane_screen(&self) -> Screen {
         match self.active_view {
@@ -3840,10 +3892,28 @@ impl WorkspaceView {
         !(matches!(self.active_view, ActiveView::Releases(_)) && self.releases_state.focus_timeline)
     }
 
+    /// Whether the Hierarchy tree is collapsed, whichever screen is shown.
+    fn hierarchy_tree_collapsed(&self) -> bool {
+        let widths = pane_layout::for_screen(&self.pane_widths, &self.layout, Screen::Hierarchy);
+        pane_layout::is_collapsed(&widths, Pane::Side, Screen::Hierarchy)
+    }
+
+    /// The stored widths as the shown screen uses them, with its own sidebar width when each
+    /// screen has one.
+    fn shown_widths(&self) -> PaneWidths {
+        pane_layout::for_screen(&self.pane_widths, &self.layout, self.pane_screen())
+    }
+
+    /// Stores `shown`, the shown screen's widths after a change.
+    fn set_shown_widths(&mut self, shown: PaneWidths) {
+        self.pane_widths =
+            pane_layout::store(&self.pane_widths, &shown, &self.layout, self.pane_screen());
+    }
+
     /// The pane widths to draw in a window `window_width` pixels wide.
     fn fitted_panes(&self, window_width: f32) -> pane_layout::Fitted {
         pane_layout::fit(
-            &self.pane_widths,
+            &self.shown_widths(),
             self.pane_screen(),
             window_width,
             !self.sidebar_collapsed,
@@ -3855,7 +3925,7 @@ impl WorkspaceView {
     fn on_pane_drag_move(
         &mut self,
         event: &gpui::DragMoveEvent<PaneDrag>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let PaneDrag(pane) = *event.drag(cx);
@@ -3865,18 +3935,41 @@ impl WorkspaceView {
             left: f32::from(bounds.left()) + pane_layout::RAIL_WIDTH,
             right: f32::from(bounds.right()),
         };
+        let shown = self.shown_widths();
         let widths = pane_layout::dragged(
-            &self.pane_widths,
+            &shown,
             pane,
             self.pane_screen(),
             f32::from(event.event.position.x),
             row,
             !self.sidebar_collapsed,
+            self.layout.collapse_past_minimum,
         );
-        if widths != self.pane_widths {
+        if widths != shown {
             self.hierarchy_state.keep_graph_scroll();
-            self.pane_widths = widths;
+            self.set_shown_widths(widths);
+            self.release_focus_from_collapsed_pane(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Moves keyboard focus to the workspace when the side pane holding it has collapsed, as
+    /// focus in a pane that is no longer drawn would stop the workspace's shortcuts working.
+    fn release_focus_from_collapsed_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let screen = self.pane_screen();
+        if !pane_layout::is_collapsed(&self.shown_widths(), Pane::Side, screen) {
+            return;
+        }
+        let holds_focus = match screen {
+            Screen::Issues => self.inspector_focus_handle.contains_focused(window, cx),
+            Screen::Hierarchy => {
+                self.tree_focus_handle.contains_focused(window, cx)
+                    || self.tree_filter_input.focus_handle(cx).is_focused(window)
+            }
+            Screen::Releases => false,
+        };
+        if holds_focus {
+            window.focus(self.home_focus(), cx);
         }
     }
 
@@ -3886,16 +3979,19 @@ impl WorkspaceView {
         if pane == Pane::Side && !self.side_pane_shown() {
             return;
         }
-        self.pane_widths = pane_layout::stepped(
-            &self.pane_widths,
+        let widths = pane_layout::stepped(
+            &self.shown_widths(),
             pane,
             self.pane_screen(),
             by,
             f32::from(window.viewport_size().width),
             !self.sidebar_collapsed,
+            self.layout.collapse_past_minimum,
         );
+        self.set_shown_widths(widths);
+        self.release_focus_from_collapsed_pane(window, cx);
         self.hierarchy_state.keep_graph_scroll();
-        self.save_pane_widths(window, cx);
+        self.save_layout(window, cx);
         cx.notify();
     }
 
@@ -3934,15 +4030,16 @@ impl WorkspaceView {
     fn on_reset_layout(&mut self, _: &ResetLayout, window: &mut Window, cx: &mut Context<Self>) {
         self.pane_widths = PaneWidths::default();
         self.hierarchy_state.keep_graph_scroll();
-        self.save_pane_widths(window, cx);
+        self.save_layout(window, cx);
         cx.notify();
     }
 
     /// Gives `pane` on the screen shown its default width, and stores it.
     fn reset_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane_widths = pane_layout::reset(&self.pane_widths, pane, self.pane_screen());
+        let widths = pane_layout::reset(&self.shown_widths(), pane, self.pane_screen());
+        self.set_shown_widths(widths);
         self.hierarchy_state.keep_graph_scroll();
-        self.save_pane_widths(window, cx);
+        self.save_layout(window, cx);
         cx.notify();
     }
 
@@ -3950,27 +4047,34 @@ impl WorkspaceView {
     /// stores the widths it left. A release with no drag under way does nothing.
     fn end_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.pane_drag_active) {
-            self.save_pane_widths(window, cx);
+            self.save_layout(window, cx);
         }
     }
 
-    /// Stores the pane widths in the tenant's preferences, keeping the rest of them. Called when
-    /// a drag ends rather than as it moves. The save is a write, so it is left to finish rather
-    /// than superseded.
-    fn save_pane_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let widths = self.pane_widths;
+    /// Stores the layout in the tenant's preferences in one save, keeping the rest of them: the
+    /// Settings › Layout options, whether the sidebar is shown, and the pane widths unless they
+    /// are not to be remembered. Called when a drag ends rather than as it moves. The save is a
+    /// write, so it is left to finish rather than superseded.
+    fn save_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.layout;
+        let sidebar_collapsed = self.sidebar_collapsed;
+        let widths = layout.remember_pane_widths.then_some(self.pane_widths);
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
             let mut prefs = svc.load_preferences().await?;
-            prefs.pane_widths = widths;
+            prefs.layout = layout;
+            prefs.sidebar_collapsed = sidebar_collapsed;
+            if let Some(widths) = widths {
+                prefs.pane_widths = widths;
+            }
             svc.save_preferences(&prefs).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {
                 if let Some(Err(error)) = this.task_output(joined) {
-                    tracing::warn!(%error, "pane widths were not saved");
-                    this.record_error("The pane widths could not be saved.".into());
+                    tracing::warn!(%error, "layout was not saved");
+                    this.record_error("The layout could not be saved.".into());
                     cx.notify();
                 }
             });
@@ -3978,7 +4082,8 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// `content` at `width`, with the divider that resizes it on its `edge`.
+    /// `content` at `width`, with the divider that resizes it on its `edge`. A collapsed pane
+    /// shows only its divider.
     fn resizable_pane(
         &self,
         pane: Pane,
@@ -3997,6 +4102,7 @@ impl WorkspaceView {
                 ("pane-side", "divider-side", "Resize hierarchy tree")
             }
         };
+        let collapsed = pane_layout::is_collapsed(&self.shown_widths(), pane, self.pane_screen());
         div()
             .debug_selector(move || pane_selector.to_owned())
             .relative()
@@ -4005,7 +4111,7 @@ impl WorkspaceView {
             .w(px(width))
             .flex()
             .flex_row()
-            .child(content)
+            .when(!collapsed, |this| this.child(content))
             .child(
                 resize_handle::<PaneDrag, PaneDrag>(divider_selector, gpui::Axis::Horizontal)
                     .inside(edge)
@@ -4020,8 +4126,23 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Shows or hides the sidebar panel and stores the choice in the tenant's preferences,
+    /// keeping the rest of them. A collapsed sidebar is shown at its default width instead. The
+    /// save is a write, so it is left to finish rather than superseded.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hierarchy_state.keep_graph_scroll();
+        let screen = self.pane_screen();
+        if pane_layout::is_collapsed(&self.shown_widths(), Pane::Sidebar, screen) {
+            self.sidebar_collapsed = false;
+            self.set_shown_widths(pane_layout::reset(
+                &self.shown_widths(),
+                Pane::Sidebar,
+                screen,
+            ));
+            self.save_layout(window, cx);
+            cx.notify();
+            return;
+        }
         self.sidebar_collapsed = !self.sidebar_collapsed;
         let collapsed = self.sidebar_collapsed;
         let svc = self.service.clone();
@@ -8668,6 +8789,8 @@ impl WorkspaceView {
                                 ),
                             ),
                     )
+                    .child(caption_label("LAYOUT", pal))
+                    .child(self.render_layout_settings(pal, cx))
                     .child(caption_label("CACHE POLICY", pal))
                     .child(
                         div()
@@ -8723,6 +8846,76 @@ impl WorkspaceView {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// The Settings › Layout options, each applied and stored as soon as it is clicked.
+    fn render_layout_settings(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let layout = self.layout;
+        let per_screen = layout.sidebar_width == SidebarWidth::PerScreen;
+        let chip = |selector: &'static str, chip: AnyElement| {
+            div()
+                .debug_selector(move || selector.to_owned())
+                .child(chip)
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .child(chip(
+                "set-sidebar-per-screen",
+                filter_chip(
+                    "set-sidebar-per-screen",
+                    if per_screen {
+                        "Sidebar width: Per screen"
+                    } else {
+                        "Sidebar width: Same on every screen"
+                    },
+                    per_screen,
+                    pal,
+                    cx.listener(move |this, _, window, cx| {
+                        let next = if per_screen {
+                            SidebarWidth::SameOnEveryScreen
+                        } else {
+                            SidebarWidth::PerScreen
+                        };
+                        this.set_sidebar_width_setting(next, window, cx);
+                    }),
+                ),
+            ))
+            .child(chip(
+                "set-remember-widths",
+                filter_chip(
+                    "set-remember-widths",
+                    if layout.remember_pane_widths {
+                        "Remember pane widths between sessions: On"
+                    } else {
+                        "Remember pane widths between sessions: Off"
+                    },
+                    layout.remember_pane_widths,
+                    pal,
+                    cx.listener(move |this, _, window, cx| {
+                        this.set_remember_pane_widths(!layout.remember_pane_widths, window, cx);
+                    }),
+                ),
+            ))
+            .child(chip(
+                "set-collapse-panes",
+                filter_chip(
+                    "set-collapse-panes",
+                    if layout.collapse_past_minimum {
+                        "Collapse panes dragged past their minimum: On"
+                    } else {
+                        "Collapse panes dragged past their minimum: Off"
+                    },
+                    layout.collapse_past_minimum,
+                    pal,
+                    cx.listener(move |this, _, window, cx| {
+                        this.set_collapse_past_minimum(!layout.collapse_past_minimum, window, cx);
+                    }),
+                ),
+            ))
             .into_any_element()
     }
 
@@ -13126,7 +13319,14 @@ mod tests {
             .cx
             .debug_bounds("settings-dialog")
             .expect("settings dialog drawn");
-        for selector in ["set-theme-toggle", "set-theme-system", "set-offline-toggle"] {
+        for selector in [
+            "set-theme-toggle",
+            "set-theme-system",
+            "set-offline-toggle",
+            "set-sidebar-per-screen",
+            "set-remember-widths",
+            "set-collapse-panes",
+        ] {
             let control = demo
                 .cx
                 .debug_bounds(selector)
@@ -16703,7 +16903,6 @@ mod tests {
         assert_eq!(issue_list_state(&mut demo), before);
     }
 
-    /// The width of the element tagged `selector`, which must be drawn.
     /// Drags the divider `selector` to `to_x`, as base's own tests drive a resize handle: down
     /// on the band, a small move to start the drag, a move to the target, then up.
     fn drag_divider(demo: &mut DemoWorkspace, selector: &'static str, to_x: f32) {
@@ -16981,6 +17180,7 @@ mod tests {
                 issue_panel: 400,
                 release_detail: 360,
                 hierarchy_tree: 260,
+                ..PaneWidths::default()
             };
         });
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
@@ -17036,6 +17236,7 @@ mod tests {
         });
     }
 
+    /// The width of the element tagged `selector`, which must be drawn.
     fn drawn_width(demo: &mut DemoWorkspace, selector: &'static str) -> f32 {
         f32::from(
             demo.cx
@@ -17044,6 +17245,281 @@ mod tests {
                 .size
                 .width,
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings › Layout (#21)
+    // -------------------------------------------------------------------------
+
+    /// Each Settings › Layout option is stored as soon as it is changed.
+    #[gpui::test]
+    fn each_layout_setting_is_stored_when_changed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-,");
+
+        click(&mut demo, "set-sidebar-per-screen".to_owned());
+        stored_preferences_when(&mut demo, "a sidebar width per screen", |prefs| {
+            prefs.layout.sidebar_width == SidebarWidth::PerScreen
+        });
+        click(&mut demo, "set-remember-widths".to_owned());
+        stored_preferences_when(&mut demo, "widths not remembered", |prefs| {
+            !prefs.layout.remember_pane_widths
+        });
+        click(&mut demo, "set-collapse-panes".to_owned());
+        stored_preferences_when(&mut demo, "every option changed", |prefs| {
+            prefs.layout
+                == LayoutSettings {
+                    sidebar_width: SidebarWidth::PerScreen,
+                    remember_pane_widths: false,
+                    collapse_past_minimum: true,
+                }
+        });
+    }
+
+    /// With a sidebar width per screen, each screen draws and changes its own. Switching back
+    /// to one width keeps the shown screen's.
+    #[gpui::test]
+    fn with_a_sidebar_width_per_screen_each_screen_keeps_its_own(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.sidebar_width = SidebarWidth::PerScreen;
+            prefs.pane_widths.sidebar_issues = 300;
+            prefs.pane_widths.sidebar_releases = 200;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 300.0);
+
+        open_releases_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 200.0);
+        drag_divider(&mut demo, "divider-sidebar", 52.0 + 250.0);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 250.0);
+        stored_preferences_when(&mut demo, "the Releases sidebar width", |prefs| {
+            prefs.pane_widths.sidebar_releases == 250 && prefs.pane_widths.sidebar_issues == 300
+        });
+
+        click(&mut demo, "proj-all-ARCH".to_owned());
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 300.0);
+
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-,");
+        click(&mut demo, "set-sidebar-per-screen".to_owned());
+        click(&mut demo, "close-settings".to_owned());
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 250.0);
+        stored_preferences_when(&mut demo, "one sidebar width again", |prefs| {
+            prefs.layout.sidebar_width == SidebarWidth::SameOnEveryScreen
+                && prefs.pane_widths.sidebar == 250
+        });
+        click(&mut demo, "proj-all-ARCH".to_owned());
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 250.0);
+    }
+
+    /// With pane widths not remembered, a start uses the default widths and a resize is not
+    /// stored. Turning remembering back on stores the widths on screen.
+    #[gpui::test]
+    fn with_widths_not_remembered_each_start_uses_the_default_layout(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.remember_pane_widths = false;
+            prefs.pane_widths.issue_panel = 700;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+
+        drag_divider(&mut demo, "divider-side", 1000.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 600.0);
+        demo.press("secondary-b");
+        let stored = stored_preferences_when(&mut demo, "the sidebar hidden", |prefs| {
+            prefs.sidebar_collapsed
+        });
+        assert_eq!(
+            stored.pane_widths.issue_panel, 700,
+            "the drag is not stored"
+        );
+
+        demo.press("secondary-,");
+        click(&mut demo, "set-remember-widths".to_owned());
+        stored_preferences_when(&mut demo, "the widths on screen", |prefs| {
+            prefs.layout.remember_pane_widths && prefs.pane_widths.issue_panel == 600
+        });
+    }
+
+    /// With collapsing on, a pane dragged past its minimum collapses to a strip holding its
+    /// divider, inside the window. Double-clicking the divider, dragging it back out or Reset
+    /// layout opens the pane again, and so does `secondary-b` for the sidebar.
+    #[gpui::test]
+    fn with_collapsing_on_a_pane_dragged_past_its_minimum_collapses(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.collapse_past_minimum = true;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+
+        drag_divider(&mut demo, "divider-side", 1580.0);
+        assert_eq!(
+            drawn_width(&mut demo, "pane-side"),
+            pane_layout::COLLAPSED_WIDTH
+        );
+        assert!(demo.cx.debug_bounds("inspector-pane").is_none());
+        let divider = demo.cx.debug_bounds("divider-side").expect("divider drawn");
+        assert!(
+            divider.left() >= px(1500.0) && divider.right() <= px(1600.0),
+            "the divider {divider:?} should stay inside the window"
+        );
+        stored_preferences_when(&mut demo, "the collapsed issue panel", |prefs| {
+            prefs.pane_widths.issue_panel == 0
+        });
+
+        double_click_divider(&mut demo, "divider-side");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        drag_divider(&mut demo, "divider-side", 1580.0);
+        drag_divider(&mut demo, "divider-side", 1000.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 600.0);
+
+        drag_divider(&mut demo, "divider-sidebar", 60.0);
+        assert_eq!(
+            drawn_width(&mut demo, "pane-sidebar"),
+            pane_layout::COLLAPSED_WIDTH
+        );
+        assert!(demo.cx.debug_bounds("workspace-sidebar").is_none());
+        demo.press("secondary-b");
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+
+        drag_divider(&mut demo, "divider-sidebar", 60.0);
+        demo.cx.dispatch_action(ResetLayout);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+    }
+
+    /// A sidebar both hidden and collapsed comes back at its default width with one press.
+    #[gpui::test]
+    fn showing_a_collapsed_sidebar_opens_it_at_its_default_width(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.collapse_past_minimum = true;
+            prefs.sidebar_collapsed = true;
+            prefs.pane_widths.sidebar = 0;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        assert!(demo.cx.debug_bounds("pane-sidebar").is_none());
+
+        demo.press("secondary-b");
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+        stored_preferences_when(&mut demo, "the sidebar shown at its default", |prefs| {
+            !prefs.sidebar_collapsed && prefs.pane_widths.sidebar == 232
+        });
+    }
+
+    /// With collapsing on, Narrow side pane collapses a pane already at its minimum, as a drag
+    /// does. Turning collapsing off opens every collapsed pane again.
+    #[gpui::test]
+    fn turning_collapsing_off_opens_collapsed_panes(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.collapse_past_minimum = true;
+            prefs.pane_widths.issue_panel = 400;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.press("secondary-alt--");
+        assert_eq!(
+            drawn_width(&mut demo, "pane-side"),
+            pane_layout::COLLAPSED_WIDTH
+        );
+
+        demo.press("secondary-,");
+        click(&mut demo, "set-collapse-panes".to_owned());
+        click(&mut demo, "close-settings".to_owned());
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        stored_preferences_when(&mut demo, "the issue panel open again", |prefs| {
+            !prefs.layout.collapse_past_minimum && prefs.pane_widths.issue_panel == 560
+        });
+    }
+
+    /// Collapsing the pane that holds keyboard focus moves focus to the workspace, so its
+    /// shortcuts keep working.
+    #[gpui::test]
+    fn collapsing_the_focused_pane_moves_focus_to_the_workspace(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.collapse_past_minimum = true;
+            prefs.pane_widths.hierarchy_tree = 260;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let view = demo.view.clone();
+        let workspace_focused = |demo: &mut DemoWorkspace| {
+            demo.cx
+                .update(|window, cx| view.read(cx).focus_handle.is_focused(window))
+        };
+        let inspector = demo.read(|view| view.inspector_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&inspector, cx));
+        drag_divider(&mut demo, "divider-side", 1580.0);
+        assert!(
+            workspace_focused(&mut demo),
+            "dragging the issue panel shut should move focus to the workspace"
+        );
+        double_click_divider(&mut demo, "divider-side");
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        assert!(tree_focused(&mut demo));
+
+        demo.press("secondary-alt--");
+        assert_eq!(
+            drawn_width(&mut demo, "pane-side"),
+            pane_layout::COLLAPSED_WIDTH
+        );
+        assert!(
+            workspace_focused(&mut demo),
+            "focus should move to the workspace"
+        );
+        demo.press("secondary-alt-=");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 260.0);
+    }
+
+    /// Opening Hierarchy with its tree collapsed gives focus to the workspace, not the tree
+    /// that is not drawn. Focusing the tree filter opens the tree first. Focus in an input of
+    /// the issue panel moves to the workspace when the panel is dragged shut.
+    #[gpui::test]
+    fn focus_never_goes_to_a_collapsed_pane(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.collapse_past_minimum = true;
+            prefs.pane_widths.hierarchy_tree = 0;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let view = demo.view.clone();
+        let workspace_focused = |demo: &mut DemoWorkspace| {
+            demo.cx
+                .update(|window, cx| view.read(cx).focus_handle.is_focused(window))
+        };
+
+        let comment = demo.read(|view| view.comment_input.clone());
+        demo.cx
+            .update(|window, cx| window.focus(&comment.focus_handle(cx), cx));
+        drag_divider(&mut demo, "divider-side", 1580.0);
+        assert!(workspace_focused(&mut demo), "focus left the comment box");
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert_eq!(
+            drawn_width(&mut demo, "pane-side"),
+            pane_layout::COLLAPSED_WIDTH
+        );
+        assert!(
+            workspace_focused(&mut demo),
+            "focus is not in the hidden tree"
+        );
+
+        demo.press("secondary-f");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 380.0);
+        let filter = demo.read(|view| view.tree_filter_input.clone());
+        assert!(
+            demo.cx
+                .update(|window, cx| filter.focus_handle(cx).is_focused(window)),
+            "the tree filter has focus"
+        );
     }
 
     /// The timeline spans its pane, less the pane's padding, and widens with the window (#9).

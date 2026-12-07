@@ -120,6 +120,12 @@ Every command is also in the application menu: the button at the left of the tit
 
 The projects sidebar and each screen's side pane (the issue panel, Release Detail and the Hierarchy tree) can be resized by dragging the divider at their edge; double-clicking a divider restores that pane's default width. View › Widen sidebar, Narrow sidebar, Widen side pane and Narrow side pane do the same from the keyboard, and View › Reset layout restores every default. The sidebar is the same width on every screen, and each side pane keeps its own. Widths are kept within each pane's limits, the pane between them gives way first when the window narrows, and they are saved for each site and account.
 
+Settings › Layout changes how the panes behave:
+
+- **Sidebar width:** *Same on every screen* (the default) or *Per screen*, where Issues, Releases and Hierarchy each keep their own sidebar width. Switching back to one width keeps the width on screen.
+- **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
+- **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
+
 ### Releases
 
 The Releases screen lists a project's versions beside a timeline that fills its pane, with the selected release's issues in the Release Detail pane. The timeline opens fitted to every release. Its header names the zoom level and the dates shown, and has Zoom out, Zoom in, Fit all, Today and Focus timeline buttons; the same commands are in the View menu. With the mouse, `Ctrl/Cmd` and the scroll wheel zoom around the pointer, scrolling or dragging a zoomed timeline pans it, double-clicking a bar zooms to its release, and right-clicking a bar or row offers Zoom to release. While zoomed, the list shows only the releases with dates in view and says how many are hidden. Each project keeps its zoom until the app quits.
