@@ -3880,6 +3880,60 @@ impl WorkspaceView {
         }
     }
 
+    /// Widens `pane` by `by` pixels, or narrows it when negative, and stores the width.
+    fn step_pane(&mut self, pane: Pane, by: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_widths = pane_layout::stepped(
+            &self.pane_widths,
+            pane,
+            self.pane_screen(),
+            by,
+            f32::from(window.viewport_size().width),
+            !self.sidebar_collapsed,
+        );
+        self.hierarchy_state.keep_graph_scroll();
+        self.save_pane_widths(window, cx);
+        cx.notify();
+    }
+
+    fn on_widen_side_pane(
+        &mut self,
+        _: &WidenSidePane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pane(Pane::Side, pane_layout::STEP, window, cx);
+    }
+
+    fn on_narrow_side_pane(
+        &mut self,
+        _: &NarrowSidePane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pane(Pane::Side, -pane_layout::STEP, window, cx);
+    }
+
+    fn on_widen_sidebar(&mut self, _: &WidenSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_pane(Pane::Sidebar, pane_layout::STEP, window, cx);
+    }
+
+    fn on_narrow_sidebar(
+        &mut self,
+        _: &NarrowSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pane(Pane::Sidebar, -pane_layout::STEP, window, cx);
+    }
+
+    /// Gives every pane, on every screen, its default width, and stores them.
+    fn on_reset_layout(&mut self, _: &ResetLayout, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_widths = PaneWidths::default();
+        self.hierarchy_state.keep_graph_scroll();
+        self.save_pane_widths(window, cx);
+        cx.notify();
+    }
+
     /// Gives `pane` on the screen shown its default width, and stores it.
     fn reset_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         self.pane_widths = pane_layout::reset(&self.pane_widths, pane, self.pane_screen());
@@ -9304,6 +9358,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_pan_timeline_earlier))
             .on_action(cx.listener(Self::on_pan_timeline_later))
             .on_action(cx.listener(Self::on_toggle_timeline_focus))
+            .on_action(cx.listener(Self::on_widen_side_pane))
+            .on_action(cx.listener(Self::on_narrow_side_pane))
+            .on_action(cx.listener(Self::on_widen_sidebar))
+            .on_action(cx.listener(Self::on_narrow_sidebar))
+            .on_action(cx.listener(Self::on_reset_layout))
             .child(self.render_title_bar(&pal, cx))
             .child(
                 div()
@@ -16814,6 +16873,55 @@ mod tests {
 
         double_click_divider(&mut demo, "divider-sidebar");
         assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+    }
+
+    /// Cmd/Ctrl+Alt+= and - widen and narrow the screen's side pane by a step, and store it.
+    #[gpui::test]
+    fn keys_widen_and_narrow_the_side_pane_on_each_screen(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.press("secondary-alt-=");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 600.0, "issue panel");
+        stored_preferences_when(&mut demo, "the wider issue panel", |prefs| {
+            prefs.pane_widths.issue_panel == 600
+        });
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-alt--");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 340.0, "tree");
+        stored_preferences_when(&mut demo, "the narrower tree", |prefs| {
+            prefs.pane_widths.hierarchy_tree == 340 && prefs.pane_widths.issue_panel == 600
+        });
+    }
+
+    /// View › Widen and Narrow sidebar resize the sidebar, and Reset layout gives every pane
+    /// its default width back.
+    #[gpui::test]
+    fn the_view_menu_resizes_the_sidebar_and_resets_the_layout(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths.issue_panel = 700;
+            prefs.pane_widths.hierarchy_tree = 600;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.cx.dispatch_action(WidenSidebar);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 272.0);
+        demo.cx.dispatch_action(NarrowSidebar);
+        demo.cx.dispatch_action(NarrowSidebar);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 192.0);
+
+        demo.cx.dispatch_action(ResetLayout);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        stored_preferences_when(&mut demo, "the default layout", |prefs| {
+            prefs.pane_widths == PaneWidths::default()
+        });
     }
 
     /// A divider stops at its pane's limits.

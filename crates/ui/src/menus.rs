@@ -77,6 +77,11 @@ const MENUS: &[(&str, &[Entry])] = &[
         "View",
         &[
             Item("Toggle sidebar", || Box::new(ToggleSidebar)),
+            Item("Widen sidebar", || Box::new(WidenSidebar)),
+            Item("Narrow sidebar", || Box::new(NarrowSidebar)),
+            Item("Widen side pane", || Box::new(WidenSidePane)),
+            Item("Narrow side pane", || Box::new(NarrowSidePane)),
+            Item("Reset layout", || Box::new(ResetLayout)),
             Separator,
             Item("Light theme", || Box::new(UseLightTheme)),
             Item("Dark theme", || Box::new(UseDarkTheme)),
@@ -473,6 +478,11 @@ mod tests {
             menu("View"),
             [
                 "Toggle sidebar",
+                "Widen sidebar",
+                "Narrow sidebar",
+                "Widen side pane",
+                "Narrow side pane",
+                "Reset layout",
                 "-",
                 "Light theme",
                 "Dark theme",
