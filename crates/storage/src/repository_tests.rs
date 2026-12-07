@@ -3493,7 +3493,7 @@ fn a_new_database_and_its_directory_are_private_to_the_user() {
     );
 
     assert_eq!(mode(&data_dir), 0o700, "data directory");
-    for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm", "instance.lock"] {
         assert_eq!(mode(&data_dir.join(name)), 0o600, "{name}");
     }
     drop(storage);
@@ -3530,8 +3530,176 @@ fn opening_tightens_an_existing_database_and_directory() {
     );
 
     assert_eq!(mode(&data_dir), 0o700, "data directory");
-    for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm", "instance.lock"] {
         assert_eq!(mode(&data_dir.join(name)), 0o600, "{name}");
     }
     drop(storage);
+}
+
+/// The cache database and its companions, by name, with their contents.
+fn database_files(data_dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    ["cache.db", "cache.db-wal", "cache.db-shm"]
+        .into_iter()
+        .filter_map(|name| {
+            let bytes = std::fs::read(data_dir.join(name)).ok()?;
+            Some((name.to_owned(), bytes))
+        })
+        .collect()
+}
+
+/// A second open of a data directory that is in use is refused as another running copy, and
+/// it neither reads nor writes the database (ADR-010).
+#[test]
+fn a_second_open_of_a_data_directory_in_use_is_refused_and_leaves_the_database_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    let path = data_dir.join("cache.db");
+    let first = SqliteStorage::open_file(&path).expect("first open");
+    let t = tenant(&first, "acc", "site");
+    upsert(&first, &t, &[issue("1", "ARCH-1", "ARCH", "Summary", None)]);
+    let before = database_files(&data_dir);
+    assert!(before.contains_key("cache.db"));
+
+    match SqliteStorage::open_file(&path) {
+        Err(JiraError::AlreadyRunning { data_dir: named }) => {
+            assert_eq!(Path::new(&named), data_dir.as_path());
+        }
+        Err(other) => panic!("expected AlreadyRunning, got {other:?}"),
+        Ok(_) => panic!("a second open of a data directory in use must be refused"),
+    }
+
+    assert_eq!(
+        database_files(&data_dir),
+        before,
+        "the database is untouched"
+    );
+    assert_eq!(
+        first
+            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .map(|i| i.key),
+        Some(IssueKey::new("ARCH-1")),
+        "the first storage keeps working"
+    );
+}
+
+/// A lock held by anything else, here a plain handle standing in for another process, stops
+/// the open before the database file is even created.
+#[test]
+fn a_held_lock_stops_the_open_before_the_database_is_created() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    std::fs::create_dir(&data_dir).expect("data dir");
+    let holder = std::fs::File::create(data_dir.join("instance.lock")).expect("lock file");
+    holder.try_lock().expect("hold the lock");
+
+    assert!(matches!(
+        SqliteStorage::open_file(data_dir.join("cache.db")),
+        Err(JiraError::AlreadyRunning { .. })
+    ));
+    assert!(
+        !data_dir.join("cache.db").exists(),
+        "no database was created"
+    );
+}
+
+/// The lock lasts as long as any clone of the storage, and the next open succeeds once the
+/// last one is dropped.
+#[test]
+fn the_next_open_succeeds_once_every_clone_of_the_first_storage_is_dropped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("rusty-jira").join("cache.db");
+    let first = SqliteStorage::open_file(&path).expect("first open");
+    let clone = first.clone();
+    drop(first);
+    assert!(matches!(
+        SqliteStorage::open_file(&path),
+        Err(JiraError::AlreadyRunning { .. })
+    ));
+
+    drop(clone);
+    SqliteStorage::open_file(&path).expect("open after the first storage is gone");
+}
+
+/// The lock is per data directory: copies with different data directories run side by side.
+#[test]
+fn different_data_directories_do_not_block_each_other() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _one = SqliteStorage::open_file(dir.path().join("one").join("cache.db")).expect("one");
+    let _two = SqliteStorage::open_file(dir.path().join("two").join("cache.db")).expect("two");
+}
+
+/// Names the data directory a [`lock_holding_child_process`] run should lock.
+const LOCK_CHILD_DIR: &str = "RUSTY_JIRA_TEST_LOCK_CHILD_DIR";
+
+/// Not a test on its own: a no-op unless [`LOCK_CHILD_DIR`] is set. Run as a child process by
+/// `a_lock_left_by_a_killed_process_does_not_block_the_next_open`, it opens the storage in that
+/// directory, writes `child-ready` beside the directory and waits to be killed. The wait is
+/// bounded, so a parent that fails before killing it cannot leave it holding the lock.
+#[test]
+fn lock_holding_child_process() {
+    let Some(data_dir) = std::env::var_os(LOCK_CHILD_DIR).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let _storage = SqliteStorage::open_file(data_dir.join("cache.db")).expect("child open");
+    let ready = data_dir.parent().expect("parent").join("child-ready");
+    std::fs::write(ready, b"").expect("ready marker");
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
+/// Kills the child process when dropped, so a failed assertion cannot leave it running.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A process that dies while holding the lock, as after a crash, releases it: the operating
+/// system drops the lock with the process, so there is no stale lock to clean up (ADR-010).
+#[test]
+fn a_lock_left_by_a_killed_process_does_not_block_the_next_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    let path = data_dir.join("cache.db");
+    let ready = dir.path().join("child-ready");
+    // The helper's name as libtest knows it: its module path without the crate name.
+    let helper = concat!(module_path!(), "::lock_holding_child_process")
+        .split_once("::")
+        .expect("module path")
+        .1;
+    let mut child = KillOnDrop(
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([helper, "--exact", "--test-threads=1"])
+            .env(LOCK_CHILD_DIR, &data_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the child"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists() {
+        if let Some(status) = child.0.try_wait().expect("child status") {
+            panic!("the child exited before taking the lock: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child did not take the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        matches!(
+            SqliteStorage::open_file(&path),
+            Err(JiraError::AlreadyRunning { .. })
+        ),
+        "the child holds the lock"
+    );
+
+    child.0.kill().expect("kill the child");
+    child.0.wait().expect("wait for the child");
+
+    SqliteStorage::open_file(&path).expect("open after the holder was killed");
 }

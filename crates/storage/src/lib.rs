@@ -18,6 +18,10 @@ use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 
+/// The file, beside the cache database, whose lock one running copy of Rusty Jira holds for as
+/// long as its storage lives (ADR-010). It is never deleted, and its contents are not used.
+const INSTANCE_LOCK_FILE: &str = "instance.lock";
+
 /// Raw hit returned from SQLite FTS5 or literal search before ranking/grouping.
 #[derive(Debug, Clone)]
 pub struct RawSearchMatch {
@@ -159,22 +163,36 @@ pub struct SqliteStorage {
     conn: Arc<Mutex<Connection>>,
     /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
     file_backed: bool,
+    /// The locked [`INSTANCE_LOCK_FILE`] of a file database, released when the last clone is
+    /// dropped. Declared after `conn`, so the connection closes before the lock is released.
+    _instance_lock: Option<Arc<std::fs::File>>,
 }
 
 impl SqliteStorage {
     /// Opens (creating if needed) the cache database at `path`. On Unix the directory that
     /// holds it is made readable only by the user (0700) and the database and its `-wal` and
     /// `-shm` files only by the user (0600), tightening them if they already exist.
+    ///
+    /// Only one storage at a time, in this process or another, may hold a data directory
+    /// (ADR-010). Before it touches the database it locks [`INSTANCE_LOCK_FILE`] in the same
+    /// directory, and fails with [`JiraError::AlreadyRunning`] if another holds that lock. The
+    /// lock lasts until the last clone of the storage is dropped, or the process ends.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, JiraError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            create_private_dir(parent)?;
-        }
+        let data_dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => {
+                create_private_dir(parent)?;
+                parent
+            }
+            None => Path::new("."),
+        };
+        let instance_lock = lock_data_dir(data_dir)?;
         // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
         create_private_file(path)?;
         let conn = Connection::open(path)
             .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?;
-        let storage = Self::initialize(conn, true)?;
+        let mut storage = Self::initialize(conn, true)?;
+        storage._instance_lock = Some(Arc::new(instance_lock));
         for suffix in ["-wal", "-shm"] {
             let mut companion = path.as_os_str().to_owned();
             companion.push(suffix);
@@ -237,6 +255,7 @@ impl SqliteStorage {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             file_backed,
+            _instance_lock: None,
         })
     }
 
@@ -2227,9 +2246,9 @@ fn create_private_dir(dir: &Path) -> Result<(), JiraError> {
     Ok(())
 }
 
-/// Creates `path` if it does not exist without truncating it and, on Unix, makes it
-/// readable and writable only by the user (0600).
-fn create_private_file(path: &Path) -> Result<(), JiraError> {
+/// Options that open a file for writing, creating it if it does not exist without truncating
+/// it, and on Unix creating it readable and writable only by the user (0600).
+fn private_file_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -2238,9 +2257,52 @@ fn create_private_file(path: &Path) -> Result<(), JiraError> {
         options.mode(0o600);
     }
     options
+}
+
+/// Creates `path` if it does not exist without truncating it and, on Unix, makes it
+/// readable and writable only by the user (0600).
+fn create_private_file(path: &Path) -> Result<(), JiraError> {
+    private_file_options()
         .open(path)
         .map_err(|e| JiraError::Storage(format!("create db file: {e}")))?;
     restrict_existing_file(path)
+}
+
+/// Locks `data_dir` for this process by taking an exclusive lock on its
+/// [`INSTANCE_LOCK_FILE`] (0600 on Unix), and returns the file that holds the lock.
+///
+/// The operating system releases the lock when the file is closed or the process ends, even
+/// after a crash, so a lock is never left behind. Another holder, in this process or another,
+/// is [`JiraError::AlreadyRunning`]. Any other failure is a storage error that names the
+/// directory: the database is then not opened unlocked.
+fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, JiraError> {
+    let lock_path = data_dir.join(INSTANCE_LOCK_FILE);
+    let unavailable = |e: std::io::Error| {
+        JiraError::Storage(format!(
+            "lock the data directory {}: {e}",
+            data_dir.display()
+        ))
+    };
+    let file = private_file_options()
+        .open(&lock_path)
+        .map_err(unavailable)?;
+    restrict_existing_file(&lock_path).map_err(|e| {
+        let detail = match e {
+            JiraError::Storage(detail) => detail,
+            other => other.to_string(),
+        };
+        JiraError::Storage(format!(
+            "lock the data directory {}: {detail}",
+            data_dir.display()
+        ))
+    })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(JiraError::AlreadyRunning {
+            data_dir: data_dir.display().to_string(),
+        }),
+        Err(std::fs::TryLockError::Error(e)) => Err(unavailable(e)),
+    }
 }
 
 /// On Unix, makes `path` readable and writable only by the user (0600) if it exists.

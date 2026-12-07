@@ -29,6 +29,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Only one copy of Rusty Jira can use a data directory at a time. A second copy started while
+  another is running no longer opens the cache database, where the two could fail each other's
+  writes or one could re-cache a site the other had just signed out of. It shows a notice that
+  Rusty Jira is already running, naming the data directory, and exits with status 2 when the
+  notice is closed, or at once with no display. A copy that crashed or was killed does not block
+  the next launch: the lock on `instance.lock`, beside the cache, ends with the process
+  ([#91](https://github.com/bovinemagnet/rusty-jira/issues/91), ADR-010).
 - Offline issue lists no longer show cached issues that do not match the view. Project lists
   apply their preset, Status and Type filters and sort to the cache, and **My Work** lists only the
   signed-in user's unresolved issues. Views that cannot be filtered locally (saved views, custom

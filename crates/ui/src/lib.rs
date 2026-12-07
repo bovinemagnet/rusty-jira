@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod adf_view;
+pub mod already_running;
 pub mod appearance;
 pub mod help;
 pub mod hierarchy_view;
