@@ -26,6 +26,7 @@ uuid.workspace = true
 [dev-dependencies]
 # Lets the tests reach a local mock Jira over plain http:// (debug builds only).
 rusty-jira-jira-cloud = { workspace = true, features = ["test-loopback-http"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 wiremock.workspace = true

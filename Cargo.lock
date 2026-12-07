@@ -6159,6 +6159,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
+ "rusqlite",
  "rusty-jira-adf",
  "rusty-jira-credentials",
  "rusty-jira-domain",
@@ -6283,6 +6284,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
