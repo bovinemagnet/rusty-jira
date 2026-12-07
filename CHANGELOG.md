@@ -401,6 +401,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     can use one.
   - An issue edit can no longer pass a system field, such as summary, assignee or status, as a
     custom field to skip the conflict and edit-screen checks.
+- `serde_json` is upgraded from 1.0.154 to 1.0.157 for
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650), where crafted input using
+  `RawValue` could get past the nesting-depth limit and overflow the stack. Rusty Jira does not
+  use `RawValue`, but it parses untrusted Jira responses
+  ([#88](https://github.com/bovinemagnet/rusty-jira/issues/88)).
 
 ## [0.0.1] - 2026-12-07
 
