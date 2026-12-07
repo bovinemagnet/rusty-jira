@@ -1064,3 +1064,81 @@ async fn metadata_only_policy_never_fetches_comments() {
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
     assert!(!h.state().expect("state").comments_complete);
 }
+
+#[tokio::test]
+async fn disabled_policy_sync_records_no_checkpoint() {
+    let h = harness();
+    let port_for = |fake: &Arc<FakeJira>| -> Arc<dyn JiraGateway> { fake.clone() };
+
+    let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
+    h.coordinator
+        .sync_project(
+            &h.tenant,
+            CachePolicy::Disabled,
+            &h.project,
+            &port_for(&fake),
+            COMPLETE,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("sync");
+    assert_eq!(
+        h.state(),
+        None,
+        "nothing is cached under Disabled, so a watermark would skip data later (#18)"
+    );
+
+    let failing = Arc::new(FakeJira {
+        fail_issue_page: Some(0),
+        ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]])
+    });
+    let result = h
+        .coordinator
+        .sync_project(
+            &h.tenant,
+            CachePolicy::Disabled,
+            &h.project,
+            &port_for(&failing),
+            COMPLETE,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(result, Err(JiraError::Transient { .. })));
+    assert_eq!(h.state(), None);
+}
+
+#[tokio::test]
+async fn checkpoint_counts_only_the_synced_project() {
+    let h = harness();
+    let mut other = issue("90", "OPS-1", "another project");
+    other.project_key = ProjectKey::new("OPS");
+    other.project_id = ProjectId::new("p-OPS");
+    h.seed(std::slice::from_ref(&other));
+    h.storage
+        .replace_issue_comments(
+            &h.tenant,
+            FULL,
+            &other.id,
+            &other.key,
+            &other.project_key,
+            &[comment("c-ops", "90", "elsewhere")],
+        )
+        .expect("other comments");
+    let mut comments = HashMap::new();
+    comments.insert("ARCH-1".to_owned(), vec![comment("c-1", "1", "note")]);
+    let fake = Arc::new(FakeJira {
+        comments,
+        ..FakeJira::with_pages(vec![vec![
+            issue("1", "ARCH-1", "a"),
+            issue("2", "ARCH-2", "b"),
+        ]])
+    });
+
+    h.sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    let state = h.state().expect("state");
+    assert_eq!(state.indexed_issues, 2, "ARCH issues only");
+    assert_eq!(state.indexed_comments, 1, "ARCH comments only");
+}

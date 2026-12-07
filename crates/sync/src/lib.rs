@@ -95,7 +95,14 @@ impl SyncCoordinator {
         cancel: &CancellationToken,
     ) -> Result<SyncReport, JiraError> {
         let scope = format!("project:{}", project_key.as_str());
-        let prev_state = self.storage.get_sync_state(tenant, &scope)?;
+        // `Disabled` caches nothing, so it keeps no checkpoint either: every scan is full,
+        // and no watermark is left to make a later scan under a caching policy skip issues.
+        let keeps_checkpoint = policy != CachePolicy::Disabled;
+        let prev_state = if keeps_checkpoint {
+            self.storage.get_sync_state(tenant, &scope)?
+        } else {
+            None
+        };
         let sync_started_at = Utc::now();
 
         let use_incremental =
@@ -178,7 +185,9 @@ impl SyncCoordinator {
                 last_error: None,
             });
             failed_state.last_error = Some(err.actionable_message());
-            let _ = self.storage.upsert_sync_state(tenant, &failed_state);
+            if keeps_checkpoint {
+                let _ = self.storage.upsert_sync_state(tenant, &failed_state);
+            }
             return Err(err);
         }
 
@@ -229,7 +238,8 @@ impl SyncCoordinator {
         let covered_every_issue = !truncated && (!use_incremental || backfill_all_cached);
         let comments_complete = run_comments_ok && (covered_every_issue || prev_comments_complete);
 
-        let coverage = self.storage.index_coverage(tenant, policy)?;
+        let (indexed_issues, indexed_comments) =
+            self.storage.project_index_counts(tenant, project_key)?;
         let completed_at = Utc::now();
         let new_state = if truncated {
             // The checkpoint advances only after a complete traversal; keep the previous
@@ -243,8 +253,8 @@ impl SyncCoordinator {
                 scope: scope.clone(),
                 watermark: prev_state.as_ref().and_then(|s| s.watermark),
                 last_completed_at: prev_state.as_ref().and_then(|s| s.last_completed_at),
-                indexed_issues: coverage.indexed_issues,
-                indexed_comments: coverage.indexed_comments,
+                indexed_issues,
+                indexed_comments,
                 comments_complete: false,
                 last_error: Some(format!(
                     "Sync stopped after {MAX_PAGES_PER_SYNC} pages before reaching the end; \
@@ -256,13 +266,15 @@ impl SyncCoordinator {
                 scope: scope.clone(),
                 watermark: Some(sync_started_at),
                 last_completed_at: Some(completed_at),
-                indexed_issues: coverage.indexed_issues,
-                indexed_comments: coverage.indexed_comments,
+                indexed_issues,
+                indexed_comments,
                 comments_complete,
                 last_error: None,
             }
         };
-        self.storage.upsert_sync_state(tenant, &new_state)?;
+        if keeps_checkpoint {
+            self.storage.upsert_sync_state(tenant, &new_state)?;
+        }
 
         info!(
             scope = %scope,
