@@ -1667,8 +1667,8 @@ impl WorkspaceService {
     /// Offline, only the cached issues are listed, under the cache-read policy.
     ///
     /// A key that neither the cache nor Jira returns (deleted, moved or no longer visible) is
-    /// left out. Jira refuses a whole `key in` search that names a key it no longer has, so a
-    /// failed search keeps the cached issues, labelled cached, unless Jira rejected the
+    /// left out. Jira may refuse a whole `key in` search that names a key it no longer has, so
+    /// a failed search keeps the cached issues, labelled cached, unless Jira rejected the
     /// sign-in or access, or nothing was cached.
     pub async fn load_issues_by_keys(&self, keys: &[IssueKey]) -> Result<IssuePage, JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;

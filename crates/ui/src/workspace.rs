@@ -16712,6 +16712,34 @@ mod tests {
         assert!(rendered(&mut demo, "list-source-note"));
     }
 
+    #[gpui::test]
+    fn opening_recent_does_not_load_each_issue_or_mark_it_viewed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        let recents = |demo: &mut DemoWorkspace| {
+            demo.runtime
+                .block_on(service.list_recent_issues(50))
+                .expect("recents")
+        };
+        let before = recents(&mut demo);
+        assert!(!before.is_empty(), "start-up opens an issue");
+        let generation = demo.read(|view| view.list_generation);
+
+        click(&mut demo, "nav-recent".to_owned());
+        demo.run_until("Recent to be listed", |view| {
+            view.list_generation != generation
+                && view.busy_label.is_none()
+                && !view.issues.is_empty()
+        });
+
+        assert_eq!(
+            recents(&mut demo),
+            before,
+            "listing Recent reads no issue's details, so none is recorded as viewed again"
+        );
+    }
+
     /// Takes the workspace offline with the Settings switch's method and waits for it to show.
     fn switch_offline(demo: &mut DemoWorkspace) {
         demo.update_in(|view, window, cx| view.set_network_offline(true, window, cx));
