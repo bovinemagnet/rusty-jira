@@ -15,13 +15,18 @@ use crate::tokens::{
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    AnyElement, Bounds, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    relative,
 };
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::tooltip::Tooltip;
 use rusty_jira_domain::*;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
 pub struct ReleasesState {
@@ -40,7 +45,28 @@ pub struct ReleasesState {
     pub zoom: TimelineZoom,
     /// Whether the timeline has the Release Detail pane's width, with the pane hidden.
     pub focus_timeline: bool,
+    /// Scrolling and dragging on the timeline, carried between pointer events.
+    gesture: TimelineGesture,
+    /// Where the timeline was last drawn, in window coordinates, for placing the pointer.
+    pub timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
+
+/// Scrolling and dragging on the timeline, carried between pointer events.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TimelineGesture {
+    /// Cmd/Ctrl-scroll not yet used for a zoom step, in pixels; up is positive.
+    zoom_scroll: f32,
+    /// Scroll not yet used for a whole day of panning, in pixels; later is positive.
+    pan_scroll: f32,
+    /// Where a drag started, and the zoom then.
+    drag: Option<(f32, TimelineZoom)>,
+}
+
+/// How far a Cmd/Ctrl-scroll goes for one zoom step, in pixels.
+const SCROLL_ZOOM_STEP: f32 = 40.0;
+
+/// The pixels a mouse wheel's line of scrolling counts for.
+const SCROLL_LINE_HEIGHT: f32 = 20.0;
 
 /// A change to the Releases timeline's zoom, from a key, menu item, button or mouse gesture.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +87,30 @@ pub enum TimelineCommand {
     Pan(f32),
     /// Hide the Release Detail pane to give the timeline its width, or bring the pane back.
     ToggleFocus,
+    /// A scroll over the timeline, in pixels (up and left are positive): with Cmd/Ctrl it zooms
+    /// around the date `anchor` of the way across, otherwise it pans a zoomed timeline `width`
+    /// pixels wide by its sideways movement or, when it has none, its up and down movement
+    /// (Shift and the wheel arrive as either, by platform).
+    Scroll {
+        dx: f32,
+        dy: f32,
+        secondary: bool,
+        anchor: f32,
+        width: f32,
+    },
+    /// The primary button went down `x` pixels from the timeline's left edge.
+    DragStart { x: f32 },
+    /// The pointer moved to `x` pixels from the left edge of a timeline `width` pixels wide,
+    /// with the button down.
+    DragTo { x: f32, width: f32 },
+    /// The button came up, or moved without being down.
+    DragEnd,
+    /// Open the context menu of the release with this id at `position` in the window. The
+    /// workspace opens menus; the state leaves this alone.
+    OpenReleaseMenu {
+        version_id: String,
+        position: Point<Pixels>,
+    },
 }
 
 /// Today's date where the user is, as the Releases screen counts it.
@@ -118,6 +168,33 @@ impl ReleasesState {
                 self.focus_timeline = !self.focus_timeline;
                 return;
             }
+            TimelineCommand::Scroll {
+                dx,
+                dy,
+                secondary,
+                anchor,
+                width,
+            } => {
+                if secondary {
+                    self.scroll_zoom(dy, anchor, data)
+                } else {
+                    let moved = if dx != 0.0 { dx } else { dy };
+                    self.scroll_pan(-moved, width, data)
+                }
+            }
+            TimelineCommand::DragStart { x } => {
+                self.gesture.drag = self.zoom.is_zoomed().then_some((x, self.zoom));
+                return;
+            }
+            TimelineCommand::DragTo { x, width } => match self.gesture.drag {
+                Some((start, zoom)) if width > 0.0 => zoom.pan_frac(data, (start - x) / width),
+                _ => return,
+            },
+            TimelineCommand::DragEnd => {
+                self.gesture.drag = None;
+                return;
+            }
+            TimelineCommand::OpenReleaseMenu { .. } => return,
             TimelineCommand::ZoomToSelected => {
                 let listed = self.listed_versions(today);
                 let id = self
@@ -144,6 +221,35 @@ impl ReleasesState {
                 TimelineZoom::fitted_to(range, data)
             }
         };
+    }
+
+    /// The zoom after a Cmd/Ctrl-scroll of `dy` pixels: one step in or out around `anchor` once
+    /// the scrolls since the last step add up to [`SCROLL_ZOOM_STEP`].
+    fn scroll_zoom(&mut self, dy: f32, anchor: f32, data: DateRange) -> TimelineZoom {
+        self.gesture.zoom_scroll += dy;
+        let step = self.gesture.zoom_scroll;
+        if step.abs() < SCROLL_ZOOM_STEP {
+            return self.zoom;
+        }
+        self.gesture.zoom_scroll = 0.0;
+        if step > 0.0 {
+            self.zoom.zoom_in(data, anchor)
+        } else {
+            self.zoom.zoom_out(data, anchor)
+        }
+    }
+
+    /// The zoom after panning by `later` pixels of a timeline `width` pixels wide, in whole days,
+    /// keeping the rest for the next scroll. A fitted timeline does not pan.
+    fn scroll_pan(&mut self, later: f32, width: f32, data: DateRange) -> TimelineZoom {
+        if !self.zoom.is_zoomed() || width <= 0.0 {
+            return self.zoom;
+        }
+        let days_per_px = self.zoom.view(data).days() as f32 / width;
+        self.gesture.pan_scroll += later;
+        let days = (self.gesture.pan_scroll * days_per_px).trunc();
+        self.gesture.pan_scroll -= days / days_per_px;
+        self.zoom.pan_days(data, days as i64)
     }
 
     /// Selects the listed release after the selected one, or before it when `forward` is false,
@@ -515,7 +621,13 @@ fn timeline_tooltip(label: &str, command: &TimelineCommand) -> String {
             Some(Box::new(ZoomToRelease))
         }
         TimelineCommand::ToggleFocus => Some(Box::new(ToggleTimelineFocus)),
-        TimelineCommand::Today | TimelineCommand::Pan(_) => None,
+        TimelineCommand::Today
+        | TimelineCommand::Pan(_)
+        | TimelineCommand::Scroll { .. }
+        | TimelineCommand::DragStart { .. }
+        | TimelineCommand::DragTo { .. }
+        | TimelineCommand::DragEnd
+        | TimelineCommand::OpenReleaseMenu { .. } => None,
     };
     let keys = action.and_then(|action| {
         default_bindings()
@@ -663,12 +775,81 @@ pub fn render_releases_panes<V: 'static>(
     // The timeline spans its pane: ticks, bars and today's marker are placed as fractions of
     // its width, so they follow the pane as the window or panes are resized.
     let mut tick_labels = div().relative().h(px(18.0)).w_full().overflow_hidden();
+    let bounds_cell = state.timeline_bounds.clone();
+    // Where the pointer is across the timeline, from 0 at its left edge, and its width.
+    let across = move |position: Point<Pixels>| {
+        bounds_cell.get().map(|bounds: Bounds<Pixels>| {
+            let width = f32::from(bounds.size.width);
+            (f32::from(position.x - bounds.origin.x), width)
+        })
+    };
     let mut timeline_canvas = div()
         .debug_selector(|| "releases-timeline".to_owned())
         .relative()
         .h(px(timeline_h))
         .w_full()
-        .overflow_hidden();
+        .overflow_hidden()
+        .child({
+            let cell = state.timeline_bounds.clone();
+            canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
+                .absolute()
+                .size_full()
+        })
+        .on_scroll({
+            let on_timeline = on_timeline.clone();
+            let across = across.clone();
+            let zoomed = state.zoom.is_zoomed();
+            cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                let Some((x, width)) = across(event.position) else {
+                    return;
+                };
+                let secondary = event.modifiers.secondary(cx);
+                if !secondary && !zoomed {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(px(SCROLL_LINE_HEIGHT));
+                let command = TimelineCommand::Scroll {
+                    dx: f32::from(delta.x),
+                    dy: f32::from(delta.y),
+                    secondary,
+                    anchor: if width > 0.0 {
+                        (x / width).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    },
+                    width,
+                };
+                on_timeline(command, this, window, cx);
+                cx.stop_propagation();
+            })
+        })
+        .on_mouse_down(MouseButton::Left, {
+            let on_timeline = on_timeline.clone();
+            let across = across.clone();
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if let Some((x, _)) = across(event.position) {
+                    on_timeline(TimelineCommand::DragStart { x }, this, window, cx);
+                }
+            })
+        })
+        .on_mouse_move({
+            let on_timeline = on_timeline.clone();
+            cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                let command = match (event.pressed_button, across(event.position)) {
+                    (Some(MouseButton::Left), Some((x, width))) => {
+                        TimelineCommand::DragTo { x, width }
+                    }
+                    _ => TimelineCommand::DragEnd,
+                };
+                on_timeline(command, this, window, cx);
+            })
+        })
+        .on_mouse_up(MouseButton::Left, {
+            let on_timeline = on_timeline.clone();
+            cx.listener(move |this, _: &MouseUpEvent, window, cx| {
+                on_timeline(TimelineCommand::DragEnd, this, window, cx);
+            })
+        });
 
     for (label, f) in &timeline.ticks {
         tick_labels = tick_labels.child(
@@ -729,6 +910,10 @@ pub fn render_releases_panes<V: 'static>(
         let by = bar.lane as f32 * lane_h + 2.0;
         let vid = bar.version_id.clone();
         let select_cb = on_select_version.clone();
+        let zoom_cb = on_timeline.clone();
+        let menu_vid = bar.version_id.clone();
+        let menu_cb = on_timeline.clone();
+        let bar_tip = bar.label();
         let label_el = div().absolute().top(px(by)).whitespace_nowrap();
         let label_el = match bar.label_side {
             TimelineLabelSide::After => label_el
@@ -760,9 +945,33 @@ pub fn render_releases_panes<V: 'static>(
                     .bg(if is_sel { sc.dot } else { sc.bg })
                     .border_1()
                     .border_color(if is_sel { pal.accent } else { sc.dot })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        select_cb(vid.clone(), this, window, cx);
-                    })),
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("{bar_tip}. Double-click to zoom to it."))
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            zoom_cb(
+                                TimelineCommand::ZoomToRelease(vid.clone()),
+                                this,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            select_cb(vid.clone(), this, window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            let command = TimelineCommand::OpenReleaseMenu {
+                                version_id: menu_vid.clone(),
+                                position: event.position,
+                            };
+                            menu_cb(command, this, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
             .child(
                 label_el
@@ -815,6 +1024,8 @@ pub fn render_releases_panes<V: 'static>(
 
         let vid = ver.id.clone();
         let select_cb = on_select_version.clone();
+        let menu_vid = ver.id.clone();
+        let menu_cb = on_timeline.clone();
 
         rows_col = rows_col.child(
             div()
@@ -838,6 +1049,17 @@ pub fn render_releases_panes<V: 'static>(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     select_cb(vid.clone(), this, window, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        let command = TimelineCommand::OpenReleaseMenu {
+                            version_id: menu_vid.clone(),
+                            position: event.position,
+                        };
+                        menu_cb(command, this, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -2207,6 +2429,114 @@ mod tests {
             "an undated release leaves the zoom alone"
         );
         assert_eq!(state.selected_version_id.as_deref(), Some("C"));
+    }
+
+    fn scroll(dx: f32, dy: f32, secondary: bool, anchor: f32) -> TimelineCommand {
+        TimelineCommand::Scroll {
+            dx,
+            dy,
+            secondary,
+            anchor,
+            width: 1000.0,
+        }
+    }
+
+    /// Scrolling up with Cmd/Ctrl zooms in around the pointer and down zooms out; small scrolls,
+    /// as a trackpad sends, add up to one step (#9).
+    #[test]
+    fn scrolling_with_the_secondary_key_zooms_around_the_pointer() {
+        let mut state = zoomable();
+        let data = state.timeline_data_range(TODAY);
+        let under_pointer = data.date_at(0.25);
+
+        state.apply_timeline(scroll(0.0, 10.0, true, 0.25), TODAY);
+        assert_eq!(
+            state.zoom,
+            TimelineZoom::FitAll,
+            "one small scroll is not a step"
+        );
+        for _ in 0..4 {
+            state.apply_timeline(scroll(0.0, 10.0, true, 0.25), TODAY);
+        }
+        assert!(state.zoom.is_zoomed(), "small scrolls add up to a step");
+        let view = state.zoom.view(data);
+        assert!(
+            (view.frac_of(under_pointer) - 0.25).abs() < 0.02,
+            "{view:?}"
+        );
+
+        state.apply_timeline(scroll(0.0, -120.0, true, 0.25), TODAY);
+        assert_eq!(state.zoom, TimelineZoom::FitAll, "scrolling down zooms out");
+    }
+
+    /// Without Cmd/Ctrl, scrolling pans a zoomed timeline: by its sideways movement, or up and
+    /// down when it has none. Scrolls of less than a day add up.
+    #[test]
+    fn scrolling_pans_a_zoomed_timeline() {
+        let mut state = zoomable();
+        state.zoom = november();
+        let data = state.timeline_data_range(TODAY);
+        let before = state.zoom.view(data);
+
+        // 30 days over 1000 px: 10 px is a third of a day.
+        state.apply_timeline(scroll(-10.0, 0.0, false, 0.5), TODAY);
+        assert_eq!(state.zoom.view(data), before, "less than a day");
+        state.apply_timeline(scroll(-25.0, 0.0, false, 0.5), TODAY);
+        assert_eq!(
+            state.zoom.view(data).start,
+            before.start + Duration::days(1)
+        );
+
+        state.apply_timeline(scroll(0.0, 100.0, false, 0.5), TODAY);
+        assert!(
+            state.zoom.view(data).start < before.start,
+            "up pans earlier"
+        );
+
+        let mut fitted = zoomable();
+        fitted.apply_timeline(scroll(-500.0, 0.0, false, 0.5), TODAY);
+        assert_eq!(
+            fitted.zoom,
+            TimelineZoom::FitAll,
+            "a fitted timeline does not pan"
+        );
+    }
+
+    /// Dragging a zoomed timeline moves its dates with the pointer.
+    #[test]
+    fn dragging_pans_a_zoomed_timeline_with_the_pointer() {
+        let mut state = zoomable();
+        state.zoom = november();
+        let data = state.timeline_data_range(TODAY);
+        let before = state.zoom.view(data);
+
+        state.apply_timeline(TimelineCommand::DragStart { x: 600.0 }, TODAY);
+        state.apply_timeline(
+            TimelineCommand::DragTo {
+                x: 500.0,
+                width: 1000.0,
+            },
+            TODAY,
+        );
+        assert_eq!(
+            state.zoom.view(data).start,
+            before.start + Duration::days(3),
+            "dragging left by a tenth shows later dates"
+        );
+        state.apply_timeline(TimelineCommand::DragEnd, TODAY);
+        let after = state.zoom.view(data);
+        state.apply_timeline(
+            TimelineCommand::DragTo {
+                x: 0.0,
+                width: 1000.0,
+            },
+            TODAY,
+        );
+        assert_eq!(
+            state.zoom.view(data),
+            after,
+            "no drag after the button is released"
+        );
     }
 
     #[test]
