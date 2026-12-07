@@ -3752,6 +3752,7 @@ fn every_connection_to_a_file_database_gets_the_same_settings() {
     assert_connection_settings(&storage.lock_conn().expect("lock"), true);
 
     let second = storage
+        .inner
         .location
         .open_connection()
         .expect("second connection");
@@ -3764,6 +3765,7 @@ fn every_connection_to_a_memory_database_gets_the_same_settings() {
     assert_connection_settings(&storage.lock_conn().expect("lock"), false);
 
     let second = storage
+        .inner
         .location
         .open_connection()
         .expect("second connection");
@@ -3783,6 +3785,7 @@ fn connections_to_a_memory_database_see_each_others_committed_writes() {
     );
 
     let second = storage
+        .inner
         .location
         .open_connection()
         .expect("second connection");
@@ -3881,8 +3884,8 @@ fn a_failed_migration_leaves_no_partial_schema() {
 fn a_write_transaction_holds_the_write_lock_from_its_start() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
-    let mut writer = storage.location.open_connection().expect("writer");
-    let other = storage.location.open_connection().expect("other");
+    let mut writer = storage.inner.location.open_connection().expect("writer");
+    let other = storage.inner.location.open_connection().expect("other");
     other
         .pragma_update(None, "busy_timeout", 0_i64)
         .expect("do not wait for locks");
@@ -3966,6 +3969,7 @@ fn in_background<T: Send + 'static>(
 /// How many pooled readers are free.
 fn idle_readers(storage: &SqliteStorage) -> usize {
     storage
+        .inner
         .readers
         .state
         .lock()
@@ -4070,8 +4074,9 @@ fn a_read_of_several_statements_sees_one_snapshot() {
 /// Waits, without polling, until the read pool's state satisfies `ready`. Returns `false` if
 /// it never does.
 fn wait_for_pool(storage: &SqliteStorage, ready: impl Fn(&ReadPoolState) -> bool) -> bool {
-    let state = storage.readers.lock();
+    let state = storage.inner.readers.lock();
     let (_state, waited) = storage
+        .inner
         .readers
         .changed
         .wait_timeout_while(state, HANG_GUARD, |s| !ready(s))
@@ -4117,7 +4122,10 @@ fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
         .expect("the purge finishes once the read has")
         .expect("the purge scrubs without a busy error once the read has finished");
     assert_eq!(doc_count(&storage, &t), 0);
-    assert!(!storage.readers.lock().draining, "reads may run again");
+    assert!(
+        !storage.inner.readers.lock().draining,
+        "reads may run again"
+    );
 }
 
 /// While a scrub drains the pool, a read that starts waits until the scrub has ended.
@@ -4136,7 +4144,7 @@ fn no_read_starts_while_a_scrub_drains_the_pool() {
     // Three readers are idle, but the new read must not take one.
     let new_read = in_background(&storage, |s| {
         s.with_reader(|conn| {
-            let draining = s.readers.lock().draining;
+            let draining = s.inner.readers.lock().draining;
             let sites: i64 = conn
                 .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
                 .map_err(|e| JiraError::Storage(e.to_string()))?;
@@ -4168,7 +4176,7 @@ fn reads_still_run_after_a_scrub_fails() {
     let (storage, t) = purgeable_file_storage(&dir);
     // A connection outside the pool holds a snapshot from before the purge, so the scrub's
     // WAL checkpoint fails at once rather than after the busy timeout.
-    let outside = storage.location.open_connection().expect("outside");
+    let outside = storage.inner.location.open_connection().expect("outside");
     outside.execute_batch("BEGIN").expect("begin");
     let _: i64 = outside
         .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
@@ -4189,7 +4197,7 @@ fn reads_still_run_after_a_scrub_fails() {
         .expect("a read runs after the failed scrub")
         .expect("list sites");
     assert!(sites.is_empty(), "the purge itself was committed");
-    assert!(!storage.readers.lock().draining);
+    assert!(!storage.inner.readers.lock().draining);
 }
 
 #[test]

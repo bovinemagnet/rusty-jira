@@ -367,17 +367,24 @@ impl Drop for PooledReader<'_> {
     }
 }
 
+/// The local cache database. Clones share one database, its connections and, for a file
+/// database, its instance lock, which are all closed when the last clone is dropped.
 #[derive(Clone)]
 pub struct SqliteStorage {
+    inner: Arc<StorageInner>,
+}
+
+/// What every clone of a [`SqliteStorage`] shares.
+struct StorageInner {
     /// The connection that writes, and reads that are part of a write.
     conn: Arc<Mutex<Connection>>,
     /// The read-only connections that reads use.
-    readers: Arc<ReadPool>,
+    readers: ReadPool,
     /// Where the database lives, so another connection to it can be opened.
     location: DatabaseLocation,
-    /// The locked [`INSTANCE_LOCK_FILE`] of a file database, released when the last clone is
+    /// The locked [`INSTANCE_LOCK_FILE`] of a file database, released when the storage is
     /// dropped. Declared after the connections, so they close before the lock is released.
-    _instance_lock: Option<Arc<std::fs::File>>,
+    _instance_lock: Option<std::fs::File>,
 }
 
 impl SqliteStorage {
@@ -401,8 +408,10 @@ impl SqliteStorage {
         let instance_lock = lock_data_dir(data_dir)?;
         // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
         create_private_file(path)?;
-        let mut storage = Self::initialize(DatabaseLocation::File(path.to_path_buf()))?;
-        storage._instance_lock = Some(Arc::new(instance_lock));
+        let storage = Self::initialize(
+            DatabaseLocation::File(path.to_path_buf()),
+            Some(instance_lock),
+        )?;
         for suffix in ["-wal", "-shm"] {
             let mut companion = path.as_os_str().to_owned();
             companion.push(suffix);
@@ -414,23 +423,29 @@ impl SqliteStorage {
     /// Opens a new, empty in-memory database of its own, named uniquely so that further
     /// connections to it can be opened (ADR-011). It is freed when its last connection closes.
     pub fn open_in_memory() -> Result<Self, JiraError> {
-        Self::initialize(DatabaseLocation::new_memory())
+        Self::initialize(DatabaseLocation::new_memory(), None)
     }
 
-    fn initialize(location: DatabaseLocation) -> Result<Self, JiraError> {
+    fn initialize(
+        location: DatabaseLocation,
+        instance_lock: Option<std::fs::File>,
+    ) -> Result<Self, JiraError> {
         let mut conn = location.open_connection()?;
         migrate(&mut conn)?;
         let readers = ReadPool::open(&location)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            readers: Arc::new(readers),
-            location,
-            _instance_lock: None,
+            inner: Arc::new(StorageInner {
+                conn: Arc::new(Mutex::new(conn)),
+                readers,
+                location,
+                _instance_lock: instance_lock,
+            }),
         })
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, JiraError> {
-        self.conn
+        self.inner
+            .conn
             .lock()
             .map_err(|_| JiraError::Storage("sqlite mutex poisoned".to_owned()))
     }
@@ -445,7 +460,7 @@ impl SqliteStorage {
         read: impl FnOnce(&Connection) -> Result<T, JiraError>,
     ) -> Result<T, JiraError> {
         let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("read: {e}"));
-        let mut reader = self.readers.checkout();
+        let mut reader = self.inner.readers.checkout();
         let tx = reader
             .connection()?
             .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -2388,10 +2403,10 @@ impl SqliteStorage {
     /// until it ends (ADR-011). The caller holds the writer connection meanwhile; that cannot
     /// deadlock, because a pooled read never waits for the writer.
     fn scrub_purged_content(&self, conn: &Connection) -> Result<(), JiraError> {
-        let _no_reads = self.readers.hold_all();
+        let _no_reads = self.inner.readers.hold_all();
         conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
             .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
-        if self.location.is_file() {
+        if self.inner.location.is_file() {
             checkpoint_and_truncate_wal(conn)?;
             conn.execute_batch("VACUUM")
                 .map_err(|e| JiraError::Storage(format!("vacuum: {e}")))?;
