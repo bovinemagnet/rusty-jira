@@ -3360,17 +3360,37 @@ impl WorkspaceView {
         self.copy_issue_link(&issue, cx);
     }
 
-    /// Copies `issue`'s key and browser link to the clipboard.
+    /// Copies `issue`'s key and browser link to the clipboard: the link Open in Jira opens.
     fn copy_issue_link(&mut self, issue: &Issue, cx: &mut Context<Self>) {
-        let base = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.base_url.as_str())
-            .unwrap_or("https://demo.atlassian.net");
-        let text = format!("{} — {}", issue.key, issue.browser_url(base));
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast_banner = Some(format!("Copied {} link", issue.key));
+        match issue.browser_url(&self.site_base_url()) {
+            Ok(link) => {
+                let text = format!("{} — {link}", issue.key);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.toast_banner = Some(format!("Copied {} link", issue.key));
+            }
+            Err(error) => self.record_error(format!("The link could not be copied. {error}")),
+        }
         cx.notify();
+    }
+
+    /// The address of the active site, from which issue and release links are built.
+    fn site_base_url(&self) -> String {
+        self.connection
+            .as_ref()
+            .map(|c| c.site.base_url.clone())
+            .unwrap_or_else(|| "https://demo.atlassian.net".into())
+    }
+
+    /// Opens `link` in the default browser. The platform does so off the UI thread, so a slow
+    /// browser launch never stalls the window.
+    fn open_link(&mut self, link: Result<String, JiraError>, cx: &mut Context<Self>) {
+        match link {
+            Ok(url) => cx.open_url(&url),
+            Err(error) => {
+                self.record_error(format!("The link could not be opened. {error}"));
+                cx.notify();
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -5644,12 +5664,7 @@ impl WorkspaceView {
             .map(|r| r.display_name.as_str())
             .unwrap_or("Unknown");
         let proj_name = self.project_display_name(&issue.project_key);
-        let base_url = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.base_url.clone())
-            .unwrap_or_else(|| "https://demo.atlassian.net".into());
-        let browse_url = issue.browser_url(&base_url);
+        let browse_url = issue.browser_url(&self.site_base_url());
         let transition_prompt = self.render_transition_prompt(&browse_url, pal, cx);
         let freshness = format_freshness(bundle.source, issue.fetched_at, now);
 
@@ -6352,6 +6367,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("insp-copy-link")
+                                                    .debug_selector(|| "insp-copy-link".to_owned())
                                                     .h(px(28.0))
                                                     .px(px(10.0))
                                                     .rounded(px(6.0))
@@ -6370,6 +6386,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("insp-open-jira")
+                                                    .debug_selector(|| "insp-open-jira".to_owned())
                                                     .h(px(28.0))
                                                     .px(px(10.0))
                                                     .rounded(px(6.0))
@@ -6383,13 +6400,7 @@ impl WorkspaceView {
                                                     .child("Open in Jira ↗")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            if let Err(e) = open::that(&browse_url)
-                                                            {
-                                                                this.record_error(format!(
-                                                                    "Failed to open browser: {e}"
-                                                                ));
-                                                                cx.notify();
-                                                            }
+                                                            this.open_link(browse_url.clone(), cx);
                                                         },
                                                     )),
                                             ),
@@ -6943,7 +6954,7 @@ impl WorkspaceView {
     /// offers Open in Jira instead of Confirm.
     fn render_transition_prompt(
         &self,
-        browse_url: &str,
+        browse_url: &Result<String, JiraError>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -6977,17 +6988,14 @@ impl WorkspaceView {
             .gap_2();
 
         if !prompt.blocked.is_empty() {
-            let url = browse_url.to_owned();
+            let link = browse_url.clone();
             let open_jira = button("tr-open-jira")
                 .border_1()
                 .border_color(pal.border_control)
                 .text_color(pal.text_secondary)
                 .child("Open in Jira ↗")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(e) = open::that(&url) {
-                        this.record_error(format!("Failed to open browser: {e}"));
-                        cx.notify();
-                    }
+                    this.open_link(link.clone(), cx);
                 }));
             panel = panel
                 .child(
@@ -8811,11 +8819,7 @@ impl Render for WorkspaceView {
         }
         let pal = self.palette(cx);
         let dark = pal.dark;
-        let site_base_url = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.base_url.clone())
-            .unwrap_or_else(|| "https://demo.atlassian.net".into());
+        let site_base_url = self.site_base_url();
 
         let left_nav = div()
             .h_full()
@@ -8855,11 +8859,8 @@ impl Render for WorkspaceView {
                     this.toast_banner = Some("Release notes copied as Markdown".into());
                     cx.notify();
                 },
-                |url, this, _, cx| {
-                    if let Err(e) = open::that(&url) {
-                        this.record_error(format!("Failed to open browser: {e}"));
-                        cx.notify();
-                    }
+                |link, this, _, cx| {
+                    this.open_link(link, cx);
                 },
             ),
             ActiveView::Hierarchy(_) => {
@@ -11511,6 +11512,43 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn open_in_jira_hands_the_platform_the_link_copy_link_copies(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let key = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("an issue is open");
+
+        click(&mut demo, "insp-open-jira".to_owned());
+        let opened = demo
+            .cx
+            .opened_url()
+            .expect("the link is handed to the platform to open");
+        assert!(opened.ends_with(&format!("/browse/{key}")), "{opened}");
+
+        click(&mut demo, "insp-copy-link".to_owned());
+        let copied = demo
+            .cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("a link should be copied");
+        assert_eq!(copied, format!("{key} — {opened}"));
+    }
+
+    #[gpui::test]
+    fn open_in_jira_on_releases_hands_the_platform_the_version_link(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+
+        click(&mut demo, "rel-open-jira".to_owned());
+        let opened = demo
+            .cx
+            .opened_url()
+            .expect("the link is handed to the platform to open");
+        assert!(opened.contains("/projects/ARCH/versions/"), "{opened}");
+    }
+
     // -------------------------------------------------------------------------
     // Help overlay
     // -------------------------------------------------------------------------
@@ -14083,6 +14121,13 @@ mod tests {
         );
         assert!(rendered(&mut demo, "tr-open-jira"));
         assert_eq!(writes_sent(&mut demo), 0);
+
+        click(&mut demo, "tr-open-jira".to_owned());
+        let opened = demo
+            .cx
+            .opened_url()
+            .expect("the link is handed to the platform to open");
+        assert!(opened.contains("/browse/"), "{opened}");
     }
 
     #[gpui::test]

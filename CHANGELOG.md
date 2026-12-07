@@ -325,6 +325,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages. A keyring that matches more than one stored token now reports how many, not the items
   themselves, whose attributes name the site and account ID
   ([#19](https://github.com/bovinemagnet/rusty-jira/issues/19)).
+- Issue and release links are built safely before they are opened or copied
+  ([#84](https://github.com/bovinemagnet/rusty-jira/issues/84)). Each part of the path, such as
+  the issue key, is percent-encoded, so a `/`, `?` or `#` in it cannot change which page opens.
+  Any user name, password, query or fragment in the site address is dropped, and a site address
+  that is not an `http` or `https` URL is refused with an error instead of being opened. Open in
+  Jira, in the inspector, the transition prompt and Releases, hands the link to the platform,
+  which opens it off the UI thread, so a slow browser launch no longer freezes the window. Copy
+  link copies the same link Open in Jira opens.
 
 ## [0.0.1] - 2026-12-07
 

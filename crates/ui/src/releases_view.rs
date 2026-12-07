@@ -319,7 +319,9 @@ pub fn render_releases_panes<V: 'static>(
     on_toggle_done: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_issue: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_copy_md: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
-    on_open_url: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_open_url: impl Fn(Result<String, JiraError>, &mut V, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
     let today = Utc::now().date_naive();
@@ -1013,6 +1015,7 @@ pub fn render_releases_panes<V: 'static>(
                                 .child(
                                     div()
                                         .id("rel-open-jira")
+                                        .debug_selector(|| "rel-open-jira".to_owned())
                                         .h(px(28.0))
                                         .px(px(10.0))
                                         .rounded(px(6.0))
