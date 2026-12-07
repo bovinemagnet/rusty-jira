@@ -19,6 +19,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+# Lets the tests reach a local mock Jira over plain http:// (debug builds only).
+rusty-jira-jira-cloud = { workspace = true, features = ["test-loopback-http"] }
 rusty-jira-storage.workspace = true
 wiremock.workspace = true
 

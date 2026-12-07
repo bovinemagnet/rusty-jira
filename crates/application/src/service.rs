@@ -1276,6 +1276,9 @@ impl WorkspaceService {
         patch: IssuePatch,
         force_overwrite: bool,
     ) -> Result<Issue, JiraError> {
+        // Refused outright, even offline or when overwriting: such a patch can never be sent,
+        // so it is not kept as a draft either.
+        patch.check_custom_field_keys()?;
         let (tenant, policy, offline, gateway) = self
             .write_session(session, &baseline.site_id, &baseline.key)
             .await?;
@@ -6314,6 +6317,66 @@ mod tests {
         server.verify().await;
     }
 
+    #[tokio::test]
+    async fn a_patch_naming_a_system_field_as_a_custom_field_is_refused_before_anything_is_sent() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        for (http_method, endpoint) in [
+            ("PUT", format!("/rest/api/3/issue/{LIVE_KEY}")),
+            ("PUT", format!("/rest/api/3/issue/{LIVE_KEY}/assignee")),
+            ("POST", format!("/rest/api/3/issue/{LIVE_KEY}/transitions")),
+            ("GET", format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")),
+        ] {
+            Mock::given(method(http_method))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(204))
+                .with_priority(1)
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+
+        // `summary` would skip the conflict check, a lone `assignee` the edit screen check,
+        // and `status` the workflow; none is a custom field.
+        for (reserved, force_overwrite) in [
+            ("summary", false),
+            ("summary", true),
+            ("assignee", false),
+            ("status", true),
+        ] {
+            let patch = IssuePatch {
+                custom_fields: std::collections::BTreeMap::from([
+                    (reserved.to_owned(), json!("sneaked in")),
+                    ("customfield_10051".to_owned(), json!(8)),
+                ]),
+                ..Default::default()
+            };
+            match svc
+                .save_issue_patch(session(&svc).await, &baseline, patch, force_overwrite)
+                .await
+            {
+                Err(JiraError::Validation { field_errors, .. }) => {
+                    assert_eq!(
+                        field_errors.keys().collect::<Vec<_>>(),
+                        vec![reserved],
+                        "only the reserved key is reported"
+                    );
+                }
+                other => panic!("{reserved:?} must be refused, got {other:?}"),
+            }
+        }
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &baseline.id)
+                .expect("drafts")
+                .is_empty(),
+            "a patch that can never be sent is not kept as a draft"
+        );
+        server.verify().await;
+    }
+
     async fn mount_restrictive_editmeta(server: &MockServer) {
         Mock::given(method("GET"))
             .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/editmeta")))
@@ -6659,9 +6722,9 @@ mod tests {
         let baseline = live_baseline(&svc).await;
 
         // Swap in a client with a short timeout so the write times out quickly.
-        let mut cfg =
-            JiraCloudConfig::for_site(tenant.site_id.clone(), &server.uri()).expect("cfg");
-        cfg.request_timeout = Duration::from_millis(300);
+        let cfg = JiraCloudConfig::for_site(tenant.site_id.clone(), &server.uri())
+            .expect("cfg")
+            .with_request_timeout(Duration::from_millis(300));
         let fast = JiraCloudClient::new(
             cfg,
             JiraAuth::PersonalBasic {

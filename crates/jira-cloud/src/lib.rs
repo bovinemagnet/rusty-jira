@@ -1,7 +1,9 @@
 //! Jira Cloud REST API v3 client (PRD Section 7, ADR-002 & ADR-003).
 //!
 //! Security & Resilience guarantees:
-//! - Validates base URL (`https://` required except `http://127.0.0.1` / `localhost` for tests).
+//! - Validates base URL: `https://` is required. Plain `http://` to a loopback address is
+//!   accepted only by this crate's own tests and, in debug builds, by tests that enable the
+//!   `test-loopback-http` feature; never in a release build.
 //! - Disables automatic cross-origin redirects so Authorization headers can NEVER leak.
 //! - Uses relative paths under `/rest/api/3` (supporting both site URLs for personal tokens
 //!   and `https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3` for OAuth 3LO).
@@ -18,7 +20,7 @@ use dto::*;
 use rand::Rng;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Method, StatusCode};
-use rusty_jira_credentials::SecretToken;
+use rusty_jira_credentials::{SecretToken, redact_sensitive_text};
 use rusty_jira_domain::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -28,6 +30,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub enum JiraAuth {
@@ -51,6 +54,40 @@ impl std::fmt::Debug for JiraAuth {
     }
 }
 
+/// The `Authorization` value for `auth`. Each buffer that holds the credential is sized
+/// before it is filled, so none is reallocated and leaves a copy behind, and each is wiped
+/// when dropped. The `HeaderValue` built from it is a copy the HTTP client owns; it is marked
+/// sensitive but not wiped.
+fn authorization_value(auth: &JiraAuth) -> Result<Zeroizing<Vec<u8>>, JiraError> {
+    let too_long = || JiraError::InvalidConfiguration("credentials are too long".into());
+    match auth {
+        JiraAuth::PersonalBasic { email, token } => {
+            let secret = token.expose().as_bytes();
+            let mut raw = Zeroizing::new(Vec::with_capacity(email.len() + 1 + secret.len()));
+            raw.extend_from_slice(email.as_bytes());
+            raw.push(b':');
+            raw.extend_from_slice(secret);
+
+            const PREFIX: &[u8] = b"Basic ";
+            let encoded_len = base64::encoded_len(raw.len(), true).ok_or_else(too_long)?;
+            let mut value = Zeroizing::new(vec![0u8; PREFIX.len() + encoded_len]);
+            value[..PREFIX.len()].copy_from_slice(PREFIX);
+            base64::engine::general_purpose::STANDARD
+                .encode_slice(raw.as_slice(), &mut value[PREFIX.len()..])
+                .map_err(|_| too_long())?;
+            Ok(value)
+        }
+        JiraAuth::OAuthBearer { access_token } => {
+            const PREFIX: &[u8] = b"Bearer ";
+            let secret = access_token.expose().as_bytes();
+            let mut value = Zeroizing::new(Vec::with_capacity(PREFIX.len() + secret.len()));
+            value.extend_from_slice(PREFIX);
+            value.extend_from_slice(secret);
+            Ok(value)
+        }
+    }
+}
+
 /// Upper bound on pages fetched for one offset-paginated collection (changelog,
 /// assignable users), so a misbehaving server cannot keep the client looping.
 const MAX_COLLECTION_PAGES: usize = 20;
@@ -63,14 +100,51 @@ const ASSIGNABLE_USERS_PAGE_SIZE: u32 = 50;
 /// Production Atlassian API gateway used for OAuth 2.0 (3LO) requests.
 pub const ATLASSIAN_API_GATEWAY: &str = "https://api.atlassian.com";
 
+/// Validated client configuration. Its fields are private, so every config comes from
+/// [`Self::for_site`] or [`Self::for_oauth_cloud_id`], which check the URL:
+///
+/// ```compile_fail
+/// use rusty_jira_domain::SiteId;
+/// use rusty_jira_jira_cloud::JiraCloudConfig;
+/// let mut cfg = JiraCloudConfig::for_site(SiteId::new("s"), "https://acme.example.net").unwrap();
+/// cfg.rest_base_url = url::Url::parse("http://acme.example.net").unwrap();
+/// ```
 #[derive(Debug, Clone)]
 pub struct JiraCloudConfig {
-    pub site_id: SiteId,
+    site_id: SiteId,
     /// Authenticated REST base ending at `/rest/api/3` (auto-normalized).
-    pub rest_base_url: Url,
-    pub max_concurrency: usize,
-    pub max_read_retries: u32,
-    pub request_timeout: Duration,
+    rest_base_url: Url,
+    max_concurrency: usize,
+    max_read_retries: u32,
+    request_timeout: Duration,
+}
+
+/// Whether plain `http://` to a loopback address is accepted, so tests can talk to a local
+/// mock server. True in this crate's own tests, and in debug builds with the
+/// `test-loopback-http` feature, which only other crates' `[dev-dependencies]` enable.
+/// Requiring `debug_assertions` keeps it off in a release build even if feature unification
+/// (for example `cargo build --release --workspace --all-features`) turns the feature on.
+const LOOPBACK_HTTP_ALLOWED: bool =
+    cfg!(test) || (cfg!(feature = "test-loopback-http") && cfg!(debug_assertions));
+
+/// Refuses any scheme but `https`, except plain `http` to a loopback host when
+/// `allow_loopback_http` is set.
+fn require_https(url: &Url, allow_loopback_http: bool) -> Result<(), JiraError> {
+    // Match on the parsed host: `host_str()` renders IPv6 as "[::1]", never "::1".
+    let is_loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let loopback_http = allow_loopback_http && url.scheme() == "http" && is_loopback;
+    if url.scheme() == "https" || loopback_http {
+        Ok(())
+    } else {
+        Err(JiraError::InvalidConfiguration(
+            "Jira site URL must use HTTPS".to_owned(),
+        ))
+    }
 }
 
 impl JiraCloudConfig {
@@ -79,18 +153,7 @@ impl JiraCloudConfig {
         let mut parsed = Url::parse(raw_site_url.trim())
             .map_err(|e| JiraError::InvalidConfiguration(format!("invalid site URL: {e}")))?;
 
-        // Match on the parsed host: `host_str()` renders IPv6 as "[::1]", never "::1".
-        let is_loopback = match parsed.host() {
-            Some(url::Host::Domain(domain)) => domain == "localhost",
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
-        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
-            return Err(JiraError::InvalidConfiguration(
-                "Jira site URL must use HTTPS".to_owned(),
-            ));
-        }
+        require_https(&parsed, LOOPBACK_HTTP_ALLOWED)?;
 
         let trimmed_path = parsed.path().trim_end_matches('/');
         let api_path = if trimmed_path.ends_with("/rest/api/3") {
@@ -136,6 +199,12 @@ impl JiraCloudConfig {
         let base = gateway_base.trim().trim_end_matches('/');
         Self::for_site(site_id, &format!("{base}/ex/jira/{clean_id}/rest/api/3"))
     }
+
+    /// Replaces the per-request timeout (20 seconds by default).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
 }
 
 pub struct JiraCloudClient {
@@ -174,19 +243,10 @@ impl JiraCloudClient {
     }
 
     fn auth_header(&self) -> Result<HeaderValue, JiraError> {
-        let value = match &self.auth {
-            JiraAuth::PersonalBasic { email, token } => {
-                let raw = format!("{email}:{}", token.expose());
-                let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
-                format!("Basic {encoded}")
-            }
-            JiraAuth::OAuthBearer { access_token } => {
-                format!("Bearer {}", access_token.expose())
-            }
-        };
-        let mut hv = HeaderValue::from_str(&value).map_err(|_| {
-            JiraError::InvalidConfiguration("invalid auth header characters".into())
-        })?;
+        let invalid = || JiraError::InvalidConfiguration("invalid auth header characters".into());
+        let value = authorization_value(&self.auth)?;
+        let text = std::str::from_utf8(&value).map_err(|_| invalid())?;
+        let mut hv = HeaderValue::from_str(text).map_err(|_| invalid())?;
         hv.set_sensitive(true);
         Ok(hv)
     }
@@ -503,6 +563,8 @@ impl JiraGateway for JiraCloudClient {
         if patch.is_empty() {
             return Ok(());
         }
+        // A system field passed as a custom field would overwrite the typed value below.
+        patch.check_custom_field_keys()?;
 
         let mut fields = Map::new();
         if let Some(summary) = patch.summary {
@@ -992,13 +1054,22 @@ fn map_http_error(
     raw_body: &str,
     path: &str,
 ) -> JiraError {
+    // The body is untrusted text that is logged and shown, so any credential echoed in it
+    // (for example by a proxy that repeats the request) is redacted.
     let parsed = serde_json::from_str::<JiraErrorBodyDto>(raw_body).ok();
     let msg = parsed
         .as_ref()
-        .map(|p| p.error_messages.join("; "))
+        .map(|p| redact_sensitive_text(&p.error_messages.join("; ")))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    let field_errors = parsed.map(|p| p.errors).unwrap_or_default();
+    let field_errors = parsed
+        .map(|p| {
+            p.errors
+                .into_iter()
+                .map(|(field, error)| (field, redact_sensitive_text(&error)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     match status {
         StatusCode::BAD_REQUEST => JiraError::Validation {
@@ -1748,6 +1819,41 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     // ---------------------------------------------------------------------
     // Error mapping and retry policy
     // ---------------------------------------------------------------------
+
+    #[test]
+    fn credentials_echoed_in_a_jira_error_body_are_redacted() {
+        let body = json!({
+            "errorMessages": ["Rejected Authorization: Bearer\tsecret-access-token"],
+            "errors": { "summary": "token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln" }
+        })
+        .to_string();
+        let error = map_http_error(StatusCode::BAD_REQUEST, &HeaderMap::new(), &body, "issue");
+        let JiraError::Validation {
+            message,
+            field_errors,
+        } = &error
+        else {
+            panic!("expected validation error, got {error:?}");
+        };
+        assert!(!message.contains("secret-access-token"), "{message:?}");
+        assert!(
+            message.starts_with("Rejected Authorization: "),
+            "{message:?}"
+        );
+        assert!(
+            !field_errors["summary"].contains("eyJzdWIiOiJ4In0"),
+            "{field_errors:?}"
+        );
+
+        // Jira's own guidance about basic authentication is left readable.
+        let guidance = "Basic authentication with passwords is deprecated.";
+        let body = json!({ "errorMessages": [guidance] }).to_string();
+        let error = map_http_error(StatusCode::UNAUTHORIZED, &HeaderMap::new(), &body, "myself");
+        assert!(
+            matches!(&error, JiraError::Unauthorized(msg) if msg == guidance),
+            "{error:?}"
+        );
+    }
 
     #[tokio::test]
     async fn auth_permission_and_missing_errors_are_distinct_and_not_retried() {
@@ -2926,6 +3032,46 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     }
 
     #[tokio::test]
+    async fn an_update_naming_a_system_field_as_a_custom_field_sends_nothing() {
+        let server = MockServer::start().await;
+        for endpoint in [
+            "/rest/api/3/issue/ARCH-1",
+            "/rest/api/3/issue/ARCH-1/assignee",
+        ] {
+            Mock::given(method("PUT"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let client = test_client(&server.uri());
+        for patch in [
+            // Would overwrite the typed summary in the request body.
+            IssuePatch {
+                summary: Some("Typed".into()),
+                custom_fields: BTreeMap::from([("summary".into(), json!("Overwritten"))]),
+                ..Default::default()
+            },
+            // Would change the assignee through the edit, not the assign endpoint.
+            IssuePatch {
+                custom_fields: BTreeMap::from([(
+                    "assignee".into(),
+                    json!({ "accountId": "acc-7" }),
+                )]),
+                ..Default::default()
+            },
+        ] {
+            let result = client.update("ARCH-1", patch).await;
+            assert!(
+                matches!(result, Err(JiraError::Validation { .. })),
+                "{result:?}"
+            );
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn unassigning_alongside_field_edits_sends_a_null_assignee_in_the_same_put() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -3894,6 +4040,35 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     // Authentication, redirects and URL safety
     // ---------------------------------------------------------------------
 
+    #[test]
+    fn the_authorization_value_is_built_in_a_buffer_wiped_on_drop() {
+        // Credentials of every length modulo 3, so each padding case is built in place.
+        for token in ["tok", "toke", "token"] {
+            let auth = JiraAuth::PersonalBasic {
+                email: "dev@example.com".into(),
+                token: SecretToken::new(token),
+            };
+            let expected = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("dev@example.com:{token}"))
+            );
+            let value: zeroize::Zeroizing<Vec<u8>> =
+                authorization_value(&auth).expect("authorization value");
+            assert_eq!(value.as_slice(), expected.as_bytes());
+        }
+        let bearer = JiraAuth::OAuthBearer {
+            access_token: SecretToken::new("oauth-access"),
+        };
+        let value = authorization_value(&bearer).expect("authorization value");
+        assert_eq!(value.as_slice(), b"Bearer oauth-access");
+
+        let header = test_client("https://example.atlassian.net")
+            .auth_header()
+            .expect("header");
+        assert!(header.is_sensitive());
+    }
+
     #[tokio::test]
     async fn sends_basic_auth_for_personal_tokens_and_bearer_for_oauth() {
         let server = MockServer::start().await;
@@ -4028,6 +4203,30 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 "{rejected:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn without_the_test_allowance_plain_http_is_refused_even_for_loopback() {
+        let check = |raw: &str, allow| {
+            let url = Url::parse(raw).expect("parsable URL");
+            require_https(&url, allow)
+        };
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                matches!(
+                    check(loopback, false),
+                    Err(JiraError::InvalidConfiguration(_))
+                ),
+                "{loopback:?} must be refused"
+            );
+            assert!(check(loopback, true).is_ok(), "{loopback:?} in tests");
+        }
+        assert!(check("http://example.atlassian.net", true).is_err());
+        assert!(check("https://example.atlassian.net", false).is_ok());
     }
 
     #[test]
