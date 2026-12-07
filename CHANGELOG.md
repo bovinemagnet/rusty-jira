@@ -12,6 +12,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Pushing a version tag builds release binaries for Linux x86_64, macOS on Apple silicon and
   Windows x86_64, and publishes them as a GitHub release with checksums
   ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).
+- **Full resync** (View › Full resync, `Ctrl/Cmd+Shift+R`) lists the projects again and re-reads
+  every issue of the active project, removing from this device the projects and issues Jira no
+  longer has, instead of waiting for the weekly reconcile
+  ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 
 ### Changed
 
@@ -150,8 +154,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     New service methods say when the bound cut the project short.
   - Offline issue lists page through the cache 200 at a time and say truthfully whether more
     cached issues match, instead of returning the first 200 as the whole list.
-  - Opening an issue makes one request for assignable users instead of up to 20 in a row, and a
-    new service method searches assignable users with the typed text.
+  - Opening an issue no longer makes up to 20 requests in a row for assignable users, and a new
+    service method searches assignable users with the typed text.
   - The issue detail says when the changelog was cut off at its page bound, which drops the
     newest entries.
   - A project sync that stops at the page cap reports itself as truncated, fetches comments only
@@ -174,6 +178,36 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   opened, or if there is no display server to show it on (Linux), rather than running with no
   window. A connection being typed in Settings is left alone when the saved site opens
   ([#23](https://github.com/bovinemagnet/rusty-jira/issues/23)).
+- The workspace now says where its data came from and why it is missing
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)):
+  - When Jira refuses or fails to list projects (including a 401 or 403), the sidebar says so
+    and the error is reported, instead of showing an empty project list.
+  - A project list or comments read from the cache are marked as cached in the sidebar and the
+    comments tab.
+  - Quick lookup no longer shows hits left from the last time it was open, and a lookup refused
+    offline clears its hits and shows the reason in the dialog.
+  - When only an issue's comments fail and the cache may not stand in, the issue is shown with
+    the comments' error in the comments tab, instead of failing to open. A rejected comment
+    read (401 or 403) is reported there and never replaced by cached comments.
+- The workspace no longer presents partial lists as complete
+  ([#20](https://github.com/bovinemagnet/rusty-jira/issues/20)):
+  - A sync stopped by its page cap says it was partial and will resume, instead of "Synced".
+  - Releases and Hierarchy say "Showing the first N issues only" when the project has more
+    issues than were read.
+  - The issue detail says when its comments were cut short, and when its change history was
+    cut short, could not be read, or is not available offline.
+  - The assignee picker searches Jira with the typed text, waiting for a pause in typing and
+    dropping superseded searches, instead of offering only the first people Jira returned.
+    Opening an issue no longer reads assignable users at all.
+  - Turning the Network switch off or on reloads the issue list and drops the page token, so
+    "load more" no longer sends a Jira token to the cache or a cache token to Jira.
+- A project or issue removed from this device by a sync no longer stays on screen as if it
+  were still there. A tab whose issue was removed is closed with a notice, unless it holds
+  unsaved edits or a typed comment: it then stays open, marked Unavailable, is not read from
+  Jira again, shows the kept text with a Copy text button, and refuses to send it. When a full
+  resync removes the project on screen, the workspace moves to the first project left, or My
+  Work, and says why
+  ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 - A 4xx answer from Jira other than 400, 401, 403, 404, 408, 425 or 429 (for example 405, 409,
   410 or 422) is no longer treated as a temporary failure and sent three times: it is reported
   once as a refused request with Jira's message. A TLS failure, such as a certificate that is

@@ -23,16 +23,16 @@ pub struct IssueDetailBundle {
     pub comments: Vec<Comment>,
     pub transitions: Vec<Transition>,
     pub history: Vec<HistoryEntry>,
-    /// The first window of assignable users only (one request, no query), so it may not
-    /// list everyone. Kept until the assignee picker searches with
-    /// [`WorkspaceService::search_assignable_users`] as the user types; empty offline.
-    pub assignable_users: Vec<UserRef>,
     pub drafts: Vec<Draft>,
     pub source: DataSource,
     /// Where `comments` came from: the cache when Jira's comment read failed.
     pub comments_source: DataSource,
     /// False when `comments` holds only part of the issue's comments.
     pub comments_complete: bool,
+    /// Why the comments could not be read, when Jira's comment read failed and the cache could
+    /// not stand in for it. The issue is still shown; `comments` is then empty and
+    /// `comments_complete` false.
+    pub comments_error: Option<JiraError>,
     /// False when `history` lacks entries: the newest ones when the changelog was cut off at
     /// its page bound (Jira lists the oldest first), or all of them when it could not be read
     /// or the issue came from the cache.
@@ -1130,11 +1130,11 @@ impl WorkspaceService {
                 comments,
                 transitions: Vec::new(),
                 history: Vec::new(),
-                assignable_users: Vec::new(),
                 drafts,
                 source: DataSource::LocalCache,
                 comments_source: DataSource::LocalCache,
                 comments_complete: true,
+                comments_error: None,
                 history_complete: false,
             });
         }
@@ -1144,16 +1144,18 @@ impl WorkspaceService {
             .upsert_issues(&tenant, policy, std::slice::from_ref(&issue))?;
         self.storage.record_recent_issue(&tenant, policy, &issue)?;
 
-        // Fetch comments, transitions, history and the first window of assignees concurrently
-        let (comments_res, transitions_res, history_res, users_res) = tokio::join!(
+        // Fetch comments, transitions and history concurrently. Assignees are not read here:
+        // the assignee picker searches for them with what is typed
+        // ([`Self::search_assignable_users`]).
+        let (comments_res, transitions_res, history_res) = tokio::join!(
             fetch_issue_comments(gateway.as_ref(), key.as_str()),
             gateway.transitions(key.as_str()),
             gateway.changelog(key.as_str()),
-            gateway.search_assignable_users(&issue.project_key, None),
         );
 
         let source = self.live_source().await;
         let mut comments_complete = true;
+        let mut comments_error = None;
         let (comments, comments_source) = match comments_res {
             Ok((mut fetched, complete)) => {
                 comments_complete = complete;
@@ -1183,7 +1185,14 @@ impl WorkspaceService {
                     DataSource::LocalCache,
                 )
             }
-            Err(e) => return Err(e),
+            // The issue itself was read, so it is shown with the comments' error rather than
+            // failing as a whole; rejected access is surfaced, never masked by the cache.
+            Err(e) => {
+                warn!(error = %e, "comments unavailable");
+                comments_complete = false;
+                comments_error = Some(e);
+                (Vec::new(), source)
+            }
         };
 
         let transitions = transitions_res.unwrap_or_default();
@@ -1191,7 +1200,6 @@ impl WorkspaceService {
             Ok(history) => (history.entries, history.complete),
             Err(_) => (Vec::new(), false),
         };
-        let assignable_users = users_res.unwrap_or_default();
         let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
 
         Ok(IssueDetailBundle {
@@ -1199,11 +1207,11 @@ impl WorkspaceService {
             comments,
             transitions,
             history,
-            assignable_users,
             drafts,
             source,
             comments_source,
             comments_complete,
+            comments_error,
             history_complete,
         })
     }
@@ -1518,6 +1526,25 @@ impl WorkspaceService {
                 &cancel,
             )
             .await
+    }
+
+    /// The `keys` no longer in the active site's cache, as after a sync evicted them. Under
+    /// `Disabled` nothing is cached, so absence proves nothing and none are returned.
+    pub async fn issues_missing_from_cache(
+        &self,
+        keys: &[IssueKey],
+    ) -> Result<Vec<IssueKey>, JiraError> {
+        let (tenant, policy, _, _, _) = self.session_parts().await;
+        if policy == CachePolicy::Disabled {
+            return Ok(Vec::new());
+        }
+        let mut missing = Vec::new();
+        for key in keys {
+            if self.storage.get_issue_by_key(&tenant, key)?.is_none() {
+                missing.push(key.clone());
+            }
+        }
+        Ok(missing)
     }
 
     pub async fn index_coverage(&self) -> Result<IndexCoverage, JiraError> {
@@ -3886,10 +3913,21 @@ mod tests {
         assert_eq!(detail.comments_source, DataSource::LocalCache);
         assert_eq!(detail.comments, vec![cached]);
 
+        // Without cached reads the issue is still shown, with the comments' own error (#18).
         disallow_offline_reads(&svc, CachePolicy::FullSelectedProjects).await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("the issue loads when only its comments fail");
+        assert_eq!(detail.issue.key.as_str(), LIVE_KEY);
+        assert!(
+            detail.comments.is_empty(),
+            "the cache must not stand in when cached reads are not allowed"
+        );
+        assert!(!detail.comments_complete);
         assert!(matches!(
-            svc.load_issue_detail(&IssueKey::new(LIVE_KEY)).await,
-            Err(JiraError::NotFound(_))
+            detail.comments_error,
+            Some(JiraError::NotFound(_))
         ));
     }
 
@@ -3908,9 +3946,20 @@ mod tests {
                 ResponseTemplate::new(status),
             )
             .await;
-            match svc.load_issue_detail(&IssueKey::new(LIVE_KEY)).await {
-                Err(JiraError::Unauthorized(_)) if unauthorised => {}
-                Err(JiraError::Forbidden(_)) if !unauthorised => {}
+            // The issue is shown, with the rejection as the comments' error and no cached
+            // comments in their place (#18).
+            let detail = svc
+                .load_issue_detail(&IssueKey::new(LIVE_KEY))
+                .await
+                .unwrap_or_else(|e| panic!("HTTP {status} on comments failed the issue: {e:?}"));
+            assert!(
+                detail.comments.is_empty(),
+                "HTTP {status} masked by the cache"
+            );
+            assert!(!detail.comments_complete);
+            match detail.comments_error {
+                Some(JiraError::Unauthorized(_)) if unauthorised => {}
+                Some(JiraError::Forbidden(_)) if !unauthorised => {}
                 other => panic!("HTTP {status} must be surfaced: {other:?}"),
             }
         }
@@ -4001,19 +4050,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_an_issue_reads_at_most_one_window_of_assignees() {
+    async fn opening_an_issue_reads_no_assignees() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
         mount_full_assignee_windows(&server).await;
 
-        let detail = svc
-            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+        svc.load_issue_detail(&IssueKey::new(LIVE_KEY))
             .await
             .expect("detail");
 
-        assert_eq!(detail.assignable_users.len(), 50);
-        assert_eq!(assignee_requests(&server).await.len(), 1);
+        // The assignee picker searches with what is typed when it opens (#20).
+        assert_eq!(assignee_requests(&server).await.len(), 0);
     }
 
     #[tokio::test]
@@ -7007,5 +7055,34 @@ mod tests {
             check.visible_projects
         );
         assert!(check.permissions.as_ref().expect("checked").can_write);
+    }
+
+    #[tokio::test]
+    async fn issues_missing_from_the_cache_are_named_except_under_disabled() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let cached = live_baseline(&svc).await.key;
+        let removed = IssueKey::new("ARCH-999");
+
+        let missing = svc
+            .issues_missing_from_cache(&[cached.clone(), removed.clone()])
+            .await
+            .expect("cache read");
+        assert_eq!(missing, vec![removed.clone()]);
+
+        svc.update_cache_config(CacheConfig {
+            policy: CachePolicy::Disabled,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("config");
+        assert!(
+            svc.issues_missing_from_cache(&[cached, removed])
+                .await
+                .expect("cache read")
+                .is_empty(),
+            "nothing is cached under Disabled, so nothing counts as removed"
+        );
     }
 }

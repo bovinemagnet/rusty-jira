@@ -76,6 +76,7 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Follow system appearance", || Box::new(FollowSystemTheme)),
             Separator,
             Item("Refresh", || Box::new(RefreshWorkspace)),
+            Item("Full resync", || Box::new(FullResync)),
         ],
     ),
     (
@@ -453,6 +454,7 @@ mod tests {
                 "Follow system appearance",
                 "-",
                 "Refresh",
+                "Full resync",
             ]
         );
         assert_eq!(
