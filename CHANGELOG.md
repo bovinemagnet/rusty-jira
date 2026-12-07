@@ -37,6 +37,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer overwritten by the editor text. Paragraph-level marks and attributes now count as
   rich content, so such descriptions offer **Append note** instead of **Edit**
   ([#10](https://github.com/bovinemagnet/rusty-jira/issues/10)).
+- Unsaved summary, label and description edits and a typed comment are no longer lost when
+  switching issue tabs: each tab keeps its own until it is saved, submitted or closed, including
+  across a reload after a transition or conflict. A typed comment now counts as unsaved, so
+  closing its tab asks first, and the comment box no longer claims the draft is kept locally.
+  A tab's unsaved mark is worked out against the loaded issue, so changing a field back to its
+  original value clears it. Switching from **Preview ADF** back to **Append note** keeps the
+  typed note. Hiding the labels editor with **+** now discards its edit instead of saving it
+  unseen with another field
+  ([#13](https://github.com/bovinemagnet/rusty-jira/issues/13)).
 
 ## [0.0.1] - 2026-12-07
 
