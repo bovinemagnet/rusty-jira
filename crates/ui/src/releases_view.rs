@@ -3,6 +3,7 @@
 
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
+use crate::timeline_zoom::{DateRange, TimelineZoom};
 use crate::tokens::{
     Palette, format_clock_time, incomplete_snapshot_note, local_date, local_offset,
     status_pill_colors, version_state_colors,
@@ -152,6 +153,10 @@ pub struct TimelinePlacement {
     pub edge_note: Option<String>,
     /// Where the label goes, so that it stays inside the timeline.
     pub label_side: TimelineLabelSide,
+    /// Whether the bar starts before the dates shown, and is cut at the left edge.
+    pub continues_before: bool,
+    /// Whether the bar ends after the dates shown, and is cut at the right edge.
+    pub continues_after: bool,
 }
 
 impl TimelinePlacement {
@@ -180,8 +185,10 @@ pub const MAX_TIMELINE_TICKS: usize = 36;
 
 #[derive(Debug, Clone)]
 pub struct TimelineGeometry {
-    pub months: Vec<(String, f32)>,
-    pub today_frac: f32,
+    /// Labelled ticks, at a fraction of the way across the dates shown.
+    pub ticks: Vec<(String, f32)>,
+    /// Where today falls, or `None` when it is outside the dates shown.
+    pub today_frac: Option<f32>,
     pub today_label: String,
     pub bars: Vec<TimelinePlacement>,
 }
@@ -194,11 +201,11 @@ pub const TIMELINE_WINDOW_YEARS: u32 = 10;
 /// The narrowest bar, as a fraction of the timeline.
 const MIN_BAR_FRAC: f32 = 0.02;
 
-/// Places the dated versions on a timeline. The range covers today and every start and release
-/// date within [`TIMELINE_WINDOW_YEARS`] of it; a version with a date outside that range is drawn
-/// at the edge, with the real date in its `edge_note`. Only versions with a release date get a
-/// bar, in lanes `0..n` in the order given.
-pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> TimelineGeometry {
+/// The dates the whole timeline covers: from the first of the month of the earliest start or
+/// release date to 20 days after the latest, including today, and at least 30 days. Only dates
+/// within [`TIMELINE_WINDOW_YEARS`] of today count; a version with a date outside that is drawn
+/// at the edge, with the real date in its `edge_note`.
+pub fn timeline_data_range(versions: &[ProjectVersion], today: NaiveDate) -> DateRange {
     let window = Months::new(TIMELINE_WINDOW_YEARS * 12);
     let window_start = today.checked_sub_months(window).unwrap_or(NaiveDate::MIN);
     let window_end = today.checked_add_months(window).unwrap_or(NaiveDate::MAX);
@@ -212,16 +219,36 @@ pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> Timeli
     );
     let min_raw = dates.iter().copied().min().unwrap_or(today);
     let max_raw = dates.iter().copied().max().unwrap_or(today);
-    let start_bound = min_raw.with_day(1).unwrap_or(min_raw);
-    let end_bound = max_raw
+    let start = min_raw.with_day(1).unwrap_or(min_raw);
+    let end = max_raw
         .checked_add_signed(Duration::days(20))
-        .unwrap_or(max_raw);
-    let span_days = (end_bound - start_bound).num_days().max(30) as f32;
+        .unwrap_or(max_raw)
+        .max(
+            start
+                .checked_add_signed(Duration::days(30))
+                .unwrap_or(start),
+        );
+    DateRange { start, end }
+}
 
-    let frac = |d: NaiveDate| ((d - start_bound).num_days() as f32 / span_days).clamp(0.0, 1.0);
-    let out_of_range = |d: NaiveDate| d < start_bound || d > end_bound;
+/// Places the dated versions on a timeline that fits every date (see [`timeline_data_range`]).
+pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> TimelineGeometry {
+    compute_timeline_in(versions, today, &TimelineZoom::FitAll)
+}
 
-    let months = month_ticks(start_bound, end_bound)
+/// Places the dated versions on the timeline as `zoom` shows it. Only versions with a release
+/// date and some of their dates in view get a bar, in lanes `0..n` in the order given; a bar
+/// that runs past an edge of the view is cut there and marked as continuing.
+pub fn compute_timeline_in(
+    versions: &[ProjectVersion],
+    today: NaiveDate,
+    zoom: &TimelineZoom,
+) -> TimelineGeometry {
+    let data = timeline_data_range(versions, today);
+    let view = zoom.view(data);
+    let frac = |d: NaiveDate| view.frac_of(d).clamp(0.0, 1.0);
+
+    let ticks = timeline_ticks(view)
         .into_iter()
         .map(|(label, d)| (label, frac(d)))
         .collect();
@@ -234,14 +261,19 @@ pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> Timeli
         let sd = v
             .start_date
             .unwrap_or_else(|| rd.checked_sub_signed(Duration::days(14)).unwrap_or(rd));
-        let left_frac = frac(sd).min(1.0 - MIN_BAR_FRAC);
-        let right_frac = frac(rd).max(left_frac + MIN_BAR_FRAC).min(1.0);
+        // Dates outside the data range are drawn at its edge.
+        let (shown_start, shown_end) = (data.clamp(sd), data.clamp(rd));
+        if shown_start.max(shown_end) < view.start || shown_start.min(shown_end) > view.end {
+            continue;
+        }
+        let left_frac = frac(shown_start).min(1.0 - MIN_BAR_FRAC);
+        let right_frac = frac(shown_end).max(left_frac + MIN_BAR_FRAC).min(1.0);
 
         let mut notes = Vec::new();
-        if let Some(start) = v.start_date.filter(|d| out_of_range(*d)) {
+        if let Some(start) = v.start_date.filter(|d| !data.contains(*d)) {
             notes.push(format!("start {}", start.format("%-d %b %Y")));
         }
-        if out_of_range(rd) {
+        if !data.contains(rd) {
             notes.push(format!("release {}", rd.format("%-d %b %Y")));
         }
 
@@ -253,27 +285,74 @@ pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> Timeli
             width_frac: right_frac - left_frac,
             lane: bars.len(),
             edge_note: (!notes.is_empty()).then(|| notes.join(" · ")),
-            label_side: if rd <= end_bound {
+            label_side: if rd <= view.end {
                 TimelineLabelSide::After
             } else if left_frac >= 0.5 {
                 TimelineLabelSide::Before
             } else {
                 TimelineLabelSide::Inside
             },
+            continues_before: shown_start < view.start,
+            continues_after: shown_end > view.end,
         });
     }
 
     TimelineGeometry {
-        months,
-        today_frac: frac(today),
+        ticks,
+        today_frac: view.contains(today).then(|| frac(today)),
         today_label: format!("Today · {}", today.format("%-d %b")),
         bars,
     }
 }
 
+/// Labelled ticks for the dates in `view`, at most [`MAX_TIMELINE_TICKS`] of them: months for
+/// views longer than a quarter (see [`month_ticks`]), Mondays for views longer than three weeks,
+/// and every day for closer views. Day and week ticks name the month, and the year on the first
+/// tick and where it changes (`28 Dec`, `4 Jan 2027`).
+pub fn timeline_ticks(view: DateRange) -> Vec<(String, NaiveDate)> {
+    let days = view.days();
+    if days > 92 {
+        return month_ticks(view.start, view.end);
+    }
+    let (first, step) = if days > 21 {
+        let to_monday = (7 - view.start.weekday().num_days_from_monday()) % 7;
+        (
+            view.start
+                .checked_add_signed(Duration::days(i64::from(to_monday))),
+            7,
+        )
+    } else {
+        (Some(view.start), 1)
+    };
+    let mut ticks: Vec<(String, NaiveDate)> = Vec::new();
+    let mut next = first;
+    while let Some(tick) = next.filter(|d| *d <= view.end) {
+        if ticks.len() >= MAX_TIMELINE_TICKS {
+            break;
+        }
+        let year_changes = ticks
+            .last()
+            .is_none_or(|(_, prev)| prev.year() != tick.year());
+        let month_changes = ticks
+            .last()
+            .is_none_or(|(_, prev)| prev.month() != tick.month());
+        let format = if year_changes {
+            "%-d %b %Y"
+        } else if step == 7 || month_changes {
+            "%-d %b"
+        } else {
+            "%-d"
+        };
+        ticks.push((tick.format(format).to_string(), tick));
+        next = tick.checked_add_signed(Duration::days(step));
+    }
+    ticks
+}
+
 /// Labelled ticks on the first of a month from `start` to `end`, at most [`MAX_TIMELINE_TICKS`]
-/// of them. Every month is ticked (labelled `Jan`) when that fits; otherwise every 2, 3 or 6
-/// months (`Jan 2027`), or every whole number of years (`2027`), aligned to the calendar.
+/// of them. Every month is ticked when that fits, labelled `Feb`, or `Jan 2027` on the first tick
+/// and in January; otherwise every 2, 3 or 6 months (`Jan 2027`), or every whole number of years
+/// (`2027`), aligned to the calendar.
 pub fn month_ticks(start: NaiveDate, end: NaiveDate) -> Vec<(String, NaiveDate)> {
     let month_index = |d: NaiveDate| i64::from(d.year()) * 12 + i64::from(d.month0());
     let first = month_index(start) + i64::from(start.day() > 1);
@@ -302,6 +381,11 @@ pub fn month_ticks(start: NaiveDate, end: NaiveDate) -> Vec<(String, NaiveDate)>
             .and_then(|year| NaiveDate::from_ymd_opt(year, (m.rem_euclid(12) + 1) as u32, 1));
         let Some(tick) = tick else {
             break;
+        };
+        let format = if stride == 1 && (ticks.is_empty() || tick.month() == 1) {
+            "%b %Y"
+        } else {
+            format
         };
         ticks.push((tick.format(format).to_string(), tick));
         m += stride;
@@ -375,7 +459,7 @@ pub fn render_releases_panes<V: 'static>(
     let mut month_labels = div().relative().h(px(18.0)).w(px(timeline_width_px));
     let mut timeline_canvas = div().relative().h(px(timeline_h)).w(px(timeline_width_px));
 
-    for (label, f) in &timeline.months {
+    for (label, f) in &timeline.ticks {
         let x = f * timeline_width_px;
         month_labels = month_labels.child(
             div()
@@ -397,32 +481,34 @@ pub fn render_releases_panes<V: 'static>(
         );
     }
 
-    // Today vertical line + badge
-    let today_x = timeline.today_frac * timeline_width_px;
-    timeline_canvas = timeline_canvas
-        .child(
-            div()
-                .absolute()
-                .left(px(today_x))
-                .top(px(0.0))
-                .bottom(px(14.0))
-                .w(px(2.0))
-                .bg(pal.accent),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px((today_x - 36.0).max(0.0)))
-                .bottom(px(0.0))
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(pal.accent)
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.accent_on)
-                .child(timeline.today_label.clone()),
-        );
+    // Today vertical line + badge, when today is among the dates shown.
+    if let Some(today_frac) = timeline.today_frac {
+        let today_x = today_frac * timeline_width_px;
+        timeline_canvas = timeline_canvas
+            .child(
+                div()
+                    .absolute()
+                    .left(px(today_x))
+                    .top(px(0.0))
+                    .bottom(px(14.0))
+                    .w(px(2.0))
+                    .bg(pal.accent),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px((today_x - 36.0).max(0.0)))
+                    .bottom(px(0.0))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(pal.accent)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent_on)
+                    .child(timeline.today_label.clone()),
+            );
+    }
 
     for bar in &timeline.bars {
         let is_sel = selected.is_some_and(|s| s.id == bar.version_id);
@@ -1278,6 +1364,7 @@ fn legend_swatch(color: gpui::Rgba, label: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeline_zoom::ZoomLevel;
 
     fn version(id: &str, archived: bool) -> ProjectVersion {
         ProjectVersion {
@@ -1405,12 +1492,16 @@ mod tests {
 
     fn assert_normal_range(timeline: &TimelineGeometry) {
         // 1 Oct 2026 to 21 Feb 2027 (20 days after the last date) is 143 days.
-        let labels: Vec<&str> = timeline.months.iter().map(|(l, _)| l.as_str()).collect();
-        assert_eq!(labels, ["Oct", "Nov", "Dec", "Jan", "Feb"]);
-        for ((_, f), days) in timeline.months.iter().zip([0.0, 31.0, 61.0, 92.0, 123.0]) {
+        let labels: Vec<&str> = timeline.ticks.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["Oct 2026", "Nov", "Dec", "Jan 2027", "Feb"]);
+        for ((_, f), days) in timeline.ticks.iter().zip([0.0, 31.0, 61.0, 92.0, 123.0]) {
             assert_close(*f, days / 143.0, "month tick");
         }
-        assert_close(timeline.today_frac, 67.0 / 143.0, "today");
+        assert_close(
+            timeline.today_frac.expect("today is shown"),
+            67.0 / 143.0,
+            "today",
+        );
         let a = &timeline.bars[0];
         assert_eq!((a.version_id.as_str(), a.lane), ("A", 0));
         assert_close(a.left_frac, 0.0, "A left");
@@ -1452,9 +1543,9 @@ mod tests {
         let timeline = compute_timeline(&versions, date(2026, 12, 7));
 
         assert!(
-            timeline.months.len() <= MAX_TIMELINE_TICKS,
+            timeline.ticks.len() <= MAX_TIMELINE_TICKS,
             "{} ticks",
-            timeline.months.len()
+            timeline.ticks.len()
         );
         // The far-future date does not stretch the range of the dated versions.
         assert_normal_range(&timeline);
@@ -1517,9 +1608,9 @@ mod tests {
         let timeline = compute_timeline(&versions, date(2026, 12, 7));
 
         assert!(
-            timeline.months.len() <= MAX_TIMELINE_TICKS,
+            timeline.ticks.len() <= MAX_TIMELINE_TICKS,
             "{} ticks",
-            timeline.months.len()
+            timeline.ticks.len()
         );
         assert_normal_range(&timeline);
 
@@ -1550,7 +1641,7 @@ mod tests {
             dated("Max", Some(NaiveDate::MAX), Some(NaiveDate::MAX)),
         ];
         let timeline = compute_timeline(&versions, date(2026, 12, 7));
-        assert!(timeline.months.len() <= MAX_TIMELINE_TICKS);
+        assert!(timeline.ticks.len() <= MAX_TIMELINE_TICKS);
         for placement in &timeline.bars {
             assert_within_canvas(placement);
             assert!(placement.edge_note.is_some(), "{placement:?}");
@@ -1603,6 +1694,120 @@ mod tests {
             .map(|b| (b.version_id.as_str(), b.lane))
             .collect();
         assert_eq!(lanes, [("one", 0), ("two", 1)]);
+    }
+
+    /// 1 Nov to 1 Dec 2026, a 30-day view of [`normal_versions`].
+    fn november() -> TimelineZoom {
+        TimelineZoom::Zoomed {
+            level: ZoomLevel::Month,
+            view: DateRange::new(date(2026, 11, 1), date(2026, 12, 1)).unwrap(),
+        }
+    }
+
+    /// Bars are placed against the dates shown, not the whole range: one cut by the view's
+    /// edge reaches that edge and says it continues, and one outside it is left out, so the
+    /// lanes close up.
+    #[test]
+    fn a_zoomed_timeline_places_bars_relative_to_the_view() {
+        let timeline = compute_timeline_in(&normal_versions(), date(2026, 12, 7), &november());
+
+        assert_eq!(
+            timeline.bars.len(),
+            1,
+            "B (18 Jan to 1 Feb) is outside the view"
+        );
+        let a = bar(&timeline, "A");
+        assert_eq!(a.lane, 0);
+        assert_close(a.left_frac, 0.0, "A is cut at the left edge");
+        assert_close(a.width_frac, 14.0 / 30.0, "A ends on 15 Nov");
+        assert!(a.continues_before, "A started before the view");
+        assert!(!a.continues_after);
+        assert!(a.edge_note.is_none(), "zooming adds no date note");
+        assert_eq!(a.label_side, TimelineLabelSide::After);
+        assert_eq!(timeline.today_frac, None, "7 Dec is outside the view");
+    }
+
+    #[test]
+    fn a_fitted_timeline_is_the_same_as_before() {
+        let versions = normal_versions();
+        let fitted = compute_timeline_in(&versions, date(2026, 12, 7), &TimelineZoom::FitAll);
+        assert_normal_range(&fitted);
+        assert!(
+            fitted
+                .bars
+                .iter()
+                .all(|b| !b.continues_before && !b.continues_after)
+        );
+    }
+
+    /// A bar that runs past the right edge of the view keeps its label inside the timeline.
+    #[test]
+    fn a_bar_running_past_the_view_keeps_its_label_inside() {
+        let zoom = TimelineZoom::Zoomed {
+            level: ZoomLevel::Month,
+            view: DateRange::new(date(2026, 10, 20), date(2026, 11, 10)).unwrap(),
+        };
+        let timeline = compute_timeline_in(&normal_versions(), date(2026, 12, 7), &zoom);
+        let a = bar(&timeline, "A");
+        assert!(a.continues_before && a.continues_after);
+        assert_eq!(a.label_side, TimelineLabelSide::Inside);
+    }
+
+    /// Whatever the zoom, every tick lies in the view and there are never more than
+    /// [`MAX_TIMELINE_TICKS`].
+    #[test]
+    fn ticks_lie_inside_the_view_and_are_bounded_at_every_zoom() {
+        let start = date(2026, 12, 3);
+        for days in [7, 14, 30, 60, 91, 200, 365, 3650, 36500] {
+            let view = DateRange::new(start, start + Duration::days(days)).unwrap();
+            let ticks = timeline_ticks(view);
+            assert!(!ticks.is_empty(), "{days} days");
+            assert!(
+                ticks.len() <= MAX_TIMELINE_TICKS,
+                "{days} days: {}",
+                ticks.len()
+            );
+            for (label, tick) in &ticks {
+                assert!(view.contains(*tick), "{days} days: {label} on {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn close_zooms_tick_weeks_naming_the_year_where_it_changes() {
+        let view = DateRange::new(date(2026, 12, 1), date(2027, 1, 12)).unwrap();
+        let labels: Vec<String> = timeline_ticks(view).into_iter().map(|(l, _)| l).collect();
+        // Mondays.
+        assert_eq!(
+            labels,
+            [
+                "7 Dec 2026",
+                "14 Dec",
+                "21 Dec",
+                "28 Dec",
+                "4 Jan 2027",
+                "11 Jan"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_closest_zooms_tick_days() {
+        let view = DateRange::new(date(2026, 12, 29), date(2027, 1, 4)).unwrap();
+        let labels: Vec<String> = timeline_ticks(view).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            labels,
+            ["29 Dec 2026", "30", "31", "1 Jan 2027", "2", "3", "4"]
+        );
+    }
+
+    #[test]
+    fn month_ticks_name_the_year_on_the_first_tick_and_in_january() {
+        let labels: Vec<String> = month_ticks(date(2026, 11, 1), date(2027, 3, 1))
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(labels, ["Nov 2026", "Dec", "Jan 2027", "Feb", "Mar"]);
     }
 
     #[test]
