@@ -214,26 +214,43 @@ pub struct FieldMetaDto {
 pub struct FieldSchemaDto {
     #[serde(rename = "type")]
     pub field_type: Option<String>,
+    pub system: Option<String>,
+    pub custom: Option<String>,
 }
 
 impl FieldMetaDto {
     pub fn into_domain(self, key: String) -> FieldMeta {
-        let allowed_values = self
+        let label = |v: &Value| {
+            v.get("name")
+                .or_else(|| v.get("value"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        };
+        let allowed_values = self.allowed_values.iter().filter_map(label).collect();
+        let allowed_options = self
             .allowed_values
-            .into_iter()
+            .iter()
             .filter_map(|v| {
-                v.get("name")
-                    .or_else(|| v.get("value"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
+                let id = v.get("id").and_then(Value::as_str)?;
+                Some(AllowedValue {
+                    id: id.to_owned(),
+                    name: label(v)?,
+                })
             })
             .collect();
+        let (schema_type, schema_system, schema_custom) = match self.schema {
+            Some(s) => (s.field_type, s.system, s.custom),
+            None => (None, None, None),
+        };
         FieldMeta {
             name: self.name.unwrap_or_else(|| key.clone()),
             key,
             required: self.required,
-            schema_type: self.schema.and_then(|s| s.field_type),
+            schema_type,
             allowed_values,
+            allowed_options,
+            schema_system,
+            schema_custom,
         }
     }
 }

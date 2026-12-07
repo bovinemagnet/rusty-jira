@@ -985,6 +985,141 @@ mod tests {
         assert_eq!(transitions[0].required_fields()[0].key, "resolution");
     }
 
+    #[tokio::test]
+    async fn maps_transition_screen_fields_with_option_ids_and_schema_detail() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-124/transitions"))
+            .and(query_param("expand", "transitions.fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "transitions": [{
+                    "id": "41",
+                    "name": "Close",
+                    "hasScreen": true,
+                    "to": { "id": "10002", "name": "Done", "statusCategory": { "key": "done" } },
+                    "fields": {
+                        "resolution": {
+                            "name": "Resolution",
+                            "required": true,
+                            "schema": { "type": "resolution", "system": "resolution" },
+                            "allowedValues": [
+                                { "id": "10000", "name": "Done" },
+                                { "id": "10001", "name": "Won't Do" }
+                            ]
+                        },
+                        "customfield_10070": {
+                            "name": "Release train",
+                            "required": true,
+                            "schema": {
+                                "type": "option",
+                                "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select",
+                                "customId": 10070
+                            },
+                            "allowedValues": [
+                                { "id": "10300", "value": "Blue" },
+                                { "value": "No id" }
+                            ]
+                        },
+                        "environment": {
+                            "name": "Environment",
+                            "required": false,
+                            "schema": { "type": "string", "system": "environment" }
+                        },
+                        "assignee": {
+                            "name": "Assignee",
+                            "required": true,
+                            "schema": { "type": "user", "system": "assignee" }
+                        }
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let transitions = test_client(&server.uri())
+            .transitions("ARCH-124")
+            .await
+            .expect("ok");
+        let fields = &transitions[0].fields;
+
+        let resolution = &fields["resolution"];
+        assert!(resolution.required);
+        assert_eq!(resolution.schema_system.as_deref(), Some("resolution"));
+        assert_eq!(
+            resolution.allowed_options,
+            vec![
+                AllowedValue {
+                    id: "10000".into(),
+                    name: "Done".into()
+                },
+                AllowedValue {
+                    id: "10001".into(),
+                    name: "Won't Do".into()
+                },
+            ]
+        );
+
+        let custom = &fields["customfield_10070"];
+        assert_eq!(custom.name, "Release train");
+        assert_eq!(custom.schema_type.as_deref(), Some("option"));
+        assert_eq!(
+            custom.schema_custom.as_deref(),
+            Some("com.atlassian.jira.plugin.system.customfieldtypes:select")
+        );
+        // A value without an id cannot be sent, so only the identified one is offered.
+        assert_eq!(
+            custom.allowed_options,
+            vec![AllowedValue {
+                id: "10300".into(),
+                name: "Blue".into()
+            }]
+        );
+
+        let environment = &fields["environment"];
+        assert!(!environment.required);
+        assert_eq!(environment.schema_type.as_deref(), Some("string"));
+        assert_eq!(environment.schema_system.as_deref(), Some("environment"));
+
+        let assignee = &fields["assignee"];
+        assert!(assignee.required);
+        assert_eq!(assignee.schema_type.as_deref(), Some("user"));
+        assert!(assignee.allowed_options.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transition_sends_screen_field_values_by_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-124/transitions"))
+            .and(body_json(json!({
+                "transition": { "id": "41" },
+                "fields": {
+                    "resolution": { "id": "10000" },
+                    "customfield_10070": { "id": "10300" }
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        test_client(&server.uri())
+            .transition(
+                "ARCH-124",
+                TransitionRequest {
+                    transition_id: TransitionId::new("41"),
+                    fields: BTreeMap::from([
+                        ("resolution".into(), json!({ "id": "10000" })),
+                        ("customfield_10070".into(), json!({ "id": "10300" })),
+                    ]),
+                    comment_adf: None,
+                },
+            )
+            .await
+            .expect("transition ok");
+        server.verify().await;
+    }
+
     #[test]
     fn rejects_non_https_remote_site_urls() {
         assert!(JiraCloudConfig::for_site(SiteId::new("s"), "http://acme.atlassian.net").is_err());

@@ -1211,6 +1211,9 @@ impl JiraGateway for DemoJiraGateway {
                     } else {
                         Vec::new()
                     },
+                    allowed_options: Vec::new(),
+                    schema_system: None,
+                    schema_custom: None,
                 },
             );
         }
@@ -1369,6 +1372,9 @@ impl JiraGateway for DemoJiraGateway {
                         required: true,
                         schema_type: Some("resolution".into()),
                         allowed_values: vec!["Done".into(), "Won't Do".into(), "Duplicate".into()],
+                        allowed_options: Vec::new(),
+                        schema_system: None,
+                        schema_custom: None,
                     },
                 )]),
             },
