@@ -128,6 +128,14 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                 "Cached issues stay readable offline even if your Jira access has since been \
                  revoked. Sign out to remove them.",
             ),
+            HelpLine::Text(
+                "At start-up Rusty Jira opens the demo workspace at once and reconnects to the \
+                 last site you used in the background; the status bar shows Connecting to and \
+                 the site's name until it is done. If the site cannot be reached, it opens \
+                 offline from its cache when the site allows offline reads, and the demo \
+                 workspace stays otherwise. If Jira rejects the saved token, the demo workspace \
+                 stays and you are asked to sign in again in Settings.",
+            ),
         ],
     },
     HelpSection {
@@ -307,6 +315,36 @@ mod tests {
             all_text().contains("select Verify"),
             "troubleshooting points at Verify"
         );
+    }
+
+    /// Startup reopens the last site used, offline from its cache when Jira cannot be reached
+    /// and offline reads are allowed, and the demo otherwise (#23).
+    #[test]
+    fn working_offline_explains_what_opens_when_jira_cannot_be_reached_at_start() {
+        let offline = HELP_SECTIONS
+            .iter()
+            .find(|s| s.heading == "Working offline")
+            .map(|s| {
+                s.lines
+                    .iter()
+                    .filter_map(|line| match line {
+                        HelpLine::Text(text) => Some(*text),
+                        HelpLine::Link { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        for expected in [
+            "last site you used",
+            "Connecting to",
+            "cannot be reached",
+            "offline reads",
+            "demo workspace",
+            "sign in again",
+        ] {
+            assert!(offline.contains(expected), "should mention {expected:?}");
+        }
     }
 
     #[test]

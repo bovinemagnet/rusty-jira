@@ -24,7 +24,8 @@ Modular Cargo workspace implementing [docs/prd/rusty-jira-prd.md](docs/prd/rusty
 # Run all unit & integration tests
 cargo test --workspace
 
-# Launch the native GPUI desktop application (boots into seeded Demo mode; configure Jira Cloud in Settings)
+# Launch the native GPUI desktop application (opens the seeded Demo workspace, then reconnects
+# to the last Jira Cloud site used in the background; configure Jira Cloud in Settings)
 cargo run -p rusty-jira-desktop
 
 # Build with optional Rovo MCP feature enabled

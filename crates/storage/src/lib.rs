@@ -195,7 +195,7 @@ impl SqliteStorage {
     }
 
     /// The stored sites, oldest created first, each with when it was last used, if recorded.
-    fn read_account_sites(&self) -> Result<Vec<(AccountSite, Option<DateTime<Utc>>)>, JiraError> {
+    fn read_account_sites(&self) -> Result<Vec<SiteWithLastUse>, JiraError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -2534,6 +2534,9 @@ fn status_category_to_str(cat: StatusCategory) -> &'static str {
         StatusCategory::Unknown => "unknown",
     }
 }
+
+/// A stored site with when it was last used, if that was recorded.
+type SiteWithLastUse = (AccountSite, Option<DateTime<Utc>>);
 
 fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(raw)

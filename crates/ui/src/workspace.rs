@@ -35,7 +35,9 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Sizable};
 use rusty_jira_adf::AdfDocument;
-use rusty_jira_application::{ConnectionSnapshot, IssueDetailBundle, WorkspaceService};
+use rusty_jira_application::{
+    ConnectionSnapshot, IssueDetailBundle, StartupOutcome, WorkspaceService,
+};
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
@@ -237,6 +239,12 @@ pub struct WorkspaceView {
     /// The stored theme preference; the theme shown is read from gpui-component's global theme.
     theme_preference: ThemePreference,
     busy_label: Option<String>,
+    /// The saved site being opened at startup, by name, until the attempt ends. Kept apart
+    /// from `busy_label`, which every load sets and clears.
+    connecting_to: Option<String>,
+    /// Why the saved site could not be opened, kept until the first load has started, since
+    /// starting a load clears the error banner.
+    startup_report: Option<String>,
     error_banner: Option<String>,
     /// Why the issue list is empty, when its last (non-append) load failed.
     list_error: Option<String>,
@@ -369,6 +377,9 @@ pub struct WorkspaceView {
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
+    /// Startup restores whose result arrived after the user had changed site.
+    #[cfg(test)]
+    stale_restores_dropped: usize,
 }
 
 impl WorkspaceView {
@@ -562,6 +573,8 @@ impl WorkspaceView {
             density: ListDensity::Compact,
             theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
+            connecting_to: None,
+            startup_report: None,
             error_banner: None,
             list_error: None,
             listed_request: None,
@@ -658,9 +671,12 @@ impl WorkspaceView {
             writes_sent: 0,
             #[cfg(test)]
             stale_writes_dropped: 0,
+            #[cfg(test)]
+            stale_restores_dropped: 0,
         };
 
         view.bootstrap_load(None, window, cx);
+        view.restore_saved_site(window, cx);
         // The `Workspace` key context only receives shortcuts while focus is inside it, so take
         // focus at start-up unless something else already holds it.
         if window.focused(cx).is_none() {
@@ -927,6 +943,9 @@ impl WorkspaceView {
         self.busy_label = None;
         // A policy picked in Settings applied to the site just left, not to the next one.
         self.picked_cache_policy = None;
+        // Changing site ends the startup attempt to open the saved one.
+        self.connecting_to = None;
+        self.startup_report = None;
 
         self.open_tabs.clear();
         self.active_tab_key = None;
@@ -1049,13 +1068,108 @@ impl WorkspaceView {
                 } else {
                     this.select_my_work(window, cx);
                 }
-                if let Some(message) = report {
+                if let Some(message) = report.or_else(|| this.startup_report.take()) {
                     this.record_error(message);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Opens the site saved by the last session in the background, once the window is showing
+    /// (#23). Until the attempt ends the status bar says which site it is connecting to, and
+    /// the demo workspace stays usable. Choosing a site meanwhile wins: the late result is
+    /// dropped here, and the service does not apply it either.
+    fn restore_saved_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(site) = self.service.site_to_restore() else {
+            return;
+        };
+        self.connecting_to = Some(site.display_name.clone());
+        let session = self.session_generation;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move { svc.restore_saved_site().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    #[cfg(test)]
+                    {
+                        this.stale_restores_dropped += 1;
+                    }
+                    return;
+                }
+                this.connecting_to = None;
+                if let Some(outcome) = this.task_output(joined) {
+                    this.apply_startup_outcome(outcome, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows how opening the saved site ended: its workspace, online or offline, or the demo
+    /// with the reason the saved site is not shown.
+    fn apply_startup_outcome(
+        &mut self,
+        outcome: StartupOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let problem = match outcome {
+            StartupOutcome::NothingToRestore | StartupOutcome::Superseded => return,
+            StartupOutcome::Restored(snap) => {
+                self.toast_banner = Some(format!(
+                    "Connected to {} as {}",
+                    snap.site.display_name, snap.identity.display_name
+                ));
+                self.leave_site(window, cx);
+                self.bootstrap_load(None, window, cx);
+                return;
+            }
+            StartupOutcome::Offline { snapshot, error } => {
+                let report = format!(
+                    "{} could not be reached, so it opened offline from its cache. {} Turn \
+                     Network back on in Settings to reconnect.",
+                    snapshot.site.display_name,
+                    error.actionable_message()
+                );
+                self.leave_site(window, cx);
+                self.bootstrap_load(Some(report), window, cx);
+                return;
+            }
+            StartupOutcome::SignInRejected { site, error } => {
+                self.settings_url_input
+                    .update(cx, |s, cx| s.set_value(site.base_url.clone(), window, cx));
+                if let AuthMode::PersonalApiToken { email } = &site.auth_mode {
+                    let email = email.clone();
+                    self.settings_email_input
+                        .update(cx, |s, cx| s.set_value(email, window, cx));
+                }
+                let refused = match error {
+                    JiraError::Forbidden(_) => "Jira refused access to",
+                    _ => "Jira rejected the saved sign-in for",
+                };
+                format!(
+                    "{refused} {}. Open Settings to sign in again; the demo workspace is shown \
+                     until then.",
+                    site.display_name
+                )
+            }
+            StartupOutcome::Unavailable { site, error } => format!(
+                "{} could not be opened, so the demo workspace is shown. {}",
+                site.display_name,
+                error.actionable_message()
+            ),
+        };
+        // Starting the first load clears the error banner, so a report that arrives before it
+        // is handed to that load instead.
+        if self.connection.is_some() {
+            self.record_error(problem);
+        } else {
+            self.startup_report = Some(problem);
+        }
     }
 
     fn select_project(
@@ -3362,16 +3476,33 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The status bar's connection state: the saved site being connected to at startup, else
+    /// whether the active site is offline, the demo, or connected.
+    fn connection_label(&self) -> String {
+        if let Some(site) = &self.connecting_to {
+            return format!("Connecting to {site}…");
+        }
+        let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
+        let is_demo = self.connection.as_ref().is_some_and(|c| c.is_demo);
+        if is_offline {
+            "Offline".into()
+        } else if is_demo {
+            "Connected (Demo)".into()
+        } else {
+            "Connected".into()
+        }
+    }
+
     fn render_status_bar(&self, pal: &Palette, mono: &SharedString) -> AnyElement {
         let now = Utc::now();
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
-        let is_demo = self.connection.as_ref().is_some_and(|c| c.is_demo);
-        let (dot_color, conn_text_color, conn_label) = if is_offline {
-            (pal.warning, pal.warning_text, "Offline")
-        } else if is_demo {
-            (pal.success, pal.success_text, "Connected (Demo)")
+        let conn_label = self.connection_label();
+        let (dot_color, conn_text_color) = if self.connecting_to.is_some() {
+            (pal.info, pal.info_text)
+        } else if is_offline {
+            (pal.warning, pal.warning_text)
         } else {
-            (pal.success, pal.success_text, "Connected")
+            (pal.success, pal.success_text)
         };
 
         let last_sync = self
@@ -8245,14 +8376,31 @@ mod tests {
             credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
             edit: impl FnOnce(&mut WorkspacePreferences),
         ) -> Self {
+            let runtime = Self::runtime(cx);
+            let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+            Self::open_on(cx, runtime, storage, credentials, edit)
+        }
+
+        /// The one-worker runtime the workspace's service calls run on.
+        fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Runtime {
             // Workspace requests finish on Tokio worker threads and wake GPUI tasks from there.
             cx.executor().allow_parking();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
                 .build()
-                .expect("tokio runtime");
-            let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+                .expect("tokio runtime")
+        }
+
+        /// Like [`DemoWorkspace::open_with`], on `runtime` and with `storage` as the local cache,
+        /// as a restart finds them.
+        fn open_on(
+            cx: &mut TestAppContext,
+            runtime: tokio::runtime::Runtime,
+            storage: SqliteStorage,
+            credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+            edit: impl FnOnce(&mut WorkspacePreferences),
+        ) -> Self {
             let service = Arc::new(
                 runtime
                     .block_on(WorkspaceService::bootstrap(storage.clone(), credentials))
@@ -13231,6 +13379,302 @@ mod tests {
             assert!(view.connection.is_none(), "the load never applied");
             assert_eq!(view.settings_cache_policy, CachePolicy::default());
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Opening the saved site after the window (issue #23)
+    // -------------------------------------------------------------------------
+
+    /// The name of the site a previous session saved.
+    const SAVED_SITE_NAME: &str = "saved-site.example";
+
+    /// An HTTP origin on which nothing listens, so requests to it fail to connect.
+    fn unreachable_origin() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Credential store whose OS backend cannot be read, as when the keyring is unavailable.
+    struct LoadFailingCredentialStore;
+
+    impl rusty_jira_credentials::CredentialStore for LoadFailingCredentialStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: rusty_jira_credentials::CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            Err(JiraError::Credential("secret service unavailable".into()))
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: rusty_jira_credentials::CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            Err(JiraError::Credential("secret service unavailable".into()))
+        }
+        fn delete(
+            &self,
+            _: &TenantKey,
+            _: rusty_jira_credentials::CredentialPurpose,
+        ) -> Result<(), JiraError> {
+            Err(JiraError::Credential("secret service unavailable".into()))
+        }
+    }
+
+    /// Opens the workspace as a restart would, with a site saved by a previous session: its
+    /// record in the cache and its token in `credentials`. A mock Jira answers for the site,
+    /// with `myself` for `GET /myself`, or nothing answers when `myself` is `None`.
+    fn restart_with_saved_site(
+        cx: &mut TestAppContext,
+        myself: Option<wiremock::ResponseTemplate>,
+        credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+    ) -> (DemoWorkspace, Option<wiremock::MockServer>) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let runtime = DemoWorkspace::runtime(cx);
+        let server = myself.map(|myself| {
+            runtime.block_on(async move {
+                let server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .and(path("/rest/api/3/myself"))
+                    .respond_with(myself)
+                    .mount(&server)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(path("/rest/api/3/project/search"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                        "isLast": true
+                    })))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/rest/api/3/search/jql"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "issues": [live_issue_json(LIVE_ISSUE, "50001")],
+                        "isLast": true
+                    })))
+                    .mount(&server)
+                    .await;
+                server
+            })
+        });
+        let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+        let site = AccountSite {
+            account_id: AccountId::new("acc-live"),
+            site_id: SiteId::new("127.0.0.1"),
+            display_name: SAVED_SITE_NAME.into(),
+            base_url: server
+                .as_ref()
+                .map_or_else(unreachable_origin, wiremock::MockServer::uri),
+            cloud_id: None,
+            auth_mode: AuthMode::PersonalApiToken {
+                email: "dev@example.com".into(),
+            },
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        };
+        storage.upsert_account_site(&site).expect("saved site");
+        // A failing store refuses this too; restoring then reports it.
+        let _ = credentials.store(
+            &site.tenant_key(),
+            rusty_jira_credentials::CredentialPurpose::JiraApiToken,
+            &SecretToken::new(MOCK_TOKEN),
+        );
+        let demo = DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {});
+        (demo, server)
+    }
+
+    /// `GET /myself` answered as the live account after `delay`.
+    fn myself_after(delay: Duration) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({
+                "accountId": "acc-live",
+                "displayName": "Live Developer"
+            }))
+            .set_delay(delay)
+    }
+
+    #[gpui::test]
+    fn the_window_says_it_is_connecting_then_shows_the_saved_site(cx: &mut TestAppContext) {
+        let (mut demo, _server) = restart_with_saved_site(
+            cx,
+            Some(myself_after(Duration::from_millis(500))),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+
+        assert_eq!(
+            demo.read(|view| view.connection_label()),
+            format!("Connecting to {SAVED_SITE_NAME}…"),
+            "the window opens before Jira answers, saying what it is connecting to"
+        );
+
+        demo.run_until("the saved site to load", |view| {
+            view.connection
+                .as_ref()
+                .is_some_and(|c| !c.is_demo && !c.offline)
+                && view.connecting_to.is_none()
+                && view.busy_label.is_none()
+                && view.issues.iter().any(|i| i.key.as_str() == LIVE_ISSUE)
+        });
+        assert_eq!(demo.read(|view| view.connection_label()), "Connected");
+    }
+
+    #[gpui::test]
+    fn choosing_the_demo_while_connecting_wins(cx: &mut TestAppContext) {
+        let (mut demo, _server) = restart_with_saved_site(
+            cx,
+            Some(myself_after(Duration::from_millis(1500))),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        assert!(demo.read(|view| view.connecting_to.is_some()));
+        let session = demo.read(|view| view.session_generation);
+
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        demo.run_until("the switch to the demo to be applied", |view| {
+            view.session_generation != session
+        });
+        wait_for_demo_loaded(&mut demo);
+        assert_eq!(
+            demo.read(|view| view.connection_label()),
+            "Connected (Demo)"
+        );
+        demo.run_until("the superseded restore to finish", |view| {
+            view.stale_restores_dropped == 1
+        });
+
+        assert!(
+            demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)),
+            "the view stays on the demo"
+        );
+        let svc = demo.read(|view| view.service.clone());
+        assert!(
+            demo.runtime.block_on(svc.connection_snapshot()).is_demo,
+            "the late restore must not switch the service to the saved site"
+        );
+        assert!(non_demo_state(&mut demo).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_rejected_saved_sign_in_asks_to_sign_in_again(cx: &mut TestAppContext) {
+        let (mut demo, server) = restart_with_saved_site(
+            cx,
+            Some(wiremock::ResponseTemplate::new(401)),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_workspace_loaded(&mut demo);
+        demo.run_until("the restore to finish", |view| view.connecting_to.is_none());
+
+        let banner = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            banner.contains(SAVED_SITE_NAME) && banner.contains("sign in again"),
+            "{banner}"
+        );
+        assert!(demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)));
+        let uri = server.map(|s| s.uri()).unwrap_or_default();
+        let url = demo.cx.update(|_, cx| {
+            demo.view
+                .read(cx)
+                .settings_url_input
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert_eq!(
+            url, uri,
+            "Settings is ready to sign in to the saved site again"
+        );
+    }
+
+    #[gpui::test]
+    fn an_unreachable_saved_site_opens_offline(cx: &mut TestAppContext) {
+        let (mut demo, _) =
+            restart_with_saved_site(cx, None, Arc::new(InMemoryCredentialStore::new()));
+
+        demo.run_until("the saved site to open offline", |view| {
+            view.connection
+                .as_ref()
+                .is_some_and(|c| !c.is_demo && c.offline)
+                && view.connecting_to.is_none()
+                && view.busy_label.is_none()
+        });
+
+        assert_eq!(demo.read(|view| view.connection_label()), "Offline");
+        let banner = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            banner.contains(SAVED_SITE_NAME) && banner.contains("offline"),
+            "{banner}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_site_that_cannot_be_opened_is_reported_over_the_demo(cx: &mut TestAppContext) {
+        // The keyring fails at once, so the report can arrive before the demo has loaded.
+        let (mut demo, _) = restart_with_saved_site(cx, None, Arc::new(LoadFailingCredentialStore));
+        demo.run_until("the restore to finish", |view| view.connecting_to.is_none());
+        wait_for_workspace_loaded(&mut demo);
+
+        let banner = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            banner.contains(SAVED_SITE_NAME) && banner.contains("keyring"),
+            "{banner}"
+        );
+        assert!(demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)));
+    }
+
+    #[gpui::test]
+    fn a_report_arriving_before_the_first_load_outlives_that_load(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let site = demo.read(|view| view.connection.as_ref().map(|c| c.site.clone()));
+        let site = site.expect("the demo site");
+
+        // As when the restore fails at once, before the first load has been applied.
+        demo.update_in(|view, window, cx| {
+            view.connection = None;
+            view.apply_startup_outcome(
+                StartupOutcome::Unavailable {
+                    site: AccountSite {
+                        display_name: SAVED_SITE_NAME.into(),
+                        ..site
+                    },
+                    error: JiraError::Credential("secret service unavailable".into()),
+                },
+                window,
+                cx,
+            );
+            view.bootstrap_load(None, window, cx);
+        });
+        demo.run_until("the first load and its list to be applied", |view| {
+            view.connection.is_some() && view.busy_label.is_none()
+        });
+
+        let banner = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(banner.contains(SAVED_SITE_NAME), "{banner:?}");
+    }
+
+    #[gpui::test]
+    fn without_a_saved_site_the_window_does_not_say_it_is_connecting(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        assert!(demo.read(|view| view.connecting_to.is_none()));
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(
+            demo.read(|view| view.connection_label()),
+            "Connected (Demo)"
+        );
     }
 
     // -------------------------------------------------------------------------
