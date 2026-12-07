@@ -259,4 +259,54 @@ mod tests {
         assert_eq!(loaded.expose(), "kept");
         assert!(!store.gave_up.load(Ordering::SeqCst));
     }
+
+    /// In-memory store whose first `load` panics, as a crashing keyring backend might.
+    #[derive(Default)]
+    struct PanicsOnceStore {
+        inner: InMemoryCredentialStore,
+        panicked: AtomicBool,
+    }
+
+    impl CredentialStore for PanicsOnceStore {
+        fn store(
+            &self,
+            tenant: &TenantKey,
+            purpose: CredentialPurpose,
+            secret: &SecretToken,
+        ) -> Result<(), JiraError> {
+            self.inner.store(tenant, purpose, secret)
+        }
+        fn load(
+            &self,
+            tenant: &TenantKey,
+            purpose: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            if !self.panicked.swap(true, Ordering::SeqCst) {
+                panic!("keyring backend crashed");
+            }
+            self.inner.load(tenant, purpose)
+        }
+        fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
+            self.inner.delete(tenant, purpose)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_panics_fails_closed_and_frees_the_turn() {
+        let calls = KeyringCalls::new(Arc::new(PanicsOnceStore::default()));
+
+        let crashed = calls.load(tenant(), CredentialPurpose::JiraApiToken).await;
+        assert!(
+            matches!(crashed, Err(JiraError::Credential(_))),
+            "{crashed:?}"
+        );
+
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            calls.load(tenant(), CredentialPurpose::JiraApiToken),
+        )
+        .await
+        .expect("the next call gets its turn");
+        assert!(next.expect("load").is_none());
+    }
 }

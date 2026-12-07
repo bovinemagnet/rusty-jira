@@ -8199,7 +8199,9 @@ mod tests {
     ) -> T {
         gate.arm();
         let task = tokio::spawn(call);
-        gate.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .expect("the service call reached the keyring");
         let ran_while_held = !gate.gave_up();
         gate.release();
         let output = task.await.expect("service call");
