@@ -22,6 +22,15 @@ This is a new proposed ADR, not a decision update to ADR-006. In this repository
 - **Purge scrub.** `scrub_purged_content` runs `VACUUM` and WAL checkpoints, which cannot run inside a transaction, so it runs on the writer thread after the purge commits, as it does now. It needs no reader holding a snapshot, or `checkpoint_and_truncate_wal` reports the database busy. The async purge method therefore sends the purge job, and when it reports that something was removed, takes all 4 read permits before sending the scrub job, and releases them when the scrub ends. It waits for running reads to finish rather than interrupting them, and new reads queue until the permits are released.
 - **Cancelling running reads.** Each checkout has a slot that holds the connection's `InterruptHandle` while the read runs. When the read's future is dropped, for example by `supersede_read`, a drop guard marks the read cancelled and calls `interrupt()`, but only if the slot is still armed. The job checks the mark before its first statement. It disarms the slot, under the same lock, after its last statement and before the connection goes back to the pool. An interrupt therefore never reaches the next read on that connection. `SQLITE_INTERRUPT` maps to `JiraError::Cancelled`, and the UI's generation check drops it.
 
+## Decision update: until the callers move (2026-12-08)
+
+Slice 4 adds the writer thread and the async `read` and `write` while the synchronous methods still have callers. Until slice 5 removes them:
+
+- **One writer connection.** The writer thread takes the existing writer connection through its mutex for each job, and the synchronous write methods keep locking it on the caller's thread. One connection still does every write, so writes never meet `SQLITE_BUSY` from each other. Async writes run in the order queued; a synchronous write can run between two of them. Routing synchronous writes through the queue would block a Tokio worker on the reply, which Tokio's blocking channel calls refuse.
+- **One pool, two ways in.** Synchronous and async reads check out the same 4 connections. Only async reads take a permit, so a synchronous read never queues behind async reads, which could deadlock a current-thread runtime. An async read that holds a permit while a synchronous read holds a connection waits for one on its blocking thread, so at most 4 such threads wait.
+- **Closing.** A running async read holds a storage handle until its connection is back, so if the last caller's handle goes while a dropped read is still stopping, the storage closes when that read ends. A write job that drops the last handle runs on the writer thread, which cannot join itself; the thread stops once that job ends.
+- **Purge.** The async purge, with its permits and scrub job, comes with the purge and sign-out callers in slice 5. The synchronous purge's scrub already waits for running async reads.
+
 ## Migration plan
 
 Each slice is test-first and small enough for one pull request.
