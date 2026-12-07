@@ -2244,6 +2244,7 @@ fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::P
 fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
 
     storage.purge_tenant(&t, true).expect("purge");
 
@@ -2251,6 +2252,13 @@ fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
+    // Rebuilding the file keeps the index in step and another tenant's data intact.
+    assert_fts_consistent(&storage);
+    assert_eq!(
+        hit_keys(&storage, &other.tenant, "\"bravo\""),
+        vec!["ARCH-1"]
+    );
+    assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
     drop(storage);
 }
 
@@ -2258,12 +2266,20 @@ fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
 fn purging_issue_content_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
 
     storage.purge_issue_content(&t).expect("purge content");
 
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
+    assert_fts_consistent(&storage);
+    assert_eq!(hit_keys(&storage, &t, "\"harmless\""), vec!["ARCH-1"]);
+    assert_eq!(
+        hit_keys(&storage, &other.tenant, "\"bravo\""),
+        vec!["ARCH-1"]
+    );
+    assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
     assert!(
         storage
             .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))

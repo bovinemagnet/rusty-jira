@@ -23,17 +23,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workspace finds keys and summaries only
   ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
 
-### Security
-
-- The cache database overwrites deleted content and keeps temporary tables in memory. A purge on
-  sign-out or when lowering the cache policy merges the search index, empties the write-ahead log
-  and rebuilds the database file, so purged descriptions and comments no longer remain in
-  `cache.db` or `cache.db-wal`. A failed search index merge during a purge is now reported instead
-  of ignored. On Linux and macOS the data folder is created, or tightened, to `0700` and the
-  database files to `0600`. If the local data directory cannot be found, the app exits with an
-  error instead of keeping its cache in the current directory
-  ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
-
 ### Fixed
 
 - Offline issue lists no longer show cached issues that do not match the view. Project lists
@@ -50,6 +39,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   store custom fields or comments, and content search no longer returns description or comment
   matches under this policy. Key and summary entries stay searchable. Drafts are unchanged
   ([#17](https://github.com/bovinemagnet/rusty-jira/issues/17)).
+
+### Security
+
+- The cache database overwrites deleted content and keeps temporary tables in memory. A purge on
+  sign-out or when lowering the cache policy merges the search index, empties the write-ahead log
+  and rebuilds the database file, so purged descriptions and comments no longer remain in
+  `cache.db` or `cache.db-wal`. A failed search index merge during a purge is now reported instead
+  of ignored. On Linux and macOS the data folder is created, or tightened, to `0700` and the
+  database files to `0600`. If the local data directory cannot be found, the app exits with an
+  error instead of keeping its cache in the current directory
+  ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
 
 ## [0.0.1] - 2026-12-07
 
