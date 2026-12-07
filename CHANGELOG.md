@@ -250,7 +250,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Upgrading an older cache reports any schema error other than a column that is already
     there, instead of ignoring it.
   - A damaged stored time is reported as a cache error instead of being read as the current
-    time.
+    time. A saved site or saved view with a damaged time is still listed, as unknown, so it
+    no longer stops the app from starting or connecting. A site whose times are damaged is
+    restored only when no other saved site is left.
   - Numbered lists that start at a very large number no longer crash in debug builds or
     show wrong numbers.
 

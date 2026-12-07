@@ -14,6 +14,7 @@ use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 
@@ -65,6 +66,11 @@ pub fn fold_case(text: &str) -> String {
 /// first. Ten excerpts show why an issue matched; more would let one issue with hundreds
 /// of matching comments flood the page and the excerpt work done under the lock.
 pub const MAX_EXCERPTS_PER_ISSUE: usize = 10;
+
+/// Stands in for a stored site or saved-view creation time that cannot be read, so one
+/// damaged row neither stops start-up nor passes for a real time. It is never written back:
+/// updating a site or view keeps the stored creation time.
+pub const UNKNOWN_TIME: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
 
 /// Columns 0 to 10 of a [`RawSearchMatch`] row.
 const MATCH_COLUMNS: &str = "d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name,
@@ -292,16 +298,19 @@ impl SqliteStorage {
     }
 
     /// The stored sites, the most recently used first. A site never marked used (one stored
-    /// before last use was recorded) counts from when it was created.
+    /// before last use was recorded) counts from when it was created. A site whose stored
+    /// times cannot be read comes after every other site, since when it was used is unknown.
     pub fn sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
         let mut sites = self.read_account_sites()?;
         // Stable, so sites used at the same moment keep their creation order.
-        sites.sort_by(|(a, a_used), (b, b_used)| {
-            b_used
-                .unwrap_or(b.created_at)
-                .cmp(&a_used.unwrap_or(a.created_at))
+        sites.sort_by(|a, b| {
+            a.damaged.cmp(&b.damaged).then_with(|| {
+                b.last_used_at
+                    .unwrap_or(b.site.created_at)
+                    .cmp(&a.last_used_at.unwrap_or(a.site.created_at))
+            })
         });
-        Ok(sites.into_iter().map(|(site, _)| site).collect())
+        Ok(sites.into_iter().map(|row| row.site).collect())
     }
 
     /// The stored sites, oldest created first.
@@ -309,12 +318,17 @@ impl SqliteStorage {
         Ok(self
             .read_account_sites()?
             .into_iter()
-            .map(|(site, _)| site)
+            .map(|row| row.site)
             .collect())
     }
 
     /// The stored sites, oldest created first, each with when it was last used, if recorded.
-    fn read_account_sites(&self) -> Result<Vec<SiteWithLastUse>, JiraError> {
+    ///
+    /// A site whose stored times cannot be read is still listed, so its cache policy keeps
+    /// governing what is purged and reconnecting finds it: its creation time reads as
+    /// [`UNKNOWN_TIME`], its last use as unrecorded, and it is marked damaged. A count of
+    /// such sites is logged, without any site detail or stored value.
+    fn read_account_sites(&self) -> Result<Vec<SiteRow>, JiraError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -349,10 +363,11 @@ impl SqliteStorage {
                 serde_json::from_str(&auth_json).map_err(|e| JiraError::Storage(e.to_string()))?;
             let cache_config: CacheConfig =
                 serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
-            let created_at = parse_rfc3339(&created_str)?;
-            let last_used_at = used_str.as_deref().map(parse_rfc3339).transpose()?;
-            out.push((
-                AccountSite {
+            let created_at = parse_rfc3339(&created_str);
+            let last_used_at = used_str.as_deref().map(parse_rfc3339).transpose();
+            let damaged = created_at.is_err() || last_used_at.is_err();
+            out.push(SiteRow {
+                site: AccountSite {
                     account_id: AccountId::new(acc),
                     site_id: SiteId::new(site),
                     display_name: name,
@@ -360,10 +375,18 @@ impl SqliteStorage {
                     cloud_id,
                     auth_mode,
                     cache_config,
-                    created_at,
+                    created_at: created_at.unwrap_or(UNKNOWN_TIME),
                 },
-                last_used_at,
-            ));
+                last_used_at: last_used_at.ok().flatten(),
+                damaged,
+            });
+        }
+        let damaged = out.iter().filter(|row| row.damaged).count();
+        if damaged > 0 {
+            warn!(
+                damaged,
+                "saved sites with an unreadable stored time are listed last"
+            );
         }
         Ok(out)
     }
@@ -1605,9 +1628,16 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let mut out = Vec::new();
+        let mut damaged = 0usize;
         for r in rows {
             let (id, name, jql, pk, cols_json, group_by, created) =
                 r.map_err(|e| JiraError::Storage(e.to_string()))?;
+            // A view is the user's own query, so an unreadable creation time keeps it listed
+            // with [`UNKNOWN_TIME`] rather than failing every view, or start-up.
+            let created_at = parse_rfc3339(&created).unwrap_or_else(|_| {
+                damaged += 1;
+                UNKNOWN_TIME
+            });
             let columns: Vec<String> = serde_json::from_str(&cols_json).unwrap_or_default();
             out.push(SavedView {
                 id: SavedViewId::new(id),
@@ -1616,8 +1646,11 @@ impl SqliteStorage {
                 project_key: pk.map(ProjectKey::new),
                 columns,
                 group_by,
-                created_at: parse_rfc3339(&created)?,
+                created_at,
             });
+        }
+        if damaged > 0 {
+            warn!(damaged, "saved views with an unreadable creation time");
         }
         Ok(out)
     }
@@ -2870,8 +2903,13 @@ fn status_category_to_str(cat: StatusCategory) -> &'static str {
     }
 }
 
-/// A stored site with when it was last used, if that was recorded.
-type SiteWithLastUse = (AccountSite, Option<DateTime<Utc>>);
+/// A stored site with when it was last used, if that was recorded, and whether any of its
+/// stored times could not be read.
+struct SiteRow {
+    site: AccountSite,
+    last_used_at: Option<DateTime<Utc>>,
+    damaged: bool,
+}
 
 /// Parses a stored RFC 3339 time. Every write stores one, so a value that does not parse
 /// means the database is damaged: it is an error, never passed off as the current time,

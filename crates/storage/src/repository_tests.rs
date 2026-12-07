@@ -3291,6 +3291,93 @@ fn a_corrupt_recent_issue_time_is_not_read_as_now() {
     assert_corrupt_timestamp_error(storage.list_recent_issues(&t, 10));
 }
 
+/// Stores sites `healthy` (created 30 days ago, used 2 hours ago) and `damaged` (created a
+/// day ago, used an hour ago, so it would sort first), then corrupts `column` of `damaged`.
+fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, TenantKey) {
+    let now = Utc::now();
+    let healthy = AccountSite {
+        created_at: now - chrono::Duration::days(30),
+        ..site("healthy", "site")
+    };
+    let damaged = AccountSite {
+        created_at: now - chrono::Duration::days(1),
+        ..site("damaged", "site")
+    };
+    for (s, used) in [(&healthy, 2), (&damaged, 1)] {
+        storage.upsert_account_site(s).expect("site");
+        storage
+            .mark_site_used(&s.tenant_key(), now - chrono::Duration::hours(used))
+            .expect("mark used");
+    }
+    corrupt(
+        storage,
+        &format!("UPDATE accounts_sites SET {column} = '{CORRUPT}' WHERE account_id = 'damaged'"),
+    );
+    (healthy.tenant_key(), damaged.tenant_key())
+}
+
+#[test]
+fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
+    for column in ["last_used_at", "created_at"] {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        let (healthy, damaged) = sites_with_one_damaged(&storage, column);
+
+        let by_use: Vec<TenantKey> = storage
+            .sites_by_last_use()
+            .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"))
+            .iter()
+            .map(AccountSite::tenant_key)
+            .collect();
+        assert_eq!(by_use, vec![healthy.clone(), damaged.clone()], "{column}");
+
+        let listed = storage
+            .list_account_sites()
+            .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"));
+        assert_eq!(listed.len(), 2, "{column}");
+        let damaged_site = listed
+            .iter()
+            .find(|s| s.tenant_key() == damaged)
+            .expect("damaged site still listed");
+        if column == "created_at" {
+            assert_eq!(
+                damaged_site.created_at, UNKNOWN_TIME,
+                "an unreadable time is marked unknown, never read as now"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_saved_view_with_a_corrupt_time_is_still_listed() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    storage
+        .save_view(
+            &t,
+            &SavedView {
+                id: SavedViewId::new("v-1"),
+                name: "Open work".into(),
+                jql: "statusCategory != Done".into(),
+                project_key: None,
+                columns: Vec::new(),
+                group_by: None,
+                created_at: ts("2026-02-01T00:00:00Z"),
+            },
+        )
+        .expect("save view");
+    corrupt(
+        &storage,
+        &format!("UPDATE saved_views SET created_at = '{CORRUPT}'"),
+    );
+
+    let views = storage
+        .list_saved_views(&t)
+        .expect("one damaged time does not fail the listing");
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, "Open work");
+    assert_eq!(views[0].created_at, UNKNOWN_TIME);
+}
+
 #[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
