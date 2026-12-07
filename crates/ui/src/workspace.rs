@@ -196,6 +196,8 @@ enum VerifyState {
 /// metadata.
 #[derive(Clone)]
 struct PendingTransitionPrompt {
+    /// The site the issue was loaded from, so the transition is only ever sent there.
+    site_id: SiteId,
     issue_key: IssueKey,
     transition: Transition,
     /// Required fields the prompt asks for.
@@ -1802,6 +1804,7 @@ impl WorkspaceView {
         let Some(bundle) = self.active_detail.as_ref() else {
             return;
         };
+        let site_id = bundle.issue.site_id.clone();
         let issue_key = bundle.issue.key.clone();
         let (fields, blocked) = match plan_transition(&transition) {
             TransitionPlan::Direct => {
@@ -1810,7 +1813,7 @@ impl WorkspaceView {
                     fields: BTreeMap::new(),
                     comment_adf: None,
                 };
-                self.execute_transition_request(issue_key, req, window, cx);
+                self.execute_transition_request(site_id, issue_key, req, window, cx);
                 return;
             }
             TransitionPlan::Prompt(fields) => (fields, Vec::new()),
@@ -1822,6 +1825,7 @@ impl WorkspaceView {
             .map(|f| (f.key.clone(), cx.new(|cx| InputState::new(window, cx))))
             .collect();
         self.pending_transition = Some(PendingTransitionPrompt {
+            site_id,
             issue_key,
             transition,
             fields,
@@ -1848,13 +1852,14 @@ impl WorkspaceView {
         }
         match transition_fields(&prompt.fields, &values) {
             Ok(fields) => {
+                let site_id = prompt.site_id.clone();
                 let issue_key = prompt.issue_key.clone();
                 let req = TransitionRequest {
                     transition_id: prompt.transition.id.clone(),
                     fields,
                     comment_adf: None,
                 };
-                self.execute_transition_request(issue_key, req, window, cx);
+                self.execute_transition_request(site_id, issue_key, req, window, cx);
             }
             Err(message) => {
                 prompt.error = Some(message);
@@ -1865,6 +1870,7 @@ impl WorkspaceView {
 
     fn execute_transition_request(
         &mut self,
+        site_id: SiteId,
         issue_key: IssueKey,
         request: TransitionRequest,
         window: &mut Window,
@@ -1881,8 +1887,8 @@ impl WorkspaceView {
 
         let svc = self.service.clone();
         let key_clone = issue_key.clone();
-        let handle =
-            self.run_write(async move { svc.execute_transition(&key_clone, request).await });
+        let handle = self
+            .run_write(async move { svc.execute_transition(&site_id, &key_clone, request).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -11154,7 +11160,7 @@ mod tests {
                 fields: BTreeMap::new(),
                 comment_adf: None,
             };
-            view.execute_transition_request(key, request, window, cx);
+            view.execute_transition_request(demo_site(), key, request, window, cx);
         });
         demo.run_until("the transitioned issue to reload", move |view| {
             view.busy_label.is_none()
@@ -11362,6 +11368,11 @@ mod tests {
         })
     }
 
+    /// The site of the demo workspace's issues.
+    fn demo_site() -> SiteId {
+        SiteId::new("demo-site")
+    }
+
     fn transition_request(transition: &Transition) -> TransitionRequest {
         TransitionRequest {
             transition_id: transition.id.clone(),
@@ -11516,7 +11527,13 @@ mod tests {
         let gate = hold_writes(&mut demo);
         let key = a.clone();
         demo.update_in(|view, window, cx| {
-            view.execute_transition_request(key, transition_request(&transition), window, cx)
+            view.execute_transition_request(
+                demo_site(),
+                key,
+                transition_request(&transition),
+                window,
+                cx,
+            )
         });
 
         open_tab_and_wait(&mut demo, &b);
@@ -11821,7 +11838,13 @@ mod tests {
         let gate = hold_writes(&mut demo);
         let key = a.clone();
         demo.update_in(|view, window, cx| {
-            view.execute_transition_request(key, transition_request(&transition), window, cx)
+            view.execute_transition_request(
+                demo_site(),
+                key,
+                transition_request(&transition),
+                window,
+                cx,
+            )
         });
         open_tab_and_wait(&mut demo, &b);
         let key = a.clone();
