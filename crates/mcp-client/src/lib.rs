@@ -46,16 +46,36 @@ impl Default for McpConfig {
     }
 }
 
+/// Whether HTTPS endpoints other than [`DEFAULT_ROVO_MCP_ENDPOINT`] are accepted, so tests can
+/// use a controlled server (ADR-009). True in this crate's own tests, and in debug builds with
+/// the `test-endpoints` feature, which only other crates' `[dev-dependencies]` may enable.
+/// Requiring `debug_assertions` keeps it off in a release build even if feature unification
+/// (for example `cargo build --release --workspace --all-features`) turns the feature on.
+const ALTERNATE_ENDPOINTS_ALLOWED: bool =
+    cfg!(test) || (cfg!(feature = "test-endpoints") && cfg!(debug_assertions));
+
+/// Refuses anything but `https`, and anything but the documented Rovo MCP endpoint unless
+/// `allow_alternate` is set. The parsed URL is compared as a whole, so a user name, another
+/// host or port, a path, query or fragment all make it a different endpoint.
+fn check_endpoint(raw: &str, allow_alternate: bool) -> Result<(), JiraError> {
+    let url = Url::parse(raw)
+        .map_err(|e| JiraError::InvalidConfiguration(format!("invalid MCP endpoint: {e}")))?;
+    if url.scheme() != "https" {
+        return Err(JiraError::InvalidConfiguration(
+            "MCP endpoint must use HTTPS".to_owned(),
+        ));
+    }
+    if !allow_alternate && url.as_str() != DEFAULT_ROVO_MCP_ENDPOINT {
+        return Err(JiraError::InvalidConfiguration(format!(
+            "only the documented Rovo MCP endpoint ({DEFAULT_ROVO_MCP_ENDPOINT}) is supported"
+        )));
+    }
+    Ok(())
+}
+
 impl McpConfig {
     pub fn validate(&self) -> Result<(), JiraError> {
-        let url = Url::parse(&self.endpoint)
-            .map_err(|e| JiraError::InvalidConfiguration(format!("invalid MCP endpoint: {e}")))?;
-        if url.scheme() != "https" {
-            return Err(JiraError::InvalidConfiguration(
-                "MCP endpoint must use HTTPS".to_owned(),
-            ));
-        }
-        Ok(())
+        check_endpoint(&self.endpoint, ALTERNATE_ENDPOINTS_ALLOWED)
     }
 
     pub fn is_tool_allowed(&self, tool_name: &str, is_write_tool: bool) -> bool {
@@ -603,6 +623,50 @@ mod tests {
             assert!(
                 matches!(cfg.validate(), Err(JiraError::InvalidConfiguration(_))),
                 "{endpoint:?} must be rejected"
+            );
+        }
+    }
+
+    /// Endpoints that are not the documented one, some made to look like it.
+    const OTHER_HTTPS_ENDPOINTS: [&str; 6] = [
+        "https://mcp.example.com/v2/mcp",
+        "https://mcp.atlassian.com@evil.example/v2/mcp",
+        "https://mcp.atlassian.com.evil.example/v2/mcp",
+        "https://mcp.atlassian.com/v2/mcp?next=https://evil.example",
+        "https://mcp.atlassian.com/v1/mcp",
+        "https://mcp.atlassian.com:8443/v2/mcp",
+    ];
+
+    #[test]
+    fn without_the_test_allowance_only_the_documented_endpoint_is_accepted() {
+        check_endpoint(DEFAULT_ROVO_MCP_ENDPOINT, false).expect("the documented endpoint");
+        for endpoint in OTHER_HTTPS_ENDPOINTS {
+            assert!(
+                matches!(
+                    check_endpoint(endpoint, false),
+                    Err(JiraError::InvalidConfiguration(_))
+                ),
+                "{endpoint:?} must be refused"
+            );
+            assert!(
+                check_endpoint(endpoint, true).is_ok(),
+                "{endpoint:?} in tests"
+            );
+        }
+    }
+
+    #[test]
+    fn the_test_allowance_still_requires_https() {
+        for endpoint in [
+            "http://127.0.0.1:8080/mcp",
+            "http://mcp.atlassian.com/v2/mcp",
+        ] {
+            assert!(
+                matches!(
+                    check_endpoint(endpoint, true),
+                    Err(JiraError::InvalidConfiguration(_))
+                ),
+                "{endpoint:?} must be refused"
             );
         }
     }

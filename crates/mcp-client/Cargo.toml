@@ -7,6 +7,11 @@ license.workspace = true
 [features]
 default = []
 mcp = ["dep:rmcp"]
+# Accepts HTTPS endpoints other than the documented Rovo MCP endpoint in debug builds, so
+# other crates' tests can point the adapter at a controlled server. Enable it only from
+# `[dev-dependencies]`, never from a normal dependency: release builds accept only the
+# documented endpoint whatever the features.
+test-endpoints = []
 
 [dependencies]
 async-trait.workspace = true
