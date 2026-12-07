@@ -15803,6 +15803,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_cache_policy_is_shown_and_picked_once_it_has_been_saved(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let tenant = demo
+            .read(|view| view.connection.as_ref().map(|c| c.site.tenant_key()))
+            .expect("the demo is connected");
+        let target = CachePolicy::FullSelectedProjects;
+        assert_ne!(demo.read(|view| view.settings_cache_policy), target);
+
+        demo.update_in(|view, window, cx| view.choose_cache_policy(target, window, cx));
+        demo.run_until("the policy to be saved", |view| {
+            view.error_banner.is_some() || view.toast_banner.is_some()
+        });
+
+        demo.read(|view| {
+            assert_eq!(view.error_banner, None);
+            assert_eq!(
+                view.settings_cache_policy, target,
+                "Settings shows the old policy"
+            );
+            assert_eq!(view.picked_cache_policy, Some(target));
+        });
+        assert_eq!(stored_policy(&demo, &tenant), Some(target));
+    }
+
+    #[gpui::test]
     fn a_view_that_cannot_be_saved_is_not_listed_and_keeps_what_was_typed(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
