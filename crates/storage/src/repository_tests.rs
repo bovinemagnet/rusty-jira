@@ -2662,11 +2662,15 @@ fn sites_are_listed_most_recently_used_first() {
 #[test]
 fn updating_a_site_keeps_when_it_was_last_used() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let used = site_created("acc", "used", "2026-01-01T00:00:00Z");
-    let other = site_created("acc", "other", "2026-01-02T00:00:00Z");
-    for s in [&used, &other] {
+    let other = site_created("acc", "other", "2026-01-01T00:00:00Z");
+    let used = site_created("acc", "used", "2026-01-02T00:00:00Z");
+    for s in [&other, &used] {
         storage.upsert_account_site(s).expect("register site");
     }
+    // Ordered by creation alone, `other` would now come first.
+    storage
+        .mark_site_used(&other.tenant_key(), ts("2026-01-05T00:00:00Z"))
+        .expect("mark used");
     storage
         .mark_site_used(&used.tenant_key(), ts("2026-02-01T00:00:00Z"))
         .expect("mark used");

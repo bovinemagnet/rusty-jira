@@ -1040,7 +1040,8 @@ impl WorkspaceView {
                 };
                 this.settings_cache_policy = conn.site.cache_config.policy;
                 this.settings_allow_offline = conn.site.cache_config.allow_offline_reads;
-                if !conn.is_demo {
+                // A connection being typed in Settings is left as it is.
+                if !conn.is_demo && this.overlay != ActiveOverlay::Settings {
                     let url = conn.site.base_url.clone();
                     this.settings_url_input
                         .update(cx, |s, cx| s.set_value(url, window, cx));
@@ -1124,8 +1125,7 @@ impl WorkspaceView {
                     "Connected to {} as {}",
                     snap.site.display_name, snap.identity.display_name
                 ));
-                self.leave_site(window, cx);
-                self.bootstrap_load(None, window, cx);
+                self.open_restored_site(None, window, cx);
                 return;
             }
             StartupOutcome::Offline { snapshot, error } => {
@@ -1135,17 +1135,19 @@ impl WorkspaceView {
                     snapshot.site.display_name,
                     error.actionable_message()
                 );
-                self.leave_site(window, cx);
-                self.bootstrap_load(Some(report), window, cx);
+                self.open_restored_site(Some(report), window, cx);
                 return;
             }
             StartupOutcome::SignInRejected { site, error } => {
-                self.settings_url_input
-                    .update(cx, |s, cx| s.set_value(site.base_url.clone(), window, cx));
-                if let AuthMode::PersonalApiToken { email } = &site.auth_mode {
-                    let email = email.clone();
-                    self.settings_email_input
-                        .update(cx, |s, cx| s.set_value(email, window, cx));
+                // Ready to sign in again, unless a connection is being typed in Settings.
+                if self.overlay != ActiveOverlay::Settings {
+                    self.settings_url_input
+                        .update(cx, |s, cx| s.set_value(site.base_url.clone(), window, cx));
+                    if let AuthMode::PersonalApiToken { email } = &site.auth_mode {
+                        let email = email.clone();
+                        self.settings_email_input
+                            .update(cx, |s, cx| s.set_value(email, window, cx));
+                    }
                 }
                 let refused = match error {
                     JiraError::Forbidden(_) => "Jira refused access to",
@@ -1170,6 +1172,23 @@ impl WorkspaceView {
         } else {
             self.startup_report = Some(problem);
         }
+    }
+
+    /// Replaces the demo shown while connecting with the restored site, recording `report`
+    /// once it loads. Unlike a site change the user makes, this can happen with focus anywhere:
+    /// focus in the inspector, whose issue goes with the demo, returns to the workspace so its
+    /// shortcuts keep working. An open overlay keeps focus.
+    fn open_restored_site(
+        &mut self,
+        report: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_site(window, cx);
+        if self.overlay == ActiveOverlay::None {
+            window.focus(self.home_focus(), cx);
+        }
+        self.bootstrap_load(report, window, cx);
     }
 
     fn select_project(
@@ -13664,6 +13683,77 @@ mod tests {
             .read(|view| view.error_banner.clone())
             .unwrap_or_default();
         assert!(banner.contains(SAVED_SITE_NAME), "{banner:?}");
+    }
+
+    /// The connection form's site, email and token.
+    fn connection_form(demo: &mut DemoWorkspace) -> [String; 3] {
+        let view = demo.view.clone();
+        demo.cx.update(|_, cx| {
+            let view = view.read(cx);
+            [
+                &view.settings_url_input,
+                &view.settings_email_input,
+                &view.settings_token_input,
+            ]
+            .map(|input| input.read(cx).value().to_string())
+        })
+    }
+
+    /// Opening the saved site must not change a connection being typed meanwhile, so Connect
+    /// never sends the typed token to the saved site instead.
+    #[gpui::test]
+    fn the_saved_site_opening_leaves_a_connection_being_typed_alone(cx: &mut TestAppContext) {
+        for myself in [
+            myself_after(Duration::from_millis(800)),
+            wiremock::ResponseTemplate::new(401).set_delay(Duration::from_millis(800)),
+        ] {
+            let (mut demo, _server) =
+                restart_with_saved_site(cx, Some(myself), Arc::new(InMemoryCredentialStore::new()));
+            wait_for_workspace_loaded(&mut demo);
+            fill_connection_form(
+                &mut demo,
+                "https://typed.example.net",
+                "typed@example.com",
+                MOCK_TOKEN,
+            );
+
+            demo.run_until("the restore to finish", |view| {
+                view.connecting_to.is_none() && view.busy_label.is_none()
+            });
+
+            assert_eq!(
+                connection_form(&mut demo),
+                [
+                    "https://typed.example.net".to_owned(),
+                    "typed@example.com".to_owned(),
+                    MOCK_TOKEN.to_owned()
+                ]
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_after_the_saved_site_opens_with_focus_in_the_inspector(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut demo, _server) = restart_with_saved_site(
+            cx,
+            Some(myself_after(Duration::from_millis(800))),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_workspace_loaded(&mut demo);
+        let comment = demo.read(|view| view.comment_input.clone());
+        demo.cx
+            .update(|window, cx| window.focus(&comment.focus_handle(cx), cx));
+        demo.cx.run_until_parked();
+
+        demo.run_until("the saved site to load", |view| {
+            view.connection.as_ref().is_some_and(|c| !c.is_demo)
+                && view.busy_label.is_none()
+                && view.listed_request.is_some()
+        });
+
+        assert_shortcuts_work(&mut demo, "the saved site opened");
     }
 
     #[gpui::test]
