@@ -307,6 +307,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#84](https://github.com/bovinemagnet/rusty-jira/issues/84)):
   - The list density (Compact or Comfortable) is saved with the other workspace preferences,
     so it survives a restart.
+  - Hierarchy builds its parent and child lookups once when the issues load, instead of
+    searching every issue for each epic and child on every frame, so a large project no longer
+    slows the window. The graph's dot grid is drawn only where the graph is visible.
+  - The tree filter applies to the "No epic" group as it does to the epics: the group is shown
+    only when an issue in it matches, its count is of the matching issues, and a filter opens
+    it. The keyboard moves through the same rows that are drawn.
 
 ### Security
 

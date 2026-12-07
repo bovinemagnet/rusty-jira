@@ -1562,7 +1562,7 @@ impl WorkspaceView {
                 this.busy_label = None;
                 match res {
                     Ok(snapshot) => {
-                        this.hierarchy_state.issues = snapshot.issues;
+                        this.hierarchy_state.set_issues(snapshot.issues);
                         this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
                         this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
@@ -3661,12 +3661,7 @@ impl WorkspaceView {
         }
         if matches!(self.active_view, ActiveView::Hierarchy(_)) {
             if let Some(key) = self.hierarchy_state.selected_node_key.clone() {
-                let sum = self
-                    .hierarchy_state
-                    .issues
-                    .iter()
-                    .find(|i| i.key == key)
-                    .map(|i| i.summary.clone());
+                let sum = self.hierarchy_state.issue(&key).map(|i| i.summary.clone());
                 self.open_issue_in_tab(key, sum, window, cx);
             }
             return;
@@ -14350,7 +14345,7 @@ mod tests {
                 .iter()
                 .chain(&view.live_search_issues)
                 .chain(&view.releases_state.project_issues)
-                .chain(&view.hierarchy_state.issues)
+                .chain(view.hierarchy_state.issues())
                 .filter(|i| foreign(i))
             {
                 found.push(format!("search or project screen {}", issue.key));
@@ -14407,7 +14402,7 @@ mod tests {
             view.releases_state.project_key = Some(ProjectKey::new("ARCH"));
             view.releases_state.project_issues = vec![issue.clone()];
             view.hierarchy_state.project_key = Some(ProjectKey::new("ARCH"));
-            view.hierarchy_state.issues = vec![issue.clone()];
+            view.hierarchy_state.set_issues(vec![issue.clone()]);
             view.quick_lookup_hits = vec![issue.clone()];
             view.live_search_issues = vec![issue.clone()];
             view.conflict_state = Some(ConflictState {
@@ -15677,7 +15672,7 @@ mod tests {
     fn drawn_tree_rows(demo: &mut DemoWorkspace) -> Vec<IssueKey> {
         let keys = demo.read(|view| {
             view.hierarchy_state
-                .issues
+                .issues()
                 .iter()
                 .map(|i| i.key.clone())
                 .collect::<Vec<_>>()
@@ -15693,6 +15688,61 @@ mod tests {
         }
         rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         rows.into_iter().map(|(_, key)| key).collect()
+    }
+
+    #[gpui::test]
+    fn drawing_a_large_hierarchy_does_not_rescan_its_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let template = demo
+            .read(|view| view.hierarchy_state.issues().first().cloned())
+            .expect("the demo hierarchy has issues");
+        let typed = |key: String, epic: bool, parent: Option<String>| {
+            let mut issue = template.clone();
+            issue.key = IssueKey::new(key.clone());
+            issue.id = IssueId::new(key);
+            issue.parent_key = parent.map(IssueKey::new);
+            issue.issue_type = IssueType {
+                id: if epic { "epic" } else { "story" }.into(),
+                name: if epic { "Epic" } else { "Story" }.into(),
+                subtask: false,
+                hierarchy_level: Some(if epic { 1 } else { 0 }),
+            };
+            issue
+        };
+        // 100 epics of 19 stories each, and 100 stories with no epic.
+        let mut issues = Vec::new();
+        for e in 0..100 {
+            let epic = format!("BIG-{}", e * 100);
+            issues.push(typed(epic.clone(), true, None));
+            for s in 1..20 {
+                issues.push(typed(
+                    format!("BIG-{}", e * 100 + s),
+                    false,
+                    Some(epic.clone()),
+                ));
+            }
+        }
+        for o in 0..100 {
+            issues.push(typed(format!("BIG-{}", 50_000 + o), false, None));
+        }
+        assert_eq!(issues.len(), 2_100);
+        update_and_redraw(&mut demo, |view| {
+            view.hierarchy_state.set_issues(issues);
+            view.hierarchy_state.selected_epic_key = Some(IssueKey::new("BIG-0"));
+            view.hierarchy_state.expand_no_epic = true;
+        });
+
+        let before = crate::hierarchy_view::full_scans();
+        for _ in 0..3 {
+            demo.cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert_eq!(
+            crate::hierarchy_view::full_scans(),
+            before,
+            "drawing reads the lookups built when the issues were loaded"
+        );
+        assert!(rendered(&mut demo, "tr-no-epic-toggle"));
     }
 
     /// The releases listed for the archived setting shown, in list order.
@@ -15881,10 +15931,7 @@ mod tests {
     fn select_expanded_epic(demo: &mut DemoWorkspace) -> IssueKey {
         update_and_redraw(demo, |view| {
             let state = &mut view.hierarchy_state;
-            if let Some(epic) = crate::hierarchy_view::collect_epics(&state.issues)
-                .first()
-                .map(|e| e.key.clone())
-            {
+            if let Some(epic) = state.epics().first().map(|e| e.key.clone()) {
                 state.expanded_epics.insert(epic.clone());
                 state.selected_node_key = Some(epic);
             }
@@ -16506,7 +16553,7 @@ mod tests {
             view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
         });
         demo.run_until("the hierarchy to load", |view| {
-            view.busy_label.is_none() && !view.hierarchy_state.issues.is_empty()
+            view.busy_label.is_none() && !view.hierarchy_state.issues().is_empty()
         });
 
         demo.read(|view| assert!(view.hierarchy_state.incomplete));
@@ -17416,7 +17463,7 @@ mod tests {
             },
             |view| {
                 view.hierarchy_state
-                    .issues
+                    .issues()
                     .iter()
                     .any(|i| i.project_key == arch)
             },
@@ -17426,9 +17473,9 @@ mod tests {
             let state = &view.hierarchy_state;
             assert_eq!(view.active_view, ActiveView::Hierarchy(plat.clone()));
             assert_eq!(state.project_key.as_ref(), Some(&plat));
-            assert!(!state.issues.is_empty(), "PLAT's hierarchy is shown");
+            assert!(!state.issues().is_empty(), "PLAT's hierarchy is shown");
             assert!(
-                state.issues.iter().all(|i| i.project_key == plat),
+                state.issues().iter().all(|i| i.project_key == plat),
                 "the previous project's hierarchy replaced PLAT's"
             );
             assert_eq!(view.busy_label, None);

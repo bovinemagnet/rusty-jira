@@ -24,7 +24,10 @@ use std::collections::{HashMap, HashSet};
 pub struct HierarchyState {
     pub project_key: Option<ProjectKey>,
     pub project_name: String,
-    pub issues: Vec<Issue>,
+    /// Set with [`HierarchyState::set_issues`], which rebuilds `index` to match.
+    issues: Vec<Issue>,
+    /// Parent and child lookups for `issues`.
+    index: HierarchyIndex,
     pub fetched_at: Option<DateTime<Utc>>,
     /// Whether `issues` holds only the first part of the project's issues, cut off at the
     /// read's bound.
@@ -59,34 +62,38 @@ pub enum Reveal {
 
 impl HierarchyState {
     pub fn seed_defaults(&mut self) {
-        let epics = collect_epics(&self.issues);
-        if self.selected_epic_key.is_none()
-            && let Some(first) = epics.first()
-        {
-            self.selected_epic_key = Some(first.key.clone());
-            self.expanded_epics.insert(first.key.clone());
-            // Default select first child if available, else the epic itself
-            let children = collect_children_of(&self.issues, &first.key);
-            if let Some(first_child) = children.first() {
-                self.selected_node_key = Some(first_child.key.clone());
-                for ch in &children {
-                    self.expanded_children.insert(ch.key.clone());
-                }
-            } else {
-                self.selected_node_key = Some(first.key.clone());
-            }
+        if self.selected_epic_key.is_some() {
+            return;
+        }
+        let Some(first) = self.epics().first().map(|e| e.key.clone()) else {
+            return;
+        };
+        self.selected_epic_key = Some(first.clone());
+        self.expanded_epics.insert(first.clone());
+        // Default select first child if available, else the epic itself
+        let children: Vec<IssueKey> = self
+            .children_of(&first)
+            .into_iter()
+            .map(|c| c.key.clone())
+            .collect();
+        if let Some(first_child) = children.first() {
+            self.selected_node_key = Some(first_child.clone());
+            self.expanded_children.extend(children);
+        } else {
+            self.selected_node_key = Some(first);
         }
     }
 
     /// Selects `key` in the tree, expanding the rows above it and showing its epic in the
     /// graph, and asks the next render to scroll it into view.
     pub fn reveal(&mut self, key: &IssueKey) -> Reveal {
-        let find = |k: &IssueKey| self.issues.iter().find(|i| &i.key == k);
-        let Some(issue) = find(key) else {
+        let Some(issue) = self.issue(key) else {
             return Reveal::NotLoaded;
         };
-        let parent = issue.parent_key.as_ref().and_then(&find);
-        let grandparent = parent.and_then(|p| p.parent_key.as_ref()).and_then(&find);
+        let parent = issue.parent_key.as_ref().and_then(|k| self.issue(k));
+        let grandparent = parent
+            .and_then(|p| p.parent_key.as_ref())
+            .and_then(|k| self.issue(k));
         // The tree shows an epic, its children, and their children (sub-tasks).
         let (epic, expanded_child) = if is_epic(issue) {
             (Some(issue.key.clone()), None)
@@ -164,7 +171,7 @@ impl HierarchyState {
         let Some(sel) = self.selected_node_key.clone() else {
             return;
         };
-        if self.issues.iter().any(|i| i.key == sel && is_epic(i)) {
+        if self.issue(&sel).is_some_and(is_epic) {
             self.expanded_epics.insert(sel.clone());
             self.selected_epic_key = Some(sel);
         } else {
@@ -172,51 +179,128 @@ impl HierarchyState {
         }
     }
 
-    /// The tree's issue rows, top to bottom, as [`render_hierarchy_panes`] draws them for the
-    /// tree filter `filter`, each with the epic it sits under.
-    fn shown_rows(&self, filter: &str) -> Vec<(IssueKey, Option<IssueKey>)> {
+    /// The hierarchy's issues, as loaded.
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
+    }
+
+    /// Replaces the hierarchy's issues with a newly loaded set, and builds the parent and child
+    /// lookups the tree and graph read, so drawing never searches the issues.
+    pub fn set_issues(&mut self, issues: Vec<Issue>) {
+        self.index = HierarchyIndex::build(&issues);
+        self.issues = issues;
+    }
+
+    /// The loaded issue with `key`, if any.
+    pub fn issue(&self, key: &IssueKey) -> Option<&Issue> {
+        self.index.by_key.get(key).map(|&at| &self.issues[at])
+    }
+
+    /// The epics, in load order.
+    pub fn epics(&self) -> Vec<&Issue> {
+        self.at(&self.index.epics)
+    }
+
+    /// The issues other than epics whose parent is `parent_key`, in load order.
+    pub fn children_of(&self, parent_key: &IssueKey) -> Vec<&Issue> {
+        self.index
+            .children
+            .get(parent_key)
+            .map_or_else(Vec::new, |children| self.at(children))
+    }
+
+    /// The "No epic" group for the tree filter `filter`, or `None` when it has no rows to show.
+    /// A filter keeps only the issues it matches, and opens the group as it opens the epics.
+    pub fn no_epic_group(&self, filter: &str) -> Option<NoEpicGroup<'_>> {
         let filter_q = filter.trim().to_lowercase();
+        let issues: Vec<&Issue> = self
+            .at(&self.index.no_epic)
+            .into_iter()
+            .filter(|i| matches_tree_filter(i, &filter_q))
+            .collect();
+        (!issues.is_empty()).then_some(NoEpicGroup {
+            issues,
+            open: self.expand_no_epic || !filter_q.is_empty(),
+        })
+    }
+
+    /// The issues at `positions` in `issues`.
+    fn at(&self, positions: &[usize]) -> Vec<&Issue> {
+        positions.iter().map(|&at| &self.issues[at]).collect()
+    }
+
+    /// The tree's rows, top to bottom, for the tree filter `filter`: what
+    /// [`render_hierarchy_panes`] draws and the selection keys step through.
+    fn tree_rows(&self, filter: &str) -> Vec<TreeRow<'_>> {
+        let filter_q = filter.trim().to_lowercase();
+        let filtering = !filter_q.is_empty();
         let matches = |issue: &Issue| matches_tree_filter(issue, &filter_q);
         let mut rows = Vec::new();
-        for epic in collect_epics(&self.issues) {
-            let kids = collect_children_of(&self.issues, &epic.key);
-            let any_kid_matches = kids.iter().any(|k| {
-                matches(k)
-                    || collect_children_of(&self.issues, &k.key)
-                        .iter()
-                        .any(|s| matches(s))
-            });
+        for epic in self.epics() {
+            let kids = self.children_of(&epic.key);
+            let any_kid_matches = kids
+                .iter()
+                .any(|k| matches(k) || self.children_of(&k.key).iter().any(|s| matches(s)));
             if !matches(epic) && !any_kid_matches {
                 continue;
             }
-            rows.push((epic.key.clone(), Some(epic.key.clone())));
-            if !(self.expanded_epics.contains(&epic.key) || !filter_q.is_empty()) {
+            let open = self.expanded_epics.contains(&epic.key) || filtering;
+            rows.push(TreeRow::Epic { issue: epic, open });
+            if !open {
                 continue;
             }
             for kid in kids {
-                let subs = collect_children_of(&self.issues, &kid.key);
+                let subs = self.children_of(&kid.key);
                 if !matches(kid) && !subs.iter().any(|s| matches(s)) {
                     continue;
                 }
-                rows.push((kid.key.clone(), Some(epic.key.clone())));
-                if self.expanded_children.contains(&kid.key) || !filter_q.is_empty() {
-                    rows.extend(
-                        subs.into_iter()
-                            .filter(|s| matches(s))
-                            .map(|s| (s.key.clone(), Some(epic.key.clone()))),
-                    );
+                let kid_open = self.expanded_children.contains(&kid.key) || filtering;
+                rows.push(TreeRow::Child {
+                    issue: kid,
+                    epic: &epic.key,
+                    open: (!subs.is_empty()).then_some(kid_open),
+                });
+                if kid_open {
+                    rows.extend(subs.into_iter().filter(|s| matches(s)).map(|s| {
+                        TreeRow::SubTask {
+                            issue: s,
+                            epic: &epic.key,
+                        }
+                    }));
                 }
             }
         }
-        if self.expand_no_epic {
-            rows.extend(
-                collect_no_epic_issues(&self.issues)
-                    .into_iter()
-                    .filter(|i| matches(i))
-                    .map(|i| (i.key.clone(), None)),
-            );
+        if let Some(group) = self.no_epic_group(filter) {
+            rows.push(TreeRow::NoEpicHeader {
+                count: group.issues.len(),
+                open: group.open,
+            });
+            if group.open {
+                rows.extend(
+                    group
+                        .issues
+                        .into_iter()
+                        .map(|issue| TreeRow::NoEpic { issue }),
+                );
+            }
         }
         rows
+    }
+
+    /// The tree's issue rows, top to bottom, for the tree filter `filter`, each with the epic
+    /// it sits under.
+    fn shown_rows(&self, filter: &str) -> Vec<(IssueKey, Option<IssueKey>)> {
+        self.tree_rows(filter)
+            .into_iter()
+            .filter_map(|row| match row {
+                TreeRow::Epic { issue, .. } => Some((issue.key.clone(), Some(issue.key.clone()))),
+                TreeRow::Child { issue, epic, .. } | TreeRow::SubTask { issue, epic } => {
+                    Some((issue.key.clone(), Some(epic.clone())))
+                }
+                TreeRow::NoEpic { issue } => Some((issue.key.clone(), None)),
+                TreeRow::NoEpicHeader { .. } => None,
+            })
+            .collect()
     }
 
     /// The keys of the tree's issue rows, top to bottom, for the tree filter `filter`.
@@ -252,6 +336,141 @@ impl HierarchyState {
     }
 }
 
+/// The parent and child lookups of a loaded hierarchy, built once per load by
+/// [`HierarchyState::set_issues`]. Positions index the state's `issues`.
+#[derive(Debug, Clone, Default)]
+struct HierarchyIndex {
+    /// Each issue's position, by key.
+    by_key: HashMap<IssueKey, usize>,
+    /// The epics' positions, in load order.
+    epics: Vec<usize>,
+    /// The positions of the issues other than epics under each parent, by the parent's key, in
+    /// load order.
+    children: HashMap<IssueKey, Vec<usize>>,
+    /// The positions of the issues with no epic above them, in load order: not epics, not
+    /// directly under an epic, and not under an issue that is.
+    no_epic: Vec<usize>,
+}
+
+impl HierarchyIndex {
+    fn build(issues: &[Issue]) -> Self {
+        note_full_scan();
+        let mut index = Self::default();
+        let mut epic_keys: HashSet<&IssueKey> = HashSet::new();
+        for (at, issue) in issues.iter().enumerate() {
+            index.by_key.insert(issue.key.clone(), at);
+            if is_epic(issue) {
+                index.epics.push(at);
+                epic_keys.insert(&issue.key);
+            } else if let Some(parent) = &issue.parent_key {
+                index.children.entry(parent.clone()).or_default().push(at);
+            }
+        }
+        note_full_scan();
+        // Any issue, epics included, directly under a loaded epic.
+        let under_epic = |issue: &Issue| {
+            issue
+                .parent_key
+                .as_ref()
+                .is_some_and(|p| epic_keys.contains(p))
+        };
+        index.no_epic = issues
+            .iter()
+            .enumerate()
+            .filter(|(_, issue)| {
+                !is_epic(issue)
+                    && !under_epic(issue)
+                    && !issue
+                        .parent_key
+                        .as_ref()
+                        .and_then(|p| index.by_key.get(p))
+                        .is_some_and(|&parent| under_epic(&issues[parent]))
+            })
+            .map(|(at, _)| at)
+            .collect();
+        index
+    }
+}
+
+/// One row of the hierarchy tree.
+#[derive(Debug, Clone, Copy)]
+enum TreeRow<'a> {
+    /// An epic, open when its children are shown.
+    Epic { issue: &'a Issue, open: bool },
+    /// An issue under `epic`; `open` is whether its sub-tasks are shown, `None` with none.
+    Child {
+        issue: &'a Issue,
+        epic: &'a IssueKey,
+        open: Option<bool>,
+    },
+    /// A sub-task of a child of `epic`.
+    SubTask {
+        issue: &'a Issue,
+        epic: &'a IssueKey,
+    },
+    /// The "No epic" group's heading, with how many of its issues the filter shows.
+    NoEpicHeader { count: usize, open: bool },
+    /// An issue in the "No epic" group.
+    NoEpic { issue: &'a Issue },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many passes over a hierarchy's issues this thread has made, for tests that check
+    /// building and drawing a hierarchy stays linear.
+    static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one pass over all of a hierarchy's issues (tests only).
+fn note_full_scan() {
+    #[cfg(test)]
+    FULL_SCANS.with(|scans| scans.set(scans.get() + 1));
+}
+
+/// The passes over a hierarchy's issues this thread has made so far.
+#[cfg(test)]
+pub(crate) fn full_scans() -> usize {
+    FULL_SCANS.with(std::cell::Cell::get)
+}
+
+/// The "No epic" group as the tree shows it for a filter.
+#[derive(Debug)]
+pub struct NoEpicGroup<'a> {
+    /// The issues without an epic that match the filter, in load order.
+    pub issues: Vec<&'a Issue>,
+    /// Whether the group's rows are shown.
+    pub open: bool,
+}
+
+/// The 20 px dot grid's points (§1.1), in graph coordinates, for a graph `width` by `height`.
+/// Only the points inside the visible part, from `visible_min` to `visible_max` in graph
+/// coordinates, are returned.
+pub fn visible_grid_dots(
+    width: f32,
+    height: f32,
+    visible_min: (f32, f32),
+    visible_max: (f32, f32),
+) -> Vec<(f32, f32)> {
+    const FIRST: f32 = 10.0;
+    const STEP: f32 = 20.0;
+    const DOT: f32 = 1.5;
+    if visible_max.0 <= visible_min.0 || visible_max.1 <= visible_min.1 {
+        return Vec::new();
+    }
+    // The grid points along one axis whose dot overlaps `min..max`, and lies before `end`.
+    let axis = |min: f32, max: f32, end: f32| {
+        let first = ((min - DOT - FIRST) / STEP).floor().max(0.0) as usize;
+        (first..)
+            .map(|k| FIRST + k as f32 * STEP)
+            .skip_while(move |&p| p + DOT <= min)
+            .take_while(move |&p| p < max.min(end))
+    };
+    let xs: Vec<f32> = axis(visible_min.0, visible_max.0, width).collect();
+    axis(visible_min.1, visible_max.1, height)
+        .flat_map(|y| xs.iter().map(move |&x| (x, y)))
+        .collect()
+}
+
 /// Whether `issue` is shown for the lower-cased tree filter `filter_q`: by key or summary.
 fn matches_tree_filter(issue: &Issue, filter_q: &str) -> bool {
     filter_q.is_empty()
@@ -262,41 +481,6 @@ fn matches_tree_filter(issue: &Issue, filter_q: &str) -> bool {
 /// Whether `issue` is an epic, by its type's hierarchy level (see [`IssueType::is_epic`]).
 pub fn is_epic(issue: &Issue) -> bool {
     issue.issue_type.is_epic()
-}
-
-pub fn collect_epics(issues: &[Issue]) -> Vec<&Issue> {
-    issues.iter().filter(|i| is_epic(i)).collect()
-}
-
-pub fn collect_children_of<'a>(issues: &'a [Issue], parent_key: &IssueKey) -> Vec<&'a Issue> {
-    issues
-        .iter()
-        .filter(|i| !is_epic(i) && i.parent_key.as_ref() == Some(parent_key))
-        .collect()
-}
-
-pub fn collect_no_epic_issues(issues: &[Issue]) -> Vec<&Issue> {
-    let epic_keys: HashSet<&IssueKey> = issues
-        .iter()
-        .filter(|i| is_epic(i))
-        .map(|i| &i.key)
-        .collect();
-    let child_keys: HashSet<&IssueKey> = issues
-        .iter()
-        .filter(|i| i.parent_key.as_ref().is_some_and(|p| epic_keys.contains(p)))
-        .map(|i| &i.key)
-        .collect();
-    issues
-        .iter()
-        .filter(|i| {
-            !is_epic(i)
-                && !child_keys.contains(&i.key)
-                && !i
-                    .parent_key
-                    .as_ref()
-                    .is_some_and(|p| child_keys.contains(p))
-        })
-        .collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -492,10 +676,7 @@ pub fn render_hierarchy_panes<V: 'static>(
     on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
-    let filter_q = tree_filter_text.trim().to_lowercase();
-    let epics = collect_epics(&state.issues);
-    let no_epic = collect_no_epic_issues(&state.issues);
-    let issue_map: HashMap<&IssueKey, &Issue> = state.issues.iter().map(|i| (&i.key, i)).collect();
+    let epics = state.epics();
 
     // -------------------------------------------------------------------------
     // Left Issue Tree Pane (380 px basis)
@@ -512,166 +693,124 @@ pub fn render_hierarchy_panes<V: 'static>(
         .flex_col()
         .gap(px(1.0));
 
-    // Counts the rows as they are added, and scrolls a revealed selection into view.
+    // Scrolls a revealed selection into view.
     let scroll_pending = state.scroll_to_selected.replace(false);
-    let mut row_ix = 0usize;
-    let mut place_row = |key: Option<&IssueKey>| {
-        if scroll_pending && key.is_some() && key == state.selected_node_key.as_ref() {
+    let is_selected = |key: &IssueKey| state.selected_node_key.as_ref() == Some(key);
+
+    for (row_ix, row) in state.tree_rows(tree_filter_text).into_iter().enumerate() {
+        let row_key = match row {
+            TreeRow::Epic { issue, .. }
+            | TreeRow::Child { issue, .. }
+            | TreeRow::SubTask { issue, .. }
+            | TreeRow::NoEpic { issue } => Some(&issue.key),
+            TreeRow::NoEpicHeader { .. } => None,
+        };
+        if scroll_pending && row_key.is_some_and(is_selected) {
             state.tree_scroll.scroll_to_item(row_ix);
         }
-        row_ix += 1;
-    };
-
-    let matches_filter = |issue: &Issue| matches_tree_filter(issue, &filter_q);
-
-    for epic in &epics {
-        let kids = collect_children_of(&state.issues, &epic.key);
-        let any_kid_matches = kids.iter().any(|k| {
-            matches_filter(k)
-                || collect_children_of(&state.issues, &k.key)
-                    .iter()
-                    .any(|s| matches_filter(s))
-        });
-        if !matches_filter(epic) && !any_kid_matches {
-            continue;
-        }
-        let is_open = state.expanded_epics.contains(&epic.key) || !filter_q.is_empty();
-        let is_sel = state.selected_node_key.as_ref() == Some(&epic.key);
-        let ek = epic.key.clone();
-        let ek_tog = epic.key.clone();
-        let sel_epic_cb = on_select_epic.clone();
-        let tog_epic_cb = on_toggle_epic.clone();
-
-        place_row(Some(&epic.key));
-        tree_rows = tree_rows.child(tree_row(
-            SharedString::from(format!("tr-epic-{}", epic.key)),
-            1,
-            epic,
-            is_sel,
-            Some(is_open),
-            pal,
-            dark,
-            &mono,
-            cx.listener(move |this, _, window, cx| {
-                tog_epic_cb(ek_tog.clone(), this, window, cx);
-                sel_epic_cb(ek.clone(), this, window, cx);
-            }),
-        ));
-
-        if is_open {
-            for kid in kids {
-                let subs = collect_children_of(&state.issues, &kid.key);
-                let any_sub_matches = subs.iter().any(|s| matches_filter(s));
-                if !matches_filter(kid) && !any_sub_matches {
-                    continue;
-                }
-                let kid_open = state.expanded_children.contains(&kid.key) || !filter_q.is_empty();
-                let kid_sel = state.selected_node_key.as_ref() == Some(&kid.key);
+        tree_rows = tree_rows.child(match row {
+            TreeRow::Epic { issue: epic, open } => {
+                let ek = epic.key.clone();
+                let sel_epic_cb = on_select_epic.clone();
+                let tog_epic_cb = on_toggle_epic.clone();
+                tree_row(
+                    SharedString::from(format!("tr-epic-{}", epic.key)),
+                    1,
+                    epic,
+                    is_selected(&epic.key),
+                    Some(open),
+                    pal,
+                    dark,
+                    &mono,
+                    cx.listener(move |this, _, window, cx| {
+                        tog_epic_cb(ek.clone(), this, window, cx);
+                        sel_epic_cb(ek.clone(), this, window, cx);
+                    }),
+                )
+            }
+            TreeRow::Child {
+                issue: kid, open, ..
+            } => {
                 let kk = kid.key.clone();
-                let kk_tog = kid.key.clone();
-                let has_subs = !subs.is_empty();
+                let has_subs = open.is_some();
                 let sel_node_cb = on_select_node.clone();
                 let tog_child_cb = on_toggle_child.clone();
-
-                place_row(Some(&kid.key));
-                tree_rows = tree_rows.child(tree_row(
+                tree_row(
                     SharedString::from(format!("tr-kid-{}", kid.key)),
                     2,
                     kid,
-                    kid_sel,
-                    if has_subs { Some(kid_open) } else { None },
+                    is_selected(&kid.key),
+                    open,
                     pal,
                     dark,
                     &mono,
                     cx.listener(move |this, _, window, cx| {
                         if has_subs {
-                            tog_child_cb(kk_tog.clone(), this, window, cx);
+                            tog_child_cb(kk.clone(), this, window, cx);
                         }
                         sel_node_cb(kk.clone(), this, window, cx);
                     }),
-                ));
-
-                if kid_open {
-                    for sub in subs {
-                        if !matches_filter(sub) {
-                            continue;
-                        }
-                        let sub_sel = state.selected_node_key.as_ref() == Some(&sub.key);
-                        let sk = sub.key.clone();
-                        let sel_sub_cb = on_select_node.clone();
-                        place_row(Some(&sub.key));
-                        tree_rows = tree_rows.child(tree_row(
-                            SharedString::from(format!("tr-sub-{}", sub.key)),
-                            3,
-                            sub,
-                            sub_sel,
-                            None,
-                            pal,
-                            dark,
-                            &mono,
-                            cx.listener(move |this, _, window, cx| {
-                                sel_sub_cb(sk.clone(), this, window, cx);
-                            }),
-                        ));
-                    }
-                }
+                )
             }
-        }
-    }
-
-    // No epic group at bottom (§2.5)
-    if !no_epic.is_empty() {
-        let tog_no_epic = on_toggle_no_epic;
-        place_row(None);
-        tree_rows = tree_rows.child(
-            div()
-                .id("tr-no-epic-toggle")
-                .mt_2()
-                .h(px(34.0))
-                .px(px(10.0))
-                .border_t_1()
-                .border_color(pal.border)
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .text_size(px(12.5))
-                .text_color(pal.text_muted)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    tog_no_epic(this, window, cx);
-                }))
-                .child(stroke_icon(
-                    if state.expand_no_epic {
-                        StrokeIcon::ChevronDown
-                    } else {
-                        StrokeIcon::ChevronRight
-                    },
-                    12.0,
-                    pal.text_caption,
-                ))
-                .child(div().flex_1().child("No epic"))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .child(format!("{} issues", no_epic.len())),
-                ),
-        );
-
-        if state.expand_no_epic {
-            for issue in no_epic {
-                if !matches_filter(issue) {
-                    continue;
-                }
-                let is_sel = state.selected_node_key.as_ref() == Some(&issue.key);
+            TreeRow::SubTask { issue: sub, .. } => {
+                let sk = sub.key.clone();
+                let sel_sub_cb = on_select_node.clone();
+                tree_row(
+                    SharedString::from(format!("tr-sub-{}", sub.key)),
+                    3,
+                    sub,
+                    is_selected(&sub.key),
+                    None,
+                    pal,
+                    dark,
+                    &mono,
+                    cx.listener(move |this, _, window, cx| {
+                        sel_sub_cb(sk.clone(), this, window, cx);
+                    }),
+                )
+            }
+            // No epic group at bottom (§2.5)
+            TreeRow::NoEpicHeader { count, open } => {
+                let tog_no_epic = on_toggle_no_epic.clone();
+                div()
+                    .id("tr-no-epic-toggle")
+                    .debug_selector(|| "tr-no-epic-toggle".to_owned())
+                    .mt_2()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.5))
+                    .text_color(pal.text_muted)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        tog_no_epic(this, window, cx);
+                    }))
+                    .child(stroke_icon(
+                        if open {
+                            StrokeIcon::ChevronDown
+                        } else {
+                            StrokeIcon::ChevronRight
+                        },
+                        12.0,
+                        pal.text_caption,
+                    ))
+                    .child(div().flex_1().child("No epic"))
+                    .child(div().text_size(px(11.0)).child(format!("{count} issues")))
+                    .into_any_element()
+            }
+            TreeRow::NoEpic { issue } => {
                 let ik = issue.key.clone();
                 let sel_cb = on_select_node.clone();
-                place_row(Some(&issue.key));
-                tree_rows = tree_rows.child(tree_row(
+                tree_row(
                     SharedString::from(format!("tr-orphan-{}", issue.key)),
                     2,
                     issue,
-                    is_sel,
+                    is_selected(&issue.key),
                     None,
                     pal,
                     dark,
@@ -679,9 +818,9 @@ pub fn render_hierarchy_panes<V: 'static>(
                     cx.listener(move |this, _, window, cx| {
                         sel_cb(ik.clone(), this, window, cx);
                     }),
-                ));
+                )
             }
-        }
+        });
     }
 
     let tree_pane = div()
@@ -730,7 +869,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                                 ),
                         )
                         .child(div().text_size(px(12.0)).text_color(pal.text_muted).child(
-                            format!("{} epics · {} issues", epics.len(), state.issues.len()),
+                            format!("{} epics · {} issues", epics.len(), state.issues().len()),
                         )),
                 )
                 .when(state.incomplete, |header| {
@@ -739,7 +878,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                             .debug_selector(|| "hierarchy-incomplete".to_owned())
                             .text_size(px(12.0))
                             .text_color(pal.warning_text)
-                            .child(incomplete_snapshot_note(state.issues.len())),
+                            .child(incomplete_snapshot_note(state.issues().len())),
                     )
                 })
                 .child(
@@ -793,14 +932,15 @@ pub fn render_hierarchy_panes<V: 'static>(
             .child("No epics found in this project.")
             .into_any_element(),
         Some(epic) => {
-            let kids = collect_children_of(&state.issues, &epic.key);
+            let kids = state.children_of(&epic.key);
             let kid_keys: Vec<IssueKey> = kids.iter().map(|k| k.key.clone()).collect();
             let kid_index: HashMap<&IssueKey, usize> =
                 kid_keys.iter().enumerate().map(|(i, k)| (k, i)).collect();
             let subs_by_child: Vec<Vec<IssueKey>> = kids
                 .iter()
                 .map(|k| {
-                    collect_children_of(&state.issues, &k.key)
+                    state
+                        .children_of(&k.key)
                         .into_iter()
                         .map(|s| s.key.clone())
                         .collect()
@@ -846,21 +986,19 @@ pub fn render_hierarchy_panes<V: 'static>(
                     let ox = f32::from(bounds.origin.x);
                     let oy = f32::from(bounds.origin.y);
 
-                    // 20 px dot grid (§1.1)
-                    let mut gy = 10.0_f32;
-                    while gy < gh {
-                        let mut gx = 10.0_f32;
-                        while gx < gw {
-                            window.paint_quad(gpui::fill(
-                                Bounds::new(
-                                    point(px(ox + gx), px(oy + gy)),
-                                    size(px(1.5), px(1.5)),
-                                ),
-                                dot_color,
-                            ));
-                            gx += 20.0;
-                        }
-                        gy += 20.0;
+                    // 20 px dot grid (§1.1), only where the graph pane shows the canvas.
+                    let visible = bounds.intersect(&window.content_mask().bounds);
+                    let min_x = f32::from(visible.origin.x) - ox;
+                    let min_y = f32::from(visible.origin.y) - oy;
+                    let max = (
+                        min_x + f32::from(visible.size.width),
+                        min_y + f32::from(visible.size.height),
+                    );
+                    for (gx, gy) in visible_grid_dots(gw, gh, (min_x, min_y), max) {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(point(px(ox + gx), px(oy + gy)), size(px(1.5), px(1.5))),
+                            dot_color,
+                        ));
                     }
 
                     // 1.5 px solid tree lines & sub-task rails (§2.5)
@@ -1014,7 +1152,7 @@ pub fn render_hierarchy_panes<V: 'static>(
 
             // Child cards: 150 × 76, top 176
             for cpos in &layout.children {
-                let Some(issue) = issue_map.get(&cpos.key).copied() else {
+                let Some(issue) = state.issue(&cpos.key) else {
                     continue;
                 };
                 let is_sel = state.selected_node_key.as_ref() == Some(&issue.key);
@@ -1125,7 +1263,7 @@ pub fn render_hierarchy_panes<V: 'static>(
 
             // Sub-task cards: 112 × 32, left = child left + 22, top = 272 + 42*j
             for spos in &layout.subtasks {
-                let Some(sub) = issue_map.get(&spos.key).copied() else {
+                let Some(sub) = state.issue(&spos.key) else {
                     continue;
                 };
                 let is_sel = state.selected_node_key.as_ref() == Some(&sub.key);
@@ -1175,7 +1313,7 @@ pub fn render_hierarchy_panes<V: 'static>(
             let selected_issue = state
                 .selected_node_key
                 .as_ref()
-                .and_then(|k| issue_map.get(k).copied())
+                .and_then(|k| state.issue(k))
                 .unwrap_or(epic);
             let sel_sc = status_pill_colors(selected_issue.status.category, dark);
             let assignee_name = selected_issue
@@ -1618,6 +1756,44 @@ fn add_dashed_segment(pb: &mut PathBuilder, x1: f32, y1: f32, x2: f32, y2: f32) 
 mod tests {
     use super::*;
 
+    // The scans the hierarchy made before its lookups were built once per load, kept as the
+    // reference the lookups are checked against.
+
+    fn collect_epics(issues: &[Issue]) -> Vec<&Issue> {
+        issues.iter().filter(|i| is_epic(i)).collect()
+    }
+
+    fn collect_children_of<'a>(issues: &'a [Issue], parent_key: &IssueKey) -> Vec<&'a Issue> {
+        issues
+            .iter()
+            .filter(|i| !is_epic(i) && i.parent_key.as_ref() == Some(parent_key))
+            .collect()
+    }
+
+    fn collect_no_epic_issues(issues: &[Issue]) -> Vec<&Issue> {
+        let epic_keys: HashSet<&IssueKey> = issues
+            .iter()
+            .filter(|i| is_epic(i))
+            .map(|i| &i.key)
+            .collect();
+        let child_keys: HashSet<&IssueKey> = issues
+            .iter()
+            .filter(|i| i.parent_key.as_ref().is_some_and(|p| epic_keys.contains(p)))
+            .map(|i| &i.key)
+            .collect();
+        issues
+            .iter()
+            .filter(|i| {
+                !is_epic(i)
+                    && !child_keys.contains(&i.key)
+                    && !i
+                        .parent_key
+                        .as_ref()
+                        .is_some_and(|p| child_keys.contains(p))
+            })
+            .collect()
+    }
+
     fn issue(key: &str, type_name: &str, parent: Option<&str>) -> Issue {
         let now = Utc::now();
         Issue {
@@ -1659,17 +1835,15 @@ mod tests {
     /// Two epics (the first one seeded by default), a story with a sub-task under the second,
     /// and a story with no epic.
     fn loaded_state() -> HierarchyState {
-        let mut state = HierarchyState {
-            issues: vec![
-                issue("ARCH-1", "Epic", None),
-                issue("ARCH-2", "Story", Some("ARCH-1")),
-                issue("ARCH-10", "Epic", None),
-                issue("ARCH-11", "Story", Some("ARCH-10")),
-                issue("ARCH-12", "Sub-task", Some("ARCH-11")),
-                issue("ARCH-20", "Story", None),
-            ],
-            ..HierarchyState::default()
-        };
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![
+            issue("ARCH-1", "Epic", None),
+            issue("ARCH-2", "Story", Some("ARCH-1")),
+            issue("ARCH-10", "Epic", None),
+            issue("ARCH-11", "Story", Some("ARCH-10")),
+            issue("ARCH-12", "Sub-task", Some("ARCH-11")),
+            issue("ARCH-20", "Story", None),
+        ]);
         state.seed_defaults();
         state
     }
@@ -1684,22 +1858,17 @@ mod tests {
 
     #[test]
     fn epics_are_found_by_hierarchy_level_not_by_name() {
-        let mut state = HierarchyState {
-            issues: vec![
-                levelled("ES-1", "Épica", 1, None),
-                levelled("ES-2", "Historia", 0, Some("ES-1")),
-                levelled("ES-3", "Subtarea", -1, Some("ES-2")),
-                // A standard type that happens to be called Epic.
-                levelled("ES-4", "Epic", 0, None),
-            ],
-            ..HierarchyState::default()
-        };
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![
+            levelled("ES-1", "Épica", 1, None),
+            levelled("ES-2", "Historia", 0, Some("ES-1")),
+            levelled("ES-3", "Subtarea", -1, Some("ES-2")),
+            // A standard type that happens to be called Epic.
+            levelled("ES-4", "Epic", 0, None),
+        ]);
         state.seed_defaults();
 
-        let epics: Vec<&str> = collect_epics(&state.issues)
-            .iter()
-            .map(|i| i.key.as_str())
-            .collect();
+        let epics: Vec<&str> = state.epics().iter().map(|i| i.key.as_str()).collect();
         assert_eq!(epics, vec!["ES-1"]);
         assert_eq!(state.selected_epic_key, Some(IssueKey::new("ES-1")));
         assert_eq!(state.reveal(&IssueKey::new("ES-3")), Reveal::InEpic);
@@ -1912,5 +2081,141 @@ mod tests {
         state.selected_epic_key = Some(IssueKey::new("ARCH-2"));
         state.keep_graph_scroll();
         assert_eq!(state.graph_scroll.offset(), point(px(0.0), px(0.0)));
+    }
+
+    #[test]
+    fn the_no_epic_group_follows_the_filter() {
+        let state = loaded_state();
+        assert!(!state.expand_no_epic, "No epic starts closed");
+
+        let unfiltered = state.no_epic_group("").expect("ARCH-20 has no epic");
+        assert_eq!(unfiltered.issues.len(), 1);
+        assert!(!unfiltered.open, "closed until opened");
+
+        let matching = state
+            .no_epic_group("arch-20")
+            .expect("ARCH-20 matches the filter");
+        assert_eq!(matching.issues.len(), 1);
+        assert!(matching.open, "a filter opens it, as it opens the epics");
+        assert_eq!(
+            state.shown_row_keys("arch-20"),
+            keys(&["ARCH-20"]),
+            "the match is a shown row"
+        );
+
+        assert!(
+            state.no_epic_group("arch-12").is_none(),
+            "no issue without an epic matches, so the group is not shown"
+        );
+    }
+
+    /// A project of `epics` epics, each with `stories` stories, the first story of each with
+    /// `subtasks` sub-tasks, and `orphans` stories with no epic.
+    fn large_project(epics: usize, stories: usize, subtasks: usize, orphans: usize) -> Vec<Issue> {
+        let mut issues = Vec::new();
+        for e in 0..epics {
+            let epic = format!("BIG-{}", e * 1000);
+            issues.push(issue(&epic, "Epic", None));
+            for s in 1..=stories {
+                let story = format!("BIG-{}", e * 1000 + s);
+                issues.push(issue(&story, "Story", Some(&epic)));
+                if s == 1 {
+                    for t in 0..subtasks {
+                        let sub = format!("BIG-{}", e * 1000 + 500 + t);
+                        issues.push(issue(&sub, "Sub-task", Some(&story)));
+                    }
+                }
+            }
+        }
+        for o in 0..orphans {
+            issues.push(issue(&format!("BIG-{}", 900_000 + o), "Story", None));
+        }
+        issues
+    }
+
+    #[test]
+    fn building_and_reading_a_large_hierarchy_does_not_rescan_its_issues() {
+        let issues = large_project(95, 15, 4, 100);
+        assert_eq!(issues.len(), 2_000);
+        let mut state = HierarchyState::default();
+
+        let before = full_scans();
+        state.set_issues(issues);
+        state.seed_defaults();
+        let built = full_scans() - before;
+        assert!(
+            built <= 3,
+            "a load makes a fixed number of passes, not {built}"
+        );
+
+        state.expand_all();
+        let all_rows = state.shown_row_keys("");
+        assert_eq!(all_rows.len(), 2_000, "every issue is a shown row");
+        state.shown_row_keys("big-1");
+        state.no_epic_group("big-9");
+        state.step_selection("", true);
+        state.reveal(&IssueKey::new("BIG-94502"));
+        state.expand_selected();
+        assert_eq!(
+            full_scans() - before,
+            built,
+            "rows, the No epic group, selection and reveal read the load's lookups"
+        );
+    }
+
+    #[test]
+    fn the_lookups_match_a_scan_of_the_issues() {
+        let mut issues = large_project(3, 4, 2, 2);
+        // A story under a story, and an epic under an epic, as Jira can return.
+        issues.push(issue("BIG-7000", "Story", Some("BIG-1")));
+        issues.push(issue("BIG-7001", "Epic", Some("BIG-0")));
+        issues.push(issue("BIG-7002", "Story", Some("GONE-1")));
+        let mut state = HierarchyState::default();
+        state.set_issues(issues.clone());
+
+        let keys_of = |list: Vec<&Issue>| -> Vec<IssueKey> {
+            list.into_iter().map(|i| i.key.clone()).collect()
+        };
+        assert_eq!(keys_of(state.epics()), keys_of(collect_epics(&issues)));
+        for parent in &issues {
+            assert_eq!(
+                keys_of(state.children_of(&parent.key)),
+                keys_of(collect_children_of(&issues, &parent.key)),
+                "children of {}",
+                parent.key
+            );
+        }
+        let no_epic = state
+            .no_epic_group("")
+            .map(|g| g.issues)
+            .unwrap_or_default();
+        assert_eq!(keys_of(no_epic), keys_of(collect_no_epic_issues(&issues)));
+    }
+
+    #[test]
+    fn only_the_visible_dots_of_a_large_graph_are_drawn() {
+        let dots = visible_grid_dots(4_000.0, 4_000.0, (100.0, 200.0), (500.0, 500.0));
+        assert!(
+            dots.len() <= 21 * 16,
+            "{} dots drawn for a 400 by 300 view",
+            dots.len()
+        );
+        assert!(dots.contains(&(110.0, 210.0)));
+        assert!(dots.contains(&(490.0, 490.0)));
+        for &(x, y) in &dots {
+            assert!((98.5..=500.0).contains(&x) && (198.5..=500.0).contains(&y));
+            assert_eq!((x - 10.0) % 20.0, 0.0, "on the grid: {x}");
+            assert_eq!((y - 10.0) % 20.0, 0.0, "on the grid: {y}");
+        }
+
+        assert!(
+            visible_grid_dots(700.0, 400.0, (800.0, 0.0), (900.0, 400.0)).is_empty(),
+            "nothing of the graph is visible"
+        );
+        assert_eq!(
+            visible_grid_dots(700.0, 400.0, (0.0, 0.0), (700.0, 400.0)).len(),
+            35 * 20,
+            "a graph in full view draws its whole grid"
+        );
     }
 }
