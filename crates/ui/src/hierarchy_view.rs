@@ -166,6 +166,92 @@ impl HierarchyState {
             self.expanded_children.insert(sel);
         }
     }
+
+    /// The tree's issue rows, top to bottom, as [`render_hierarchy_panes`] draws them for the
+    /// tree filter `filter`, each with the epic it sits under.
+    fn shown_rows(&self, filter: &str) -> Vec<(IssueKey, Option<IssueKey>)> {
+        let filter_q = filter.trim().to_lowercase();
+        let matches = |issue: &Issue| matches_tree_filter(issue, &filter_q);
+        let mut rows = Vec::new();
+        for epic in collect_epics(&self.issues) {
+            let kids = collect_children_of(&self.issues, &epic.key);
+            let any_kid_matches = kids.iter().any(|k| {
+                matches(k)
+                    || collect_children_of(&self.issues, &k.key)
+                        .iter()
+                        .any(|s| matches(s))
+            });
+            if !matches(epic) && !any_kid_matches {
+                continue;
+            }
+            rows.push((epic.key.clone(), Some(epic.key.clone())));
+            if !(self.expanded_epics.contains(&epic.key) || !filter_q.is_empty()) {
+                continue;
+            }
+            for kid in kids {
+                let subs = collect_children_of(&self.issues, &kid.key);
+                if !matches(kid) && !subs.iter().any(|s| matches(s)) {
+                    continue;
+                }
+                rows.push((kid.key.clone(), Some(epic.key.clone())));
+                if self.expanded_children.contains(&kid.key) || !filter_q.is_empty() {
+                    rows.extend(
+                        subs.into_iter()
+                            .filter(|s| matches(s))
+                            .map(|s| (s.key.clone(), Some(epic.key.clone()))),
+                    );
+                }
+            }
+        }
+        if self.expand_no_epic {
+            rows.extend(
+                collect_no_epic_issues(&self.issues)
+                    .into_iter()
+                    .filter(|i| matches(i))
+                    .map(|i| (i.key.clone(), None)),
+            );
+        }
+        rows
+    }
+
+    /// The keys of the tree's issue rows, top to bottom, for the tree filter `filter`.
+    pub fn shown_row_keys(&self, filter: &str) -> Vec<IssueKey> {
+        self.shown_rows(filter)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Selects the tree row after the selected one, or before it when `forward` is false,
+    /// staying put at either end, and scrolls it into view. A selection that is not shown moves
+    /// to the first row. The graph shows the new row's epic, if it has one.
+    pub fn step_selection(&mut self, filter: &str, forward: bool) {
+        let rows = self.shown_rows(filter);
+        let current = self
+            .selected_node_key
+            .as_ref()
+            .and_then(|sel| rows.iter().position(|(key, _)| key == sel));
+        let next = match current {
+            Some(at) if forward => (at + 1).min(rows.len().saturating_sub(1)),
+            Some(at) => at.saturating_sub(1),
+            None => 0,
+        };
+        let Some((key, epic)) = rows.into_iter().nth(next) else {
+            return;
+        };
+        if epic.is_some() {
+            self.selected_epic_key = epic;
+        }
+        self.selected_node_key = Some(key);
+        self.scroll_to_selected.set(true);
+    }
+}
+
+/// Whether `issue` is shown for the lower-cased tree filter `filter_q`: by key or summary.
+fn matches_tree_filter(issue: &Issue, filter_q: &str) -> bool {
+    filter_q.is_empty()
+        || issue.key.as_str().to_lowercase().contains(filter_q)
+        || issue.summary.to_lowercase().contains(filter_q)
 }
 
 pub fn is_epic(issue: &Issue) -> bool {
@@ -430,11 +516,7 @@ pub fn render_hierarchy_panes<V: 'static>(
         row_ix += 1;
     };
 
-    let matches_filter = |issue: &Issue| {
-        filter_q.is_empty()
-            || issue.key.as_str().to_lowercase().contains(&filter_q)
-            || issue.summary.to_lowercase().contains(&filter_q)
-    };
+    let matches_filter = |issue: &Issue| matches_tree_filter(issue, &filter_q);
 
     for epic in &epics {
         let kids = collect_children_of(&state.issues, &epic.key);
@@ -1623,6 +1705,85 @@ mod tests {
             state.selected_epic_key, epic_before,
             "the graph keeps its epic"
         );
+    }
+
+    fn keys(rows: &[&str]) -> Vec<IssueKey> {
+        rows.iter().map(|k| IssueKey::new(*k)).collect()
+    }
+
+    #[test]
+    fn the_shown_rows_follow_the_open_groups_and_the_filter() {
+        let mut state = loaded_state();
+        assert_eq!(
+            state.shown_row_keys(""),
+            keys(&["ARCH-1", "ARCH-2", "ARCH-10"]),
+            "the second epic and No epic are closed"
+        );
+
+        state.expand_no_epic = true;
+        state.expanded_epics.insert(IssueKey::new("ARCH-10"));
+        state.expanded_children.insert(IssueKey::new("ARCH-11"));
+        assert_eq!(
+            state.shown_row_keys(""),
+            keys(&[
+                "ARCH-1", "ARCH-2", "ARCH-10", "ARCH-11", "ARCH-12", "ARCH-20"
+            ])
+        );
+
+        state.expanded_epics.clear();
+        assert_eq!(
+            state.shown_row_keys("arch-12"),
+            keys(&["ARCH-10", "ARCH-11", "ARCH-12"]),
+            "a filter opens the rows leading to a match"
+        );
+    }
+
+    #[test]
+    fn stepping_the_selection_moves_through_the_shown_rows_and_their_epics() {
+        let mut state = loaded_state();
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-2")));
+
+        state.step_selection("", true);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(
+            state.selected_epic_key,
+            Some(IssueKey::new("ARCH-10")),
+            "the graph follows the selected row's epic"
+        );
+        assert!(state.scroll_to_selected.get(), "the row is scrolled to");
+
+        state.step_selection("", true);
+        assert_eq!(
+            state.selected_node_key,
+            Some(IssueKey::new("ARCH-10")),
+            "the last row stays selected"
+        );
+
+        state.step_selection("", false);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-2")));
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-1")));
+    }
+
+    #[test]
+    fn stepping_from_a_hidden_selection_selects_the_first_shown_row() {
+        let mut state = loaded_state();
+
+        state.step_selection("arch-12", true);
+
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-10")));
+    }
+
+    #[test]
+    fn stepping_to_an_issue_without_an_epic_keeps_the_graph_epic() {
+        let mut state = loaded_state();
+        state.expand_no_epic = true;
+        state.selected_node_key = Some(IssueKey::new("ARCH-10"));
+        state.selected_epic_key = Some(IssueKey::new("ARCH-10"));
+
+        state.step_selection("", true);
+
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-10")));
     }
 
     #[test]
