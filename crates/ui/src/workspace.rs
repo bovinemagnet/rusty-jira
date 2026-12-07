@@ -11035,12 +11035,13 @@ mod tests {
         use wiremock::{Mock, ResponseTemplate};
         let mut demo = DemoWorkspace::open(cx);
         let server = mock_jira(&demo, 200, &RequiredPermission::ALL);
-        // The first check is answered late, and with a rejection, so it would replace the
-        // second check's result if it were not dropped.
+        // The first check is answered with a rejection, and only long after the test has
+        // ended, so it is still in flight when the form is edited however slowly the test
+        // runs. Were it not aborted, the wait for it to wind down would time out.
         demo.runtime.block_on(
             Mock::given(method("GET"))
                 .and(path("/rest/api/3/myself"))
-                .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(400)))
+                .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_secs(60)))
                 .up_to_n_times(1)
                 .with_priority(1)
                 .mount(&server),
@@ -14060,6 +14061,43 @@ mod tests {
         }
     }
 
+    /// A mock Jira answer held back until the sender paired with `released` is dropped.
+    struct HeldAnswer {
+        answer: wiremock::ResponseTemplate,
+        released: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl wiremock::Respond for HeldAnswer {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            // Blocks the mock server until the sender is dropped. Nothing is ever sent, so once
+            // it is dropped `recv` fails at once and a retried request is not held again.
+            if let Ok(released) = self.released.lock() {
+                let _ = released.recv();
+            }
+            self.answer.clone()
+        }
+    }
+
+    /// The mock Jira answering for the saved site of a restarted workspace.
+    struct SavedSiteJira {
+        /// While kept, `GET /myself` waits for [`SavedSiteJira::answer_myself`]. The waiting
+        /// answer holds the server, whose drop would wait for it, so this field comes first
+        /// and is dropped first, even when a test fails.
+        myself_held: Option<std::sync::mpsc::Sender<()>>,
+        server: wiremock::MockServer,
+    }
+
+    impl SavedSiteJira {
+        fn uri(&self) -> String {
+            self.server.uri()
+        }
+
+        /// Lets Jira answer `GET /myself`, so the restore of the saved site can finish.
+        fn answer_myself(&mut self) {
+            self.myself_held = None;
+        }
+    }
+
     /// Opens the workspace as a restart would, with a site saved by a previous session: its
     /// record in the cache and its token in `credentials`. A mock Jira answers for the site,
     /// with `myself` for `GET /myself`, or nothing answers when `myself` is `None`.
@@ -14067,13 +14105,32 @@ mod tests {
         cx: &mut TestAppContext,
         myself: Option<wiremock::ResponseTemplate>,
         credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
-    ) -> (DemoWorkspace, Option<wiremock::MockServer>) {
+    ) -> (DemoWorkspace, Option<SavedSiteJira>) {
+        let (demo, mut jira) = restart_with_held_saved_site(cx, myself, credentials);
+        if let Some(jira) = &mut jira {
+            jira.answer_myself();
+        }
+        (demo, jira)
+    }
+
+    /// Like [`restart_with_saved_site`], but Jira holds its answer to `GET /myself` back until
+    /// [`SavedSiteJira::answer_myself`], so a test decides when the restore can finish.
+    fn restart_with_held_saved_site(
+        cx: &mut TestAppContext,
+        myself: Option<wiremock::ResponseTemplate>,
+        credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+    ) -> (DemoWorkspace, Option<SavedSiteJira>) {
         use serde_json::json;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let runtime = DemoWorkspace::runtime(cx);
-        let server = myself.map(|myself| {
-            runtime.block_on(async move {
+        let jira = myself.map(|myself| {
+            let (held, released) = std::sync::mpsc::channel();
+            let myself = HeldAnswer {
+                answer: myself,
+                released: std::sync::Mutex::new(released),
+            };
+            let server = runtime.block_on(async move {
                 let server = MockServer::start().await;
                 Mock::given(method("GET"))
                     .and(path("/rest/api/3/myself"))
@@ -14097,16 +14154,20 @@ mod tests {
                     .mount(&server)
                     .await;
                 server
-            })
+            });
+            SavedSiteJira {
+                myself_held: Some(held),
+                server,
+            }
         });
         let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
         let site = AccountSite {
             account_id: AccountId::new("acc-live"),
             site_id: SiteId::new("127.0.0.1"),
             display_name: SAVED_SITE_NAME.into(),
-            base_url: server
+            base_url: jira
                 .as_ref()
-                .map_or_else(unreachable_origin, wiremock::MockServer::uri),
+                .map_or_else(unreachable_origin, SavedSiteJira::uri),
             cloud_id: None,
             auth_mode: AuthMode::PersonalApiToken {
                 email: "dev@example.com".into(),
@@ -14122,26 +14183,25 @@ mod tests {
             &SecretToken::new(MOCK_TOKEN),
         );
         let demo = DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {});
-        (demo, server)
+        (demo, jira)
     }
 
-    /// `GET /myself` answered as the live account after `delay`.
-    fn myself_after(delay: Duration) -> wiremock::ResponseTemplate {
-        wiremock::ResponseTemplate::new(200)
-            .set_body_json(serde_json::json!({
-                "accountId": "acc-live",
-                "displayName": "Live Developer"
-            }))
-            .set_delay(delay)
+    /// `GET /myself` answered as the live account.
+    fn live_myself() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "accountId": "acc-live",
+            "displayName": "Live Developer"
+        }))
     }
 
     #[gpui::test]
     fn the_window_says_it_is_connecting_then_shows_the_saved_site(cx: &mut TestAppContext) {
-        let (mut demo, _server) = restart_with_saved_site(
+        let (mut demo, jira) = restart_with_held_saved_site(
             cx,
-            Some(myself_after(Duration::from_millis(500))),
+            Some(live_myself()),
             Arc::new(InMemoryCredentialStore::new()),
         );
+        let mut jira = jira.expect("the saved site's Jira");
 
         assert_eq!(
             demo.read(|view| view.connection_label()),
@@ -14149,6 +14209,7 @@ mod tests {
             "the window opens before Jira answers, saying what it is connecting to"
         );
 
+        jira.answer_myself();
         demo.run_until("the saved site to load", |view| {
             view.connection
                 .as_ref()
@@ -14162,11 +14223,12 @@ mod tests {
 
     #[gpui::test]
     fn choosing_the_demo_while_connecting_wins(cx: &mut TestAppContext) {
-        let (mut demo, _server) = restart_with_saved_site(
+        let (mut demo, jira) = restart_with_held_saved_site(
             cx,
-            Some(myself_after(Duration::from_millis(1500))),
+            Some(live_myself()),
             Arc::new(InMemoryCredentialStore::new()),
         );
+        let mut jira = jira.expect("the saved site's Jira");
         assert!(demo.read(|view| view.connecting_to.is_some()));
         let session = demo.read(|view| view.session_generation);
 
@@ -14179,6 +14241,7 @@ mod tests {
             demo.read(|view| view.connection_label()),
             "Connected (Demo)"
         );
+        jira.answer_myself();
         demo.run_until("the superseded restore to finish", |view| {
             view.stale_restores_dropped == 1
         });
@@ -14319,12 +14382,17 @@ mod tests {
     /// never sends the typed token to the saved site instead.
     #[gpui::test]
     fn the_saved_site_opening_leaves_a_connection_being_typed_alone(cx: &mut TestAppContext) {
-        for myself in [
-            myself_after(Duration::from_millis(800)),
-            wiremock::ResponseTemplate::new(401).set_delay(Duration::from_millis(800)),
+        // Whether the saved site opens with each answer, and so loads after the restore.
+        for (myself, opens) in [
+            (live_myself(), true),
+            (wiremock::ResponseTemplate::new(401), false),
         ] {
-            let (mut demo, _server) =
-                restart_with_saved_site(cx, Some(myself), Arc::new(InMemoryCredentialStore::new()));
+            let (mut demo, jira) = restart_with_held_saved_site(
+                cx,
+                Some(myself),
+                Arc::new(InMemoryCredentialStore::new()),
+            );
+            let mut jira = jira.expect("the saved site's Jira");
             wait_for_workspace_loaded(&mut demo);
             fill_connection_form(
                 &mut demo,
@@ -14333,8 +14401,13 @@ mod tests {
                 MOCK_TOKEN,
             );
 
+            jira.answer_myself();
             demo.run_until("the restore to finish", |view| {
-                view.connecting_to.is_none() && view.busy_label.is_none()
+                view.connecting_to.is_none()
+                    && view.busy_label.is_none()
+                    && (!opens
+                        || view.connection.as_ref().is_some_and(|c| !c.is_demo)
+                            && view.listed_request.is_some())
             });
 
             assert_eq!(
@@ -14352,17 +14425,19 @@ mod tests {
     fn shortcuts_work_after_the_saved_site_opens_with_focus_in_the_inspector(
         cx: &mut TestAppContext,
     ) {
-        let (mut demo, _server) = restart_with_saved_site(
+        let (mut demo, jira) = restart_with_held_saved_site(
             cx,
-            Some(myself_after(Duration::from_millis(800))),
+            Some(live_myself()),
             Arc::new(InMemoryCredentialStore::new()),
         );
+        let mut jira = jira.expect("the saved site's Jira");
         wait_for_workspace_loaded(&mut demo);
         let comment = demo.read(|view| view.comment_input.clone());
         demo.cx
             .update(|window, cx| window.focus(&comment.focus_handle(cx), cx));
         demo.cx.run_until_parked();
 
+        jira.answer_myself();
         demo.run_until("the saved site to load", |view| {
             view.connection.as_ref().is_some_and(|c| !c.is_demo)
                 && view.busy_label.is_none()
