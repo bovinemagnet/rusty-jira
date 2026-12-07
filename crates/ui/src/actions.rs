@@ -49,6 +49,12 @@ actions!(
         WidenSidebar,
         NarrowSidebar,
         ResetLayout,
+        OpenNotifications,
+        SelectNextNotification,
+        SelectPrevNotification,
+        OpenSelectedNotification,
+        ToggleNotificationRead,
+        MarkAllNotificationsRead,
     ]
 );
 
@@ -250,6 +256,36 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             "Workspace",
             "Narrow the issue panel, Release Detail or Hierarchy tree",
         ),
+        binding(
+            "secondary-shift-n",
+            Box::new(OpenNotifications),
+            "Workspace",
+            "Notifications: what others changed on your issues",
+        ),
+        binding(
+            "down",
+            Box::new(SelectNextNotification),
+            "Notifications",
+            "Select the next notification",
+        ),
+        binding(
+            "up",
+            Box::new(SelectPrevNotification),
+            "Notifications",
+            "Select the previous notification",
+        ),
+        binding(
+            "enter",
+            Box::new(OpenSelectedNotification),
+            "Notifications",
+            "Open the selected notification's issue",
+        ),
+        binding(
+            "r",
+            Box::new(ToggleNotificationRead),
+            "Notifications",
+            "Mark the selected notification read or unread",
+        ),
     ];
     // Windows quits with Alt-F4, which closes the window, and gives Quit no key of its own.
     if !cfg!(target_os = "windows") {
@@ -413,7 +449,7 @@ mod tests {
             register_keybindings(cx);
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
-            let actions: [&dyn Action; 27] = [
+            let actions: [&dyn Action; 32] = [
                 &OpenQuickLookup,
                 &OpenContentSearch,
                 &FocusLocalFilter,
@@ -441,6 +477,11 @@ mod tests {
                 &PanTimelineLater,
                 &WidenSidePane,
                 &NarrowSidePane,
+                &OpenNotifications,
+                &SelectNextNotification,
+                &SelectPrevNotification,
+                &OpenSelectedNotification,
+                &ToggleNotificationRead,
             ];
             for action in actions {
                 assert!(
@@ -534,6 +575,38 @@ mod tests {
                 ("left", "Releases"),
                 ("right", "Releases"),
                 ("secondary-shift-t", "Releases"),
+            ]
+        );
+    }
+
+    /// The notifications panel opens from anywhere in the workspace; its own keys apply only
+    /// while it has focus, so a plain `r` or the arrows do nothing elsewhere (#32).
+    #[test]
+    fn notification_keys_are_bound_to_the_panel() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [
+                    &OpenNotifications as &dyn Action,
+                    &SelectNextNotification,
+                    &SelectPrevNotification,
+                    &OpenSelectedNotification,
+                    &ToggleNotificationRead,
+                    &MarkAllNotificationsRead,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("secondary-shift-n", "Workspace"),
+                ("down", "Notifications"),
+                ("up", "Notifications"),
+                ("enter", "Notifications"),
+                ("r", "Notifications"),
             ]
         );
     }

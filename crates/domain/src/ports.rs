@@ -31,6 +31,29 @@ pub trait JiraGateway: Send + Sync {
         body_adf: serde_json::Value,
     ) -> Result<Comment, JiraError>;
     async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError>;
+    /// The issue's newest changelog entries, oldest first, read in as few requests as the
+    /// gateway can manage, for checks that only need recent activity. Entries without a time
+    /// are left out. By default, the whole changelog.
+    async fn recent_changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+        Ok(self.changelog(id_or_key).await?.entries)
+    }
+    /// The issue's newest comments, newest first, at most `max`. By default, the newest of
+    /// the first page.
+    async fn recent_comments(&self, id_or_key: &str, max: u32) -> Result<Vec<Comment>, JiraError> {
+        let page = self
+            .comments(
+                id_or_key,
+                PageRequest {
+                    max_results: max,
+                    ..PageRequest::default()
+                },
+            )
+            .await?;
+        let mut comments = page.comments;
+        comments.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+        comments.truncate(max as usize);
+        Ok(comments)
+    }
     async fn assignable_users(
         &self,
         project_key: &ProjectKey,

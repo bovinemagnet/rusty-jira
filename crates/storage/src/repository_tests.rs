@@ -2686,6 +2686,9 @@ fn preferences_default_until_saved() {
             remember_pane_widths: false,
             collapse_past_minimum: true,
         },
+        notifications: rusty_jira_domain::NotificationSettings {
+            check_interval_secs: 120,
+        },
     };
     storage.save_preferences(&t, &prefs).expect("save");
     assert_eq!(storage.load_preferences(&t).expect("load"), prefs);
@@ -3901,4 +3904,133 @@ fn a_write_transaction_holds_the_write_lock_from_its_start() {
     other
         .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
         .expect("the lock is released when the transaction ends");
+}
+
+fn notification(key: &str, minute: u32) -> IssueNotification {
+    IssueNotification {
+        issue_key: IssueKey::new(key),
+        summary: format!("Summary of {key}"),
+        kinds: [NotificationKind::Commented].into_iter().collect(),
+        actor_account_id: Some(UserAccountId::new("bo")),
+        actor_name: Some("Bo Example".into()),
+        detail: None,
+        changed_at: ts(&format!("2026-12-01T09:{minute:02}:00Z")),
+        read_at: None,
+        updated_since_read: false,
+    }
+}
+
+/// Notifications are stored one per issue, listed newest first, and replaced when the issue
+/// has more activity.
+#[test]
+fn notifications_are_stored_one_per_issue_newest_first() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1");
+    assert!(storage.notifications(&t).expect("none").is_empty());
+
+    storage
+        .upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
+        .expect("store");
+    let mut newer = notification("ARCH-1", 9);
+    newer.kinds.insert(NotificationKind::StatusChanged);
+    storage
+        .upsert_notifications(&t, &[newer.clone()])
+        .expect("replace");
+
+    let listed = storage.notifications(&t).expect("list");
+    let keys: Vec<&str> = listed.iter().map(|n| n.issue_key.as_str()).collect();
+    assert_eq!(keys, vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(listed[0], newer);
+}
+
+/// One notification, or all of them, can be marked read and one marked unread again.
+#[test]
+fn notifications_can_be_marked_read_and_unread() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1");
+    storage
+        .upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
+        .expect("store");
+    let read_at = ts("2026-12-01T10:00:00Z");
+
+    storage
+        .set_notification_read(&t, &IssueKey::new("ARCH-1"), Some(read_at))
+        .expect("read one");
+    let unread: Vec<_> = storage
+        .notifications(&t)
+        .expect("list")
+        .into_iter()
+        .filter(IssueNotification::is_unread)
+        .map(|n| n.issue_key)
+        .collect();
+    assert_eq!(unread, vec![IssueKey::new("ARCH-2")]);
+
+    storage
+        .mark_all_notifications_read(&t, read_at)
+        .expect("read all");
+    assert!(
+        storage
+            .notifications(&t)
+            .expect("list")
+            .iter()
+            .all(|n| n.read_at == Some(read_at))
+    );
+    storage
+        .set_notification_read(&t, &IssueKey::new("ARCH-2"), None)
+        .expect("unread");
+    let listed = storage.notifications(&t).expect("list");
+    let arch_2 = listed.iter().find(|n| n.issue_key.as_str() == "ARCH-2");
+    assert!(arch_2.is_some_and(IssueNotification::is_unread));
+}
+
+/// Notifications and the check checkpoint belong to one account and site, and a purge of
+/// the tenant removes both.
+#[test]
+fn notifications_and_their_checkpoint_are_kept_per_tenant_and_purged() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let a = tenant(&storage, "acc-1", "site-1");
+    let b = tenant(&storage, "acc-2", "site-1");
+    let checkpoint = NotificationCheckpoint {
+        checked_at: ts("2026-12-01T10:00:00Z"),
+        seen_through: ts("2026-12-01T09:58:00Z"),
+    };
+    storage
+        .upsert_notifications(&a, &[notification("ARCH-1", 1)])
+        .expect("store");
+    storage
+        .save_notification_checkpoint(&a, &checkpoint)
+        .expect("checkpoint");
+
+    assert!(storage.notifications(&b).expect("b").is_empty());
+    assert_eq!(storage.notification_checkpoint(&b).expect("b"), None);
+    assert_eq!(
+        storage.notification_checkpoint(&a).expect("a"),
+        Some(checkpoint)
+    );
+
+    storage.purge_tenant(&a, false).expect("purge");
+    assert!(storage.notifications(&a).expect("a").is_empty());
+    assert_eq!(storage.notification_checkpoint(&a).expect("a"), None);
+}
+
+/// Only the newest notifications are kept, so the table cannot grow without bound.
+#[test]
+fn only_the_newest_notifications_are_kept() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1");
+    let many: Vec<_> = (0..(NOTIFICATIONS_KEPT + 5))
+        .map(|i| {
+            let mut n = notification(&format!("ARCH-{i}"), 0);
+            n.changed_at += chrono::Duration::seconds(i as i64);
+            n
+        })
+        .collect();
+    storage.upsert_notifications(&t, &many).expect("store");
+    let kept = storage.notifications(&t).expect("list");
+    assert_eq!(kept.len(), NOTIFICATIONS_KEPT);
+    assert_eq!(
+        kept.last().map(|n| n.issue_key.as_str()),
+        Some("ARCH-5"),
+        "the oldest five are dropped"
+    );
 }

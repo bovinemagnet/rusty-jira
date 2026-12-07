@@ -209,3 +209,24 @@ CREATE TABLE IF NOT EXISTS recent_issues (
     PRIMARY KEY (account_id, site_id, issue_id),
     FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE
 );
+
+-- Notifications worked out from Jira's changes (#32), one per issue, and how far the checks
+-- of each account and site have got.
+CREATE TABLE IF NOT EXISTS notifications (
+    account_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    issue_key TEXT NOT NULL,
+    notification_json TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, site_id, issue_key),
+    FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS notification_checkpoints (
+    account_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    seen_through TEXT NOT NULL,
+    PRIMARY KEY (account_id, site_id),
+    FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE
+);

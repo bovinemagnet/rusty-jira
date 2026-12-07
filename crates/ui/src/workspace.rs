@@ -13,6 +13,7 @@ use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
+use crate::notification_schedule::{CheckOutcome, CheckSchedule};
 use crate::pane_layout::{self, Pane, Row, Screen};
 use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
 use crate::timeline_zoom::TimelineZoom;
@@ -26,7 +27,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement, PromptButton,
-    PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     UniformListScrollHandle, Window, anchored, deferred, div, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -39,13 +40,13 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
-    ConnectionSnapshot, IssueDetailBundle, StartupOutcome, WorkspaceService,
+    ConnectionSnapshot, IssueDetailBundle, NotificationCheck, StartupOutcome, WorkspaceService,
 };
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
@@ -153,6 +154,7 @@ enum ActiveOverlay {
     ContentSearch,
     Settings,
     Help,
+    Notifications,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +302,22 @@ pub struct WorkspaceView {
     pane_widths: PaneWidths,
     /// The Settings › Layout options for the resizable panes.
     layout: LayoutSettings,
+    /// The signed-in user's notifications, newest first (#32).
+    notifications: Vec<IssueNotification>,
+    /// The notification selected in the panel, among those its filter shows.
+    notification_selected: usize,
+    /// The kind the panel shows; every kind when `None`.
+    notification_filter: Option<NotificationKind>,
+    /// Focus for the notifications panel, which has no text field, so its keys reach it.
+    notifications_focus: FocusHandle,
+    /// The Settings › Notifications options.
+    notification_settings: NotificationSettings,
+    /// When the next notification check runs.
+    notification_schedule: CheckSchedule,
+    /// Why checks are running late, shown in the panel; `None` while they succeed.
+    notification_status: Option<String>,
+    /// The background loop that checks for notifications; replaced on a site change.
+    notification_loop: Option<Task<()>>,
     /// Whether a pane divider is being dragged, so the release that ends it saves the widths.
     pane_drag_active: bool,
     /// The project most recently shown as a list, Releases or Hierarchy, which the rail's
@@ -489,6 +507,9 @@ pub struct WorkspaceView {
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
+    /// How many notification check loops have started.
+    #[cfg(test)]
+    notification_loops_started: usize,
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
@@ -712,6 +733,14 @@ impl WorkspaceView {
             sidebar_collapsed: false,
             pane_widths: PaneWidths::default(),
             layout: LayoutSettings::default(),
+            notifications: Vec::new(),
+            notification_selected: 0,
+            notification_filter: None,
+            notifications_focus: cx.focus_handle(),
+            notification_settings: NotificationSettings::default(),
+            notification_schedule: CheckSchedule::default(),
+            notification_status: None,
+            notification_loop: None,
             pane_drag_active: false,
             last_project_key: None,
             expanded_projects: HashSet::new(),
@@ -836,6 +865,8 @@ impl WorkspaceView {
             #[cfg(test)]
             stale_writes_dropped: 0,
             #[cfg(test)]
+            notification_loops_started: 0,
+            #[cfg(test)]
             stale_restores_dropped: 0,
             #[cfg(test)]
             project_screen_gate: None,
@@ -944,6 +975,286 @@ impl WorkspaceView {
                 if let Some(Err(error)) = this.task_output(joined) {
                     tracing::warn!(%error, "theme preference was not saved");
                     this.record_error("The theme preference could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Notifications (#32)
+    // -------------------------------------------------------------------------
+
+    /// Starts checking for notifications in the background: at once, then every interval,
+    /// backing off after failures. Replaces any loop already running, so there is only one.
+    fn start_notification_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Loading the same site again keeps the loop, and with it any back-off; leaving a
+        // site ends it, so the next site starts its own.
+        if self.notification_loop.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.notification_loops_started += 1;
+        }
+        let service = self.service.clone();
+        self.notification_loop = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let svc = service.clone();
+                let Ok(handle) = this.update(cx, |this, _| {
+                    this.run_tokio(async move {
+                        let checked = svc.check_notifications().await;
+                        let listed = svc.notifications().await;
+                        (checked, listed)
+                    })
+                }) else {
+                    return;
+                };
+                let joined = handle.await;
+                let Ok(delay) = this.update(cx, |this, cx| {
+                    let delay = this.apply_notification_check(joined);
+                    cx.notify();
+                    delay
+                }) else {
+                    return;
+                };
+                cx.background_executor().timer(delay).await;
+            }
+        }));
+    }
+
+    /// Shows a check's result and says how long to wait for the next one. A failure is shown
+    /// in the panel only, never as an error banner, so it cannot pop up on every check.
+    fn apply_notification_check(
+        &mut self,
+        joined: Result<CheckedNotifications, tokio::task::JoinError>,
+    ) -> Duration {
+        let interval = self.notification_settings.check_interval();
+        let (checked, listed) = match joined {
+            Ok(output) => output,
+            Err(error) => {
+                // Not `task_output`: that would raise a banner on every failing check and
+                // clear the busy state of whatever else is running.
+                if !error.is_cancelled() {
+                    tracing::error!("notification check task failed before returning a result");
+                }
+                let delay = self
+                    .notification_schedule
+                    .next_delay(CheckOutcome::Failed, interval);
+                self.notification_status = Some(format!(
+                    "Checks are delayed. The last check failed unexpectedly. Next check in {}.",
+                    format_wait(delay)
+                ));
+                return delay;
+            }
+        };
+        if let Ok(listed) = listed {
+            self.notifications = listed;
+            self.clamp_notification_selection();
+        }
+        let outcome = match &checked {
+            Ok(_) => CheckOutcome::Done,
+            Err(JiraError::RateLimited { retry_after_secs }) => CheckOutcome::RateLimited {
+                retry_after_secs: *retry_after_secs,
+            },
+            Err(_) => CheckOutcome::Failed,
+        };
+        let delay = self.notification_schedule.next_delay(outcome, interval);
+        self.notification_status = checked.err().map(|error| {
+            tracing::warn!(%error, "notification check failed");
+            format!(
+                "Checks are delayed. {} Next check in {}.",
+                error.actionable_message(),
+                format_wait(delay)
+            )
+        });
+        delay
+    }
+
+    /// How many notifications are unread.
+    fn unread_notifications(&self) -> usize {
+        self.notifications.iter().filter(|n| n.is_unread()).count()
+    }
+
+    /// The notifications the panel shows: those of the kind picked, or all.
+    fn visible_notifications(&self) -> Vec<&IssueNotification> {
+        self.notifications
+            .iter()
+            .filter(|n| {
+                self.notification_filter
+                    .is_none_or(|kind| n.kinds.contains(&kind))
+            })
+            .collect()
+    }
+
+    fn clamp_notification_selection(&mut self) {
+        let shown = self.visible_notifications().len();
+        self.notification_selected = self.notification_selected.min(shown.saturating_sub(1));
+    }
+
+    fn on_open_notifications(
+        &mut self,
+        _: &OpenNotifications,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = ActiveOverlay::Notifications;
+        self.notification_selected = 0;
+        window.focus(&self.notifications_focus, cx);
+        cx.notify();
+    }
+
+    fn on_select_next_notification(
+        &mut self,
+        _: &SelectNextNotification,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self.visible_notifications().len();
+        if self.notification_selected + 1 < shown {
+            self.notification_selected += 1;
+            cx.notify();
+        }
+    }
+
+    fn on_select_prev_notification(
+        &mut self,
+        _: &SelectPrevNotification,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notification_selected > 0 {
+            self.notification_selected -= 1;
+            cx.notify();
+        }
+    }
+
+    /// The issue key and summary of the selected notification.
+    fn selected_notification(&self) -> Option<(IssueKey, String)> {
+        self.visible_notifications()
+            .get(self.notification_selected)
+            .map(|n| (n.issue_key.clone(), n.summary.clone()))
+    }
+
+    fn on_open_selected_notification(
+        &mut self,
+        _: &OpenSelectedNotification,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((key, summary)) = self.selected_notification() {
+            self.open_notification(key, summary, window, cx);
+        }
+    }
+
+    /// Opens a notification's issue in a tab, closing the panel, and marks it read.
+    fn open_notification(
+        &mut self,
+        key: IssueKey,
+        summary: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_notification_read(&key, true, window, cx);
+        self.close_overlay(window, cx);
+        self.open_issue_in_tab(key, Some(summary), window, cx);
+    }
+
+    fn on_toggle_notification_read(
+        &mut self,
+        _: &ToggleNotificationRead,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, _)) = self.selected_notification() else {
+            return;
+        };
+        let unread = self
+            .notifications
+            .iter()
+            .any(|n| n.issue_key == key && n.is_unread());
+        self.set_notification_read(&key, unread, window, cx);
+    }
+
+    /// Marks the notification for `key` read or unread, here at once and in storage.
+    fn set_notification_read(
+        &mut self,
+        key: &IssueKey,
+        read: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let read_at = read.then(Utc::now);
+        for n in self
+            .notifications
+            .iter_mut()
+            .filter(|n| &n.issue_key == key)
+        {
+            n.read_at = read_at;
+        }
+        let svc = self.service.clone();
+        let key = key.clone();
+        let handle = self.run_write(async move { svc.mark_notification_read(&key, read).await });
+        self.report_notification_write(handle, window, cx);
+        cx.notify();
+    }
+
+    fn on_mark_all_notifications_read(
+        &mut self,
+        _: &MarkAllNotificationsRead,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Utc::now();
+        for n in self.notifications.iter_mut().filter(|n| n.is_unread()) {
+            n.read_at = Some(now);
+        }
+        let svc = self.service.clone();
+        let handle = self.run_write(async move { svc.mark_all_notifications_read().await });
+        self.report_notification_write(handle, window, cx);
+        cx.notify();
+    }
+
+    /// Records an error if storing a notification's read state fails.
+    fn report_notification_write(
+        &mut self,
+        handle: tokio::task::JoinHandle<Result<(), JiraError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "notification read state was not saved");
+                    this.record_error(
+                        "Whether the notification was read could not be saved.".into(),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sets how often notifications are checked, from the next check on, and stores it.
+    fn set_check_interval(&mut self, secs: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.notification_settings.check_interval_secs = secs;
+        let settings = self.notification_settings;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            let mut prefs = svc.load_preferences().await?;
+            prefs.notifications = settings;
+            svc.save_preferences(&prefs).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "notification settings were not saved");
+                    this.record_error("The notification settings could not be saved.".into());
                     cx.notify();
                 }
             });
@@ -1194,6 +1505,13 @@ impl WorkspaceView {
         self.release_menu = None;
         self.pane_widths = PaneWidths::default();
         self.layout = LayoutSettings::default();
+        // The checks belong to the site left; the next site's start once it has loaded.
+        self.notification_loop = None;
+        self.notifications.clear();
+        self.notification_selected = 0;
+        self.notification_filter = None;
+        self.notification_schedule = CheckSchedule::default();
+        self.notification_status = None;
         self.releases_state = ReleasesState::default();
         self.release_zooms.clear();
         self.hierarchy_state = HierarchyState::default();
@@ -1340,6 +1658,8 @@ impl WorkspaceView {
                 this.density = prefs.density;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
                 this.layout = prefs.layout;
+                this.notification_settings = prefs.notifications;
+                this.start_notification_checks(window, cx);
                 this.pane_widths = if prefs.layout.remember_pane_widths {
                     prefs.pane_widths
                 } else {
@@ -4926,6 +5246,7 @@ impl WorkspaceView {
             hierarchy: matches!(self.active_view, ActiveView::Hierarchy(_)),
             releases: matches!(self.active_view, ActiveView::Releases(_)),
             content_search: self.overlay == ActiveOverlay::ContentSearch,
+            notifications: self.overlay == ActiveOverlay::Notifications,
         }
     }
 
@@ -4991,6 +5312,7 @@ impl WorkspaceView {
                     this.on_open_content_search(&OpenContentSearch, window, cx);
                 }),
             ))
+            .child(self.render_bell(lit.notifications, pal, cx))
             .child(div().mt_auto().child(rail_btn(
                 "rail-toggle-sidebar",
                 toggle_icon,
@@ -4999,6 +5321,49 @@ impl WorkspaceView {
                 pal,
                 cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
             )))
+            .into_any_element()
+    }
+
+    /// The rail's bell, with a badge counting the unread notifications. Its accessible name
+    /// says the count too, so it is not told by colour alone.
+    fn render_bell(&self, lit: bool, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let unread = self.unread_notifications();
+        let badge = (unread > 0).then(|| {
+            div()
+                .debug_selector(|| "notifications-badge".to_owned())
+                .absolute()
+                .top(px(-3.0))
+                .right(px(-5.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(4.0))
+                .rounded(px(8.0))
+                .bg(pal.accent)
+                .text_color(pal.accent_on)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if unread > 99 {
+                    "99+".to_owned()
+                } else {
+                    unread.to_string()
+                })
+        });
+        div()
+            .relative()
+            .child(rail_btn(
+                "rail-notifications",
+                StrokeIcon::Bell,
+                bell_label(unread),
+                lit,
+                pal,
+                cx.listener(|this, _, window, cx| {
+                    this.on_open_notifications(&OpenNotifications, window, cx);
+                }),
+            ))
+            .children(badge)
             .into_any_element()
     }
 
@@ -8791,6 +9156,8 @@ impl WorkspaceView {
                     )
                     .child(caption_label("LAYOUT", pal))
                     .child(self.render_layout_settings(pal, cx))
+                    .child(caption_label("NOTIFICATIONS", pal))
+                    .child(self.render_notification_settings(pal, cx))
                     .child(caption_label("CACHE POLICY", pal))
                     .child(
                         div()
@@ -8845,6 +9212,273 @@ impl WorkspaceView {
                                     })),
                             ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// The Settings › Notifications options: how often to check Jira.
+    fn render_notification_settings(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.notification_settings.check_interval().as_secs();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.text_secondary)
+                    .child("Check every"),
+            );
+        for (secs, label) in [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")] {
+            let selector: &'static str = match secs {
+                30 => "set-check-interval-30",
+                60 => "set-check-interval-60",
+                120 => "set-check-interval-120",
+                _ => "set-check-interval-300",
+            };
+            row = row.child(
+                div()
+                    .debug_selector(move || selector.to_owned())
+                    .child(filter_chip(
+                        selector,
+                        label,
+                        u64::from(secs) == current,
+                        pal,
+                        cx.listener(move |this, _, window, cx| {
+                            this.set_check_interval(secs, window, cx);
+                        }),
+                    )),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// The notifications panel: what others changed on the user's issues, newest first, with
+    /// the unread marked by a dot and a word as well as colour.
+    fn render_notifications_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = mono_font(cx);
+        let now = Utc::now();
+        let shown = self.visible_notifications();
+
+        let mut filters = div().flex().flex_row().flex_wrap().gap(px(6.0)).child(
+            div()
+                .debug_selector(|| "notifications-filter-all".to_owned())
+                .child(filter_chip(
+                    "notifications-filter-all",
+                    "All",
+                    self.notification_filter.is_none(),
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.notification_filter = None;
+                        this.notification_selected = 0;
+                        cx.notify();
+                    }),
+                )),
+        );
+        for kind in NotificationKind::ALL {
+            if !self.notifications.iter().any(|n| n.kinds.contains(&kind)) {
+                continue;
+            }
+            let selector = format!("notifications-filter-{kind:?}");
+            let selected = self.notification_filter == Some(kind);
+            filters = filters.child(
+                div()
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .child(filter_chip(
+                        SharedString::from(selector),
+                        kind.label(),
+                        selected,
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            this.notification_filter = Some(kind);
+                            this.notification_selected = 0;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        let mut list = div()
+            .id("notifications-list")
+            .max_h(px(440.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        if shown.is_empty() {
+            list = list.child(
+                div()
+                    .debug_selector(|| "notifications-empty".to_owned())
+                    .p_3()
+                    .text_size(px(12.5))
+                    .text_color(pal.text_muted)
+                    .child(
+                        "No notifications. Changes others make to issues you are assigned to, \
+                         reported or watch show here.",
+                    ),
+            );
+        }
+        for (idx, n) in shown.iter().enumerate() {
+            let key = n.issue_key.clone();
+            let summary = n.summary.clone();
+            let row_id = format!("notification-{}", n.issue_key);
+            let kinds: Vec<&str> = n.kinds.iter().map(|k| k.label()).collect();
+            let mut meta = vec![kinds.join(" · ")];
+            if let Some(detail) = &n.detail {
+                meta.push(detail.clone());
+            }
+            if let Some(actor) = &n.actor_name {
+                meta.push(format!("by {actor}"));
+            }
+            meta.push(format_relative_age(n.changed_at, now));
+            let marker = n.is_unread().then(|| {
+                let marker_id = format!("notification-unread-{}", n.issue_key);
+                div()
+                    .debug_selector(move || marker_id.clone())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent)
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(pal.accent))
+                    .child(if n.updated_since_read {
+                        "Updated"
+                    } else {
+                        "New"
+                    })
+            });
+            list = list.child(
+                div()
+                    .id(SharedString::from(row_id.clone()))
+                    .debug_selector(move || row_id.clone())
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .bg(if idx == self.notification_selected {
+                        pal.bg_selected
+                    } else {
+                        pal.bg_input
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_notification(key.clone(), summary.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(12.5))
+                                    .text_color(pal.accent)
+                                    .child(n.issue_key.as_str().to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .text_color(if n.is_unread() {
+                                        pal.text_strong
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .when(n.is_unread(), |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(n.summary.clone()),
+                            )
+                            .children(marker),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .child(meta.join(" · ")),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(pal.overlay_backdrop)
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(80.0))
+            .child(
+                div()
+                    .id("notifications-dialog")
+                    .debug_selector(|| "notifications-dialog".to_owned())
+                    .key_context("Notifications")
+                    .track_focus(&self.notifications_focus)
+                    .w(px(600.0))
+                    .p_4()
+                    .rounded(px(12.0))
+                    .bg(pal.bg_input)
+                    .border_1()
+                    .border_color(pal.border_control)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_strong)
+                                    .child("Notifications"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("notifications-mark-all")
+                                            .debug_selector(|| "notifications-mark-all".to_owned())
+                                            .small()
+                                            .label("Mark all as read")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_mark_all_notifications_read(
+                                                    &MarkAllNotificationsRead,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(kbd_cap("Esc", pal, &mono)),
+                            ),
+                    )
+                    .children(self.notification_status.clone().map(|status| {
+                        div()
+                            .debug_selector(|| "notifications-status".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(pal.warning_text)
+                            .child(status)
+                    }))
+                    .child(filters)
+                    .child(list),
             )
             .into_any_element()
     }
@@ -9564,6 +10198,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_widen_sidebar))
             .on_action(cx.listener(Self::on_narrow_sidebar))
             .on_action(cx.listener(Self::on_reset_layout))
+            .on_action(cx.listener(Self::on_open_notifications))
+            .on_action(cx.listener(Self::on_select_next_notification))
+            .on_action(cx.listener(Self::on_select_prev_notification))
+            .on_action(cx.listener(Self::on_open_selected_notification))
+            .on_action(cx.listener(Self::on_toggle_notification_read))
+            .on_action(cx.listener(Self::on_mark_all_notifications_read))
             .child(self.render_title_bar(&pal, cx))
             .child(
                 div()
@@ -9615,6 +10255,9 @@ impl Render for WorkspaceView {
             }
             ActiveOverlay::Help => {
                 root = root.child(self.render_help_overlay(&pal, cx));
+            }
+            ActiveOverlay::Notifications => {
+                root = root.child(self.render_notifications_overlay(&pal, cx));
             }
         }
 
@@ -9911,6 +10554,32 @@ struct RailHighlight {
     hierarchy: bool,
     releases: bool,
     content_search: bool,
+    notifications: bool,
+}
+
+/// A notification check's result, and the notifications listed after it.
+type CheckedNotifications = (
+    Result<NotificationCheck, JiraError>,
+    Result<Vec<IssueNotification>, JiraError>,
+);
+
+/// The bell's accessible name and tooltip, with the unread count in words.
+fn bell_label(unread: usize) -> String {
+    if unread == 0 {
+        "Notifications".to_owned()
+    } else {
+        format!("Notifications, {unread} unread")
+    }
+}
+
+/// A wait in words, for the panel: seconds under two minutes, then minutes.
+fn format_wait(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
 }
 
 /// The rail chevron's icon and label: it points the way the panel will move.
@@ -9926,17 +10595,18 @@ fn sidebar_toggle_look(collapsed: bool) -> (StrokeIcon, &'static str) {
 fn rail_btn(
     id: &'static str,
     icon: StrokeIcon,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label: SharedString = label.into();
     div()
         .id(id)
         .debug_selector(|| id.to_owned())
         .role(gpui::Role::Button)
-        .aria_label(label)
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .aria_label(label.clone())
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .w(px(36.0))
         .h(px(36.0))
         .rounded(px(8.0))
@@ -13355,6 +14025,7 @@ mod tests {
                 hierarchy: false,
                 releases: false,
                 content_search: true,
+                notifications: false,
             },
             "from the list: Issues and Content search only"
         );
@@ -13371,6 +14042,7 @@ mod tests {
                 hierarchy: false,
                 releases: true,
                 content_search: true,
+                notifications: false,
             },
             "from Releases: Releases and Content search only"
         );
@@ -17520,6 +18192,252 @@ mod tests {
                 .update(|window, cx| filter.focus_handle(cx).is_focused(window)),
             "the tree filter has focus"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Notifications (#32)
+    // -------------------------------------------------------------------------
+
+    /// Waits for the start-up load and the demo's notifications.
+    fn wait_for_notifications(demo: &mut DemoWorkspace) {
+        wait_for_workspace_loaded(demo);
+        demo.run_until("the demo notifications", |view| {
+            view.notifications.len() >= 3
+        });
+    }
+
+    fn unread_keys(demo: &mut DemoWorkspace) -> Vec<String> {
+        demo.read(|view| {
+            view.notifications
+                .iter()
+                .filter(|n| n.is_unread())
+                .map(|n| n.issue_key.as_str().to_owned())
+                .collect()
+        })
+    }
+
+    fn badge_text(demo: &mut DemoWorkspace) -> Option<String> {
+        demo.cx.debug_bounds("notifications-badge")?;
+        Some(demo.read(|view| view.unread_notifications().to_string()))
+    }
+
+    /// The bell's badge counts the unread notifications, and its accessible name says the
+    /// count in words, not by colour alone.
+    #[gpui::test]
+    fn the_bell_counts_unread_notifications(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        assert!(demo.cx.debug_bounds("rail-notifications").is_some());
+        assert_eq!(badge_text(&mut demo).as_deref(), Some("3"));
+        assert_eq!(bell_label(3), "Notifications, 3 unread");
+        assert_eq!(bell_label(0), "Notifications");
+    }
+
+    /// The panel opens from its key or the bell, lists the newest first, marks the unread,
+    /// and closes with Esc.
+    #[gpui::test]
+    fn the_notifications_panel_opens_from_its_key_and_the_bell(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+
+        demo.press("secondary-shift-n");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Notifications);
+        let rows: Vec<f32> = ["ARCH-119", "ARCH-124", "ARCH-116"]
+            .iter()
+            .map(|key| {
+                let selector: &'static str = format!("notification-{key}").leak();
+                f32::from(demo.cx.debug_bounds(selector).expect("row drawn").top())
+            })
+            .collect();
+        assert!(
+            rows.windows(2).all(|w| w[0] < w[1]),
+            "newest first: {rows:?}"
+        );
+        assert!(
+            demo.cx
+                .debug_bounds("notification-unread-ARCH-119")
+                .is_some()
+        );
+
+        demo.press("escape");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        click(&mut demo, "rail-notifications".to_owned());
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Notifications);
+    }
+
+    /// Enter opens the selected notification's issue in a tab, marks it read and closes the
+    /// panel.
+    #[gpui::test]
+    fn opening_a_notification_opens_its_issue_and_marks_it_read(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-shift-n");
+        demo.press("down");
+        demo.press("enter");
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("ARCH-124"))
+        );
+        assert_eq!(unread_keys(&mut demo), vec!["ARCH-119", "ARCH-116"]);
+        assert_eq!(badge_text(&mut demo).as_deref(), Some("2"));
+        let service = demo.read(|view| view.service.clone());
+        demo.run_until("the read to be stored", |_| true);
+        let stored = demo
+            .runtime
+            .block_on(service.notifications())
+            .expect("stored");
+        assert!(
+            stored
+                .iter()
+                .any(|n| n.issue_key.as_str() == "ARCH-124" && !n.is_unread())
+        );
+    }
+
+    /// `r` marks the selected notification read, and unread again. It does nothing while the
+    /// panel is closed.
+    #[gpui::test]
+    fn r_marks_the_selected_notification_read_or_unread(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("r");
+        assert_eq!(unread_keys(&mut demo).len(), 3, "the panel is closed");
+
+        demo.press("secondary-shift-n");
+        demo.press("r");
+        assert_eq!(unread_keys(&mut demo), vec!["ARCH-124", "ARCH-116"]);
+        assert!(
+            demo.cx
+                .debug_bounds("notification-unread-ARCH-119")
+                .is_none()
+        );
+        demo.press("r");
+        assert_eq!(unread_keys(&mut demo).len(), 3);
+    }
+
+    /// Mark all read clears the badge; filtering by kind shows only that kind.
+    #[gpui::test]
+    fn the_panel_marks_all_read_and_filters_by_kind(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-shift-n");
+
+        click(&mut demo, "notifications-filter-StatusChanged".to_owned());
+        assert!(demo.cx.debug_bounds("notification-ARCH-116").is_some());
+        assert!(demo.cx.debug_bounds("notification-ARCH-119").is_none());
+        click(&mut demo, "notifications-filter-all".to_owned());
+        assert!(demo.cx.debug_bounds("notification-ARCH-119").is_some());
+
+        click(&mut demo, "notifications-mark-all".to_owned());
+        assert!(unread_keys(&mut demo).is_empty());
+        assert_eq!(badge_text(&mut demo), None);
+    }
+
+    /// A rate-limited check waits at least as long as Jira asks, says so in the panel rather
+    /// than as an error banner, and the next good check clears it and returns to the interval.
+    #[gpui::test]
+    fn a_rate_limited_check_waits_and_says_so_in_the_panel(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
+        let limited: CheckedNotifications = (
+            Err(JiraError::RateLimited {
+                retry_after_secs: Some(600),
+            }),
+            Ok(Vec::new()),
+        );
+        let delay = demo.update(|view| view.apply_notification_check(Ok(limited)));
+        assert!(delay >= Duration::from_secs(600), "{delay:?}");
+        demo.read(|view| {
+            assert!(view.notification_status.is_some());
+            assert_eq!(view.error_banner, None);
+            assert!(
+                view.busy_label.is_some(),
+                "another task's busy state is left alone"
+            );
+        });
+        demo.press("secondary-shift-n");
+        assert!(demo.cx.debug_bounds("notifications-status").is_some());
+
+        let done: CheckedNotifications = (Ok(NotificationCheck::Skipped), Ok(Vec::new()));
+        let delay = demo.update(|view| view.apply_notification_check(Ok(done)));
+        assert_eq!(delay, Duration::from_secs(60));
+        assert_eq!(demo.read(|view| view.notification_status.clone()), None);
+    }
+
+    /// A check whose task fails is treated as a failed check: said in the panel, never as an
+    /// error banner, and the busy state of whatever else is running is left alone.
+    #[gpui::test]
+    fn a_failed_check_task_backs_off_without_a_banner(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
+        let joined = demo.runtime.block_on(demo.runtime.spawn(async {
+            panic!("a check task failed");
+            #[allow(unreachable_code)]
+            (Ok(NotificationCheck::Skipped), Ok(Vec::new()))
+        }));
+        let delay = demo.update(|view| view.apply_notification_check(joined));
+        assert_eq!(delay, Duration::from_secs(120));
+        demo.read(|view| {
+            assert!(view.notification_status.is_some());
+            assert_eq!(view.error_banner, None);
+            assert!(view.busy_label.is_some());
+        });
+    }
+
+    /// Loading the same site again does not restart the checks, so it cannot cut short a
+    /// back-off; a site change starts them afresh.
+    #[gpui::test]
+    fn reloading_the_site_keeps_the_check_back_off(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let limited: CheckedNotifications = (
+            Err(JiraError::RateLimited {
+                retry_after_secs: Some(600),
+            }),
+            Ok(Vec::new()),
+        );
+        demo.update(|view| view.apply_notification_check(Ok(limited)));
+        let started = demo.read(|view| view.notification_loops_started);
+        assert_eq!(started, 1);
+        // The report is recorded once the reload's result has been applied.
+        demo.update_in(|view, window, cx| view.bootstrap_load(Some("reloaded".into()), window, cx));
+        demo.run_until("the site to load again", |view| {
+            view.error_banner.as_deref() == Some("reloaded")
+        });
+        demo.cx.run_until_parked();
+        assert_eq!(demo.read(|view| view.notification_loops_started), started);
+        assert!(demo.read(|view| view.notification_status.is_some()));
+
+        click(&mut demo, "rail-issues".to_owned());
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        demo.run_until("the checks to start afresh", |view| {
+            view.notification_loops_started == started + 1
+        });
+    }
+
+    /// Checks repeat every interval, picking up changes made since; the interval is a
+    /// Settings choice, stored with the preferences.
+    #[gpui::test]
+    fn checks_repeat_every_interval_and_the_interval_is_a_setting(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.mark_all_notifications_read())
+            .expect("read elsewhere");
+        assert_eq!(unread_keys(&mut demo).len(), 3, "not yet checked again");
+
+        demo.cx.executor().advance_clock(Duration::from_secs(60));
+        demo.run_until("the next check", |view| view.unread_notifications() == 0);
+
+        demo.press("secondary-,");
+        click(&mut demo, "set-check-interval-120".to_owned());
+        stored_preferences_when(&mut demo, "the two-minute interval", |prefs| {
+            prefs.notifications.check_interval_secs == 120
+        });
     }
 
     /// The timeline spans its pane, less the pane's padding, and widens with the window (#9).

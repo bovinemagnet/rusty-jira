@@ -410,6 +410,7 @@ MVP acceptance: a user can authenticate to the approved Jira site, browse projec
 - [ADR-009 · Rovo MCP connection and session lifecycle (Proposed)](../adr/ADR-009-rovo-mcp-connection-and-session-lifecycle.md)
 - [ADR-010 · Single running instance per data directory](../adr/ADR-010-single-running-instance.md)
 - [ADR-011 · Storage writer, read pool and blocking calls](../adr/ADR-011-storage-writer-read-pool-and-blocking-calls.md)
+- [ADR-012 · Notifications by polling Jira](../adr/ADR-012-notifications-by-polling.md)
 
 ## 18. Research references
 

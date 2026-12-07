@@ -1,0 +1,50 @@
+# ADR-012: Notifications by Polling Jira
+
+- **Status:** Accepted
+- **Date:** 2026-12-08
+
+## Context
+
+[#32](https://github.com/bovinemagnet/rusty-jira/issues/32) asks Rusty Jira to tell the signed-in user when someone else changes an issue they care about: an assignment, a mention, a comment, a status change or another edit. Jira Cloud has no push channel a desktop client can use. Webhooks need a public HTTPS endpoint registered by an app or an administrator, which a desktop client cannot provide. Jira's own notification feed has no public REST API. So the client has to ask Jira what changed, at an interval, without exceeding the site's rate limits or keeping more on disk than the cache policy allows ([ADR-004](ADR-004-sqlite-fts5-and-cache-policy.md)).
+
+The first pull request covers issues the user is assigned to, reported or watches. Desktop alerts, more Settings, the first-connect prompt, saved-view and favourite-project sources, and an app-icon badge follow in later pull requests.
+
+## Decision
+
+- **What is checked.** One enhanced JQL search ([ADR-002](ADR-002-rest-first-integration.md)) per check:
+  `(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser()) AND updated >= -Nm ORDER BY updated DESC`.
+  It asks only for `summary`, `assignee`, `reporter`, `created` and `updated`, reads at most 4 pages of 50 issues, and caches none of them. For each issue found, the check reads the newest changelog page (`GET /issue/{key}/changelog`, which is oldest first, so it reads the last page using `total`) and the 20 newest comments (`GET /issue/{key}/comment?orderBy=-created`).
+- **Window and cutoff.** `N` is the whole minutes since the last complete check, by the local clock, plus a 5-minute overlap, capped at 24 hours. An event counts only if it is newer than the checkpoint's `seen_through` (the newest Jira `updated` time seen) less 5 minutes, or than the issue's existing notification, whichever is later. The overlap absorbs clock skew between the device and Jira and indexing delay in search, and the cutoff stops the overlap repeating notifications.
+- **First check.** The first check on a site only records a checkpoint. There is no backfill of older activity, so connecting does not produce a burst of old notifications.
+- **Detection.** Detection is a pure function of the issue, its recent history and comments, the user's account ID and the cutoff:
+  - the assignee changed to the user: *Assigned to you*; from the user: *Unassigned from you*;
+  - a status change: *Status changed*, with "Status: from → to";
+  - a comment: *Commented*, and *Mentioned you* if its ADF has a `mention` node whose `attrs.id` is the user's account ID;
+  - a description change whose new text gains `[~accountid:<user>]`: *Mentioned you*;
+  - any other field: *Updated*, naming the fields;
+  - an issue created since the cutoff, assigned to the user and reported by someone else: *Assigned to you*.
+
+  The user's own changes are ignored. The newest event gives the notification's actor and time.
+- **One notification per issue.** Kinds accumulate while a notification is unread. New activity on a notification that has been read makes it unread again and marks it *Updated since read*. Opening an issue from the panel marks it read.
+- **Checkpoint.** The checkpoint advances only after a complete pass. An issue that answers 403 or 404 is skipped. A rate limit or any other failure stops the check, keeps the notifications already found and leaves the checkpoint where it was, so the next check covers the same window.
+- **Scheduling.** Checks run in the background from the time a site has loaded: at once, then every interval chosen in Settings › Notifications (1 minute by default, never less than 30 seconds). After a failure the wait doubles each time, up to 15 minutes, and after a rate limit it is never shorter than Jira's `Retry-After` (`send_read` already retries a 429 a bounded number of times first). A failure is shown in the panel, not as an error banner. Checks never overlap, and none runs offline or in the demo workspace. Results are dropped if the session changed while a check ran.
+- **Storage.** Notifications are kept per site and account in a `notifications` table, newest 200, with the checkpoint in `notification_checkpoints`. Both are scoped by `TenantKey`, and are removed with the rest of the site's data on sign-out. A notification holds the issue key and summary, the kinds, the actor, a short detail (a status change or field names) and timestamps, never comment or description text. With the cache policy `Disabled`, and in the demo workspace, notifications are kept in memory only.
+
+## Rate-limit cost
+
+At the default interval a quiet site costs one search request a minute. Each issue that changed costs two more requests in that check (its changelog and its comments), or three when its changelog has more than 100 entries and the newest page has to be read separately. A check is bounded at 4 search pages plus 200 × 3 = 604 requests, before `send_read`'s bounded retries of a 429, and only after a long gap, such as the device sleeping for a day, does a check come close to it. Longer intervals in Settings cut the cost in proportion.
+
+## Sources and caveats
+
+The endpoints, `nextPageToken` paging, the changelog's oldest-first order with `total` and `isLast`, its items' `from` and `to`, and `orderBy=-created` for comments were checked against the published REST v3 OpenAPI specification. The ADF `mention` node and its required `attrs.id` were checked against the ADF JSON schema. `watcher = currentUser()` is listed among the fields of Atlassian's Jira Cloud JQL reference.
+
+- Relative minutes (`updated >= -Nm`) are documented for Jira Server and Data Center and widely used on Cloud, but the Cloud JQL page does not state them explicitly.
+- The `[~accountid:…]` form of a mention in a description's changelog text is not documented. Detection of description mentions depends on it; comment mentions use the ADF and do not.
+- Because each check reads at most 200 issues, and the window is capped at 24 hours, activity beyond either bound is not reported.
+
+## Consequences
+
+- Notifications arrive within one interval of the change while checks succeed, not at once.
+- Polling costs requests even when nothing changed; the interval is the user's control over that cost.
+- After 24 hours without a complete check, older activity is not reported.
+- Notifications kept in memory, for `Disabled` and the demo, are forgotten when the app quits.

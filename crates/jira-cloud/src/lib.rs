@@ -734,26 +734,66 @@ impl JiraGateway for JiraCloudClient {
         }
         let entries = entries
             .into_iter()
-            .map(|e| HistoryEntry {
-                id: e.id,
-                author: e.author.and_then(UserDto::into_user_ref),
-                created_at: e
+            .map(|e| {
+                let created_at = e
                     .created
                     .as_deref()
                     .map(parse_jira_datetime)
-                    .unwrap_or_else(chrono::Utc::now),
-                items: e
-                    .items
-                    .into_iter()
-                    .map(|i| HistoryItem {
-                        field: i.field,
-                        from_string: i.from_string,
-                        to_string: i.to_string,
-                    })
-                    .collect(),
+                    .unwrap_or_else(chrono::Utc::now);
+                map_history_entry(e, created_at)
             })
             .collect();
         Ok(IssueHistory { entries, complete })
+    }
+
+    async fn recent_changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+        let path = format!("issue/{}/changelog", path_segment(id_or_key)?);
+        let query = |start_at: u64| {
+            [
+                ("startAt", start_at.to_string()),
+                ("maxResults", COLLECTION_PAGE_SIZE.to_string()),
+            ]
+        };
+        // Jira lists the oldest first, so when the first page is not the whole history the
+        // newest entries are on the last page.
+        let mut page: ChangelogPageDto = self
+            .send_read::<(), _>(Method::GET, &path, &query(0), None)
+            .await?;
+        let received = page.values.len() as u64;
+        if let Some(total) = page.total
+            && total > received
+            && page.is_last != Some(true)
+        {
+            let last = total.saturating_sub(u64::from(COLLECTION_PAGE_SIZE));
+            page = self
+                .send_read::<(), _>(Method::GET, &path, &query(last), None)
+                .await?;
+        }
+        // An entry without a time cannot be placed among the changes since a check.
+        Ok(page
+            .values
+            .into_iter()
+            .filter_map(|e| {
+                let created_at = parse_jira_datetime(e.created.as_deref()?);
+                Some(map_history_entry(e, created_at))
+            })
+            .collect())
+    }
+
+    async fn recent_comments(&self, id_or_key: &str, max: u32) -> Result<Vec<Comment>, JiraError> {
+        let path = format!("issue/{}/comment", path_segment(id_or_key)?);
+        let query = [
+            ("orderBy", "-created".to_owned()),
+            ("maxResults", max.to_string()),
+        ];
+        let dto: CommentsPageDto = self
+            .send_read::<(), _>(Method::GET, &path, &query, None)
+            .await?;
+        Ok(dto
+            .comments
+            .into_iter()
+            .map(|c| map_comment_dto(id_or_key, c))
+            .collect())
     }
 
     async fn assignable_users(
@@ -3342,6 +3382,119 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             "created": "2026-01-02T03:04:05.000+0000",
             "items": [{ "field": "status", "fromString": "To Do", "toString": "Done" }]
         })
+    }
+
+    /// The newest changelog entries cost at most two requests: the first page, and when Jira
+    /// holds more, the last page, so a long history is not read in full for a notification
+    /// check. Entries without a time are dropped, as they cannot be placed.
+    #[tokio::test]
+    async fn recent_changelog_reads_the_newest_page_only() {
+        let server = MockServer::start().await;
+        let page = |ids: std::ops::Range<u32>| -> Vec<Value> {
+            ids.map(|i| changelog_entry(&i.to_string())).collect()
+        };
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/LONG-1/changelog"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": page(0..100),
+                "startAt": 0, "maxResults": 100, "total": 250, "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/LONG-1/changelog"))
+            .and(query_param("startAt", "150"))
+            .and(query_param("maxResults", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": page(150..250),
+                "startAt": 150, "maxResults": 100, "total": 250, "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut short = page(0..2);
+        short.push(json!({ "id": "undated", "items": [] }));
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/SHORT-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": short,
+                "startAt": 0, "maxResults": 100, "total": 3, "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let long = client.recent_changelog("LONG-1").await.expect("long");
+        assert_eq!(long.len(), 100);
+        assert_eq!(long.first().map(|e| e.id.as_str()), Some("150"));
+        assert_eq!(long.last().map(|e| e.id.as_str()), Some("249"));
+        let short = client.recent_changelog("SHORT-1").await.expect("short");
+        let ids: Vec<&str> = short.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["0", "1"]);
+        server.verify().await;
+    }
+
+    /// The newest comments are asked for newest first, in one request.
+    #[tokio::test]
+    async fn recent_comments_asks_for_the_newest_first() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .and(query_param("orderBy", "-created"))
+            .and(query_param("maxResults", "20"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [{
+                    "id": "9",
+                    "author": { "accountId": "acc-2", "displayName": "Bo Example" },
+                    "body": { "version": 1, "type": "doc", "content": [] },
+                    "created": "2026-01-02T03:04:05.000+0000",
+                    "updated": "2026-01-02T03:04:05.000+0000"
+                }],
+                "startAt": 0, "total": 40, "maxResults": 20
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let comments = test_client(&server.uri())
+            .recent_comments("ARCH-1", 20)
+            .await
+            .expect("comments");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].author.account_id.as_str(), "acc-2");
+        server.verify().await;
+    }
+
+    /// A rate limit that outlasts the client's retries reaches the caller with Jira's
+    /// `Retry-After`, so a notification check can back off.
+    #[tokio::test]
+    async fn recent_reads_report_a_rate_limit_with_its_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+        for err in [
+            client
+                .recent_changelog("ARCH-1")
+                .await
+                .expect_err("limited"),
+            client
+                .recent_comments("ARCH-1", 20)
+                .await
+                .expect_err("limited"),
+        ] {
+            assert!(matches!(
+                err,
+                JiraError::RateLimited {
+                    retry_after_secs: Some(0)
+                }
+            ));
+        }
     }
 
     #[tokio::test]
