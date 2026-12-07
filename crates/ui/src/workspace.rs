@@ -46,6 +46,10 @@ use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
+/// How long the assignee picker waits after a keystroke before searching, so typing a name
+/// sends one search rather than one per letter.
+const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
 
@@ -131,6 +135,10 @@ struct OpenIssueTab {
     draft: Option<TabDraft>,
     /// A save conflict waiting to be shown when this tab is next on screen.
     conflict: Option<ConflictState>,
+    /// Set when a sync removed the issue from the cache because Jira no longer has it (or no
+    /// longer shows it to this account). The tab stays only to keep unsaved text; nothing is
+    /// sent for it.
+    unavailable: bool,
 }
 
 /// An open tab's unsaved inspector state, kept while the shared inputs show another issue and
@@ -258,6 +266,10 @@ pub struct WorkspaceView {
 
     // Navigation & views
     projects: Vec<Project>,
+    /// Where the listed projects came from, once a listing has succeeded.
+    projects_source: Option<DataSource>,
+    /// Why the project list could not be loaded, shown in the sidebar in its place.
+    projects_error: Option<String>,
     saved_views: Vec<SavedView>,
     recent_issues: Vec<RecentIssue>,
     favourite_keys: Vec<IssueKey>,
@@ -308,6 +320,15 @@ pub struct WorkspaceView {
     /// The save conflict shown on the active tab; other tabs keep theirs on `OpenIssueTab`.
     conflict_state: Option<ConflictState>,
     pending_transition: Option<PendingTransitionPrompt>,
+    /// The assignee picker's search box, and the people its last search found.
+    assignee_query_input: Entity<InputState>,
+    assignee_results: Vec<UserRef>,
+    /// Why the last assignee search failed, shown in the picker in place of its results.
+    assignee_error: Option<String>,
+    /// Bumped by every assignee search, and when the picker closes, so a superseded search's
+    /// result is dropped.
+    assignee_generation: Generation,
+    assignee_task: Option<AbortHandle>,
     /// Issues with a save, comment or transition still in flight. Another write to the same
     /// issue is refused until it finishes.
     writes_in_flight: HashSet<IssueKey>,
@@ -323,6 +344,8 @@ pub struct WorkspaceView {
     row_menu: Option<RowMenu>,
     quick_lookup_hits: Vec<Issue>,
     quick_lookup_selected: usize,
+    /// Why the last quick lookup failed, shown in the dialog in place of its hits.
+    quick_lookup_error: Option<String>,
     content_search_mode: ContentSearchMode,
     content_search_project: Option<ProjectKey>,
     content_search_field: Option<SearchFieldKind>,
@@ -417,6 +440,8 @@ impl WorkspaceView {
         });
         let save_view_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Save current JQL…"));
+        let assignee_query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search people…"));
         let settings_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://your-org.atlassian.net"));
         let settings_email_input =
@@ -474,6 +499,17 @@ impl WorkspaceView {
                     this.confirm_quick_lookup_selection(window, cx);
                 }
                 _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &assignee_query_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    this.search_assignees(q, true, window, cx);
+                }
             },
         ));
 
@@ -583,6 +619,8 @@ impl WorkspaceView {
             close_tab_warning: None,
             leave_prompt_open: false,
             projects: Vec::new(),
+            projects_source: None,
+            projects_error: None,
             saved_views: Vec::new(),
             recent_issues: Vec::new(),
             favourite_keys: Vec::new(),
@@ -622,6 +660,11 @@ impl WorkspaceView {
             conflict_state: None,
             pending_transition: None,
             writes_in_flight: HashSet::new(),
+            assignee_query_input,
+            assignee_results: Vec::new(),
+            assignee_error: None,
+            assignee_generation: Generation::default(),
+            assignee_task: None,
             app_menu,
             brand_icon: Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
@@ -632,6 +675,7 @@ impl WorkspaceView {
             row_menu: None,
             quick_lookup_hits: Vec::new(),
             quick_lookup_selected: 0,
+            quick_lookup_error: None,
             content_search_mode: ContentSearchMode::LocalFts5,
             content_search_project: None,
             content_search_field: None,
@@ -955,6 +999,9 @@ impl WorkspaceView {
         self.conflict_state = None;
         self.pending_transition = None;
         self.open_dropdown = ActiveDropdown::None;
+        self.cancel_assignee_search();
+        self.assignee_results.clear();
+        self.assignee_error = None;
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
@@ -978,6 +1025,7 @@ impl WorkspaceView {
 
         self.quick_lookup_hits.clear();
         self.quick_lookup_selected = 0;
+        self.quick_lookup_error = None;
         self.content_search_response = None;
         self.content_search_status = None;
         self.selected_excerpt_id = None;
@@ -985,6 +1033,8 @@ impl WorkspaceView {
         self.live_search_error = None;
 
         self.projects.clear();
+        self.projects_source = None;
+        self.projects_error = None;
         self.saved_views.clear();
         self.recent_issues.clear();
         self.favourite_keys.clear();
@@ -1018,7 +1068,7 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
             let conn = svc.connection_snapshot().await;
-            let projects = svc.list_projects().await.unwrap_or_default();
+            let projects = svc.list_projects_with_source().await;
             let saved_views = svc.list_saved_views().await.unwrap_or_default();
             let recents = svc.list_recent_issues(15).await.unwrap_or_default();
             let favs = svc.list_favourite_issues().await.unwrap_or_default();
@@ -1052,7 +1102,20 @@ impl WorkspaceView {
                     }
                 }
                 this.connection = Some(conn);
-                this.projects = projects;
+                // A refused or failed listing is said in the sidebar, not left as an empty one.
+                let projects_error = match projects {
+                    Ok((projects, source)) => {
+                        this.projects = projects;
+                        this.projects_source = Some(source);
+                        None
+                    }
+                    Err(e) => {
+                        this.projects.clear();
+                        this.projects_source = None;
+                        Some(e.actionable_message())
+                    }
+                };
+                this.projects_error = projects_error.clone();
                 this.saved_views = saved_views;
                 this.recent_issues = recents;
                 this.favourite_keys = favs;
@@ -1068,6 +1131,9 @@ impl WorkspaceView {
                     this.select_project(first_proj.key, ProjectPreset::All, window, cx);
                 } else {
                     this.select_my_work(window, cx);
+                }
+                if let Some(message) = projects_error {
+                    this.record_error(format!("Projects could not be loaded. {message}"));
                 }
                 if let Some(message) = report.or_else(|| this.startup_report.take()) {
                     this.record_error(message);
@@ -1257,7 +1323,7 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
-        let handle = self.run_tokio(async move { svc.load_project_versions(&pk).await });
+        let handle = self.run_tokio(async move { svc.load_project_releases(&pk).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -1270,10 +1336,11 @@ impl WorkspaceView {
                 };
                 this.busy_label = None;
                 match res {
-                    Ok((versions, issues, fetched_at)) => {
+                    Ok((versions, snapshot)) => {
                         this.releases_state.versions = versions;
-                        this.releases_state.project_issues = issues;
-                        this.releases_state.fetched_at = Some(fetched_at);
+                        this.releases_state.project_issues = snapshot.issues;
+                        this.releases_state.fetched_at = Some(snapshot.fetched_at);
+                        this.releases_state.incomplete = !snapshot.complete;
                         if this.releases_state.selected_version_id.is_none() {
                             // Prefer first unreleased or overdue version
                             let pick = this
@@ -1320,7 +1387,7 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
-        let handle = self.run_tokio(async move { svc.load_project_hierarchy_issues(&pk).await });
+        let handle = self.run_tokio(async move { svc.load_project_hierarchy(&pk).await });
         let pk = project_key;
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1334,9 +1401,10 @@ impl WorkspaceView {
                 };
                 this.busy_label = None;
                 match res {
-                    Ok((issues, fetched_at)) => {
-                        this.hierarchy_state.issues = issues;
-                        this.hierarchy_state.fetched_at = Some(fetched_at);
+                    Ok(snapshot) => {
+                        this.hierarchy_state.issues = snapshot.issues;
+                        this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
+                        this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
                         // Only while this project's hierarchy is still the one shown.
                         if let Some(key) = reveal
@@ -1584,6 +1652,7 @@ impl WorkspaceView {
                 dirty: false,
                 draft: None,
                 conflict: None,
+                unavailable: false,
             });
         }
         // Keep the unsaved inspector state of the issue being left (or reloaded) on its tab
@@ -1597,12 +1666,27 @@ impl WorkspaceView {
         }
         self.active_tab_key = Some(key.clone());
         self.open_dropdown = ActiveDropdown::None;
+        self.cancel_assignee_search();
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
         self.conflict_state = self.tab_mut(&key).and_then(|tab| tab.conflict.take());
         self.pending_transition = None;
         self.close_tab_warning = None;
+
+        // Jira no longer has this tab's issue, so it is not read again: the inspector shows the
+        // unsaved text kept for it instead, and nothing can be sent for it.
+        if self.open_tabs.iter().any(|t| t.key == key && t.unavailable) {
+            self.detail_generation.bump();
+            if let Some(task) = self.detail_task.take() {
+                task.abort();
+            }
+            self.active_detail = None;
+            self.inputs_issue = None;
+            self.busy_label = None;
+            cx.notify();
+            return;
+        }
 
         let req_gen = self.detail_generation.bump();
         self.busy_label = Some(format!("Loading {key}…"));
@@ -1889,6 +1973,17 @@ impl WorkspaceView {
     /// Marks a write to `key` as in flight, or refuses it with a notice while another write to
     /// that issue has not finished.
     fn begin_write(&mut self, key: &IssueKey, cx: &mut Context<Self>) -> bool {
+        if self
+            .open_tabs
+            .iter()
+            .any(|t| &t.key == key && t.unavailable)
+        {
+            self.record_error(format!(
+                "{key} is no longer available in Jira, so nothing was sent."
+            ));
+            cx.notify();
+            return false;
+        }
         if !self.writes_in_flight.insert(key.clone()) {
             self.toast_banner = Some(format!("A change to {key} is still being sent."));
             cx.notify();
@@ -2269,6 +2364,80 @@ impl WorkspaceView {
         self.refresh_tab_dirty(key, cx);
     }
 
+    /// Opens the assignee picker for the issue shown and lists the first people Jira offers.
+    fn open_assignee_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dropdown = ActiveDropdown::Assignee;
+        self.assignee_results.clear();
+        self.assignee_error = None;
+        self.assignee_query_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let fh = self.assignee_query_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.search_assignees(String::new(), false, window, cx);
+        cx.notify();
+    }
+
+    /// Drops the assignee search in flight, so its result is not shown.
+    fn cancel_assignee_search(&mut self) {
+        self.assignee_generation.bump();
+        if let Some(task) = self.assignee_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Searches the people assignable to the shown issue's project for `query`, after
+    /// [`ASSIGNEE_SEARCH_DELAY`] when `debounce` is set, so typing sends one search. A newer
+    /// search supersedes this one: it is aborted and a late result is dropped.
+    fn search_assignees(
+        &mut self,
+        query: String,
+        debounce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self
+            .active_detail
+            .as_ref()
+            .map(|d| d.issue.project_key.clone())
+        else {
+            return;
+        };
+        let generation = self.assignee_generation.bump();
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            if debounce {
+                tokio::time::sleep(ASSIGNEE_SEARCH_DELAY).await;
+            }
+            svc.search_assignable_users(&project, query.trim()).await
+        });
+        Self::supersede_read(&mut self.assignee_task, handle.abort_handle());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.assignee_generation != generation {
+                    return;
+                }
+                this.assignee_task = None;
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
+                match res {
+                    Ok(users) => {
+                        this.assignee_results = users;
+                        this.assignee_error = None;
+                    }
+                    Err(e) => {
+                        this.assignee_results.clear();
+                        this.assignee_error = Some(e.actionable_message());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn run_quick_lookup(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let req_gen = self.search_generation.bump();
         let svc = self.service.clone();
@@ -2284,11 +2453,19 @@ impl WorkspaceView {
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                if let Ok((hits, _source)) = res {
-                    this.quick_lookup_hits = hits;
-                    this.quick_lookup_selected = 0;
-                    cx.notify();
+                match res {
+                    Ok((hits, _source)) => {
+                        this.quick_lookup_hits = hits;
+                        this.quick_lookup_error = None;
+                    }
+                    // Hits from an earlier lookup do not answer this one, so they go too.
+                    Err(e) => {
+                        this.quick_lookup_hits.clear();
+                        this.quick_lookup_error = Some(e.actionable_message());
+                    }
                 }
+                this.quick_lookup_selected = 0;
+                cx.notify();
             });
         })
         .detach();
@@ -2399,19 +2576,65 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Re-reads every issue of the active project, and the project list, removing from this
+    /// device what Jira no longer has.
+    fn full_resync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_sync(true, window, cx);
+    }
+
     fn sync_active_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_sync(false, window, cx);
+    }
+
+    /// Syncs the active project: incrementally, or with `full` every issue re-read, after
+    /// listing the projects again. Removed issues open in tabs, and a removed active project,
+    /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
+    /// say.
+    fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
         let project_key = self.active_project_key();
-        self.busy_label = Some(format!("Syncing {project_key}…"));
+        self.busy_label = Some(if full {
+            format!("Full resync of {project_key}…")
+        } else {
+            format!("Syncing {project_key}…")
+        });
         self.error_banner = None;
         cx.notify();
 
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
+        let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
+        // Away from a project's screens the key synced is a stand-in, and may not be a project
+        // at all; only one listed before can have been removed.
+        let listed_before = self.projects.iter().any(|p| p.key == project_key);
         let handle = self.run_tokio(async move {
-            let report = svc.sync_project_now(&pk, false).await;
+            // A complete listing removes from this device the projects Jira no longer lists,
+            // the active one included; only the stored projects are returned.
+            let listing = if full {
+                Some(svc.list_projects_with_source().await)
+            } else {
+                None
+            };
+            let project_gone = listed_before
+                && matches!(
+                    &listing,
+                    Some(Ok((projects, _))) if !projects.iter().any(|p| p.key == pk)
+                );
+            let report = if project_gone {
+                None
+            } else {
+                Some(svc.sync_project_now(&pk, full).await)
+            };
+            let evicted = project_gone || matches!(&report, Some(Ok(r)) if r.issues_evicted > 0);
+            let removed = if evicted {
+                svc.issues_missing_from_cache(&open_keys)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let cov = svc.index_coverage().await.ok();
-            (report, cov)
+            (listing, report, removed, cov)
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -2420,21 +2643,158 @@ impl WorkspaceView {
                 if this.left_site_since(session) {
                     return;
                 }
-                let Some((res, cov)) = this.task_output(joined) else {
+                let Some((listing, report, removed, cov)) = this.task_output(joined) else {
                     return;
                 };
                 this.busy_label = None;
                 this.coverage = cov;
-                match res {
-                    Ok(report) => {
+                match listing {
+                    Some(Ok((projects, source))) => {
+                        this.projects = projects;
+                        this.projects_source = Some(source);
+                        this.projects_error = None;
+                    }
+                    Some(Err(e)) => this.record_error(format!(
+                        "Projects could not be listed again. {}",
+                        e.actionable_message()
+                    )),
+                    None => {}
+                }
+                let tabs_notice = this.drop_removed_tabs(&removed, window, cx);
+                match report {
+                    None => this.leave_removed_project(&project_key, tabs_notice, window, cx),
+                    Some(Ok(report)) => {
                         this.toast_banner = Some(format!(
-                            "Synced {}: {} issues, {} comments",
-                            project_key, report.issues_synced, report.comments_synced
+                            "{}{tabs_notice}",
+                            sync_toast(&project_key, &report)
                         ));
                         this.load_active_view(None, window, cx);
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Some(Err(e)) => this.record_error(e.actionable_message()),
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Deals with tabs whose issues a sync removed from this device because Jira no longer has
+    /// them, or no longer shows them to this account. A tab with nothing unsaved is closed. A
+    /// tab with unsaved edits or a typed comment stays open, marked as no longer available, so
+    /// the text is not lost; nothing is sent for it. Returns what to tell the user, if anything.
+    fn drop_removed_tabs(
+        &mut self,
+        removed: &[IssueKey],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let mut closed = Vec::new();
+        let mut kept = Vec::new();
+        for key in removed {
+            let Some(tab) = self.open_tabs.iter().find(|t| &t.key == key) else {
+                continue;
+            };
+            if self.tab_unsaved(tab, cx) {
+                if let Some(tab) = self.tab_mut(key) {
+                    tab.unavailable = true;
+                }
+                kept.push(key.as_str());
+            } else {
+                closed.push(key.clone());
+            }
+        }
+        let mut notice = String::new();
+        if !closed.is_empty() {
+            let names: Vec<&str> = closed.iter().map(IssueKey::as_str).collect();
+            notice.push_str(&format!(
+                " Closed {}: no longer available in Jira.",
+                names.join(", ")
+            ));
+        }
+        if !kept.is_empty() {
+            notice.push_str(&format!(
+                " {} no longer available in Jira: kept open for your unsaved text, which cannot \
+                 be sent.",
+                kept.join(", ")
+            ));
+        }
+        for key in closed {
+            self.close_tab(key, true, window, cx);
+        }
+        notice
+    }
+
+    /// Copies the unsaved text kept for the active tab, whose issue Jira no longer has.
+    fn copy_unavailable_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .open_tabs
+            .iter()
+            .find(|t| Some(&t.key) == self.active_tab_key.as_ref())
+            .and_then(|t| t.draft.as_ref())
+            .map(draft_text)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast_banner = Some("Copied the unsaved text".into());
+        cx.notify();
+    }
+
+    /// Moves the workspace off `project_key` once a project listing has removed it from this
+    /// device: to the first project left, or My Work when there is none.
+    fn leave_removed_project(
+        &mut self,
+        project_key: &ProjectKey,
+        tabs_notice: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_banner = Some(format!(
+            "{project_key} is no longer available in Jira, so it was removed from this \
+             device.{tabs_notice}"
+        ));
+        self.expanded_projects.remove(project_key);
+        if self.last_project_key.as_ref() == Some(project_key) {
+            self.last_project_key = None;
+        }
+        let on_its_screens = match &self.active_view {
+            ActiveView::Project { key, .. }
+            | ActiveView::Releases(key)
+            | ActiveView::Hierarchy(key) => key == project_key,
+            _ => false,
+        };
+        if !on_its_screens {
+            self.load_active_view(None, window, cx);
+            return;
+        }
+        match self.projects.first().map(|p| p.key.clone()) {
+            Some(next) => self.select_project(next, ProjectPreset::All, window, cx),
+            None => self.select_my_work(window, cx),
+        }
+    }
+
+    /// Takes the workspace offline, or back online, as the Settings Network switch does.
+    /// The listed rows are reloaded from where the workspace now reads, and the page token is
+    /// dropped at once: a Jira token means nothing to the cache, nor a cache token to Jira.
+    fn set_network_offline(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_page_token = None;
+        let session = self.session_generation;
+        let svc = self.service.clone();
+        let h = self.run_tokio(async move {
+            svc.set_offline(offline).await;
+            svc.connection_snapshot().await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = h.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    return;
+                }
+                let Some(snap) = this.task_output(joined) else {
+                    return;
+                };
+                this.connection = Some(snap);
+                this.load_active_view(None, window, cx);
                 cx.notify();
             });
         })
@@ -2596,7 +2956,14 @@ impl WorkspaceView {
         self.drop_conflict(&key);
         self.open_tabs.retain(|t| t.key != key);
         if self.active_tab_key.as_ref() == Some(&key) {
-            if let Some(next) = self.open_tabs.last().cloned() {
+            // A tab whose issue Jira no longer has cannot be loaded again.
+            if let Some(next) = self
+                .open_tabs
+                .iter()
+                .rev()
+                .find(|t| !t.unavailable)
+                .cloned()
+            {
                 self.open_issue_in_tab(next.key, Some(next.summary), window, cx);
             } else {
                 self.active_tab_key = None;
@@ -2782,6 +3149,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.overlay = ActiveOverlay::QuickLookup;
+        // Hits from the last time it was open may no longer hold, so they are not shown again.
+        self.quick_lookup_hits.clear();
+        self.quick_lookup_error = None;
         self.quick_lookup_selected = 0;
         self.quick_lookup_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2962,6 +3332,7 @@ impl WorkspaceView {
             &self.save_view_name_input,
             &self.summary_input,
             &self.labels_input,
+            &self.assignee_query_input,
         ]
         .into_iter()
         .any(|input| input.focus_handle(cx).is_focused(window))
@@ -3100,6 +3471,13 @@ impl WorkspaceView {
             return;
         }
         self.sync_active_project(window, cx);
+    }
+
+    fn on_full_resync(&mut self, _: &FullResync, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
+        self.full_resync(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -3791,6 +4169,19 @@ impl WorkspaceView {
             .flex_col()
             .gap(px(1.0))
             .child(caption_label("PROJECTS", pal));
+        if let Some(error) = &self.projects_error {
+            proj_col = proj_col.child(sidebar_note(
+                "sidebar-projects-error",
+                format!("Projects could not be loaded. {error}"),
+                pal.danger,
+            ));
+        } else if self.projects_source == Some(DataSource::LocalCache) {
+            proj_col = proj_col.child(sidebar_note(
+                "sidebar-projects-cached",
+                "Cached list: from this device, not Jira, and may be out of date.".to_owned(),
+                pal.text_muted,
+            ));
+        }
 
         for proj in &self.projects {
             let expanded = self.expanded_projects.contains(&proj.key);
@@ -4679,6 +5070,14 @@ impl WorkspaceView {
                                         .child(tab.summary.clone()),
                                 )
                             })
+                            .when(tab.unavailable, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.warning_text)
+                                        .child("Unavailable"),
+                                )
+                            })
                             // Retained draft accent dot (§2.1)
                             .when(tab.dirty, |el| {
                                 el.child(
@@ -4717,7 +5116,59 @@ impl WorkspaceView {
                 })),
         );
 
+        let active_unavailable = self
+            .open_tabs
+            .iter()
+            .any(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable);
+        let kept_draft = self
+            .open_tabs
+            .iter()
+            .find(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable)
+            .and_then(|t| t.draft.as_ref())
+            .map(draft_text);
         let Some(bundle) = self.active_detail.as_ref() else {
+            if active_unavailable {
+                return div()
+                    .w(px(560.0))
+                    .min_w(px(560.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(pal.bg_inspector)
+                    .child(tab_strip)
+                    .child(unavailable_banner(pal))
+                    .child(
+                        div()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .debug_selector(|| "unavailable-draft".to_owned())
+                                    .p_3()
+                                    .rounded(px(8.0))
+                                    .bg(pal.bg_raised)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(12.5))
+                                    .text_color(pal.text_primary)
+                                    .whitespace_normal()
+                                    .child(kept_draft.unwrap_or_else(|| {
+                                        "No unsaved text is kept for this tab.".to_owned()
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-unavailable-draft")
+                                    .label("Copy text")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_unavailable_draft(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element();
+            }
             return div()
                 .w(px(560.0))
                 .min_w(px(560.0))
@@ -4901,13 +5352,31 @@ impl WorkspaceView {
                             .text_color(pal.text_muted)
                             .mr_1()
                             .child("Assign to:"),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .child(Input::new(&self.assignee_query_input).small()),
                     );
-                for u in &bundle.assignable_users {
+                if let Some(error) = &self.assignee_error {
+                    row = row.child(
+                        div()
+                            .debug_selector(|| "assignee-error".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(pal.danger)
+                            .child(format!("People could not be searched. {error}")),
+                    );
+                }
+                for u in &self.assignee_results {
                     let uid = u.account_id.clone();
                     let baseline = issue.clone();
                     row = row.child(
                         div()
                             .id(SharedString::from(format!("assign-drop-{}", u.account_id)))
+                            .debug_selector({
+                                let selector = format!("assign-drop-{}", u.account_id);
+                                move || selector
+                            })
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -5098,6 +5567,9 @@ impl WorkspaceView {
             ActivityTab::Comments => {
                 let sending = self.writes_in_flight.contains(&issue.key);
                 let mut col = div().flex().flex_col().gap_3();
+                for (selector, text, warn) in comment_notes(bundle) {
+                    col = col.child(activity_note(selector, text, warn, pal));
+                }
                 for c in &bundle.comments {
                     col = col.child(
                         div()
@@ -5241,6 +5713,9 @@ impl WorkspaceView {
             }
             ActivityTab::History => {
                 let mut col = div().flex().flex_col().gap_2();
+                if let Some(note) = history_note(bundle) {
+                    col = col.child(activity_note("history-incomplete", note, true, pal));
+                }
                 if bundle.history.is_empty() {
                     col = col.child(
                         div()
@@ -5302,6 +5777,7 @@ impl WorkspaceView {
             .flex_col()
             .bg(pal.bg_inspector)
             .child(tab_strip)
+            .when(active_unavailable, |el| el.child(unavailable_banner(pal)))
             // Unsaved tab close warning
             .when_some(self.close_tab_warning.clone(), |el, warn_key| {
                 el.child(
@@ -5685,15 +6161,16 @@ impl WorkspaceView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_offline {
-                                            this.open_dropdown =
-                                                if this.open_dropdown == ActiveDropdown::Assignee {
-                                                    ActiveDropdown::None
-                                                } else {
-                                                    ActiveDropdown::Assignee
-                                                };
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_offline {
+                                            return;
+                                        }
+                                        if this.open_dropdown == ActiveDropdown::Assignee {
+                                            this.open_dropdown = ActiveDropdown::None;
+                                            this.cancel_assignee_search();
                                             cx.notify();
+                                        } else {
+                                            this.open_assignee_picker(window, cx);
                                         }
                                     }))
                                     .child(
@@ -6129,6 +6606,17 @@ impl WorkspaceView {
 
         // Group 1: ISSUES · CACHED
         list = list.child(caption_label("ISSUES · CACHED", pal));
+        if let Some(error) = &self.quick_lookup_error {
+            list = list.child(
+                div()
+                    .debug_selector(|| "quick-lookup-error".to_owned())
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.5))
+                    .text_color(pal.danger)
+                    .child(format!("Lookup failed. {error}")),
+            );
+        }
         for (idx, issue) in self.quick_lookup_hits.iter().enumerate() {
             let is_sel = idx == self.quick_lookup_selected;
             let sc = status_pill_colors(issue.status.category, dark);
@@ -7267,23 +7755,7 @@ impl WorkspaceView {
                                         is_offline,
                                         pal,
                                         cx.listener(move |this, _, window, cx| {
-                                            let target = !is_offline;
-                                            let svc = this.service.clone();
-                                            let h = this.run_tokio(async move {
-                                                svc.set_offline(target).await;
-                                                svc.connection_snapshot().await
-                                            });
-                                            cx.spawn_in(window, async move |this, cx| {
-                                                let joined = h.await;
-                                                let _ = this.update_in(cx, |this, _, cx| {
-                                                    let Some(snap) = this.task_output(joined) else {
-                                                        return;
-                                                    };
-                                                    this.connection = Some(snap);
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
+                                            this.set_network_offline(!is_offline, window, cx);
                                         }),
                                     ),
                                 ),
@@ -7714,6 +8186,17 @@ impl Render for WorkspaceView {
                 window.focus(&this.focus_handle, cx);
             });
         }
+        // Likewise focus left in the assignee picker's search box once the picker has closed.
+        if self.open_dropdown != ActiveDropdown::Assignee
+            && self
+                .assignee_query_input
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
         // Likewise an overlay opened while the app menu is still open replaces the menu.
         if self.overlay != ActiveOverlay::None && self.app_menu.read(cx).open_menu().is_some() {
             let app_menu = self.app_menu.clone();
@@ -7849,6 +8332,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_full_resync))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_row_menu))
             .on_action(cx.listener(Self::on_open_help))
@@ -7979,6 +8463,137 @@ fn inspector_patch(
         &parse_labels(labels),
         description,
     ))
+}
+
+/// The status bar message for a finished sync of `project_key`.
+fn sync_toast(project_key: &ProjectKey, report: &rusty_jira_application::SyncReport) -> String {
+    if report.truncated {
+        // The page cap stopped the sync before the end of the project.
+        format!(
+            "Sync of {} was partial: {} issues, {} comments so far. The project has more; the \
+             next sync will resume where this one stopped.",
+            project_key, report.issues_synced, report.comments_synced
+        )
+    } else {
+        format!(
+            "Synced {}: {} issues, {} comments",
+            project_key, report.issues_synced, report.comments_synced
+        )
+    }
+}
+
+/// What the comments tab says about where its comments came from and whether they are all
+/// there: a selector for tests, the text, and whether it reports a failure.
+fn comment_notes(bundle: &IssueDetailBundle) -> Vec<(&'static str, String, bool)> {
+    let mut notes = Vec::new();
+    if let Some(error) = &bundle.comments_error {
+        notes.push((
+            "comments-error",
+            format!(
+                "Comments could not be loaded. {}",
+                error.actionable_message()
+            ),
+            true,
+        ));
+    } else if bundle.comments_source == DataSource::LocalCache {
+        notes.push((
+            "comments-cached",
+            "Cached comments: from this device, not Jira, and may be out of date.".to_owned(),
+            false,
+        ));
+    }
+    if !bundle.comments_complete && bundle.comments_error.is_none() {
+        notes.push((
+            "comments-incomplete",
+            format!(
+                "Showing the first {} comments only: the issue has more than were read.",
+                bundle.comments.len()
+            ),
+            true,
+        ));
+    }
+    notes
+}
+
+/// What the history tab says when the change history is not all there, or `None` when it is.
+fn history_note(bundle: &IssueDetailBundle) -> Option<String> {
+    if bundle.history_complete {
+        None
+    } else if bundle.source == DataSource::LocalCache {
+        Some("The change history is not kept on this device, so none is shown offline.".into())
+    } else if bundle.history.is_empty() {
+        Some("The change history could not be read from Jira.".into())
+    } else {
+        Some(format!(
+            "Showing the oldest {} changes only: newer ones were not read.",
+            bundle.history.len()
+        ))
+    }
+}
+
+/// A line of text above the comments or history saying what they lack. The words carry the
+/// meaning; the colour only adds to it.
+fn activity_note(selector: &'static str, text: String, warn: bool, pal: &Palette) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_owned())
+        .px_3()
+        .py_2()
+        .rounded(px(6.0))
+        .bg(pal.bg_raised)
+        .text_size(px(12.0))
+        .text_color(if warn { pal.danger } else { pal.text_muted })
+        .child(text)
+        .into_any_element()
+}
+
+/// The notice over a tab whose issue Jira no longer has. The words carry the meaning.
+fn unavailable_banner(pal: &Palette) -> AnyElement {
+    div()
+        .debug_selector(|| "issue-unavailable".to_owned())
+        .px_4()
+        .py_2()
+        .bg(pal.warning_bg)
+        .border_b_1()
+        .border_color(pal.warning_border)
+        .text_size(px(12.5))
+        .text_color(pal.warning_text)
+        .child(
+            "No longer available: Jira no longer has this issue, or no longer shows it to you. \
+             Your unsaved text is kept here but cannot be sent; copy it, then close the tab.",
+        )
+        .into_any_element()
+}
+
+/// The unsaved text of a tab's draft, labelled by field, for copying.
+fn draft_text(draft: &TabDraft) -> String {
+    let mut parts = Vec::new();
+    if let Some(summary) = &draft.summary {
+        parts.push(format!("Summary: {summary}"));
+    }
+    if let Some(labels) = &draft.labels {
+        parts.push(format!("Labels: {labels}"));
+    }
+    if draft.editing_description
+        && let Some(description) = &draft.description
+    {
+        parts.push(format!("Description:\n{description}"));
+    }
+    if !draft.comment.trim().is_empty() {
+        parts.push(format!("Comment:\n{}", draft.comment));
+    }
+    parts.join("\n\n")
+}
+
+/// A line under a sidebar heading saying where its list came from or why it is empty.
+fn sidebar_note(selector: &'static str, text: String, color: gpui::Rgba) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_owned())
+        .px_2()
+        .py_1()
+        .text_size(px(11.5))
+        .text_color(color)
+        .child(text)
+        .into_any_element()
 }
 
 fn caption_label(text: &str, pal: &Palette) -> AnyElement {
@@ -9597,6 +10212,7 @@ mod tests {
                 dirty: true,
                 draft: None,
                 conflict: None,
+                unavailable: false,
             });
         });
     }
@@ -10419,12 +11035,13 @@ mod tests {
         use wiremock::{Mock, ResponseTemplate};
         let mut demo = DemoWorkspace::open(cx);
         let server = mock_jira(&demo, 200, &RequiredPermission::ALL);
-        // The first check is answered late, and with a rejection, so it would replace the
-        // second check's result if it were not dropped.
+        // The first check is answered with a rejection, and only long after the test has
+        // ended, so it is still in flight when the form is edited however slowly the test
+        // runs. Were it not aborted, the wait for it to wind down would time out.
         demo.runtime.block_on(
             Mock::given(method("GET"))
                 .and(path("/rest/api/3/myself"))
-                .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(400)))
+                .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_secs(60)))
                 .up_to_n_times(1)
                 .with_priority(1)
                 .mount(&server),
@@ -13444,6 +14061,43 @@ mod tests {
         }
     }
 
+    /// A mock Jira answer held back until the sender paired with `released` is dropped.
+    struct HeldAnswer {
+        answer: wiremock::ResponseTemplate,
+        released: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl wiremock::Respond for HeldAnswer {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            // Blocks the mock server until the sender is dropped. Nothing is ever sent, so once
+            // it is dropped `recv` fails at once and a retried request is not held again.
+            if let Ok(released) = self.released.lock() {
+                let _ = released.recv();
+            }
+            self.answer.clone()
+        }
+    }
+
+    /// The mock Jira answering for the saved site of a restarted workspace.
+    struct SavedSiteJira {
+        /// While kept, `GET /myself` waits for [`SavedSiteJira::answer_myself`]. The waiting
+        /// answer holds the server, whose drop would wait for it, so this field comes first
+        /// and is dropped first, even when a test fails.
+        myself_held: Option<std::sync::mpsc::Sender<()>>,
+        server: wiremock::MockServer,
+    }
+
+    impl SavedSiteJira {
+        fn uri(&self) -> String {
+            self.server.uri()
+        }
+
+        /// Lets Jira answer `GET /myself`, so the restore of the saved site can finish.
+        fn answer_myself(&mut self) {
+            self.myself_held = None;
+        }
+    }
+
     /// Opens the workspace as a restart would, with a site saved by a previous session: its
     /// record in the cache and its token in `credentials`. A mock Jira answers for the site,
     /// with `myself` for `GET /myself`, or nothing answers when `myself` is `None`.
@@ -13451,13 +14105,32 @@ mod tests {
         cx: &mut TestAppContext,
         myself: Option<wiremock::ResponseTemplate>,
         credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
-    ) -> (DemoWorkspace, Option<wiremock::MockServer>) {
+    ) -> (DemoWorkspace, Option<SavedSiteJira>) {
+        let (demo, mut jira) = restart_with_held_saved_site(cx, myself, credentials);
+        if let Some(jira) = &mut jira {
+            jira.answer_myself();
+        }
+        (demo, jira)
+    }
+
+    /// Like [`restart_with_saved_site`], but Jira holds its answer to `GET /myself` back until
+    /// [`SavedSiteJira::answer_myself`], so a test decides when the restore can finish.
+    fn restart_with_held_saved_site(
+        cx: &mut TestAppContext,
+        myself: Option<wiremock::ResponseTemplate>,
+        credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+    ) -> (DemoWorkspace, Option<SavedSiteJira>) {
         use serde_json::json;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let runtime = DemoWorkspace::runtime(cx);
-        let server = myself.map(|myself| {
-            runtime.block_on(async move {
+        let jira = myself.map(|myself| {
+            let (held, released) = std::sync::mpsc::channel();
+            let myself = HeldAnswer {
+                answer: myself,
+                released: std::sync::Mutex::new(released),
+            };
+            let server = runtime.block_on(async move {
                 let server = MockServer::start().await;
                 Mock::given(method("GET"))
                     .and(path("/rest/api/3/myself"))
@@ -13481,16 +14154,20 @@ mod tests {
                     .mount(&server)
                     .await;
                 server
-            })
+            });
+            SavedSiteJira {
+                myself_held: Some(held),
+                server,
+            }
         });
         let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
         let site = AccountSite {
             account_id: AccountId::new("acc-live"),
             site_id: SiteId::new("127.0.0.1"),
             display_name: SAVED_SITE_NAME.into(),
-            base_url: server
+            base_url: jira
                 .as_ref()
-                .map_or_else(unreachable_origin, wiremock::MockServer::uri),
+                .map_or_else(unreachable_origin, SavedSiteJira::uri),
             cloud_id: None,
             auth_mode: AuthMode::PersonalApiToken {
                 email: "dev@example.com".into(),
@@ -13506,26 +14183,25 @@ mod tests {
             &SecretToken::new(MOCK_TOKEN),
         );
         let demo = DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {});
-        (demo, server)
+        (demo, jira)
     }
 
-    /// `GET /myself` answered as the live account after `delay`.
-    fn myself_after(delay: Duration) -> wiremock::ResponseTemplate {
-        wiremock::ResponseTemplate::new(200)
-            .set_body_json(serde_json::json!({
-                "accountId": "acc-live",
-                "displayName": "Live Developer"
-            }))
-            .set_delay(delay)
+    /// `GET /myself` answered as the live account.
+    fn live_myself() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "accountId": "acc-live",
+            "displayName": "Live Developer"
+        }))
     }
 
     #[gpui::test]
     fn the_window_says_it_is_connecting_then_shows_the_saved_site(cx: &mut TestAppContext) {
-        let (mut demo, _server) = restart_with_saved_site(
+        let (mut demo, jira) = restart_with_held_saved_site(
             cx,
-            Some(myself_after(Duration::from_millis(500))),
+            Some(live_myself()),
             Arc::new(InMemoryCredentialStore::new()),
         );
+        let mut jira = jira.expect("the saved site's Jira");
 
         assert_eq!(
             demo.read(|view| view.connection_label()),
@@ -13533,6 +14209,7 @@ mod tests {
             "the window opens before Jira answers, saying what it is connecting to"
         );
 
+        jira.answer_myself();
         demo.run_until("the saved site to load", |view| {
             view.connection
                 .as_ref()
@@ -13546,11 +14223,12 @@ mod tests {
 
     #[gpui::test]
     fn choosing_the_demo_while_connecting_wins(cx: &mut TestAppContext) {
-        let (mut demo, _server) = restart_with_saved_site(
+        let (mut demo, jira) = restart_with_held_saved_site(
             cx,
-            Some(myself_after(Duration::from_millis(1500))),
+            Some(live_myself()),
             Arc::new(InMemoryCredentialStore::new()),
         );
+        let mut jira = jira.expect("the saved site's Jira");
         assert!(demo.read(|view| view.connecting_to.is_some()));
         let session = demo.read(|view| view.session_generation);
 
@@ -13563,6 +14241,7 @@ mod tests {
             demo.read(|view| view.connection_label()),
             "Connected (Demo)"
         );
+        jira.answer_myself();
         demo.run_until("the superseded restore to finish", |view| {
             view.stale_restores_dropped == 1
         });
@@ -13703,12 +14382,17 @@ mod tests {
     /// never sends the typed token to the saved site instead.
     #[gpui::test]
     fn the_saved_site_opening_leaves_a_connection_being_typed_alone(cx: &mut TestAppContext) {
-        for myself in [
-            myself_after(Duration::from_millis(800)),
-            wiremock::ResponseTemplate::new(401).set_delay(Duration::from_millis(800)),
+        // Whether the saved site opens with each answer, and so loads after the restore.
+        for (myself, opens) in [
+            (live_myself(), true),
+            (wiremock::ResponseTemplate::new(401), false),
         ] {
-            let (mut demo, _server) =
-                restart_with_saved_site(cx, Some(myself), Arc::new(InMemoryCredentialStore::new()));
+            let (mut demo, jira) = restart_with_held_saved_site(
+                cx,
+                Some(myself),
+                Arc::new(InMemoryCredentialStore::new()),
+            );
+            let mut jira = jira.expect("the saved site's Jira");
             wait_for_workspace_loaded(&mut demo);
             fill_connection_form(
                 &mut demo,
@@ -13717,8 +14401,13 @@ mod tests {
                 MOCK_TOKEN,
             );
 
+            jira.answer_myself();
             demo.run_until("the restore to finish", |view| {
-                view.connecting_to.is_none() && view.busy_label.is_none()
+                view.connecting_to.is_none()
+                    && view.busy_label.is_none()
+                    && (!opens
+                        || view.connection.as_ref().is_some_and(|c| !c.is_demo)
+                            && view.listed_request.is_some())
             });
 
             assert_eq!(
@@ -13736,17 +14425,19 @@ mod tests {
     fn shortcuts_work_after_the_saved_site_opens_with_focus_in_the_inspector(
         cx: &mut TestAppContext,
     ) {
-        let (mut demo, _server) = restart_with_saved_site(
+        let (mut demo, jira) = restart_with_held_saved_site(
             cx,
-            Some(myself_after(Duration::from_millis(800))),
+            Some(live_myself()),
             Arc::new(InMemoryCredentialStore::new()),
         );
+        let mut jira = jira.expect("the saved site's Jira");
         wait_for_workspace_loaded(&mut demo);
         let comment = demo.read(|view| view.comment_input.clone());
         demo.cx
             .update(|window, cx| window.focus(&comment.focus_handle(cx), cx));
         demo.cx.run_until_parked();
 
+        jira.answer_myself();
         demo.run_until("the saved site to load", |view| {
             view.connection.as_ref().is_some_and(|c| !c.is_demo)
                 && view.busy_label.is_none()
@@ -14413,5 +15104,666 @@ mod tests {
             !demo.read(synced),
             "secondary-r with Help open should not sync behind it"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Cached, refused and failed reads (issue #18)
+    // -------------------------------------------------------------------------
+
+    /// Sets whether the active site may be read from the cache without Jira.
+    fn allow_offline_reads(demo: &mut DemoWorkspace, allow: bool) {
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(async {
+                let mut config = service.connection_snapshot().await.site.cache_config;
+                config.allow_offline_reads = allow;
+                service.update_cache_config(config).await
+            })
+            .expect("store the cache settings");
+    }
+
+    #[gpui::test]
+    fn a_refused_project_list_is_shown_in_the_sidebar_not_left_empty(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .mount(&server),
+        );
+
+        connect_from_settings(&mut demo, &server);
+
+        demo.read(|view| {
+            assert!(view.projects.is_empty());
+            let error = view.projects_error.clone().unwrap_or_default();
+            assert!(
+                error.contains("permission") || error.contains("403"),
+                "the sidebar says why there are no projects: {error:?}"
+            );
+        });
+        assert!(rendered(&mut demo, "sidebar-projects-error"));
+    }
+
+    #[gpui::test]
+    fn projects_listed_from_the_cache_say_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(!rendered(&mut demo, "sidebar-projects-cached"));
+        go_offline(&mut demo);
+
+        demo.update_in(|view, window, cx| view.bootstrap_load(None, window, cx));
+        demo.run_until("the cached project list", |view| {
+            view.projects_source == Some(DataSource::LocalCache) && view.busy_label.is_none()
+        });
+
+        demo.read(|view| assert!(!view.projects.is_empty() && view.projects_error.is_none()));
+        assert!(rendered(&mut demo, "sidebar-projects-cached"));
+    }
+
+    #[gpui::test]
+    fn cached_comments_say_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(!rendered(&mut demo, "comments-cached"));
+        let key = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("an issue is open");
+        go_offline(&mut demo);
+
+        let generation = demo.read(|view| view.detail_generation);
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(key, None, window, cx));
+        demo.run_until("the cached detail", |view| {
+            view.detail_generation != generation
+                && view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.comments_source == DataSource::LocalCache)
+        });
+
+        assert!(rendered(&mut demo, "comments-cached"));
+    }
+
+    #[gpui::test]
+    fn an_issue_whose_comments_fail_is_shown_with_the_comments_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // The site lists the issue but has no comment endpoint, so its comments fail.
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        allow_offline_reads(&mut demo, false);
+        let errors = demo.read(|view| view.error_count);
+
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(IssueKey::new(LIVE_ISSUE), None, window, cx)
+        });
+        demo.run_until("the live issue to load", |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.key.as_str() == LIVE_ISSUE)
+        });
+
+        demo.read(|view| {
+            let detail = view.active_detail.as_ref().expect("detail shown");
+            assert!(detail.comments_error.is_some());
+            assert_eq!(
+                view.error_count, errors,
+                "the issue loaded, so no load error is recorded"
+            );
+        });
+        assert!(rendered(&mut demo, "comments-error"));
+    }
+
+    #[gpui::test]
+    fn a_quick_lookup_refused_offline_clears_old_hits_and_says_why(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+        demo.press("escape");
+        go_offline(&mut demo);
+        allow_offline_reads(&mut demo, false);
+
+        demo.press("secondary-k");
+        demo.read(|view| {
+            assert!(
+                view.quick_lookup_hits.is_empty(),
+                "hits from an earlier lookup must not show while the new one runs"
+            )
+        });
+        demo.run_until("the refused lookup", |view| {
+            view.quick_lookup_error.is_some()
+        });
+
+        demo.read(|view| assert!(view.quick_lookup_hits.is_empty()));
+        assert!(rendered(&mut demo, "quick-lookup-error"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Partial reads and lists (issue #20)
+    // -------------------------------------------------------------------------
+
+    fn sync_report(truncated: bool) -> rusty_jira_application::SyncReport {
+        rusty_jira_application::SyncReport {
+            scope: "project:ARCH".into(),
+            projects_synced: 0,
+            issues_synced: 500,
+            comments_synced: 12,
+            issues_evicted: 0,
+            completed_at: Utc::now(),
+            truncated,
+        }
+    }
+
+    #[test]
+    fn a_truncated_sync_says_it_was_partial_and_will_resume() {
+        let arch = ProjectKey::new("ARCH");
+        let partial = sync_toast(&arch, &sync_report(true));
+        assert!(partial.contains("partial"), "{partial}");
+        assert!(partial.contains("resume"), "{partial}");
+        assert!(!partial.starts_with("Synced"), "{partial}");
+
+        let whole = sync_toast(&arch, &sync_report(false));
+        assert!(whole.starts_with("Synced ARCH"), "{whole}");
+        assert!(!whole.contains("partial"), "{whole}");
+    }
+
+    /// Answers every issue search with one new issue and a token for more, so a reader that
+    /// follows tokens stops only at its own bound.
+    struct EndlessSearch(std::sync::atomic::AtomicUsize);
+
+    impl wiremock::Respond for EndlessSearch {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [live_issue_json(&format!("ARCH-{}", 1000 + n), &format!("{}", 70000 + n))],
+                "nextPageToken": format!("page-{}", n + 1),
+                "isLast": false
+            }))
+        }
+    }
+
+    /// Connects to a live site whose project searches never end.
+    fn connect_to_an_endless_project(demo: &mut DemoWorkspace) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = mock_live_site(demo, LiveSite::default());
+        connect_from_settings(demo, &server);
+        demo.runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(EndlessSearch(Default::default()))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/ARCH/versions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+        });
+        server
+    }
+
+    #[gpui::test]
+    fn a_hierarchy_cut_off_at_its_bound_says_it_shows_the_first_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _server = connect_to_an_endless_project(&mut demo);
+        assert!(!rendered(&mut demo, "hierarchy-incomplete"));
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        demo.run_until("the hierarchy to load", |view| {
+            view.busy_label.is_none() && !view.hierarchy_state.issues.is_empty()
+        });
+
+        demo.read(|view| assert!(view.hierarchy_state.incomplete));
+        assert!(rendered(&mut demo, "hierarchy-incomplete"));
+    }
+
+    #[gpui::test]
+    fn releases_cut_off_at_their_bound_say_they_show_the_first_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _server = connect_to_an_endless_project(&mut demo);
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("ARCH"), window, cx));
+        demo.run_until("the releases to load", |view| {
+            view.busy_label.is_none() && !view.releases_state.project_issues.is_empty()
+        });
+
+        demo.read(|view| assert!(view.releases_state.incomplete));
+        assert!(rendered(&mut demo, "releases-incomplete"));
+    }
+
+    #[gpui::test]
+    fn a_complete_demo_hierarchy_does_not_say_it_is_cut_off(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.read(|view| assert!(!view.hierarchy_state.incomplete));
+        assert!(!rendered(&mut demo, "hierarchy-incomplete"));
+    }
+
+    #[gpui::test]
+    fn the_issue_detail_says_when_comments_or_history_are_incomplete(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(!rendered(&mut demo, "comments-incomplete"));
+        update_and_redraw(&mut demo, |view| view.activity_tab = ActivityTab::History);
+        assert!(
+            !rendered(&mut demo, "history-incomplete"),
+            "the demo's history is complete"
+        );
+
+        update_and_redraw(&mut demo, |view| {
+            if let Some(detail) = view.active_detail.as_mut() {
+                detail.history_complete = false;
+                detail.comments_complete = false;
+            }
+        });
+        assert!(rendered(&mut demo, "history-incomplete"));
+        update_and_redraw(&mut demo, |view| view.activity_tab = ActivityTab::Comments);
+        assert!(rendered(&mut demo, "comments-incomplete"));
+    }
+
+    /// Opens the assignee picker on the issue shown and waits for its first results.
+    fn open_assignee_picker(demo: &mut DemoWorkspace) {
+        demo.update_in(|view, window, cx| view.open_assignee_picker(window, cx));
+        demo.run_until("the first assignees", |view| {
+            !view.assignee_results.is_empty()
+        });
+    }
+
+    #[gpui::test]
+    fn the_assignee_picker_searches_with_the_typed_text(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_assignee_picker(&mut demo);
+        let everyone = demo.read(|view| view.assignee_results.len());
+        assert!(everyone > 1);
+
+        focus_input(&mut demo, |view| view.assignee_query_input.clone());
+        demo.cx.simulate_input("mei");
+        demo.cx.run_until_parked();
+
+        demo.run_until("the narrowed assignees", |view| {
+            view.assignee_results.len() < everyone
+        });
+        demo.read(|view| {
+            assert!(
+                view.assignee_results
+                    .iter()
+                    .all(|u| u.display_name.to_lowercase().contains("mei")),
+                "{:?}",
+                view.assignee_results
+            );
+            assert!(view.assignee_error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_superseded_assignee_search_is_dropped(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_assignee_picker(&mut demo);
+
+        // A slow (debounced) search for everyone, then an immediate one for Mei: the first
+        // would land last and list everyone again unless it is dropped.
+        demo.update_in(|view, window, cx| {
+            view.search_assignees(String::new(), true, window, cx);
+            view.search_assignees("mei".into(), false, window, cx);
+        });
+        let started = Instant::now();
+        while started.elapsed() < ASSIGNEE_SEARCH_DELAY * 3 {
+            demo.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        demo.read(|view| {
+            assert_eq!(
+                view.assignee_results
+                    .iter()
+                    .map(|u| u.display_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Mei Lin"]
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn going_offline_reloads_the_list_without_the_online_page_token(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.next_page_token = Some("jira-token".into()));
+        let generation = demo.read(|view| view.list_generation);
+
+        demo.update_in(|view, window, cx| view.set_network_offline(true, window, cx));
+        demo.read(|view| {
+            assert!(
+                view.next_page_token.is_none(),
+                "a Jira token must not be sent to the cache"
+            )
+        });
+        demo.run_until("the list to reload offline", |view| {
+            view.connection.as_ref().is_some_and(|c| c.offline)
+                && view.list_generation != generation
+                && view.busy_label.is_none()
+        });
+
+        demo.read(|view| {
+            assert_eq!(view.issues_source, DataSource::LocalCache);
+            assert!(!view.issues.is_empty());
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Full resync and evicted issues and projects (issue #22)
+    // -------------------------------------------------------------------------
+
+    /// Makes `server` answer its issue searches with no issues, as when Jira no longer has them.
+    fn list_no_issues(demo: &DemoWorkspace, server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        demo.runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "issues": [], "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(server),
+        );
+    }
+
+    #[gpui::test]
+    fn full_resync_closes_removed_issues_but_keeps_one_with_unsaved_text(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let (kept, closed) = (IssueKey::new(LIVE_ISSUE), IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &closed);
+        open_tab_and_wait(&mut demo, &kept);
+        type_comment(&mut demo, "Unsent note");
+        list_no_issues(&demo, &server);
+
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the resync to remove the issues", |view| {
+            view.busy_label.is_none() && view.open_tabs.iter().all(|t| t.key != closed)
+        });
+
+        demo.read(|view| {
+            let tab = view.open_tabs.iter().find(|t| t.key == kept);
+            assert!(
+                tab.is_some_and(|t| t.unavailable),
+                "the tab with unsaved text stays, marked as no longer available"
+            );
+            assert_eq!(view.active_tab_key.as_ref(), Some(&kept));
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(toast.contains(LIVE_OTHER_ISSUE), "{toast}");
+            assert!(toast.contains(LIVE_ISSUE), "{toast}");
+        });
+        assert_eq!(comment_text(&mut demo), "Unsent note");
+        assert!(rendered(&mut demo, "issue-unavailable"));
+
+        let writes = demo.read(|view| view.writes_sent);
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        assert_eq!(
+            demo.read(|view| view.writes_sent),
+            writes,
+            "nothing is sent for an issue Jira no longer has"
+        );
+        assert_eq!(comment_text(&mut demo), "Unsent note");
+    }
+
+    #[gpui::test]
+    fn full_resync_of_a_project_removed_from_jira_moves_off_it(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        assert_eq!(
+            demo.read(|view| view.active_project_key()),
+            ProjectKey::new("ARCH")
+        );
+        // Jira now lists only another project, and none of ARCH's issues.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "values": [{ "id": "10002", "key": "OPS", "name": "Operations" }],
+                    "isLast": true
+                })))
+                .with_priority(1)
+                .mount(&server),
+        );
+        list_no_issues(&demo, &server);
+
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the workspace to move off the removed project", |view| {
+            view.busy_label.is_none()
+                && view.active_view
+                    == ActiveView::Project {
+                        key: ProjectKey::new("OPS"),
+                        preset: ProjectPreset::All,
+                    }
+        });
+
+        demo.read(|view| {
+            assert_eq!(
+                view.projects
+                    .iter()
+                    .map(|p| p.key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["OPS"]
+            );
+            assert!(
+                view.open_tabs.iter().all(|t| t.key.as_str() != LIVE_ISSUE),
+                "the removed project's issue, with nothing unsaved, is closed"
+            );
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(toast.contains("ARCH"), "{toast}");
+        });
+    }
+
+    #[gpui::test]
+    fn secondary_shift_r_runs_a_full_resync_of_the_active_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // Holding the one Tokio worker keeps the resync in flight, so its label can be read.
+        let release = hold_tokio_worker(&demo);
+
+        demo.press("secondary-shift-r");
+        let busy = demo.read(|view| view.busy_label.clone());
+        let _ = release.send(());
+
+        assert_eq!(busy.as_deref(), Some("Full resync of ARCH…"));
+        demo.run_until("the resync to finish", |view| {
+            view.busy_label.is_none()
+                && view
+                    .toast_banner
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Synced ARCH"))
+        });
+    }
+
+    #[gpui::test]
+    fn full_resync_away_from_a_project_view_does_not_report_a_project_removed(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        // The site lists no projects at all.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "values": [], "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(&server),
+        );
+        connect_from_settings(&mut demo, &server);
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::MyWork
+        );
+
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the resync to finish", |view| view.busy_label.is_none());
+
+        demo.read(|view| {
+            assert_eq!(view.active_view, ActiveView::MyWork);
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(!toast.contains("no longer available"), "{toast}");
+        });
+    }
+
+    #[gpui::test]
+    fn returning_to_an_unavailable_tab_shows_its_kept_text_without_reading_jira(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let (gone, other) = (IssueKey::new(LIVE_ISSUE), IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &other);
+        open_tab_and_wait(&mut demo, &gone);
+        type_comment(&mut demo, "Unsent note");
+        // Jira no longer has LIVE_ISSUE: searches leave it out and reading it fails.
+        demo.runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [live_issue_json(LIVE_OTHER_ISSUE, "50002")],
+                    "isLast": true
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{LIVE_ISSUE}")))
+                .respond_with(ResponseTemplate::new(404))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the resync to mark the tab", |view| {
+            view.busy_label.is_none()
+                && view
+                    .open_tabs
+                    .iter()
+                    .any(|t| t.key == IssueKey::new(LIVE_ISSUE) && t.unavailable)
+        });
+
+        open_tab_and_wait(&mut demo, &other);
+        let reads = requests_naming(&demo, &server, LIVE_ISSUE);
+        let target = gone.clone();
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(target, None, window, cx));
+        demo.cx.run_until_parked();
+
+        demo.read(|view| {
+            assert_eq!(view.active_tab_key.as_ref(), Some(&gone));
+            assert!(
+                view.active_detail
+                    .as_ref()
+                    .is_none_or(|d| d.issue.key == gone),
+                "the inspector must not show (and send for) another issue under this tab"
+            );
+        });
+        assert_eq!(
+            requests_naming(&demo, &server, LIVE_ISSUE),
+            reads,
+            "an issue Jira no longer has is not read again"
+        );
+        assert!(rendered(&mut demo, "issue-unavailable"));
+        assert!(rendered(&mut demo, "unavailable-draft"));
+        demo.update_in(|view, _, cx| view.copy_unavailable_draft(cx));
+        let copied = demo
+            .cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(copied.contains("Unsent note"), "{copied}");
+
+        let writes = demo.read(|view| view.writes_sent);
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        assert_eq!(demo.read(|view| view.writes_sent), writes);
+    }
+
+    #[gpui::test]
+    fn the_full_resync_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+        let release = hold_tokio_worker(&demo);
+
+        demo.press("secondary-shift-r");
+        let busy = demo.read(|view| view.busy_label.clone());
+        let _ = release.send(());
+
+        assert_eq!(busy, None, "no resync runs behind Help");
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_after_the_assignee_picker_closes(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        open_assignee_picker(&mut demo);
+        demo.press("escape");
+        assert_shortcuts_work(&mut demo, "closing the assignee picker with Escape");
+
+        open_assignee_picker(&mut demo);
+        let person = demo.read(|view| view.assignee_results[0].account_id.clone());
+        click(&mut demo, format!("assign-drop-{person}"));
+        assert_shortcuts_work(&mut demo, "assigning from the picker");
     }
 }

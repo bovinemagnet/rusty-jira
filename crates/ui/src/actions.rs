@@ -35,6 +35,7 @@ actions!(
         FollowSystemTheme,
         OpenInHierarchy,
         ShowKeyboardShortcuts,
+        FullResync,
     ]
 );
 
@@ -153,6 +154,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(RefreshWorkspace),
             "Workspace",
             "Refresh from Jira",
+        ),
+        binding(
+            "secondary-shift-r",
+            Box::new(FullResync),
+            "Workspace",
+            "Full resync: re-read the whole project and drop what Jira no longer has",
         ),
         binding(
             "secondary-,",
@@ -362,5 +369,15 @@ mod tests {
                 "Quit should be bound everywhere except Windows"
             );
         });
+    }
+
+    #[test]
+    fn full_resync_is_bound_to_secondary_shift_r_in_the_workspace() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| b.action.partial_eq(&FullResync))
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(bound, vec![("secondary-shift-r", "Workspace")]);
     }
 }

@@ -101,6 +101,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+Shift+C` | Copy issue key & link |
 | `Ctrl/Cmd+B` | Show or hide the sidebar panel (the icon rail stays) |
 | `Ctrl/Cmd+R` | Sync active project |
+| `Ctrl/Cmd+Shift+R` | Full resync of the active project: list projects again, re-read every issue and drop what Jira no longer has |
 | `Ctrl/Cmd+,` | Open Settings |
 | `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |
 | `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link); right-click opens it too |
