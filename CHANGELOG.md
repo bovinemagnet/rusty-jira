@@ -287,6 +287,46 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). The title bar names the saved
   site being connected to, or the app, with no avatar, and the status bar says "Loading…" until
   the first workspace is shown.
+- Local search is bounded, splits words as the index does, and ranks before it limits
+  ([#72](https://github.com/bovinemagnet/rusty-jira/issues/72)):
+  - Only the first 256 characters and 16 terms of a query are searched, so a pasted wall of
+    text no longer holds the database for seconds. The response says when a query was
+    shortened.
+  - Punctuation the index treats as a separator now separates search terms too, so
+    `user@company` finds "user@company.example". `.`, `_` and `-` still keep identifiers
+    such as `ARCH-124` and `com.example.Service` whole.
+  - Literal search ignores case for all letters, not just ASCII, so "ÉCLAIR" finds "éclair".
+  - Field boosts are applied before results are limited, an exact key match always comes
+    first, and the reported total counts every matching issue. An issue shows at most 10
+    excerpts, so one issue with many matching comments no longer crowds out the page.
+  - Quick lookup never returns more than its limit, and each hit says whether it came from
+    the cache or from Jira.
+- Sync and the local cache handle moved issues, clock steps, cancelled backfills and
+  damaged data correctly ([#75](https://github.com/bovinemagnet/rusty-jira/issues/75)):
+  - A moved issue's comments are found under its new key and project, not the old ones, and
+    recently viewed issues show the new project.
+  - A key that Jira has given to a different issue no longer fails the whole batch. The
+    cached issue that held it is dropped and fetched again under its new key.
+  - After the system clock steps back, an incremental sync still looks back at least five
+    minutes instead of skipping every change since the last run.
+  - Cancelling a sync during the comment backfill leaves its checkpoint where it was.
+  - Upgrading an older cache reports any schema error other than a column that is already
+    there, instead of ignoring it.
+  - A damaged stored time is reported as a cache error instead of being read as the current
+    time. A saved site or saved view with a damaged time is still listed, as unknown, so it
+    no longer stops the app from starting or connecting. A site whose times are damaged is
+    restored only when no other saved site is left.
+  - Numbered lists that start at a very large number no longer crash in debug builds or
+    show wrong numbers.
+- Display fixes ([#80](https://github.com/bovinemagnet/rusty-jira/issues/80)):
+  - Times are shown in your local time zone instead of UTC: when an issue was fetched, the
+    date of an older update, when a release's issues were counted, and which day the
+    Releases view treats as today. Release start and release dates are calendar dates and
+    are shown as they are, never moved to another day.
+  - The application menu no longer gets a negative height in a window shorter than the
+    title bar.
+  - Strike-through and underlined text in descriptions and comments is drawn with a line
+    through or under it, instead of as plain text.
 - Keyboard and state fixes ([#77](https://github.com/bovinemagnet/rusty-jira/issues/77)):
   - The issue list keeps the selected issue selected when the local filter, a reload or a new
     page changes the list. When it is no longer listed, a row that is listed is selected, so
