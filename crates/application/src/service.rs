@@ -867,13 +867,34 @@ impl WorkspaceService {
             return Err(err);
         }
 
-        // Always refresh authoritative server state after mutation
-        let refreshed = gateway.issue(baseline.key.as_str()).await?;
-        self.storage
-            .upsert_issues(&tenant, policy, std::slice::from_ref(&refreshed))?;
+        // Jira confirmed the edit, so nothing below may turn it into an error.
         let draft_id = DraftId::new(format!("edit:{}", baseline.id.as_str()));
         let _ = self.storage.delete_draft(&tenant, &draft_id);
-        Ok(refreshed)
+        match gateway.issue(baseline.key.as_str()).await {
+            Ok(refreshed) => {
+                self.cache_confirmed_issue(&tenant, policy, &refreshed);
+                Ok(refreshed)
+            }
+            Err(_) => {
+                warn!(
+                    issue_key = %baseline.key,
+                    "edited issue could not be re-read; showing the saved values"
+                );
+                Ok(with_patch_applied(baseline, &patch))
+            }
+        }
+    }
+
+    /// Caches an issue re-read after a confirmed write. A cache failure is only
+    /// logged: the write already succeeded and the next refresh repairs the cache.
+    fn cache_confirmed_issue(&self, tenant: &TenantKey, policy: CachePolicy, issue: &Issue) {
+        if self
+            .storage
+            .upsert_issues(tenant, policy, std::slice::from_ref(issue))
+            .is_err()
+        {
+            warn!(issue_key = %issue.key, "could not cache issue after a confirmed write");
+        }
     }
 
     /// Executes a validated workflow transition and refreshes authoritative issue state (FR-06).
@@ -891,7 +912,7 @@ impl WorkspaceService {
         // Re-fetch the currently available transitions (with fields) so a choice made
         // against a stale workflow state is never posted.
         let available = gateway.transitions(issue_key.as_str()).await?;
-        if !available.iter().any(|t| t.id == request.transition_id) {
+        let Some(chosen) = available.iter().find(|t| t.id == request.transition_id) else {
             return Err(JiraError::Validation {
                 message: format!(
                     "Transition '{}' is no longer available for {}; refresh and choose again",
@@ -899,12 +920,31 @@ impl WorkspaceService {
                 ),
                 field_errors: Default::default(),
             });
-        }
+        };
+        let to_status = chosen.to_status.clone();
+        // Keep a copy to report if the issue cannot be re-read after the transition.
+        // Without a cached one, read it now, while a failure still sends nothing.
+        let mut fallback = match self.storage.get_issue_by_key(&tenant, issue_key) {
+            Ok(Some(cached)) => cached,
+            _ => gateway.issue(issue_key.as_str()).await?,
+        };
         gateway.transition(issue_key.as_str(), request).await?;
-        let refreshed = gateway.issue(issue_key.as_str()).await?;
-        self.storage
-            .upsert_issues(&tenant, policy, std::slice::from_ref(&refreshed))?;
-        Ok(refreshed)
+
+        // Jira confirmed the transition, so nothing below may turn it into an error.
+        match gateway.issue(issue_key.as_str()).await {
+            Ok(refreshed) => {
+                self.cache_confirmed_issue(&tenant, policy, &refreshed);
+                Ok(refreshed)
+            }
+            Err(_) => {
+                warn!(
+                    issue_key = %issue_key,
+                    "transitioned issue could not be re-read; showing the new status"
+                );
+                fallback.status = to_status;
+                Ok(fallback)
+            }
+        }
     }
 
     /// Adds a comment with draft retention on failure (FR-07).
@@ -941,9 +981,16 @@ impl WorkspaceService {
         let mut created = gateway.add_comment(issue.key.as_str(), body_adf).await?;
         created.issue_id = issue.id.clone();
 
-        self.storage
-            .upsert_comment(&tenant, policy, &issue.key, &issue.project_key, &created)?;
+        // Jira confirmed the comment: keeping the draft or reporting an error now
+        // would invite a duplicate, so a cache failure is only logged.
         let _ = self.storage.delete_draft(&tenant, &draft_id);
+        if self
+            .storage
+            .upsert_comment(&tenant, policy, &issue.key, &issue.project_key, &created)
+            .is_err()
+        {
+            warn!(issue_key = %issue.key, "could not cache comment after Jira accepted it");
+        }
         Ok(created)
     }
 
@@ -955,8 +1002,7 @@ impl WorkspaceService {
             });
         }
         let created = gateway.create_issue(request).await?;
-        self.storage
-            .upsert_issues(&tenant, policy, std::slice::from_ref(&created))?;
+        self.cache_confirmed_issue(&tenant, policy, &created);
         Ok(created)
     }
 
@@ -1213,6 +1259,50 @@ fn personal_token_client(
         host_id,
         site_id,
     })
+}
+
+/// Returns `baseline` with a patch Jira has confirmed, for when the issue cannot be
+/// re-read. Details Jira did not echo (a new priority's id and icon, a new
+/// assignee's display name) are unknown until the next refresh, so the account id
+/// stands in for the name.
+fn with_patch_applied(baseline: &Issue, patch: &IssuePatch) -> Issue {
+    let mut issue = baseline.clone();
+    if let Some(summary) = &patch.summary {
+        issue.summary = summary.clone();
+    }
+    if let Some(description) = &patch.description_adf {
+        issue.description_adf = Some(description.clone());
+    }
+    if let Some(name) = &patch.priority_name
+        && issue.priority.as_ref().map(|p| &p.name) != Some(name)
+    {
+        issue.priority = Some(Priority {
+            id: String::new(),
+            name: name.clone(),
+            icon_url: None,
+        });
+    }
+    if let Some(labels) = &patch.labels {
+        issue.labels = labels.clone();
+    }
+    match &patch.assignee_account_id {
+        Some(None) => issue.assignee = None,
+        Some(Some(account_id))
+            if issue.assignee.as_ref().map(|a| &a.account_id) != Some(account_id) =>
+        {
+            issue.assignee = Some(UserRef {
+                account_id: account_id.clone(),
+                display_name: account_id.as_str().to_owned(),
+                email_address: None,
+                avatar_url: None,
+            });
+        }
+        _ => {}
+    }
+    for (field, value) in &patch.custom_fields {
+        issue.custom_fields.insert(field.clone(), value.clone());
+    }
+    issue
 }
 
 /// Rejects patch fields that are absent from `editmeta` (not editable for this user and
@@ -2737,13 +2827,8 @@ mod tests {
             )
             .await
             .expect_err("server failure");
-        assert!(matches!(
-            err,
-            JiraError::Transient {
-                status: Some(503),
-                ..
-            }
-        ));
+        // A 503 on a write leaves its outcome unknown (issue #11).
+        assert!(matches!(err, JiraError::AmbiguousMutation(_)), "{err:?}");
         assert!(
             storage
                 .list_drafts_for_issue(&tenant, &baseline.id)
@@ -2921,6 +3006,348 @@ mod tests {
                 .iter()
                 .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("Unsent reply"))
         );
+        server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Writes Jira confirmed stay successful when local follow-up work fails
+    // ---------------------------------------------------------------------
+
+    /// The live issue as Jira might return it after being recreated under the same
+    /// key. Caching it collides with the stored copy's key, so the upsert fails.
+    fn live_issue_json_with_new_id() -> Value {
+        let mut issue = live_issue_json();
+        issue["id"] = json!("50999");
+        issue
+    }
+
+    /// Makes every later `GET issue/{LIVE_KEY}` answer `response`, overriding the
+    /// handshake mock.
+    async fn override_issue_read(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_transition_21(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/transitions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "transitions": [{
+                    "id": "21",
+                    "name": "Start",
+                    "to": { "id": "3", "name": "In Progress", "statusCategory": { "key": "indeterminate" } }
+                }]
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/transitions")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn has_draft(
+        storage: &SqliteStorage,
+        tenant: &TenantKey,
+        issue: &Issue,
+        kind: DraftKind,
+    ) -> bool {
+        storage
+            .list_drafts_for_issue(tenant, &issue.id)
+            .expect("drafts")
+            .iter()
+            .any(|d| d.kind == kind)
+    }
+
+    #[tokio::test]
+    async fn confirmed_patch_is_applied_to_the_baseline_when_jira_cannot_be_reread() {
+        let mut baseline = DemoJiraGateway::seeded()
+            .issue("ARCH-124")
+            .await
+            .expect("seeded issue");
+        baseline.priority = Some(Priority {
+            id: "3".into(),
+            name: "Medium".into(),
+            icon_url: Some("https://example.test/medium.svg".into()),
+        });
+        let untouched = baseline.clone();
+
+        let same_priority = with_patch_applied(
+            &baseline,
+            &IssuePatch {
+                priority_name: Some("Medium".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            same_priority, untouched,
+            "an unchanged value keeps its details"
+        );
+
+        let mut custom_fields = std::collections::BTreeMap::new();
+        custom_fields.insert("customfield_10050".to_owned(), json!("Platform"));
+        let patched = with_patch_applied(
+            &baseline,
+            &IssuePatch {
+                summary: Some("Renamed".into()),
+                description_adf: Some(json!({ "type": "doc", "version": 1, "content": [] })),
+                priority_name: Some("High".into()),
+                labels: Some(vec!["backend".into()]),
+                assignee_account_id: Some(Some(UserAccountId::new("acc-new"))),
+                custom_fields,
+            },
+        );
+        assert_eq!(patched.summary, "Renamed");
+        assert_eq!(
+            patched.description_adf,
+            Some(json!({ "type": "doc", "version": 1, "content": [] }))
+        );
+        assert_eq!(
+            patched.priority.as_ref().map(|p| p.name.as_str()),
+            Some("High")
+        );
+        assert_eq!(patched.labels, vec!["backend".to_owned()]);
+        assert_eq!(
+            patched.assignee.as_ref().map(|a| a.account_id.as_str()),
+            Some("acc-new")
+        );
+        assert_eq!(
+            patched.custom_fields.get("customfield_10050"),
+            Some(&json!("Platform"))
+        );
+        assert_eq!(patched.key, baseline.key);
+        assert_eq!(patched.status, baseline.status);
+
+        let unassigned = with_patch_applied(
+            &baseline,
+            &IssuePatch {
+                assignee_account_id: Some(None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unassigned.assignee, None);
+    }
+
+    #[tokio::test]
+    async fn posted_comment_is_a_success_and_clears_the_draft_even_if_caching_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "70001",
+                "body": { "type": "doc", "version": 1, "content": [] },
+                "created": "2026-12-07T10:00:00.000+0000",
+                "updated": "2026-12-07T10:00:00.000+0000"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        // The issue has left the cache since it was opened, so the cached comment
+        // has no parent row and the local write fails after Jira accepted it.
+        let mut issue = live_baseline(&svc).await;
+        issue.id = IssueId::new("50404");
+
+        let comment = svc
+            .add_comment(&issue, "Posted once")
+            .await
+            .expect("Jira accepted the comment");
+        assert_eq!(comment.id.as_str(), "70001");
+        assert!(!has_draft(&storage, &tenant, &issue, DraftKind::Comment));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn saved_edit_is_a_success_when_the_refresh_afterwards_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+        let patch = IssuePatch {
+            summary: Some("Renamed".into()),
+            ..Default::default()
+        };
+        // A draft left by an earlier failed attempt is settled by this save.
+        svc.persist_edit_draft(
+            &tenant,
+            CachePolicy::FullSelectedProjects,
+            &baseline,
+            &patch,
+        )
+        .expect("draft");
+        override_issue_read(&server, ResponseTemplate::new(404)).await;
+
+        let saved = svc
+            .save_issue_patch(&baseline, patch, true)
+            .await
+            .expect("Jira accepted the edit");
+        assert_eq!(saved.key, baseline.key);
+        assert_eq!(saved.summary, "Renamed");
+        assert!(!has_draft(
+            &storage,
+            &tenant,
+            &baseline,
+            DraftKind::IssueEdit
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn saved_edit_is_a_success_when_caching_the_refreshed_issue_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let baseline = live_baseline(&svc).await;
+        override_issue_read(
+            &server,
+            ResponseTemplate::new(200).set_body_json(live_issue_json_with_new_id()),
+        )
+        .await;
+
+        let saved = svc
+            .save_issue_patch(
+                &baseline,
+                IssuePatch {
+                    summary: Some("Renamed".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .expect("Jira accepted the edit");
+        assert_eq!(
+            saved.id.as_str(),
+            "50999",
+            "the refreshed issue is returned"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn transition_is_a_success_when_the_refresh_afterwards_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_transition_21(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        live_baseline(&svc).await;
+        override_issue_read(&server, ResponseTemplate::new(404)).await;
+
+        let moved = svc
+            .execute_transition(&IssueKey::new(LIVE_KEY), transition_request("21"))
+            .await
+            .expect("Jira accepted the transition");
+        assert_eq!(moved.key.as_str(), LIVE_KEY);
+        assert_eq!(moved.status.name, "In Progress");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn uncached_transition_is_a_success_when_the_refresh_afterwards_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_transition_21(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        // Nothing is cached: the issue can be read once, then no longer.
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(live_issue_json()))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(ResponseTemplate::new(404))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let moved = svc
+            .execute_transition(&IssueKey::new(LIVE_KEY), transition_request("21"))
+            .await
+            .expect("Jira accepted the transition");
+        assert_eq!(moved.key.as_str(), LIVE_KEY);
+        assert_eq!(moved.status.name, "In Progress");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn transition_is_a_success_when_caching_the_refreshed_issue_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_transition_21(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        live_baseline(&svc).await;
+        override_issue_read(
+            &server,
+            ResponseTemplate::new(200).set_body_json(live_issue_json_with_new_id()),
+        )
+        .await;
+
+        let moved = svc
+            .execute_transition(&IssueKey::new(LIVE_KEY), transition_request("21"))
+            .await
+            .expect("Jira accepted the transition");
+        assert_eq!(
+            moved.id.as_str(),
+            "50999",
+            "the refreshed issue is returned"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn created_issue_is_a_success_when_caching_it_fails() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "50999", "key": LIVE_KEY })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        live_baseline(&svc).await;
+        override_issue_read(
+            &server,
+            ResponseTemplate::new(200).set_body_json(live_issue_json_with_new_id()),
+        )
+        .await;
+
+        let created = svc
+            .create_issue(CreateIssueRequest {
+                project_key: ProjectKey::new("ARCH"),
+                issue_type_name: "Task".into(),
+                summary: "Live ticket".into(),
+                description_adf: None,
+                priority_name: None,
+                labels: Vec::new(),
+                fields: Default::default(),
+            })
+            .await
+            .expect("Jira created the issue");
+        assert_eq!(created.key.as_str(), LIVE_KEY);
         server.verify().await;
     }
 

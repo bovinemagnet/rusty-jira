@@ -21,6 +21,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   JQL, live content search, and sorting by priority or status) say that they need a connection
   and show no issues, instead of an unfiltered list
   ([#7](https://github.com/bovinemagnet/rusty-jira/issues/7)).
+- Writes whose outcome is unknown are no longer reported as safe to retry. A comment, edit,
+  transition or new issue that fails with a server error (500 to 504), a connection dropped after
+  sending, or a success response that cannot be read now asks you to refresh and check before
+  retrying, instead of saying "Please try again", and is never resent automatically. A write
+  that Jira confirmed is reported as successful even if re-reading the issue or updating the
+  local cache fails afterwards, and a confirmed comment's draft is cleared so it is not posted
+  twice ([#11](https://github.com/bovinemagnet/rusty-jira/issues/11)).
 - Saving a description no longer flattens it into one paragraph or drops paragraph formatting.
   Saving unchanged text sends no description change, and an edit rewrites only the paragraphs
   whose text changed, leaving every other node, mark and attribute exactly as it was. Text added

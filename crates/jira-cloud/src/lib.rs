@@ -279,9 +279,17 @@ impl JiraCloudClient {
         }
 
         let resp = req.send().await.map_err(|e| {
-            if is_mutation && e.is_timeout() {
+            // A failure to build the request or to connect means nothing reached Jira.
+            // Any later failure (timeout, reset, closed connection) may follow delivery.
+            let never_sent = e.is_builder() || e.is_connect();
+            if is_mutation && !never_sent {
+                let cause = if e.is_timeout() {
+                    "timed out"
+                } else {
+                    "failed"
+                };
                 JiraError::AmbiguousMutation(format!(
-                    "request to {relative_path} timed out after delivery"
+                    "request to {relative_path} {cause} after it may have been delivered"
                 ))
             } else {
                 JiraError::Transient {
@@ -299,6 +307,15 @@ impl JiraCloudClient {
         if status.is_redirection() {
             return Err(JiraError::InvalidConfiguration(format!(
                 "Jira endpoint redirected ({status}); refusing to forward credentials across redirects"
+            )));
+        }
+
+        if is_mutation && status.is_server_error() {
+            // A gateway or server error says nothing about whether Jira applied the
+            // change before failing, so the caller must reconcile before retrying.
+            return Err(JiraError::AmbiguousMutation(format!(
+                "HTTP {} from {relative_path}",
+                status.as_u16()
             )));
         }
 
@@ -582,9 +599,10 @@ impl JiraGateway for JiraCloudClient {
         let path = format!("issue/{}/comment", path_segment(id_or_key)?);
         let payload = json!({ "body": body_adf });
         let resp = self.send_mutation(Method::POST, &path, &payload).await?;
-        let dto: CommentDto = resp.json().await.map_err(|e| JiraError::Transient {
-            status: None,
-            message: format!("failed to parse created comment: {e}"),
+        let dto: CommentDto = resp.json().await.map_err(|e| {
+            JiraError::AmbiguousMutation(format!(
+                "Jira accepted the comment but its response could not be read: {e}"
+            ))
         })?;
         Ok(map_comment_dto(&IssueId::new(id_or_key), dto))
     }
@@ -708,17 +726,40 @@ impl JiraGateway for JiraCloudClient {
             fields.insert(k, v);
         }
 
-        let payload = json!({ "fields": Value::Object(fields) });
+        let payload = json!({ "fields": Value::Object(fields.clone()) });
         let resp = self.send_mutation(Method::POST, "issue", &payload).await?;
-        let created: Value = resp.json().await.map_err(|e| JiraError::Transient {
-            status: None,
-            message: format!("decode create issue response: {e}"),
+        let created: Value = resp.json().await.map_err(|e| {
+            JiraError::AmbiguousMutation(format!(
+                "Jira accepted the new issue but its response could not be read: {e}"
+            ))
         })?;
-        let key = created
-            .get("key")
-            .and_then(Value::as_str)
-            .ok_or_else(|| JiraError::Internal("create issue response missing key".into()))?;
-        self.issue(key).await
+        let key = created.get("key").and_then(Value::as_str).ok_or_else(|| {
+            JiraError::AmbiguousMutation(
+                "Jira accepted the new issue but did not return its key".into(),
+            )
+        })?;
+        match self.issue(key).await {
+            Ok(issue) => Ok(issue),
+            Err(_) => {
+                // The issue exists on Jira, so reporting an error would invite a
+                // duplicate. Fall back to what was sent plus the returned id and key.
+                warn!(
+                    issue_key = key,
+                    "created issue could not be re-read; returning the submitted fields"
+                );
+                let id = created
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let dto = IssueDto {
+                    id,
+                    key: key.to_owned(),
+                    fields: fields.into_iter().collect(),
+                };
+                Ok(map_issue_dto(&self.config.site_id, dto))
+            }
+        }
     }
 }
 
@@ -1645,13 +1686,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 },
             )
             .await;
-        assert!(matches!(
-            edit,
-            Err(JiraError::Transient {
-                status: Some(503),
-                ..
-            })
-        ));
+        assert!(matches!(edit, Err(JiraError::AmbiguousMutation(_))));
 
         let transition = client
             .transition(
@@ -1666,13 +1701,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert!(matches!(transition, Err(JiraError::RateLimited { .. })));
 
         let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
-        assert!(matches!(
-            comment,
-            Err(JiraError::Transient {
-                status: Some(500),
-                ..
-            })
-        ));
+        assert!(matches!(comment, Err(JiraError::AmbiguousMutation(_))));
 
         let created = client
             .create_issue(CreateIssueRequest {
@@ -1720,6 +1749,193 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert!(matches!(edit, Err(JiraError::AmbiguousMutation(_))));
         let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
         assert!(matches!(comment, Err(JiraError::AmbiguousMutation(_))));
+        server.verify().await;
+    }
+
+    fn summary_patch() -> IssuePatch {
+        IssuePatch {
+            summary: Some("New".into()),
+            ..Default::default()
+        }
+    }
+
+    fn create_request() -> CreateIssueRequest {
+        CreateIssueRequest {
+            project_key: ProjectKey::new("ARCH"),
+            issue_type_name: "Task".into(),
+            summary: "Created".into(),
+            description_adf: None,
+            priority_name: None,
+            labels: Vec::new(),
+            fields: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_errors_on_mutations_are_ambiguous_and_sent_only_once() {
+        for status in [502u16, 503, 504] {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path("/rest/api/3/issue/ARCH-1"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/ARCH-1/transitions"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/ARCH-1/comment"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = test_client(&server.uri());
+            let edit = client.update("ARCH-1", summary_patch()).await;
+            assert!(
+                matches!(edit, Err(JiraError::AmbiguousMutation(_))),
+                "PUT {status}: {edit:?}"
+            );
+            let transition = client
+                .transition(
+                    "ARCH-1",
+                    TransitionRequest {
+                        transition_id: TransitionId::new("21"),
+                        fields: BTreeMap::new(),
+                        comment_adf: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(transition, Err(JiraError::AmbiguousMutation(_))),
+                "transition {status}: {transition:?}"
+            );
+            let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
+            assert!(
+                matches!(comment, Err(JiraError::AmbiguousMutation(_))),
+                "comment {status}: {comment:?}"
+            );
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_success_body_on_a_mutation_is_ambiguous() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("<html>proxy</html>"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("<html>proxy</html>"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
+        assert!(
+            matches!(comment, Err(JiraError::AmbiguousMutation(_))),
+            "{comment:?}"
+        );
+        let created = client.create_issue(create_request()).await;
+        assert!(
+            matches!(created, Err(JiraError::AmbiguousMutation(_))),
+            "{created:?}"
+        );
+        server.verify().await;
+    }
+
+    /// Starts a plain TCP listener that reads each request and closes the
+    /// connection without answering, counting the connections it accepts.
+    fn start_dropping_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                drop(stream);
+            }
+        });
+        (format!("http://{addr}"), accepted)
+    }
+
+    #[tokio::test]
+    async fn connection_dropped_after_a_mutation_is_sent_is_ambiguous_and_not_retried() {
+        use std::sync::atomic::Ordering;
+
+        let (uri, accepted) = start_dropping_listener();
+        let client = test_client(&uri);
+        let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
+        assert!(
+            matches!(comment, Err(JiraError::AmbiguousMutation(_))),
+            "{comment:?}"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_connection_on_a_mutation_is_not_ambiguous() {
+        // Nothing listens on the port, so the request can never have reached Jira.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let client = test_client(&format!("http://127.0.0.1:{port}"));
+        let comment = client.add_comment("ARCH-1", json!({"type": "doc"})).await;
+        assert!(
+            matches!(comment, Err(JiraError::Transient { status: None, .. })),
+            "{comment:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_issue_returns_the_created_key_when_the_refresh_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "9", "key": "ARCH-9" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-9"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let created = test_client(&server.uri())
+            .create_issue(create_request())
+            .await
+            .expect("the issue was created even though it could not be re-read");
+        assert_eq!(created.key.as_str(), "ARCH-9");
+        assert_eq!(created.id.as_str(), "9");
+        assert_eq!(created.summary, "Created");
+        assert_eq!(created.project_key.as_str(), "ARCH");
         server.verify().await;
     }
 
@@ -2052,7 +2268,8 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             })
             .await
             .expect_err("missing key");
-        assert!(matches!(err, JiraError::Internal(_)));
+        // The issue was created, but which one is unknown: a blind retry duplicates it.
+        assert!(matches!(err, JiraError::AmbiguousMutation(_)), "{err:?}");
     }
 
     #[tokio::test]
