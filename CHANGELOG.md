@@ -77,6 +77,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   store custom fields or comments, and content search no longer returns description or comment
   matches under this policy. Key and summary entries stay searchable. Drafts are unchanged
   ([#17](https://github.com/bovinemagnet/rusty-jira/issues/17)).
+- The cache policy and the offline-reads setting now apply to every read. Offline, quick lookup
+  (including the recent issues it shows for an empty query) and content search are refused when
+  offline reads are off, and nothing is read from a `Disabled` cache. When Jira cannot list
+  projects or load comments, the cached ones are shown only if offline reads are allowed, and are
+  marked as cached. A rejected sign-in or missing permission (401 or 403) is reported instead of
+  being hidden behind the cache. Under `Disabled` the project list comes straight from Jira
+  instead of being empty
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
+- Raising the cache policy no longer leaves older issues or their descriptions unfetched. A sync
+  under `Disabled` keeps no sync checkpoint, and raising the policy, in Settings or by
+  reconnecting, makes the next sync of each project a full scan
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
+- Index coverage no longer overstates freshness or completeness. Staleness follows the least
+  recently synced project, or the searched project when a search is limited to one. Comments
+  count as complete only under `FullSelectedProjects` when every cached project has had a
+  successful sync that fetched all its comments. Each project's sync records that project's
+  issue and comment counts. Offline releases and hierarchy views show when their issues were
+  fetched instead of the current time, and report that nothing is cached when that is the case
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
 
 ### Security
 
