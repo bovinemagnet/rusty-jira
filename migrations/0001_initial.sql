@@ -178,6 +178,17 @@ CREATE TABLE IF NOT EXISTS preferences (
     FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE
 );
 
+-- Optional MCP settings (ADR-007, ADR-009), per tenant so that enabling MCP or changing its
+-- allowlist for one account and site never applies to another.
+CREATE TABLE IF NOT EXISTS mcp_settings (
+    account_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    settings_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, site_id),
+    FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS favourite_issues (
     account_id TEXT NOT NULL,
     site_id TEXT NOT NULL,

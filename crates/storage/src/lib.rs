@@ -1841,6 +1841,43 @@ impl SqliteStorage {
         }
     }
 
+    /// Stores the optional MCP settings of one tenant (account and site), as JSON that this
+    /// crate does not interpret, replacing any stored before.
+    pub fn save_mcp_settings(
+        &self,
+        tenant: &TenantKey,
+        settings_json: &str,
+    ) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO mcp_settings (account_id, site_id, settings_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, site_id) DO UPDATE SET
+               settings_json = excluded.settings_json,
+               updated_at = excluded.updated_at",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                settings_json,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// The MCP settings stored for one tenant, or `None` if it has none.
+    pub fn load_mcp_settings(&self, tenant: &TenantKey) -> Result<Option<String>, JiraError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT settings_json FROM mcp_settings WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
     pub fn record_recent_issue(
         &self,
         tenant: &TenantKey,
@@ -2084,6 +2121,8 @@ impl SqliteStorage {
             "drafts",
             "favourite_issues",
             "recent_issues",
+            // Signing out withdraws the opt-in to MCP for the tenant (ADR-009).
+            "mcp_settings",
         ] {
             removed += tx
                 .execute(
