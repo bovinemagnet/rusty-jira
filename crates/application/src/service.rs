@@ -12,6 +12,7 @@ use rusty_jira_search::{JqlBuilder, SearchService};
 use rusty_jira_storage::SqliteStorage;
 use rusty_jira_sync::{SyncCoordinator, SyncOptions, SyncReport};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -79,12 +80,71 @@ pub struct ConnectionSnapshot {
     pub is_demo: bool,
 }
 
+/// How long restoring the saved site at startup may take, retries included, before Jira is
+/// treated as unreachable. The client alone could retry `/myself` for over a minute.
+pub const RESTORE_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// How restoring the saved Jira site at startup ended ([`WorkspaceService::restore_saved_site`]).
+#[derive(Debug, Clone)]
+pub enum StartupOutcome {
+    /// No live site is saved, or no sign-in is stored for it: the demo workspace stays.
+    NothingToRestore,
+    /// Signed back in to the saved site.
+    Restored(ConnectionSnapshot),
+    /// Jira could not answer (`error`), so the saved site opened offline from its cache.
+    Offline {
+        snapshot: ConnectionSnapshot,
+        error: JiraError,
+    },
+    /// Jira rejected the saved sign-in for `site`: the demo workspace stays until the user signs
+    /// in again. The cache is not shown in its place.
+    SignInRejected { site: AccountSite, error: JiraError },
+    /// `site` could not be opened, online or from its cache: the demo workspace stays.
+    Unavailable { site: AccountSite, error: JiraError },
+    /// The user changed site while the restore ran, so nothing was applied.
+    Superseded,
+}
+
+/// Where the workspace starts once the saved site's sign-in has been checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupDecision {
+    /// On the saved site, online.
+    Live,
+    /// On the saved site, offline, reading its cache.
+    OfflineOnCachedSite,
+    /// In the demo workspace, saying why the saved site could not be opened.
+    Demo,
+    /// In the demo workspace, asking the user to sign in again.
+    AuthProblem,
+}
+
+/// The startup rule (#23): Jira rejecting the sign-in is always shown, never hidden behind the
+/// cache. When Jira could not answer (unreachable, timed out, rate limited or a server error),
+/// the saved site opens offline if its cache policy lets the cache stand in for Jira
+/// ([`cached_reads_allowed`]). Anything else leaves the demo workspace.
+fn startup_decision(verified: Result<(), &JiraError>, cache: &CacheConfig) -> StartupDecision {
+    match verified {
+        Ok(()) => StartupDecision::Live,
+        Err(e) if is_rejected_access(e) => StartupDecision::AuthProblem,
+        Err(e)
+            if e.is_retryable_read()
+                && cached_reads_allowed(cache.policy, cache.allow_offline_reads, true) =>
+        {
+            StartupDecision::OfflineOnCachedSite
+        }
+        Err(_) => StartupDecision::Demo,
+    }
+}
+
 struct ActiveSession {
     site: AccountSite,
     identity: UserIdentity,
     gateway: Arc<dyn JiraGateway>,
     offline: bool,
     is_demo: bool,
+    /// How many times the user has changed site (connected, switched to the demo or signed
+    /// out) since bootstrap. The startup restore applies only while this is still zero.
+    site_changes: u64,
 }
 
 #[derive(Clone)]
@@ -99,12 +159,15 @@ pub struct WorkspaceService {
     api_gateway: Arc<str>,
     /// The in-memory demo Jira, created once so demo edits survive switching sites.
     demo_gateway: Arc<dyn JiraGateway>,
+    /// The live site [`Self::restore_saved_site`] opens: the most recently used one.
+    site_to_restore: Option<AccountSite>,
 }
 
 impl WorkspaceService {
-    /// Boots the workspace service, restoring a previously saved Jira Cloud site
-    /// if credentials exist in OS keyring, or starting cleanly in the seeded Demo
-    /// workspace so every feature works immediately out of the box.
+    /// Boots the workspace service in the seeded Demo workspace, so every feature works
+    /// immediately out of the box. Nothing is sent to Jira and the OS keyring is not read:
+    /// the most recently used live site, if any, is only noted, and
+    /// [`Self::restore_saved_site`] opens it once the window is showing (#23).
     pub async fn bootstrap(
         storage: SqliteStorage,
         credentials: Arc<dyn CredentialStore>,
@@ -127,12 +190,14 @@ impl WorkspaceService {
         let demo_identity = demo_gateway.myself().await?;
         let demo_site = Self::demo_site(&storage);
         storage.upsert_account_site(&demo_site)?;
+        let sites = storage.sites_by_last_use()?;
         // Content cached before MetadataOnly held to ADR-004 must not outlive an upgrade.
-        for site in storage.list_account_sites()? {
+        for site in &sites {
             if site.cache_config.policy == CachePolicy::MetadataOnly {
                 storage.purge_issue_content(&site.tenant_key())?;
             }
         }
+        let site_to_restore = sites.into_iter().find(|s| s.auth_mode != AuthMode::Demo);
 
         let service = Self {
             storage,
@@ -146,20 +211,15 @@ impl WorkspaceService {
                 gateway: demo_gateway.clone(),
                 offline: false,
                 is_demo: true,
+                site_changes: 0,
             })),
             api_gateway: Arc::from(api_gateway),
             demo_gateway,
+            site_to_restore,
         };
 
         // Seed demo projects, issues, comments, and default saved views into SQLite FTS5
         service.seed_demo_cache().await?;
-
-        // Attempt to restore a persisted live Jira Cloud site if present in storage + OS keyring
-        if let Ok(sites) = service.storage.list_account_sites()
-            && let Some(live_site) = sites.into_iter().find(|s| s.auth_mode != AuthMode::Demo)
-        {
-            let _ = service.try_restore_live_site(live_site).await;
-        }
 
         Ok(service)
     }
@@ -267,7 +327,126 @@ impl WorkspaceService {
         Ok(())
     }
 
-    async fn try_restore_live_site(&self, site: AccountSite) -> Result<(), JiraError> {
+    /// The live site [`Self::restore_saved_site`] opens, if one is saved: the most recently
+    /// used. Read from memory, so the UI can say what it is connecting to straight away.
+    pub fn site_to_restore(&self) -> Option<&AccountSite> {
+        self.site_to_restore.as_ref()
+    }
+
+    /// Opens the saved live site ([`Self::site_to_restore`]) after bootstrap, within
+    /// [`RESTORE_TIME_LIMIT`]. See [`Self::restore_saved_site_within`].
+    pub async fn restore_saved_site(&self) -> StartupOutcome {
+        self.restore_saved_site_within(RESTORE_TIME_LIMIT).await
+    }
+
+    /// Opens the saved live site: checks its stored sign-in with `GET /myself`, giving up after
+    /// `limit`, then follows [`startup_decision`]. Online, or offline on its cache when Jira
+    /// could not answer, the site becomes the active session and is marked used. Otherwise the
+    /// demo workspace stays and the outcome says why.
+    ///
+    /// Meant for startup: nothing is applied once the user has changed site since bootstrap,
+    /// so a choice made while the restore ran always wins ([`StartupOutcome::Superseded`]).
+    pub async fn restore_saved_site_within(&self, limit: Duration) -> StartupOutcome {
+        let Some(site) = self.site_to_restore.clone() else {
+            return StartupOutcome::NothingToRestore;
+        };
+        let client = match self.restored_client(&site) {
+            Ok(Some(client)) => client,
+            Ok(None) => return StartupOutcome::NothingToRestore,
+            Err(error) => {
+                warn!(error = %error, "could not prepare the saved Jira site; staying in the demo");
+                return self
+                    .unless_superseded(StartupOutcome::Unavailable { site, error })
+                    .await;
+            }
+        };
+
+        let verified = match tokio::time::timeout(limit, client.myself()).await {
+            Ok(result) => result,
+            Err(_) => Err(JiraError::Transient {
+                status: None,
+                message: format!("no answer within {} s", limit.as_secs()),
+            }),
+        };
+        let identity = match verified {
+            Ok(identity) => identity,
+            Err(error) => {
+                warn!(error = %error, "could not verify restored Jira site online");
+                match startup_decision(Err(&error), &site.cache_config) {
+                    StartupDecision::OfflineOnCachedSite => {
+                        return self
+                            .open_restored_site(site, client, None, Some(error))
+                            .await;
+                    }
+                    StartupDecision::AuthProblem => {
+                        return self
+                            .unless_superseded(StartupOutcome::SignInRejected { site, error })
+                            .await;
+                    }
+                    StartupDecision::Live | StartupDecision::Demo => {
+                        return self
+                            .unless_superseded(StartupOutcome::Unavailable { site, error })
+                            .await;
+                    }
+                }
+            }
+        };
+        self.open_restored_site(site, client, Some(identity), None)
+            .await
+    }
+
+    /// Makes the restored `site` the active session, online as `identity`, or offline (from
+    /// its cache) when `identity` is `None` because Jira could not answer with `error`. Does
+    /// nothing if the user has changed site since bootstrap.
+    async fn open_restored_site(
+        &self,
+        site: AccountSite,
+        client: Arc<dyn JiraGateway>,
+        identity: Option<UserIdentity>,
+        error: Option<JiraError>,
+    ) -> StartupOutcome {
+        let offline = identity.is_none();
+        let identity = identity.unwrap_or_else(|| offline_identity(&site));
+        let snapshot = ConnectionSnapshot {
+            site: site.clone(),
+            identity: identity.clone(),
+            offline,
+            is_demo: false,
+        };
+        {
+            let mut guard = self.session.write().await;
+            if guard.site_changes != 0 {
+                return StartupOutcome::Superseded;
+            }
+            guard.site = site;
+            guard.identity = identity;
+            guard.gateway = client;
+            guard.offline = offline;
+            guard.is_demo = false;
+            guard.site_changes += 1;
+        }
+        self.mark_site_used(&snapshot.site.tenant_key());
+        match error {
+            Some(error) => StartupOutcome::Offline { snapshot, error },
+            None => StartupOutcome::Restored(snapshot),
+        }
+    }
+
+    /// `outcome`, or [`StartupOutcome::Superseded`] if the user has changed site since
+    /// bootstrap, so a late report about the saved site is not shown over their choice.
+    async fn unless_superseded(&self, outcome: StartupOutcome) -> StartupOutcome {
+        if self.session.read().await.site_changes != 0 {
+            StartupOutcome::Superseded
+        } else {
+            outcome
+        }
+    }
+
+    /// A Jira client for `site` with its stored sign-in, or `None` when none is stored.
+    fn restored_client(
+        &self,
+        site: &AccountSite,
+    ) -> Result<Option<Arc<dyn JiraGateway>>, JiraError> {
         let tenant = site.tenant_key();
         let auth = match &site.auth_mode {
             AuthMode::PersonalApiToken { email } => {
@@ -275,7 +454,7 @@ impl WorkspaceService {
                     .credentials
                     .load(&tenant, CredentialPurpose::JiraApiToken)?
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 JiraAuth::PersonalBasic {
                     email: email.clone(),
@@ -287,13 +466,13 @@ impl WorkspaceService {
                     .credentials
                     .load(&tenant, CredentialPurpose::JiraOAuthAccess)?
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 JiraAuth::OAuthBearer {
                     access_token: token,
                 }
             }
-            AuthMode::Demo => return Ok(()),
+            AuthMode::Demo => return Ok(None),
         };
 
         let cfg = match &site.auth_mode {
@@ -304,22 +483,14 @@ impl WorkspaceService {
             )?,
             _ => JiraCloudConfig::for_site(site.site_id.clone(), &site.base_url)?,
         };
-        let client: Arc<dyn JiraGateway> = Arc::new(JiraCloudClient::new(cfg, auth)?);
+        Ok(Some(Arc::new(JiraCloudClient::new(cfg, auth)?)))
+    }
 
-        match client.myself().await {
-            Ok(identity) => {
-                let mut guard = self.session.write().await;
-                guard.site = site;
-                guard.identity = identity;
-                guard.gateway = client;
-                guard.offline = false;
-                guard.is_demo = false;
-                Ok(())
-            }
-            Err(e) => {
-                warn!(error = %e, "could not verify restored Jira site online; falling back to offline/demo");
-                Ok(())
-            }
+    /// Records that `tenant`'s site is in use now, so the next start restores it. Failing to
+    /// record it only affects which site the next start opens, so it is logged, not returned.
+    fn mark_site_used(&self, tenant: &TenantKey) {
+        if let Err(e) = self.storage.mark_site_used(tenant, Utc::now()) {
+            warn!(error = %e, "could not record when the Jira site was last used");
         }
     }
 
@@ -391,7 +562,9 @@ impl WorkspaceService {
             guard.gateway = gateway.clone();
             guard.offline = false;
             guard.is_demo = false;
+            guard.site_changes += 1;
         }
+        self.mark_site_used(&tenant);
 
         let cancel = CancellationToken::new();
         let _ = self
@@ -461,6 +634,7 @@ impl WorkspaceService {
             guard.gateway = demo_gateway;
             guard.offline = false;
             guard.is_demo = true;
+            guard.site_changes += 1;
         }
         self.seed_demo_cache().await?;
         Ok(ConnectionSnapshot {
@@ -537,7 +711,8 @@ impl WorkspaceService {
     /// a keyring failure says that the stored token may remain.
     pub async fn sign_out_and_purge(&self) -> Result<(), JiraError> {
         let (tenant, is_demo) = {
-            let s = self.session.read().await;
+            let mut s = self.session.write().await;
+            s.site_changes += 1;
             (s.site.tenant_key(), s.is_demo)
         };
         // Leave the site before purging it, so no new request reads or caches its data.
@@ -1542,6 +1717,18 @@ fn cached_reads_allowed(
     policy != CachePolicy::Disabled && (!without_jira || allow_offline_reads)
 }
 
+/// Who is signed in to `site` while it is open offline, without `GET /myself`: its account,
+/// under a neutral name. The account ID is what offline reads such as My Work use.
+fn offline_identity(site: &AccountSite) -> UserIdentity {
+    UserIdentity {
+        account_id: UserAccountId::new(site.account_id.as_str()),
+        display_name: "Signed-in user (offline)".into(),
+        email_address: None,
+        active: true,
+        avatar_url: None,
+    }
+}
+
 /// Jira rejected the credentials or the user's access. The cache must not hide this.
 fn is_rejected_access(err: &JiraError) -> bool {
     matches!(err, JiraError::Unauthorized(_) | JiraError::Forbidden(_))
@@ -2177,6 +2364,10 @@ mod tests {
         let svc = WorkspaceService::bootstrap(storage, Arc::new(InMemoryCredentialStore::new()))
             .await
             .expect("bootstrap");
+        assert!(matches!(
+            svc.restore_saved_site().await,
+            StartupOutcome::NothingToRestore
+        ));
         assert!(svc.connection_snapshot().await.is_demo);
         server.verify().await;
     }
@@ -2200,8 +2391,13 @@ mod tests {
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
             .expect("bootstrap");
+        let StartupOutcome::Restored(restored) = svc.restore_saved_site().await else {
+            panic!("the saved site should be restored online");
+        };
+        assert!(!restored.offline);
         let snap = svc.connection_snapshot().await;
         assert!(!snap.is_demo);
+        assert!(!snap.offline);
         assert_eq!(snap.site.site_id.as_str(), "127.0.0.1");
         assert_eq!(snap.identity.display_name, "Live Developer");
     }
@@ -2245,6 +2441,10 @@ mod tests {
         let svc = WorkspaceService::bootstrap_with_api_gateway(storage, creds, &gateway.uri())
             .await
             .expect("bootstrap");
+        assert!(matches!(
+            svc.restore_saved_site().await,
+            StartupOutcome::Restored(_)
+        ));
         let snap = svc.connection_snapshot().await;
         assert!(!snap.is_demo);
         assert_eq!(snap.identity.display_name, "OAuth Developer");
@@ -2276,8 +2476,501 @@ mod tests {
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
             .expect("bootstrap still succeeds");
+        let StartupOutcome::SignInRejected {
+            site: rejected,
+            error,
+        } = svc.restore_saved_site().await
+        else {
+            panic!("a rejected sign-in should be reported, not hidden");
+        };
+        assert_eq!(rejected.tenant_key(), site.tenant_key());
+        assert!(matches!(error, JiraError::Unauthorized(_)));
         assert!(svc.connection_snapshot().await.is_demo);
         server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Startup restore (#23)
+    // ---------------------------------------------------------------------
+
+    /// Stores `site` and an API token for it, as a previous session would have.
+    fn save_site(storage: &SqliteStorage, creds: &InMemoryCredentialStore, site: &AccountSite) {
+        storage.upsert_account_site(site).expect("seed site");
+        creds
+            .store(
+                &site.tenant_key(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("saved-token"),
+            )
+            .expect("seed credential");
+    }
+
+    /// Answers `GET /myself` as `account`, named `name`, after `delay`.
+    async fn mount_myself(server: &MockServer, account: &str, name: &str, delay: Duration) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "accountId": account, "displayName": name }))
+                    .set_delay(delay),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// An HTTP origin on which nothing listens, so requests to it fail to connect.
+    fn unreachable_origin() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn unreachable() -> JiraError {
+        JiraError::Transient {
+            status: None,
+            message: "connection refused".into(),
+        }
+    }
+
+    fn cache(policy: CachePolicy, allow_offline_reads: bool) -> CacheConfig {
+        CacheConfig {
+            policy,
+            allow_offline_reads,
+            ..CacheConfig::default()
+        }
+    }
+
+    #[test]
+    fn startup_decision_follows_the_restore_and_the_cache_policy() {
+        use StartupDecision::*;
+        let offline_ok = cache(CachePolicy::MetadataOnly, true);
+        let full = cache(CachePolicy::FullSelectedProjects, true);
+        let no_offline = cache(CachePolicy::FullSelectedProjects, false);
+        let disabled = cache(CachePolicy::Disabled, true);
+        let refused = unreachable();
+        let rate_limited = JiraError::RateLimited {
+            retry_after_secs: Some(5),
+        };
+        let server_error = JiraError::Transient {
+            status: Some(503),
+            message: "unavailable".into(),
+        };
+        let unauthorized = JiraError::Unauthorized("expired".into());
+        let forbidden = JiraError::Forbidden("revoked".into());
+        let keyring = JiraError::Credential("locked".into());
+        let not_found = JiraError::NotFound("site".into());
+
+        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 13] = [
+            (Ok(()), &offline_ok, Live),
+            (Ok(()), &disabled, Live),
+            (Err(&refused), &offline_ok, OfflineOnCachedSite),
+            (Err(&refused), &full, OfflineOnCachedSite),
+            (Err(&rate_limited), &offline_ok, OfflineOnCachedSite),
+            (Err(&server_error), &offline_ok, OfflineOnCachedSite),
+            (Err(&refused), &no_offline, Demo),
+            (Err(&refused), &disabled, Demo),
+            (Err(&unauthorized), &offline_ok, AuthProblem),
+            (Err(&forbidden), &offline_ok, AuthProblem),
+            (Err(&unauthorized), &no_offline, AuthProblem),
+            (Err(&keyring), &offline_ok, Demo),
+            (Err(&not_found), &offline_ok, Demo),
+        ];
+        for (verified, config, expected) in cases {
+            assert_eq!(
+                startup_decision(verified, config),
+                expected,
+                "{verified:?} with {config:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_returns_without_contacting_jira() {
+        let server = MockServer::start().await;
+        mount_myself(
+            &server,
+            LIVE_ACCOUNT,
+            "Live Developer",
+            Duration::from_secs(5),
+        )
+        .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let site = live_site_record(&server.uri());
+        save_site(&storage, &creds, &site);
+
+        let started = std::time::Instant::now();
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+
+        assert_eq!(
+            request_count(&server).await,
+            0,
+            "bootstrap must not wait on Jira"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "bootstrap waited {:?}",
+            started.elapsed()
+        );
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(
+            svc.site_to_restore().map(AccountSite::tenant_key),
+            Some(site.tenant_key())
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_without_a_saved_site_has_nothing_to_restore() {
+        let (svc, _, _) = demo_service().await;
+        assert!(svc.site_to_restore().is_none());
+        assert!(matches!(
+            svc.restore_saved_site().await,
+            StartupOutcome::NothingToRestore
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreachable_jira_starts_offline_on_the_cached_site() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, creds, tenant) = connect_live(&server).await;
+        let connected = svc.connection_snapshot().await.site;
+        drop(svc);
+        // The site's address no longer answers, as with no network.
+        storage
+            .upsert_account_site(&AccountSite {
+                base_url: unreachable_origin(),
+                ..connected
+            })
+            .expect("move the site");
+
+        let restarted = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("restart");
+        let outcome = restarted.restore_saved_site().await;
+        let StartupOutcome::Offline { snapshot, error } = outcome else {
+            panic!("an unreachable site with a usable cache should open offline: {outcome:?}");
+        };
+        assert!(error.is_retryable_read(), "{error:?}");
+        assert!(snapshot.offline && !snapshot.is_demo);
+        assert_eq!(snapshot.site.tenant_key(), tenant);
+        assert_eq!(snapshot.identity.account_id.as_str(), LIVE_ACCOUNT);
+
+        let session = restarted.connection_snapshot().await;
+        assert!(session.offline && !session.is_demo);
+        assert_eq!(session.site.tenant_key(), tenant);
+        let (projects, source) = restarted
+            .list_projects_with_source()
+            .await
+            .expect("cached projects");
+        assert_eq!(source, DataSource::LocalCache);
+        assert!(projects.iter().any(|p| p.key.as_str() == "ARCH"));
+    }
+
+    #[tokio::test]
+    async fn unreachable_jira_without_offline_reads_stays_in_the_demo_and_says_why() {
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let site = AccountSite {
+            cache_config: cache(CachePolicy::FullSelectedProjects, false),
+            ..live_site_record(&unreachable_origin())
+        };
+        save_site(&storage, &creds, &site);
+
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+        let StartupOutcome::Unavailable {
+            site: unavailable,
+            error,
+        } = svc.restore_saved_site().await
+        else {
+            panic!("the failure should be reported");
+        };
+        assert_eq!(unavailable.tenant_key(), site.tenant_key());
+        assert!(error.is_retryable_read(), "{error:?}");
+        assert!(svc.connection_snapshot().await.is_demo);
+    }
+
+    #[tokio::test]
+    async fn forbidden_sign_in_is_reported_not_replaced_by_the_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        save_site(&storage, &creds, &live_site_record(&server.uri()));
+
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+        let outcome = svc.restore_saved_site().await;
+        assert!(
+            matches!(
+                outcome,
+                StartupOutcome::SignInRejected {
+                    error: JiraError::Forbidden(_),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let session = svc.connection_snapshot().await;
+        assert!(session.is_demo && !session.offline);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_keyring_at_startup_stays_in_the_demo_and_says_why() {
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        storage
+            .upsert_account_site(&live_site_record(&unreachable_origin()))
+            .expect("seed site");
+        let svc = WorkspaceService::bootstrap(storage, Arc::new(UnavailableCredentialStore))
+            .await
+            .expect("bootstrap");
+        let outcome = svc.restore_saved_site().await;
+        assert!(
+            matches!(
+                outcome,
+                StartupOutcome::Unavailable {
+                    error: JiraError::Credential(_),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(svc.connection_snapshot().await.is_demo);
+    }
+
+    #[tokio::test]
+    async fn a_restore_slower_than_its_limit_starts_offline() {
+        let server = MockServer::start().await;
+        mount_myself(
+            &server,
+            LIVE_ACCOUNT,
+            "Live Developer",
+            Duration::from_secs(10),
+        )
+        .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        save_site(&storage, &creds, &live_site_record(&server.uri()));
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+
+        let started = std::time::Instant::now();
+        let outcome = svc
+            .restore_saved_site_within(Duration::from_millis(300))
+            .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the restore ran for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(outcome, StartupOutcome::Offline { .. }),
+            "{outcome:?}"
+        );
+        assert!(svc.connection_snapshot().await.offline);
+    }
+
+    #[tokio::test]
+    async fn the_most_recently_used_site_is_restored() {
+        let older = MockServer::start().await;
+        let recent = MockServer::start().await;
+        mount_myself(&older, "acc-older", "Older Site User", Duration::ZERO).await;
+        mount_myself(&recent, "acc-recent", "Recent Site User", Duration::ZERO).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        // The recently used site was created first, so restoring the oldest would pick it too;
+        // the other site was created later, so ordering by creation alone would pick that one.
+        let recent_site = AccountSite {
+            account_id: AccountId::new("acc-recent"),
+            created_at: Utc::now() - chrono::Duration::days(30),
+            ..live_site_record(&recent.uri())
+        };
+        let older_site = AccountSite {
+            account_id: AccountId::new("acc-older"),
+            created_at: Utc::now() - chrono::Duration::days(1),
+            ..live_site_record(&older.uri())
+        };
+        save_site(&storage, &creds, &recent_site);
+        save_site(&storage, &creds, &older_site);
+        storage
+            .mark_site_used(
+                &older_site.tenant_key(),
+                Utc::now() - chrono::Duration::hours(2),
+            )
+            .expect("mark used");
+        storage
+            .mark_site_used(
+                &recent_site.tenant_key(),
+                Utc::now() - chrono::Duration::hours(1),
+            )
+            .expect("mark used");
+
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+        let StartupOutcome::Restored(snap) = svc.restore_saved_site().await else {
+            panic!("the most recently used site should be restored");
+        };
+        assert_eq!(snap.identity.display_name, "Recent Site User");
+        assert_eq!(request_count(&older).await, 0);
+    }
+
+    #[tokio::test]
+    async fn connecting_makes_a_site_the_most_recently_used() {
+        let first = MockServer::start().await;
+        let second = MockServer::start().await;
+        mount_myself(&first, "acc-first", "First User", Duration::ZERO).await;
+        mount_myself(&second, "acc-second", "Second User", Duration::ZERO).await;
+        let (svc, storage, creds) = demo_service().await;
+        connect_to(&svc, &first).await;
+        connect_to(&svc, &second).await;
+        // Reconnecting keeps the site's creation time, so only its use moves it up.
+        connect_to(&svc, &first).await;
+        drop(svc);
+
+        let restarted = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("restart");
+        let StartupOutcome::Restored(snap) = restarted.restore_saved_site().await else {
+            panic!("the last connected site should be restored");
+        };
+        assert_eq!(snap.identity.display_name, "First User");
+    }
+
+    #[tokio::test]
+    async fn restoring_makes_a_site_the_most_recently_used() {
+        let restored = MockServer::start().await;
+        mount_myself(&restored, "acc-restored", "Restored User", Duration::ZERO).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let site = AccountSite {
+            account_id: AccountId::new("acc-restored"),
+            created_at: Utc::now() - chrono::Duration::days(30),
+            ..live_site_record(&restored.uri())
+        };
+        save_site(&storage, &creds, &site);
+        let other = AccountSite {
+            account_id: AccountId::new("acc-other"),
+            created_at: Utc::now() - chrono::Duration::days(1),
+            ..live_site_record(&unreachable_origin())
+        };
+        save_site(&storage, &creds, &other);
+        storage
+            .mark_site_used(&site.tenant_key(), Utc::now() - chrono::Duration::hours(2))
+            .expect("mark used");
+
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds)
+            .await
+            .expect("bootstrap");
+        assert!(matches!(
+            svc.restore_saved_site().await,
+            StartupOutcome::Restored(_)
+        ));
+
+        // Used after the restored site's previous use, but before the restore.
+        storage
+            .mark_site_used(&other.tenant_key(), Utc::now() - chrono::Duration::hours(1))
+            .expect("mark used");
+        assert_eq!(
+            storage.sites_by_last_use().expect("sites")[0].tenant_key(),
+            site.tenant_key()
+        );
+    }
+
+    /// Starts restoring the saved site on another task, and waits until its `/myself` request
+    /// has reached `server`.
+    async fn restore_in_background(
+        svc: &WorkspaceService,
+        server: &MockServer,
+    ) -> tokio::task::JoinHandle<StartupOutcome> {
+        let restoring = svc.clone();
+        let handle = tokio::spawn(async move { restoring.restore_saved_site().await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while request_count(server).await == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the restore never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle
+    }
+
+    #[tokio::test]
+    async fn choosing_the_demo_while_restoring_wins() {
+        let server = MockServer::start().await;
+        mount_myself(
+            &server,
+            LIVE_ACCOUNT,
+            "Live Developer",
+            Duration::from_millis(500),
+        )
+        .await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        save_site(&storage, &creds, &live_site_record(&server.uri()));
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+
+        let restoring = restore_in_background(&svc, &server).await;
+        svc.switch_to_demo().await.expect("switch to demo");
+        let outcome = restoring.await.expect("restore task");
+
+        assert!(matches!(outcome, StartupOutcome::Superseded), "{outcome:?}");
+        let session = svc.connection_snapshot().await;
+        assert!(session.is_demo && !session.offline);
+    }
+
+    #[tokio::test]
+    async fn connecting_to_another_site_while_restoring_wins() {
+        let saved = MockServer::start().await;
+        mount_myself(
+            &saved,
+            "acc-saved",
+            "Saved User",
+            Duration::from_millis(500),
+        )
+        .await;
+        let other = MockServer::start().await;
+        mount_live_handshake(&other).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        save_site(
+            &storage,
+            &creds,
+            &AccountSite {
+                account_id: AccountId::new("acc-saved"),
+                ..live_site_record(&saved.uri())
+            },
+        );
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("bootstrap");
+
+        let restoring = restore_in_background(&svc, &saved).await;
+        connect_to(&svc, &other).await;
+        let outcome = restoring.await.expect("restore task");
+
+        assert!(matches!(outcome, StartupOutcome::Superseded), "{outcome:?}");
+        let session = svc.connection_snapshot().await;
+        assert_eq!(session.site.base_url, other.uri());
+        assert_eq!(session.identity.display_name, "Live Developer");
     }
 
     // ---------------------------------------------------------------------
@@ -5875,6 +6568,7 @@ mod tests {
         let restarted = WorkspaceService::bootstrap(storage.clone(), creds)
             .await
             .expect("restart");
+        restarted.restore_saved_site().await;
         assert!(!restarted.connection_snapshot().await.is_demo);
         assert_eq!(demo_user_state(&storage), state_before);
 

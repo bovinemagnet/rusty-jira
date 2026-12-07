@@ -4,7 +4,7 @@
 //! running in parallel do not see each other's output.
 
 use chrono::Utc;
-use rusty_jira_application::WorkspaceService;
+use rusty_jira_application::{StartupOutcome, WorkspaceService};
 use rusty_jira_credentials::{
     CredentialPurpose, CredentialStore, InMemoryCredentialStore, SecretToken,
 };
@@ -148,8 +148,13 @@ async fn a_transport_error_is_logged_without_the_site_url() {
     let (logs, _guard) = capture_logs("rusty_jira=trace");
     let svc = WorkspaceService::bootstrap(storage, creds)
         .await
-        .expect("bootstrap falls back to the demo");
-    assert!(svc.connection_snapshot().await.is_demo);
+        .expect("bootstrap");
+    // With offline reads allowed, the site opens offline from its cache.
+    let outcome = svc.restore_saved_site().await;
+    assert!(
+        matches!(outcome, StartupOutcome::Offline { .. }),
+        "{outcome:?}"
+    );
 
     let text = logs.text();
     assert!(

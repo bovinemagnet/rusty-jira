@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS accounts_sites (
     auth_mode_json TEXT NOT NULL,
     cache_config_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    -- When the site was last signed in to; startup restores the most recently used site.
+    last_used_at TEXT,
     PRIMARY KEY (account_id, site_id)
 );
 

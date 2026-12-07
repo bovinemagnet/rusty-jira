@@ -6,4 +6,7 @@ pub use connection_check::{
     ConnectionCheck, PermissionGrant, PermissionReport, RequiredPermission,
 };
 pub use demo::DemoJiraGateway;
-pub use service::{ConnectionSnapshot, IssueDetailBundle, ProjectIssueSnapshot, WorkspaceService};
+pub use service::{
+    ConnectionSnapshot, IssueDetailBundle, ProjectIssueSnapshot, RESTORE_TIME_LIMIT,
+    StartupOutcome, WorkspaceService,
+};
