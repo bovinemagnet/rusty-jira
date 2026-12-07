@@ -3963,6 +3963,7 @@ impl WorkspaceView {
         let shown = (
             state.zoom,
             state.focus_timeline,
+            state.show_done_issues,
             state.selected_version_id.clone(),
         );
         self.releases_state.apply_timeline(command, local_today());
@@ -3972,6 +3973,7 @@ impl WorkspaceView {
             != (
                 state.zoom,
                 state.focus_timeline,
+                state.show_done_issues,
                 state.selected_version_id.clone(),
             )
         {

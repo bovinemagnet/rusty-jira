@@ -611,6 +611,19 @@ pub fn month_ticks(start: NaiveDate, end: NaiveDate) -> Vec<(String, NaiveDate)>
     ticks
 }
 
+/// A release's name for assistive technology: its name, dates and state, so that its bar does
+/// not rely on colour alone.
+pub(crate) fn release_accessible_name(version: &ProjectVersion, state: VersionState) -> String {
+    let day = |d: NaiveDate| d.format("%-d %b %Y").to_string();
+    let dates = match (version.start_date, version.release_date) {
+        (Some(start), Some(release)) => format!("{} to {}", day(start), day(release)),
+        (None, Some(release)) => format!("release date {}", day(release)),
+        (Some(start), None) => format!("from {}", day(start)),
+        (None, None) => "no dates".to_owned(),
+    };
+    format!("{}, {dates}, {}", version.name, state.label())
+}
+
 /// A timeline button's tooltip: its name, and its key from the binding table when it has one.
 fn timeline_tooltip(label: &str, command: &TimelineCommand) -> String {
     let action: Option<Box<dyn gpui::Action>> = match command {
@@ -784,7 +797,10 @@ pub fn render_releases_panes<V: 'static>(
         })
     };
     let mut timeline_canvas = div()
+        .id("releases-timeline")
         .debug_selector(|| "releases-timeline".to_owned())
+        .role(gpui::Role::Group)
+        .aria_label("Releases timeline")
         .relative()
         .h(px(timeline_h))
         .w_full()
@@ -914,6 +930,11 @@ pub fn render_releases_panes<V: 'static>(
         let menu_vid = bar.version_id.clone();
         let menu_cb = on_timeline.clone();
         let bar_tip = bar.label();
+        let bar_name = visible_versions
+            .iter()
+            .find(|v| v.id == bar.version_id)
+            .map(|v| release_accessible_name(v, bar.state))
+            .unwrap_or_else(|| bar.label());
         let label_el = div().absolute().top(px(by)).whitespace_nowrap();
         let label_el = match bar.label_side {
             TimelineLabelSide::After => label_el
@@ -927,6 +948,9 @@ pub fn render_releases_panes<V: 'static>(
             .child(
                 div()
                     .id(SharedString::from(format!("tl-bar-{}", bar.version_id)))
+                    .role(gpui::Role::Button)
+                    .aria_label(bar_name)
+                    .aria_selected(is_sel)
                     .debug_selector({
                         let id = bar.version_id.clone();
                         move || format!("tl-bar-{id}")
@@ -1961,6 +1985,27 @@ mod tests {
             release_date: release,
             ..version(id, false)
         }
+    }
+
+    /// A release's bar is named for assistive technology by its name, dates and state, so it
+    /// does not rely on colour alone (#9).
+    #[test]
+    fn a_release_is_named_by_its_dates_and_state() {
+        let both = dated("2.5.0", Some(date(2026, 12, 15)), Some(date(2027, 1, 30)));
+        assert_eq!(
+            release_accessible_name(&both, VersionState::Unreleased),
+            "2.5.0, 15 Dec 2026 to 30 Jan 2027, Unreleased"
+        );
+        let release_only = dated("1.2.0", None, Some(date(2026, 12, 1)));
+        assert_eq!(
+            release_accessible_name(&release_only, VersionState::Overdue),
+            "1.2.0, release date 1 Dec 2026, Overdue"
+        );
+        let start_only = dated("0.9", Some(date(2026, 11, 3)), None);
+        assert_eq!(
+            release_accessible_name(&start_only, VersionState::Released),
+            "0.9, from 3 Nov 2026, Released"
+        );
     }
 
     #[test]
