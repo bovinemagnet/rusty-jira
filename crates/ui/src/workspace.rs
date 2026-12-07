@@ -12789,4 +12789,67 @@ mod tests {
             None
         );
     }
+
+    #[gpui::test]
+    fn connecting_to_another_site_drops_the_previous_sites_prompts_and_screens(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let first = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        // The second site lists nothing, so opening one of its issues cannot reset the
+        // inspector instead.
+        let second = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &first);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+        demo.update(|view| {
+            let issue = view
+                .active_detail
+                .as_ref()
+                .map(|d| d.issue.clone())
+                .expect("loaded");
+            view.releases_state.project_key = Some(ProjectKey::new("ARCH"));
+            view.hierarchy_state.project_key = Some(ProjectKey::new("ARCH"));
+            view.conflict_state = Some(ConflictState {
+                baseline: issue.clone(),
+                patch: IssuePatch::default(),
+                fields: vec!["summary".into()],
+                message: "Another user updated these fields on Jira".into(),
+            });
+            view.pending_transition = Some(PendingTransitionPrompt {
+                site_id: issue.site_id.clone(),
+                issue_key: issue.key.clone(),
+                transition: Transition {
+                    id: TransitionId::new("21"),
+                    name: "Start".into(),
+                    to_status: issue.status.clone(),
+                    has_screen: false,
+                    fields: BTreeMap::new(),
+                },
+                fields: Vec::new(),
+                blocked: Vec::new(),
+                choices: BTreeMap::new(),
+                text_inputs: BTreeMap::new(),
+                error: None,
+            });
+        });
+
+        connect_from_settings(&mut demo, &second);
+
+        demo.read(|view| {
+            assert!(view.conflict_state.is_none(), "conflict kept");
+            assert!(view.pending_transition.is_none(), "transition prompt kept");
+            assert!(view.open_tabs.is_empty(), "tabs kept");
+            assert!(view.active_detail.is_none(), "issue kept");
+            assert!(view.issues.is_empty(), "rows kept");
+            assert_eq!(view.releases_state.project_key, None, "Releases kept");
+            assert_eq!(view.hierarchy_state.project_key, None, "Hierarchy kept");
+        });
+    }
 }

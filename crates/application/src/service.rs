@@ -2138,6 +2138,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_read_answered_after_sign_out_does_not_cache_the_purged_site() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(live_issue_json())
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let reader = svc.clone();
+        let read =
+            tokio::spawn(async move { reader.load_issue_detail(&IssueKey::new(LIVE_KEY)).await });
+        while requests_for(&server, LIVE_KEY).await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        svc.sign_out_and_purge().await.expect("sign out");
+        let _ = read.await;
+
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("lookup")
+                .is_none(),
+            "the late read cached the purged site's issue"
+        );
+        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
+        assert!(
+            storage
+                .list_recent_issues(&tenant, 10)
+                .expect("recent")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+                .expect("coverage")
+                .indexed_issues,
+            0,
+            "the late read indexed the purged site's issue"
+        );
+    }
+
     // ---------------------------------------------------------------------
     // Writes are sent only to the site their issue came from
     // ---------------------------------------------------------------------
