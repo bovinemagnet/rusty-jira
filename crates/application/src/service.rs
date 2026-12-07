@@ -27,7 +27,12 @@ pub struct IssueDetailBundle {
     pub source: DataSource,
     /// Where `comments` came from: the cache when Jira's comment read failed.
     pub comments_source: DataSource,
+    /// False when `comments` holds only part of the issue's comments.
+    pub comments_complete: bool,
 }
+
+/// Upper bound on comment pages read for one issue detail.
+const MAX_COMMENT_PAGES: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
@@ -809,6 +814,7 @@ impl WorkspaceService {
                 drafts,
                 source: DataSource::LocalCache,
                 comments_source: DataSource::LocalCache,
+                comments_complete: true,
             });
         }
 
@@ -819,35 +825,32 @@ impl WorkspaceService {
 
         // Fetch comments, transitions, history, and assignable users concurrently
         let (comments_res, transitions_res, history_res, users_res) = tokio::join!(
-            gateway.comments(
-                key.as_str(),
-                PageRequest {
-                    max_results: 100,
-                    ..Default::default()
-                }
-            ),
+            fetch_issue_comments(gateway.as_ref(), key.as_str()),
             gateway.transitions(key.as_str()),
             gateway.changelog(key.as_str()),
             gateway.assignable_users(&issue.project_key, None),
         );
 
         let source = self.live_source().await;
+        let mut comments_complete = true;
         let (comments, comments_source) = match comments_res {
-            Ok(mut page) => {
-                for c in &mut page.comments {
+            Ok((mut fetched, complete)) => {
+                comments_complete = complete;
+                for c in &mut fetched {
                     c.issue_id = issue.id.clone();
                 }
-                if page.is_last {
+                // Only a complete list may replace the cached one.
+                if complete {
                     let _ = self.storage.replace_issue_comments(
                         &tenant,
                         policy,
                         &issue.id,
                         &issue.key,
                         &issue.project_key,
-                        &page.comments,
+                        &fetched,
                     );
                 }
-                (page.comments, source)
+                (fetched, source)
             }
             // Jira could not answer, so the cache may stand in for it, and says so.
             Err(e)
@@ -876,6 +879,7 @@ impl WorkspaceService {
             drafts,
             source,
             comments_source,
+            comments_complete,
         })
     }
 
@@ -1533,6 +1537,36 @@ fn comparable_value_names(value: &serde_json::Value) -> Option<Vec<&str>> {
     }
 }
 
+/// Reads an issue's comments page by page, oldest first, advancing by the number received.
+/// Returns them with `true` when Jira reported the last page, or `false` when
+/// [`MAX_COMMENT_PAGES`] stopped the traversal first. Any failed page fails the whole read.
+async fn fetch_issue_comments(
+    gateway: &dyn JiraGateway,
+    key: &str,
+) -> Result<(Vec<Comment>, bool), JiraError> {
+    let mut comments = Vec::new();
+    let mut start_at = 0u32;
+    for _ in 0..MAX_COMMENT_PAGES {
+        let page = gateway
+            .comments(
+                key,
+                PageRequest {
+                    start_at,
+                    max_results: 100,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let received = page.comments.len() as u32;
+        comments.extend(page.comments);
+        if page.is_last || received == 0 {
+            return Ok((comments, true));
+        }
+        start_at = start_at.saturating_add(received);
+    }
+    Ok((comments, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1697,7 +1731,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use std::time::Duration;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const LIVE_ACCOUNT: &str = "acc-live";
@@ -2628,6 +2662,111 @@ mod tests {
             .await
             .expect("detail");
         assert_eq!(detail.comments_source, DataSource::LiveServer);
+    }
+
+    fn comment_json(id: usize) -> Value {
+        json!({
+            "id": id.to_string(),
+            "author": { "accountId": "u-1", "displayName": "Ada Example" },
+            "body": { "version": 1, "type": "doc", "content": [] },
+            "created": "2026-01-02T03:04:05.000+0000",
+            "updated": "2026-01-02T03:04:05.000+0000"
+        })
+    }
+
+    #[tokio::test]
+    async fn issue_detail_pages_through_every_comment() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        // Jira caps the page below what was asked, so the next page starts at 100.
+        for (start, ids) in [(0usize, 1..=100usize), (100, 101..=150)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
+                .and(query_param("startAt", start.to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "comments": ids.map(comment_json).collect::<Vec<_>>(),
+                    "startAt": start, "maxResults": 100, "total": 150
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail");
+
+        assert_eq!(detail.comments.len(), 150, "both pages are returned");
+        assert!(detail.comments_complete);
+        assert_eq!(detail.comments.last().map(|c| c.id.as_str()), Some("150"));
+        let cached = storage
+            .list_comments(&tenant, &detail.issue.id)
+            .expect("cached comments");
+        assert_eq!(cached.len(), 150, "a complete traversal replaces the cache");
+    }
+
+    #[tokio::test]
+    async fn issue_detail_reports_comments_cut_off_at_the_page_cap() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let issue = live_baseline(&svc).await;
+        let cached = Comment {
+            id: CommentId::new("c-cached"),
+            issue_id: issue.id.clone(),
+            author: UserRef {
+                account_id: UserAccountId::new("u-1"),
+                display_name: "Alice".into(),
+                email_address: None,
+                avatar_url: None,
+            },
+            body_adf: AdfDocument::from_plain_text("cached note").into_value(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            fetched_at: Utc::now(),
+        };
+        storage
+            .replace_issue_comments(
+                &tenant,
+                CachePolicy::FullSelectedProjects,
+                &issue.id,
+                &issue.key,
+                &issue.project_key,
+                std::slice::from_ref(&cached),
+            )
+            .expect("cache comment");
+        // A server that never reaches its stated total.
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [comment_json(1)],
+                "startAt": 0, "maxResults": 100, "total": 1_000_000
+            })))
+            .mount(&server)
+            .await;
+
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail");
+
+        assert!(!detail.comments_complete, "the cut-off is reported");
+        let comment_reads = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/comment"))
+            .count();
+        assert_eq!(comment_reads, MAX_COMMENT_PAGES);
+        assert_eq!(
+            storage
+                .list_comments(&tenant, &issue.id)
+                .expect("cached comments"),
+            vec![cached],
+            "a partial list never replaces the cache"
+        );
     }
 
     /// Makes every later project listing answer `response`, overriding the handshake mock.
