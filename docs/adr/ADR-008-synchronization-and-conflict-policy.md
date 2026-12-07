@@ -12,6 +12,17 @@ Jira search indexes can lag writes, comments can change without bumping every is
 3. **Never blindly retry ambiguous mutations**: retry idempotent GET/search reads with jittered backoff honoring `Retry-After`; never auto-retry POST comment/transition requests after timeouts.
 4. **Incremental sync + periodic reconciliation**: use overlapping timestamp windows, advance checkpoints only after committed traversal, refresh comments independently, and evict unavailable items during complete reconciliation passes without treating failed/partial scans as proof of deletion.
 
+## Decision update: evicting removed projects and issues (2026-12-07)
+
+These rules put decision 4 into practice ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)):
+
+- **Projects.** A project listing is complete only when Jira marks its last page and the listing holds as many distinct projects as any total Jira reported. A complete listing evicts the cached projects it lacks, matched by project ID. Their issues, comments, search entries, sync records, recent issues and favourites go too, unless a listed project now holds the same key. An error, a cancellation, or a listing that ends without a last page evicts nothing.
+- **Issues.** A full project scan reconciles the project's issues, as before. An incremental sync also runs a membership scan when the project's last complete reconcile is at least 7 days old or was never recorded. The membership scan is a key-ordered search of the whole project that asks only for issue IDs, and its results are never stored. Issues it does not list are evicted. A scan that fails or reaches the page cap evicts nothing and leaves the reconcile due, so the next sync tries again. A cancelled scan cancels the sync. A failed scan does not fail the sync: the delta it fetched is already committed.
+- **Reconcile time.** The time of the last complete reconcile is kept per project in `sync_state.last_reconciled_at`. Existing databases get the column from a guarded `ALTER TABLE` at start-up, as `issues.fix_versions_json` did. It is written only next to an existing sync record, so `Disabled`, which keeps none, records nothing. Its syncs are always full scans, so they never need a separate membership scan.
+- **Orphans.** Recent issues and favourites of evicted issues are deleted. Drafts are kept: they hold text the user has not sent, they are tied to an issue ID and not to a cached row, and they reappear if the issue is cached again. They go on sign-out or purge, as before.
+- Each eviction runs in one transaction that keeps `search_documents` and `search_fts` in step. When it removes anything, the content is scrubbed from the database files, as a purge is (ADR-004).
+- An explicit "Full resync" command is not provided yet.
+
 ## Consequences
 
 - Reconcile ambiguous writes against Jira and show an unknown outcome when confirmation remains unavailable. Expose sync freshness and coverage.

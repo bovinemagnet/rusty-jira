@@ -134,6 +134,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
     indexed_comments INTEGER NOT NULL DEFAULT 0,
     comments_complete INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    -- When a complete membership scan last evicted issues gone from the scope (ADR-008).
+    last_reconciled_at TEXT,
     PRIMARY KEY (account_id, site_id, scope),
     FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE
 );

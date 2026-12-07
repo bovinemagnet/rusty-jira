@@ -100,6 +100,15 @@ struct FakeJira {
     comments: HashMap<String, Vec<Comment>>,
     comment_page_size: usize,
     fail_comment_page: HashMap<String, usize>,
+    /// Pages served to key-only membership scans; `None` serves `issue_pages` to them too.
+    membership_pages: Option<Vec<Vec<Issue>>>,
+    fail_membership_page: Option<usize>,
+    /// The project listing fails at this `startAt`.
+    fail_project_start: Option<u32>,
+    /// The project listing never says which page is its last, and reports no total.
+    unterminated_project_listing: bool,
+    /// The project listing reports this total instead of the true one.
+    reported_project_total: Option<u32>,
     searches: Mutex<Vec<IssueQuery>>,
     project_requests: Mutex<Vec<u32>>,
     comment_requests: Mutex<Vec<(String, u32)>>,
@@ -124,6 +133,17 @@ impl FakeJira {
             .collect()
     }
 
+    /// The key-only membership scans, told apart by requesting nothing but the issue ID.
+    fn membership_scans(&self) -> Vec<IssueQuery> {
+        self.searches
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|q| is_membership_scan(q))
+            .cloned()
+            .collect()
+    }
+
     fn tokens(&self) -> Vec<Option<String>> {
         self.searches
             .lock()
@@ -132,6 +152,10 @@ impl FakeJira {
             .map(|q| q.next_page_token.clone())
             .collect()
     }
+}
+
+fn is_membership_scan(query: &IssueQuery) -> bool {
+    query.fields == ["id"]
 }
 
 fn unused<T>() -> Result<T, JiraError> {
@@ -155,13 +179,21 @@ impl JiraGateway for FakeJira {
             .lock()
             .expect("lock")
             .push(page.start_at);
+        if self.fail_project_start == Some(page.start_at) {
+            return Err(transient());
+        }
         let start = page.start_at as usize;
         let end = (start + self.project_page_size).min(self.projects.len());
+        let true_total = self.projects.len() as u32;
         Ok(ProjectPage {
             projects: self.projects.get(start..end).unwrap_or_default().to_vec(),
             start_at: page.start_at,
-            total: Some(self.projects.len() as u32),
-            is_last: end >= self.projects.len(),
+            total: if self.unterminated_project_listing {
+                None
+            } else {
+                Some(self.reported_project_total.unwrap_or(true_total))
+            },
+            is_last: !self.unterminated_project_listing && end >= self.projects.len(),
         })
     }
     async fn versions(&self, _key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
@@ -172,18 +204,23 @@ impl JiraGateway for FakeJira {
             .next_page_token
             .as_deref()
             .map_or(0, |t| t.parse::<usize>().expect("token is a page index"));
+        let membership = is_membership_scan(&query);
         self.searches.lock().expect("lock").push(query);
+        let (pages, fail_at) = match (&self.membership_pages, membership) {
+            (Some(pages), true) => (pages, self.fail_membership_page),
+            _ => (&self.issue_pages, self.fail_issue_page),
+        };
         if let Some((at, token)) = &self.cancel_at_issue_page
             && *at == index
         {
             token.cancel();
         }
-        if self.fail_issue_page == Some(index) {
+        if fail_at == Some(index) {
             return Err(transient());
         }
-        let has_more = index + 1 < self.issue_pages.len();
+        let has_more = index + 1 < pages.len();
         Ok(IssuePage {
-            issues: self.issue_pages.get(index).cloned().unwrap_or_default(),
+            issues: pages.get(index).cloned().unwrap_or_default(),
             next_page_token: has_more.then(|| (index + 1).to_string()),
             is_last: !has_more,
             total_approx: None,
@@ -325,7 +362,40 @@ impl Harness {
         self.storage
             .upsert_sync_state(&self.tenant, &state)
             .expect("checkpoint");
+        // A recent complete membership scan, so no reconcile is due yet.
+        self.seed_reconciled_at(Utc::now());
         state
+    }
+
+    fn seed_reconciled_at(&self, at: DateTime<Utc>) {
+        self.storage
+            .record_reconciled_at(&self.tenant, "project:ARCH", at)
+            .expect("reconcile time");
+    }
+
+    fn reconciled_at(&self) -> Option<DateTime<Utc>> {
+        self.storage
+            .last_reconciled_at(&self.tenant, "project:ARCH")
+            .expect("reconcile time")
+    }
+
+    fn cached_project_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .storage
+            .list_projects(&self.tenant)
+            .expect("projects")
+            .into_iter()
+            .map(|p| p.key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    async fn sync_projects(&self, fake: &Arc<FakeJira>) -> Result<Vec<Project>, JiraError> {
+        let port: Arc<dyn JiraGateway> = fake.clone();
+        self.coordinator
+            .sync_projects(&self.tenant, FULL, &port, &CancellationToken::new())
+            .await
     }
 }
 
@@ -1063,4 +1133,393 @@ async fn metadata_only_policy_never_fetches_comments() {
         .expect("sync");
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
     assert!(!h.state().expect("state").comments_complete);
+}
+
+#[tokio::test]
+async fn disabled_policy_sync_records_no_checkpoint() {
+    let h = harness();
+    let port_for = |fake: &Arc<FakeJira>| -> Arc<dyn JiraGateway> { fake.clone() };
+
+    let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
+    h.coordinator
+        .sync_project(
+            &h.tenant,
+            CachePolicy::Disabled,
+            &h.project,
+            &port_for(&fake),
+            COMPLETE,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("sync");
+    assert_eq!(
+        h.state(),
+        None,
+        "nothing is cached under Disabled, so a watermark would skip data later (#18)"
+    );
+
+    let failing = Arc::new(FakeJira {
+        fail_issue_page: Some(0),
+        ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]])
+    });
+    let result = h
+        .coordinator
+        .sync_project(
+            &h.tenant,
+            CachePolicy::Disabled,
+            &h.project,
+            &port_for(&failing),
+            COMPLETE,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(result, Err(JiraError::Transient { .. })));
+    assert_eq!(h.state(), None);
+}
+
+#[tokio::test]
+async fn checkpoint_counts_only_the_synced_project() {
+    let h = harness();
+    let mut other = issue("90", "OPS-1", "another project");
+    other.project_key = ProjectKey::new("OPS");
+    other.project_id = ProjectId::new("p-OPS");
+    h.seed(std::slice::from_ref(&other));
+    h.storage
+        .replace_issue_comments(
+            &h.tenant,
+            FULL,
+            &other.id,
+            &other.key,
+            &other.project_key,
+            &[comment("c-ops", "90", "elsewhere")],
+        )
+        .expect("other comments");
+    let mut comments = HashMap::new();
+    comments.insert("ARCH-1".to_owned(), vec![comment("c-1", "1", "note")]);
+    let fake = Arc::new(FakeJira {
+        comments,
+        ..FakeJira::with_pages(vec![vec![
+            issue("1", "ARCH-1", "a"),
+            issue("2", "ARCH-2", "b"),
+        ]])
+    });
+
+    h.sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    let state = h.state().expect("state");
+    assert_eq!(state.indexed_issues, 2, "ARCH issues only");
+    assert_eq!(state.indexed_comments, 1, "ARCH comments only");
+}
+
+// -----------------------------------------------------------------------------
+// Eviction of projects and issues gone from Jira (#22)
+// -----------------------------------------------------------------------------
+
+/// Caches projects P1 to P3 and an issue, sync record, recent and favourite in P3.
+fn seed_three_projects(h: &Harness) -> Issue {
+    h.storage
+        .upsert_projects(&h.tenant, FULL, &(1..=3).map(project).collect::<Vec<_>>())
+        .expect("projects");
+    let mut in_p3 = issue("30", "P3-1", "project three issue");
+    in_p3.project_id = ProjectId::new("p-3");
+    in_p3.project_key = ProjectKey::new("P3");
+    h.seed(std::slice::from_ref(&in_p3));
+    h.storage
+        .upsert_sync_state(
+            &h.tenant,
+            &SyncState {
+                scope: "project:P3".into(),
+                watermark: Some(ts("2026-03-10T12:00:00Z")),
+                last_completed_at: Some(ts("2026-03-10T12:00:00Z")),
+                indexed_issues: 1,
+                indexed_comments: 0,
+                comments_complete: false,
+                last_error: None,
+            },
+        )
+        .expect("sync record");
+    h.storage
+        .record_recent_issue(&h.tenant, FULL, &in_p3)
+        .expect("recent");
+    h.storage
+        .toggle_favourite_issue(&h.tenant, &in_p3.key)
+        .expect("favourite");
+    in_p3
+}
+
+#[tokio::test]
+async fn complete_project_listing_evicts_projects_no_longer_listed() {
+    let h = harness();
+    let gone = seed_three_projects(&h);
+    let fake = Arc::new(FakeJira {
+        projects: (1..=2).map(project).collect(),
+        project_page_size: 1,
+        ..FakeJira::with_pages(Vec::new())
+    });
+
+    let listed = h.sync_projects(&fake).await.expect("sync projects");
+
+    assert_eq!(listed.len(), 2);
+    assert_eq!(h.cached_project_keys(), vec!["P1", "P2"]);
+    assert!(h.cached_keys().is_empty(), "P3's issue goes with it");
+    assert!(
+        h.storage
+            .search_fts(&h.tenant, "\"three\"", &SearchFilter::default(), 10)
+            .expect("fts")
+            .is_empty()
+    );
+    assert!(
+        h.storage
+            .get_sync_state(&h.tenant, "project:P3")
+            .expect("state")
+            .is_none()
+    );
+    assert!(
+        h.storage
+            .list_recent_issues(&h.tenant, 10)
+            .expect("recents")
+            .is_empty()
+    );
+    assert!(
+        !h.storage
+            .list_favourite_issues(&h.tenant)
+            .expect("favourites")
+            .contains(&gone.key)
+    );
+}
+
+#[tokio::test]
+async fn failed_or_partial_project_listing_evicts_nothing() {
+    let failing = FakeJira {
+        projects: (1..=2).map(project).collect(),
+        project_page_size: 1,
+        fail_project_start: Some(1),
+        ..FakeJira::with_pages(Vec::new())
+    };
+    let unterminated = FakeJira {
+        projects: (1..=2).map(project).collect(),
+        project_page_size: 1,
+        unterminated_project_listing: true,
+        ..FakeJira::with_pages(Vec::new())
+    };
+    let short_of_its_total = FakeJira {
+        projects: (1..=2).map(project).collect(),
+        project_page_size: 1,
+        reported_project_total: Some(3),
+        ..FakeJira::with_pages(Vec::new())
+    };
+
+    for (case, fake) in [
+        ("error on page 2", failing),
+        ("no last page", unterminated),
+        ("fewer than its total", short_of_its_total),
+    ] {
+        let h = harness();
+        seed_three_projects(&h);
+        let fake = Arc::new(fake);
+
+        let _ = h.sync_projects(&fake).await;
+
+        assert_eq!(h.cached_project_keys(), vec!["P1", "P2", "P3"], "{case}");
+        assert_eq!(h.cached_keys(), vec!["P3-1"], "{case}");
+        assert!(
+            h.storage
+                .get_sync_state(&h.tenant, "project:P3")
+                .expect("state")
+                .is_some(),
+            "{case}"
+        );
+    }
+}
+
+/// ARCH-1 and ARCH-2 were cached by an earlier scan, last reconciled at `reconciled_at`;
+/// ARCH-2 was since deleted on the server, so the delta returns ARCH-1 and a membership
+/// scan lists only ARCH-1.
+fn deleted_on_server(h: &Harness, reconciled_at: Option<DateTime<Utc>>) -> Arc<FakeJira> {
+    h.seed(&[
+        issue("1", "ARCH-1", "kept"),
+        issue("2", "ARCH-2", "deleted upstream"),
+    ]);
+    let at = ts("2026-03-10T12:00:00Z");
+    h.storage
+        .upsert_sync_state(
+            &h.tenant,
+            &SyncState {
+                scope: "project:ARCH".into(),
+                watermark: Some(at),
+                last_completed_at: Some(at),
+                indexed_issues: 2,
+                indexed_comments: 0,
+                comments_complete: false,
+                last_error: None,
+            },
+        )
+        .expect("checkpoint");
+    if let Some(reconciled_at) = reconciled_at {
+        h.seed_reconciled_at(reconciled_at);
+    }
+    Arc::new(FakeJira {
+        membership_pages: Some(vec![vec![issue("1", "ARCH-1", "sparse id-only result")]]),
+        ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "edited")]])
+    })
+}
+
+const INCREMENTAL: SyncOptions = SyncOptions {
+    sync_comments: false,
+    full_reconcile: false,
+};
+
+fn days_ago(days: i64) -> DateTime<Utc> {
+    Utc::now() - Duration::days(days)
+}
+
+#[tokio::test]
+async fn incremental_sync_keeps_a_deleted_issue_until_a_reconcile_is_due() {
+    let h = harness();
+    let reconciled = days_ago(RECONCILE_INTERVAL_DAYS - 1);
+    let fake = deleted_on_server(&h, Some(reconciled));
+
+    let report = h
+        .sync(&fake, INCREMENTAL, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    assert!(fake.membership_scans().is_empty());
+    assert_eq!(report.issues_evicted, 0);
+    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(h.reconciled_at(), Some(reconciled));
+}
+
+#[tokio::test]
+async fn due_reconcile_evicts_an_issue_deleted_on_the_server() {
+    // Never reconciled (a checkpoint from before reconcile times were kept), or too long ago.
+    for last in [None, Some(days_ago(RECONCILE_INTERVAL_DAYS + 1))] {
+        let h = harness();
+        let fake = deleted_on_server(&h, last);
+        let before = Utc::now();
+
+        let report = h
+            .sync(&fake, INCREMENTAL, &CancellationToken::new())
+            .await
+            .expect("sync");
+
+        let scans = fake.membership_scans();
+        assert_eq!(scans.len(), 1, "last reconcile {last:?}");
+        assert!(!scans[0].jql.contains("updated >="), "{}", scans[0].jql);
+        assert!(
+            scans[0].jql.starts_with("project = \"ARCH\""),
+            "{}",
+            scans[0].jql
+        );
+        assert_eq!(report.issues_evicted, 1);
+        assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
+        assert!(
+            h.storage
+                .search_fts(&h.tenant, "\"upstream\"", &SearchFilter::default(), 10)
+                .expect("fts")
+                .is_empty(),
+            "the evicted issue leaves the index"
+        );
+        let kept = h
+            .storage
+            .get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .expect("present");
+        assert_eq!(kept.summary, "edited", "id-only results are never stored");
+        assert!(h.reconciled_at().expect("reconciled") >= before);
+    }
+}
+
+#[tokio::test]
+async fn failed_reconcile_scan_evicts_nothing_and_keeps_the_reconcile_time() {
+    let h = harness();
+    let stale = days_ago(RECONCILE_INTERVAL_DAYS + 1);
+    deleted_on_server(&h, Some(stale));
+    let fake = Arc::new(FakeJira {
+        membership_pages: Some(vec![
+            vec![issue("1", "ARCH-1", "first page")],
+            vec![issue("3", "ARCH-3", "second page")],
+        ]),
+        fail_membership_page: Some(1),
+        ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "edited")]])
+    });
+    let prior = h.state().expect("state");
+
+    let report = h
+        .sync(&fake, INCREMENTAL, &CancellationToken::new())
+        .await
+        .expect("the incremental sync itself completed");
+
+    assert_eq!(fake.membership_scans().len(), 2);
+    assert_eq!(report.issues_evicted, 0);
+    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(h.reconciled_at(), Some(stale), "retried on the next sync");
+    let state = h.state().expect("state");
+    assert!(state.watermark > prior.watermark, "the delta was committed");
+    assert!(state.last_error.is_none());
+}
+
+#[tokio::test]
+async fn truncated_reconcile_scan_evicts_nothing() {
+    let h = harness();
+    let stale = days_ago(RECONCILE_INTERVAL_DAYS + 1);
+    deleted_on_server(&h, Some(stale));
+    let fake = Arc::new(FakeJira {
+        membership_pages: Some(one_issue_pages(201)),
+        ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "edited")]])
+    });
+
+    let report = h
+        .sync(&fake, INCREMENTAL, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    assert_eq!(fake.membership_scans().len(), 200);
+    assert_eq!(report.issues_evicted, 0);
+    assert!(h.cached_keys().contains(&"ARCH-2".to_owned()));
+    assert_eq!(h.reconciled_at(), Some(stale));
+}
+
+#[tokio::test]
+async fn a_complete_full_scan_records_the_reconcile_time() {
+    let h = harness();
+    let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
+    let before = Utc::now();
+
+    h.sync(&fake, INCREMENTAL, &CancellationToken::new())
+        .await
+        .expect("first sync is a full scan");
+    assert!(h.reconciled_at().expect("reconciled") >= before);
+
+    // So the next incremental sync does not scan the membership again.
+    h.sync(&fake, INCREMENTAL, &CancellationToken::new())
+        .await
+        .expect("incremental sync");
+    assert!(fake.membership_scans().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_policy_never_runs_a_separate_membership_scan() {
+    let h = harness();
+    let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
+    let port: Arc<dyn JiraGateway> = fake.clone();
+    for _ in 0..2 {
+        h.coordinator
+            .sync_project(
+                &h.tenant,
+                CachePolicy::Disabled,
+                &h.project,
+                &port,
+                INCREMENTAL,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("sync");
+    }
+    assert!(fake.membership_scans().is_empty());
+    assert_eq!(fake.jqls().len(), 2, "one full scan per sync");
+    assert_eq!(h.state(), None);
+    assert_eq!(h.reconciled_at(), None);
 }

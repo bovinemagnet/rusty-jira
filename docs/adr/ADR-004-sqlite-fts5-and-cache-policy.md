@@ -31,3 +31,12 @@ Encryption at rest is not implemented yet; it is tracked in [#35](https://github
 - On Unix the data directory is `0700` and the database, `-wal` and `-shm` files are `0600`. Without a local data directory the app exits rather than falling back to the current directory.
 
 This does not meet the encryption requirement in the consequences above.
+
+## Decision update: applying the policy to reads and sync (2026-12-07)
+
+These rules apply the policy consistently ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)):
+
+- One rule decides whether a read may be answered from the cache. Under `Disabled` it never may. When Jira cannot answer, because the session is offline or a live read failed, the cache may stand in only if `allow_offline_reads` is set. A result read from the cache is labelled as cached.
+- A 401 or 403 from Jira is always reported. The cache never replaces it.
+- A sync under `Disabled` keeps no checkpoint. Raising the policy resets the tenant's checkpoints, so the next sync of each project is a full scan that fetches what the higher policy keeps.
+- Freshness comes from stored times. Overall coverage is as fresh as the least recently synced project, and comments count as complete only under `FullSelectedProjects` when every cached project has had a successful sync that fetched all its comments.

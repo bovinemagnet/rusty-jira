@@ -194,6 +194,55 @@ fn reopening_file_database_reapplies_migration_idempotently() {
 }
 
 #[test]
+fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let at = ts("2026-03-01T00:00:00Z");
+    {
+        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let t = tenant(&storage, "acc", "site");
+        storage
+            .upsert_sync_state(
+                &t,
+                &SyncState {
+                    scope: "project:ARCH".into(),
+                    watermark: Some(at),
+                    last_completed_at: Some(at),
+                    indexed_issues: 0,
+                    indexed_comments: 0,
+                    comments_complete: false,
+                    last_error: None,
+                },
+            )
+            .expect("checkpoint");
+        // Recreate the table as an older version of the schema had it.
+        storage
+            .lock_conn()
+            .expect("lock")
+            .execute_batch("ALTER TABLE sync_state DROP COLUMN last_reconciled_at")
+            .expect("drop column");
+    }
+
+    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let t = site("acc", "site").tenant_key();
+    assert_eq!(
+        storage
+            .last_reconciled_at(&t, "project:ARCH")
+            .expect("read"),
+        None
+    );
+    storage
+        .record_reconciled_at(&t, "project:ARCH", at)
+        .expect("record");
+    assert_eq!(
+        storage
+            .last_reconciled_at(&t, "project:ARCH")
+            .expect("read"),
+        Some(at)
+    );
+}
+
+#[test]
 fn issues_require_a_registered_tenant() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let unregistered = TenantKey::new("ghost", "nowhere");
@@ -435,10 +484,17 @@ fn every_repository_is_partitioned_by_account_and_site() {
     storage
         .delete_draft(&a1.tenant, &DraftId::new("d-1"))
         .expect("delete draft");
+    // The eviction took the issue's favourite with it, so toggling adds it back.
     assert!(
-        !storage
+        storage
+            .list_favourite_issues(&a1.tenant)
+            .expect("favourites")
+            .is_empty()
+    );
+    assert!(
+        storage
             .toggle_favourite_issue(&a1.tenant, &IssueKey::new("ARCH-1"))
-            .expect("unfavourite")
+            .expect("favourite again")
     );
 
     assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
@@ -1066,6 +1122,278 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
             .expect("reconcile again"),
         0
     );
+}
+
+fn project_record(key: &str) -> Project {
+    Project {
+        id: ProjectId::new(format!("p-{key}")),
+        key: ProjectKey::new(key),
+        name: format!("{key} project"),
+        project_type_key: None,
+        style: None,
+        avatar_url: None,
+        is_favourite: false,
+    }
+}
+
+fn draft_for(i: &Issue, text: &str) -> Draft {
+    Draft {
+        id: DraftId::new(format!("d-{}", i.id.as_str())),
+        issue_id: i.id.clone(),
+        issue_key: i.key.clone(),
+        kind: DraftKind::Comment,
+        payload_json: format!("{{\"text\":\"{text}\"}}"),
+        updated_at: ts("2026-02-01T00:00:00Z"),
+    }
+}
+
+fn checkpoint(scope: &str) -> SyncState {
+    SyncState {
+        scope: scope.into(),
+        watermark: Some(ts("2026-02-03T00:00:00Z")),
+        last_completed_at: Some(ts("2026-02-03T00:00:00Z")),
+        indexed_issues: 1,
+        indexed_comments: 0,
+        comments_complete: true,
+        last_error: None,
+    }
+}
+
+fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+    sorted(
+        storage
+            .list_favourite_issues(t)
+            .expect("favourites")
+            .into_iter()
+            .map(|k| k.as_str().to_owned())
+            .collect(),
+    )
+}
+
+fn recent_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+    sorted(
+        storage
+            .list_recent_issues(t, 100)
+            .expect("recents")
+            .into_iter()
+            .map(|r| r.issue_key.as_str().to_owned())
+            .collect(),
+    )
+}
+
+#[test]
+fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let keep = issue("1", "ARCH-1", "ARCH", "Retained", None);
+    let gone = issue("2", "ARCH-2", "ARCH", "Deleted", None);
+    upsert(&storage, &t, &[keep.clone(), gone.clone()]);
+    for i in [&keep, &gone] {
+        storage.record_recent_issue(&t, FULL, i).expect("recent");
+        assert!(storage.toggle_favourite_issue(&t, &i.key).expect("fav"));
+    }
+    let draft = draft_for(&gone, "unsent reply");
+    storage.save_draft(&t, FULL, &draft).expect("draft");
+
+    let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
+    let evicted = storage
+        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .expect("reconcile");
+
+    assert_eq!(evicted, 1);
+    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
+    // A draft is the user's unsent text: it outlives the cached copy of its issue.
+    assert_eq!(
+        storage.list_drafts_for_issue(&t, &gone.id).expect("drafts"),
+        vec![draft]
+    );
+}
+
+#[test]
+fn complete_project_listing_evicts_missing_projects_with_their_data() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+    // A tenant that can still see its own OPS project keeps it.
+    let still_listed = tenant(&storage, "acc-c", "site-c");
+    storage
+        .upsert_projects(&still_listed, FULL, &[project_record("OPS")])
+        .expect("other projects");
+    upsert(
+        &storage,
+        &still_listed,
+        &[issue(
+            "2",
+            "OPS-1",
+            "OPS",
+            "Survivor",
+            Some("survivor body"),
+        )],
+    );
+    storage
+        .upsert_projects(&t, FULL, &[project_record("ARCH"), project_record("OPS")])
+        .expect("projects");
+    let kept = issue("1", "ARCH-1", "ARCH", "Kept ticket", Some("kept body"));
+    let gone = issue("2", "OPS-1", "OPS", "Gone ticket", Some("vanished body"));
+    upsert(&storage, &t, &[kept.clone(), gone.clone()]);
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &gone.id,
+            &gone.key,
+            &gone.project_key,
+            &[comment(
+                "c-1",
+                "2",
+                "orphanable remark",
+                "Bob",
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+    for scope in ["project:ARCH", "project:OPS"] {
+        storage
+            .upsert_sync_state(&t, &checkpoint(scope))
+            .expect("checkpoint");
+    }
+    for i in [&kept, &gone] {
+        storage.record_recent_issue(&t, FULL, i).expect("recent");
+        assert!(storage.toggle_favourite_issue(&t, &i.key).expect("fav"));
+    }
+    // A favourite of an issue in the project that was never cached goes too.
+    assert!(
+        storage
+            .toggle_favourite_issue(&t, &IssueKey::new("OPS-77"))
+            .expect("fav")
+    );
+    let draft = draft_for(&gone, "unsent reply");
+    storage.save_draft(&t, FULL, &draft).expect("draft");
+
+    let evicted = storage
+        .evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .expect("evict");
+
+    assert_eq!(evicted, 1);
+    let keys: Vec<String> = storage
+        .list_projects(&t)
+        .expect("projects")
+        .into_iter()
+        .map(|p| p.key.as_str().to_owned())
+        .collect();
+    assert_eq!(keys, vec!["ARCH"]);
+    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
+    assert!(
+        storage
+            .list_comments(&t, &gone.id)
+            .expect("comments")
+            .is_empty()
+    );
+    assert!(hits(&storage, &t, "\"vanished\"").is_empty());
+    assert!(hits(&storage, &t, "\"orphanable\"").is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"kept\""), vec!["ARCH-1"]);
+    assert!(
+        storage
+            .get_sync_state(&t, "project:OPS")
+            .expect("state")
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_sync_state(&t, "project:ARCH")
+            .expect("state")
+            .is_some()
+    );
+    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(
+        storage.list_drafts_for_issue(&t, &gone.id).expect("drafts"),
+        vec![draft]
+    );
+    assert_fts_consistent(&storage);
+    assert_sees_only_own_data(&storage, &other, &["vanished", "orphanable"]);
+    assert_eq!(
+        storage.list_projects(&still_listed).expect("other").len(),
+        1
+    );
+    assert_eq!(
+        hit_keys(&storage, &still_listed, "\"survivor\""),
+        vec!["OPS-1"]
+    );
+
+    // Evicting again with the same listing finds nothing left to remove.
+    assert_eq!(
+        storage
+            .evict_projects_missing_from(&t, &[project_record("ARCH")])
+            .expect("evict again"),
+        0
+    );
+}
+
+#[test]
+fn evicting_a_project_keeps_data_under_a_key_a_listed_project_now_holds() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut old = project_record("ARCH");
+    old.id = ProjectId::new("p-old");
+    storage
+        .upsert_projects(&t, FULL, &[old])
+        .expect("old project");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Current", None)],
+    );
+
+    // The listed project now holds the key the missing one had.
+    let evicted = storage
+        .evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .expect("evict");
+
+    assert_eq!(evicted, 1);
+    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
+}
+
+#[test]
+fn reconcile_time_is_stored_apart_from_the_checkpoint() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let at = ts("2026-03-01T00:00:00Z");
+    let read = |t: &TenantKey| {
+        storage
+            .last_reconciled_at(t, "project:ARCH")
+            .expect("read reconcile time")
+    };
+
+    // Recording needs an existing sync record: it never creates one.
+    storage
+        .record_reconciled_at(&t, "project:ARCH", at)
+        .expect("record without a row");
+    assert!(
+        storage
+            .get_sync_state(&t, "project:ARCH")
+            .expect("state")
+            .is_none()
+    );
+    assert_eq!(read(&t), None);
+
+    storage
+        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .expect("checkpoint");
+    assert_eq!(read(&t), None);
+    storage
+        .record_reconciled_at(&t, "project:ARCH", at)
+        .expect("record");
+    assert_eq!(read(&t), Some(at));
+
+    // A later checkpoint write keeps it; another tenant has none.
+    storage
+        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .expect("checkpoint again");
+    assert_eq!(read(&t), Some(at));
+    let other = tenant(&storage, "acc-b", "site-b");
+    assert_eq!(read(&other), None);
 }
 
 // -----------------------------------------------------------------------------
@@ -1878,7 +2206,7 @@ fn sync_checkpoint_round_trips_and_overwrites() {
 }
 
 #[test]
-fn index_coverage_reports_per_project_state_and_latest_sync() {
+fn index_coverage_reports_per_project_state_and_oldest_sync() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
 
@@ -1946,7 +2274,8 @@ fn index_coverage_reports_per_project_state_and_latest_sync() {
             (ProjectKey::new("WEB"), ProjectIndexState::SyncFailed),
         ]
     );
-    assert_eq!(coverage.last_sync_at, Some(ts("2026-02-03T00:00:00Z")));
+    // Staleness is that of the least recently synced project, not the newest (#18).
+    assert_eq!(coverage.last_sync_at, Some(ts("2026-02-01T00:00:00Z")));
     assert!(!coverage.comments_complete);
 
     storage
@@ -1956,10 +2285,206 @@ fn index_coverage_reports_per_project_state_and_latest_sync() {
         )
         .expect("b complete");
     assert!(
+        !storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete,
+        "a project whose last sync failed is not complete (#18)"
+    );
+    storage
+        .upsert_sync_state(
+            &t,
+            &state("project:WEB", "2026-02-02T00:00:00Z", true, None),
+        )
+        .expect("c recovered");
+    assert!(
         storage
             .index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete
+    );
+}
+
+/// A project sync row for coverage tests.
+fn synced(scope: &str, at: Option<&str>, complete: bool, err: Option<&str>) -> SyncState {
+    SyncState {
+        scope: scope.into(),
+        watermark: at.map(ts),
+        last_completed_at: at.map(ts),
+        indexed_issues: 0,
+        indexed_comments: 0,
+        comments_complete: complete,
+        last_error: err.map(str::to_owned),
+    }
+}
+
+#[test]
+fn coverage_is_stale_while_any_synced_project_has_never_completed() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "a", None),
+            issue("2", "OPS-1", "OPS", "b", None),
+        ],
+    );
+    storage
+        .upsert_sync_state(
+            &t,
+            &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
+        )
+        .expect("arch");
+    // OPS's first sync failed, so it has never completed.
+    storage
+        .upsert_sync_state(&t, &synced("project:OPS", None, false, Some("HTTP 503")))
+        .expect("ops");
+
+    let coverage = storage.index_coverage(&t, FULL).expect("coverage");
+    assert_eq!(coverage.last_sync_at, None);
+    assert_eq!(
+        coverage.project_sync_times,
+        vec![
+            (ProjectKey::new("ARCH"), Some(ts("2026-02-03T00:00:00Z"))),
+            (ProjectKey::new("OPS"), None),
+        ]
+    );
+}
+
+#[test]
+fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "a", None),
+            issue("2", "OPS-1", "OPS", "b", None),
+        ],
+    );
+    assert!(
+        !storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete,
+        "issues cached without any sync have no comment coverage"
+    );
+
+    storage
+        .upsert_sync_state(
+            &t,
+            &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
+        )
+        .expect("arch");
+    assert!(
+        !storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete,
+        "OPS issues are cached but OPS was never synced"
+    );
+
+    storage
+        .upsert_sync_state(
+            &t,
+            &synced("project:OPS", Some("2026-02-03T00:00:00Z"), true, None),
+        )
+        .expect("ops");
+    assert!(
+        storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete
+    );
+    assert!(
+        !storage
+            .index_coverage(&t, CachePolicy::MetadataOnly)
+            .expect("coverage")
+            .comments_complete,
+        "MetadataOnly keeps no comments, so they are never complete"
+    );
+}
+
+#[test]
+fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let other = tenant(&storage, "acc", "other-site");
+    let mut row = synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None);
+    row.indexed_issues = 5;
+    row.indexed_comments = 7;
+    storage.upsert_sync_state(&t, &row).expect("t");
+    storage.upsert_sync_state(&other, &row).expect("other");
+
+    storage.reset_sync_checkpoints(&t).expect("reset");
+
+    let reset = storage
+        .get_sync_state(&t, "project:ARCH")
+        .expect("get")
+        .expect("row kept");
+    assert_eq!(reset.watermark, None);
+    assert_eq!(reset.last_completed_at, None);
+    assert!(!reset.comments_complete);
+    assert_eq!(reset.indexed_comments, 0);
+    assert_eq!(
+        storage.get_sync_state(&other, "project:ARCH").expect("get"),
+        Some(row),
+        "another tenant's checkpoint is untouched"
+    );
+}
+
+#[test]
+fn project_index_counts_cover_only_that_project() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let arch = issue("1", "ARCH-1", "ARCH", "a", None);
+    let ops = issue("3", "OPS-1", "OPS", "c", None);
+    upsert(
+        &storage,
+        &t,
+        &[
+            arch.clone(),
+            issue("2", "ARCH-2", "ARCH", "b", None),
+            ops.clone(),
+        ],
+    );
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &arch.id,
+            &arch.key,
+            &arch.project_key,
+            &[comment("c1", "1", "hello", "Ann", "2026-02-02T00:00:00Z")],
+        )
+        .expect("arch comments");
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &ops.id,
+            &ops.key,
+            &ops.project_key,
+            &[
+                comment("c2", "3", "one", "Ann", "2026-02-02T00:00:00Z"),
+                comment("c3", "3", "two", "Ann", "2026-02-02T00:00:00Z"),
+            ],
+        )
+        .expect("ops comments");
+
+    assert_eq!(
+        storage
+            .project_index_counts(&t, &ProjectKey::new("ARCH"))
+            .expect("counts"),
+        (2, 1)
+    );
+    assert_eq!(
+        storage
+            .project_index_counts(&t, &ProjectKey::new("OPS"))
+            .expect("counts"),
+        (1, 2)
     );
 }
 
@@ -2287,6 +2812,41 @@ fn purging_issue_content_leaves_no_trace_in_the_database_files() {
             .is_some(),
         "issue metadata remains"
     );
+    drop(storage);
+}
+
+#[test]
+fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    let evicted = storage
+        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &HashSet::new())
+        .expect("reconcile");
+
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+}
+
+#[test]
+fn evicting_a_project_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    storage
+        .upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .expect("project");
+
+    let evicted = storage.evict_projects_missing_from(&t, &[]).expect("evict");
+
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
     drop(storage);
 }
 

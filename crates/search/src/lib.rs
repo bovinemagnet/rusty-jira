@@ -194,10 +194,16 @@ impl SearchService {
         if !exact_local
             && is_valid_issue_key(q)
             && let Some(gw) = gateway
-            && let Ok(remote_issue) = gw.issue(q).await
         {
-            local.insert(0, remote_issue);
-            return Ok((local, DataSource::LiveServer));
+            match gw.issue(q).await {
+                Ok(remote_issue) => {
+                    local.insert(0, remote_issue);
+                    return Ok((local, DataSource::LiveServer));
+                }
+                // Rejected credentials must be shown, not hidden behind cached matches.
+                Err(e @ (JiraError::Unauthorized(_) | JiraError::Forbidden(_))) => return Err(e),
+                Err(_) => {}
+            }
         }
 
         Ok((local, DataSource::LocalCache))
@@ -214,7 +220,17 @@ impl SearchService {
         cache_config: &CacheConfig,
     ) -> Result<SearchResponse, JiraError> {
         let coverage = self.storage.index_coverage(tenant, cache_config.policy)?;
-        let stale = coverage.last_sync_at.is_none_or(|ts| {
+        // A search within one project is as fresh as that project's last sync; any other
+        // search is as fresh as the stalest synced project.
+        let synced_at = match &filter.project_key {
+            Some(key) => coverage
+                .project_sync_times
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, at)| *at),
+            None => coverage.last_sync_at,
+        };
+        let stale = synced_at.is_none_or(|ts| {
             Utc::now() - ts > Duration::hours(i64::from(cache_config.max_age_hours))
         });
 

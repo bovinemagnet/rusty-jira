@@ -601,6 +601,11 @@ pub struct IndexCoverage {
     pub projects_indexed: Vec<String>,
     #[serde(default)]
     pub project_states: Vec<(ProjectKey, ProjectIndexState)>,
+    /// When each synced project last completed a sync; `None` if it never has.
+    #[serde(default)]
+    pub project_sync_times: Vec<(ProjectKey, Option<DateTime<Utc>>)>,
+    /// The least recent completed sync across synced projects, so the cache is only as fresh
+    /// as its stalest project; `None` until every synced project has completed one.
     pub last_sync_at: Option<DateTime<Utc>>,
     pub comments_complete: bool,
     pub policy: CachePolicy,
