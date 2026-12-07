@@ -382,6 +382,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The tree filter applies to the "No epic" group as it does to the epics: the group is shown
     only when an issue in it matches, its count is of the matching issues, and a filter opens
     it. The keyboard moves through the same rows that are drawn.
+- OS keyring calls no longer block the async worker threads, so a keyring waiting to be unlocked
+  no longer stalls other work. They run one at a time, and one that has started always finishes.
+  This is the first part of [#90](https://github.com/bovinemagnet/rusty-jira/issues/90).
 
 ### Security
 
