@@ -8,13 +8,16 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, InterruptHandle, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
@@ -244,6 +247,8 @@ struct ReadPool {
     /// Signalled whenever the state changes: a connection goes back, a read starts waiting, or
     /// a scrub starts or stops draining the pool.
     changed: Condvar,
+    /// One permit per reader, taken by each async read before it takes a thread.
+    permits: Arc<Semaphore>,
 }
 
 struct ReadPoolState {
@@ -269,7 +274,40 @@ impl ReadPool {
                 waiting: 0,
             }),
             changed: Condvar::new(),
+            permits: Arc::new(Semaphore::new(READERS)),
         })
+    }
+
+    /// Runs `read` for an async read whose caller may go away (see [`ReadCancel`]), in one
+    /// read transaction on a pooled connection, waiting on this thread while none is free.
+    ///
+    /// If the caller has already gone, no statement of `read` runs. Otherwise the slot holds
+    /// the connection's interrupt handle while `read` runs and is disarmed, under the lock
+    /// that [`InterruptOnDrop`] takes, as soon as `read` returns, before the transaction ends
+    /// and the connection goes back. An interrupt therefore never reaches the next read on
+    /// the connection. A read whose caller has gone reports [`JiraError::Cancelled`], whatever
+    /// its interrupted statement returned.
+    fn run_cancellable<T>(
+        &self,
+        slot: &Mutex<ReadCancel>,
+        read: impl FnOnce(&Connection) -> Result<T, JiraError>,
+    ) -> Result<T, JiraError> {
+        let mut reader = self.checkout();
+        let tx = reader
+            .connection()?
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(read_err)?;
+        // Declared after the transaction, so that if `read` panics the slot is disarmed
+        // before the transaction rolls back and the connection goes back.
+        let armed = Armed::arm(slot, &tx)?;
+        let out = read(&tx);
+        let cancelled = armed.disarm();
+        // On an error the transaction is dropped, which rolls it back.
+        let out = out.and_then(|out| tx.commit().map(|()| out).map_err(read_err));
+        if cancelled {
+            return Err(JiraError::Cancelled);
+        }
+        out
     }
 
     /// The pool's state. Reads never run while holding its lock, so a panic cannot leave it
@@ -339,6 +377,65 @@ impl Drop for AllReaders<'_> {
     fn drop(&mut self) {
         self.pool.lock().draining = false;
         self.pool.changed.notify_all();
+    }
+}
+
+/// How an async read learns that its caller has gone, and how the caller stops its running
+/// statement (ADR-011).
+#[derive(Default)]
+struct ReadCancel {
+    /// Set once the caller has gone.
+    cancelled: bool,
+    /// The read's connection's interrupt handle while its statements may run.
+    armed: Option<InterruptHandle>,
+}
+
+/// Locks a [`ReadCancel`]. Nothing panics while holding it, and its state is valid whatever
+/// happens, so a poisoned lock is still safe to use.
+fn lock_cancel(slot: &Mutex<ReadCancel>) -> MutexGuard<'_, ReadCancel> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held by an async read's caller. Dropping it marks the read cancelled and, while the read's
+/// statements may be running, interrupts them.
+struct InterruptOnDrop(Arc<Mutex<ReadCancel>>);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        let mut cancel = lock_cancel(&self.0);
+        cancel.cancelled = true;
+        if let Some(handle) = &cancel.armed {
+            handle.interrupt();
+        }
+    }
+}
+
+/// A [`ReadCancel`] armed with a running read's interrupt handle. It is disarmed when dropped,
+/// so a read that panics cannot leave it armed.
+struct Armed<'a>(&'a Mutex<ReadCancel>);
+
+impl<'a> Armed<'a> {
+    /// Arms `slot` with `conn`'s interrupt handle, unless the read's caller has already gone.
+    fn arm(slot: &'a Mutex<ReadCancel>, conn: &Connection) -> Result<Self, JiraError> {
+        let mut cancel = lock_cancel(slot);
+        if cancel.cancelled {
+            return Err(JiraError::Cancelled);
+        }
+        cancel.armed = Some(conn.get_interrupt_handle());
+        Ok(Self(slot))
+    }
+
+    /// Disarms the slot and returns whether the read's caller has gone.
+    fn disarm(self) -> bool {
+        let mut cancel = lock_cancel(self.0);
+        cancel.armed = None;
+        cancel.cancelled
+    }
+}
+
+impl Drop for Armed<'_> {
+    fn drop(&mut self) {
+        lock_cancel(self.0).armed = None;
     }
 }
 
@@ -451,24 +548,55 @@ impl SqliteStorage {
     }
 
     /// Runs `read` on a pooled read-only connection (ADR-011), waiting on this thread while
-    /// every reader is in use. It runs in one read transaction, so a read of several
-    /// statements sees the database as it was at its first, whatever commits meanwhile. The
-    /// transaction always ends before the connection goes back: an open one would keep a
-    /// snapshot, and in a memory database it would hold up every later commit.
+    /// every reader is in use, in one read transaction (see [`read_in_transaction`]).
+    ///
+    /// This is the synchronous path, until its callers move to [`Self::read`]. It shares the
+    /// pool's connections with async reads but takes none of their permits, so a sync read
+    /// never waits behind async reads queued for a permit; it waits only for a connection.
     fn with_reader<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T, JiraError>,
     ) -> Result<T, JiraError> {
-        let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("read: {e}"));
         let mut reader = self.inner.readers.checkout();
-        let tx = reader
-            .connection()?
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(storage_err)?;
-        // On an error the transaction is dropped, which rolls it back.
-        let out = read(&tx)?;
-        tx.commit().map_err(storage_err)?;
-        Ok(out)
+        read_in_transaction(reader.connection()?, read)
+    }
+
+    /// Runs `read` on a pooled read-only connection, in one read transaction, without
+    /// holding an async worker (ADR-011).
+    ///
+    /// It first waits, in arrival order and without a thread, for one of the pool's
+    /// [`READERS`] permits, then runs on Tokio's blocking pool. The permit moves into the
+    /// blocking job and is released only once the connection is back in the pool.
+    ///
+    /// Dropping the returned future cancels the read. While it waits for a permit nothing has
+    /// started. Once it is running, its statement is interrupted and the read ends with
+    /// [`JiraError::Cancelled`], which no caller sees; its connection goes back unaffected.
+    pub async fn read<T, F>(&self, read: F) -> Result<T, JiraError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, JiraError> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.inner.readers.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| JiraError::Storage("the read pool is closed".to_owned()))?;
+        let slot = Arc::new(Mutex::new(ReadCancel::default()));
+        let _interrupt = InterruptOnDrop(Arc::clone(&slot));
+        // The job holds a handle, so the storage cannot close while a read it has stopped
+        // waiting for is still running.
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Dropped after the job's connection is back in the pool.
+            let _permit = permit;
+            storage.inner.readers.run_cancellable(&slot, read)
+        })
+        .await
+        // The join error is not shown: a panic message could carry anything.
+        .unwrap_or_else(|_| {
+            Err(JiraError::Storage(
+                "the read stopped before it finished".to_owned(),
+            ))
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -2414,6 +2542,27 @@ impl SqliteStorage {
         }
         Ok(())
     }
+}
+
+/// Runs `read` in one read transaction, so a read of several statements sees the database as
+/// it was at its first, whatever commits meanwhile. The transaction always ends before this
+/// returns: an open one would keep a snapshot, and in a memory database it would hold up
+/// every later commit.
+fn read_in_transaction<T>(
+    conn: &mut Connection,
+    read: impl FnOnce(&Connection) -> Result<T, JiraError>,
+) -> Result<T, JiraError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(read_err)?;
+    // On an error the transaction is dropped, which rolls it back.
+    let out = read(&tx)?;
+    tx.commit().map_err(read_err)?;
+    Ok(out)
+}
+
+fn read_err(e: rusqlite::Error) -> JiraError {
+    JiraError::Storage(format!("read: {e}"))
 }
 
 /// Begins a transaction that writes with `BEGIN IMMEDIATE` (ADR-011), so it takes the write
