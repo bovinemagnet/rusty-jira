@@ -78,6 +78,10 @@ pub struct ConnectionSnapshot {
     pub identity: UserIdentity,
     pub offline: bool,
     pub is_demo: bool,
+    /// The session this snapshot belongs to. It changes on every connect, switch to the demo,
+    /// sign-out and restore, so a write passes the session its issue was loaded under and is
+    /// refused once the user has moved on, even to the same site with another account.
+    pub session: Generation,
 }
 
 /// How long restoring the saved site at startup may take, retries included, before Jira is
@@ -144,6 +148,8 @@ struct ActiveSession {
     is_demo: bool,
     /// How many times the user has changed site (connected, switched to the demo or signed
     /// out) since bootstrap. The startup restore applies only while this is still zero.
+    /// It is also the session's generation ([`ConnectionSnapshot::session`]): a write is
+    /// refused unless it was started under the current value.
     site_changes: u64,
 }
 
@@ -407,24 +413,25 @@ impl WorkspaceService {
     ) -> StartupOutcome {
         let offline = identity.is_none();
         let identity = identity.unwrap_or_else(|| offline_identity(&site));
-        let snapshot = ConnectionSnapshot {
-            site: site.clone(),
-            identity: identity.clone(),
-            offline,
-            is_demo: false,
-        };
-        {
+        let snapshot = {
             let mut guard = self.session.write().await;
             if guard.site_changes != 0 {
                 return StartupOutcome::Superseded;
             }
-            guard.site = site;
-            guard.identity = identity;
+            guard.site = site.clone();
+            guard.identity = identity.clone();
             guard.gateway = client;
             guard.offline = offline;
             guard.is_demo = false;
             guard.site_changes += 1;
-        }
+            ConnectionSnapshot {
+                site,
+                identity,
+                offline,
+                is_demo: false,
+                session: Generation(guard.site_changes),
+            }
+        };
         self.mark_site_used(&snapshot.site.tenant_key());
         match error {
             Some(error) => StartupOutcome::Offline { snapshot, error },
@@ -555,7 +562,7 @@ impl WorkspaceService {
         }
 
         let gateway: Arc<dyn JiraGateway> = Arc::new(client);
-        {
+        let session = {
             let mut guard = self.session.write().await;
             guard.site = site.clone();
             guard.identity = identity.clone();
@@ -563,7 +570,8 @@ impl WorkspaceService {
             guard.offline = false;
             guard.is_demo = false;
             guard.site_changes += 1;
-        }
+            Generation(guard.site_changes)
+        };
         self.mark_site_used(&tenant);
 
         let cancel = CancellationToken::new();
@@ -578,6 +586,7 @@ impl WorkspaceService {
             identity,
             offline: false,
             is_demo: false,
+            session,
         })
     }
 
@@ -627,7 +636,7 @@ impl WorkspaceService {
         let identity = demo_gateway.myself().await?;
         let site = Self::demo_site(&self.storage);
         self.storage.upsert_account_site(&site)?;
-        {
+        let session = {
             let mut guard = self.session.write().await;
             guard.site = site.clone();
             guard.identity = identity.clone();
@@ -635,13 +644,15 @@ impl WorkspaceService {
             guard.offline = false;
             guard.is_demo = true;
             guard.site_changes += 1;
-        }
+            Generation(guard.site_changes)
+        };
         self.seed_demo_cache().await?;
         Ok(ConnectionSnapshot {
             site,
             identity,
             offline: false,
             is_demo: true,
+            session,
         })
     }
 
@@ -652,6 +663,7 @@ impl WorkspaceService {
             identity: s.identity.clone(),
             offline: s.offline,
             is_demo: s.is_demo,
+            session: Generation(s.site_changes),
         }
     }
 
@@ -1237,14 +1249,18 @@ impl WorkspaceService {
 
     /// Saves changed fields to Jira with best-effort conflict detection (ADR-008)
     /// and refreshes the authoritative issue afterwards (PRD Section 7.2).
+    ///
+    /// `session` is the [`ConnectionSnapshot::session`] the baseline was loaded under.
     pub async fn save_issue_patch(
         &self,
+        session: Generation,
         baseline: &Issue,
         patch: IssuePatch,
         force_overwrite: bool,
     ) -> Result<Issue, JiraError> {
-        let (tenant, policy, offline, gateway) =
-            self.write_session(&baseline.site_id, &baseline.key).await?;
+        let (tenant, policy, offline, gateway) = self
+            .write_session(session, &baseline.site_id, &baseline.key)
+            .await?;
         if offline {
             self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
             return Err(JiraError::Offline {
@@ -1350,13 +1366,16 @@ impl WorkspaceService {
     }
 
     /// Executes a validated workflow transition and refreshes authoritative issue state (FR-06).
+    /// `session` is the [`ConnectionSnapshot::session`] the issue was loaded under.
     pub async fn execute_transition(
         &self,
+        session: Generation,
         site_id: &SiteId,
         issue_key: &IssueKey,
         request: TransitionRequest,
     ) -> Result<Issue, JiraError> {
-        let (tenant, policy, offline, gateway) = self.write_session(site_id, issue_key).await?;
+        let (tenant, policy, offline, gateway) =
+            self.write_session(session, site_id, issue_key).await?;
         if offline {
             return Err(JiraError::Offline {
                 operation: format!("transition {}", issue_key),
@@ -1400,8 +1419,14 @@ impl WorkspaceService {
         }
     }
 
-    /// Adds a comment with draft retention on failure (FR-07).
-    pub async fn add_comment(&self, issue: &Issue, plain_text: &str) -> Result<Comment, JiraError> {
+    /// Adds a comment with draft retention on failure (FR-07). `session` is the
+    /// [`ConnectionSnapshot::session`] the issue was loaded under.
+    pub async fn add_comment(
+        &self,
+        session: Generation,
+        issue: &Issue,
+        plain_text: &str,
+    ) -> Result<Comment, JiraError> {
         let trimmed = plain_text.trim();
         if trimmed.is_empty() {
             return Err(JiraError::Validation {
@@ -1409,8 +1434,9 @@ impl WorkspaceService {
                 field_errors: Default::default(),
             });
         }
-        let (tenant, policy, offline, gateway) =
-            self.write_session(&issue.site_id, &issue.key).await?;
+        let (tenant, policy, offline, gateway) = self
+            .write_session(session, &issue.site_id, &issue.key)
+            .await?;
         let draft_id = DraftId::new(format!("comment:{}", issue.id.as_str()));
         let draft = Draft {
             id: draft_id.clone(),
@@ -1708,14 +1734,17 @@ impl WorkspaceService {
 
     /// The session parts a write to `key` needs, read under one lock so the gateway returned
     /// is the one checked. Refuses the write, before anything is sent or kept as a draft, if
-    /// the issue was loaded from a site other than the active one.
+    /// the issue was loaded from a site other than the active one, or under an earlier
+    /// `session`: the user has since connected, signed out or switched, perhaps to the same
+    /// site as another account or to another port on the same host.
     async fn write_session(
         &self,
+        session: Generation,
         site_id: &SiteId,
         key: &IssueKey,
     ) -> Result<(TenantKey, CachePolicy, bool, Arc<dyn JiraGateway>), JiraError> {
         let s = self.session.read().await;
-        if &s.site.site_id != site_id {
+        if &s.site.site_id != site_id || Generation(s.site_changes) != session {
             warn!(issue_key = %key, "refused a write for an issue from a site that is no longer active");
             return Err(JiraError::WrongSite {
                 issue_key: key.as_str().to_owned(),
@@ -2034,6 +2063,7 @@ mod tests {
         // FR-05: edit summary & verify conflict detection
         let updated = svc
             .save_issue_patch(
+                session(&svc).await,
                 &detail.issue,
                 IssuePatch {
                     summary: Some("Design event integration v2".into()),
@@ -2048,6 +2078,7 @@ mod tests {
         // Stale baseline triggers conflict detection!
         let conflict = svc
             .save_issue_patch(
+                session(&svc).await,
                 &detail.issue,
                 IssuePatch {
                     summary: Some("Conflicting summary".into()),
@@ -2062,6 +2093,7 @@ mod tests {
         // FR-06: workflow transition requires `resolution` for Done
         let missing_req = svc
             .execute_transition(
+                session(&svc).await,
                 &demo_tenant().site_id,
                 &IssueKey::new("ARCH-124"),
                 TransitionRequest {
@@ -2076,6 +2108,7 @@ mod tests {
 
         let transitioned = svc
             .execute_transition(
+                session(&svc).await,
                 &demo_tenant().site_id,
                 &IssueKey::new("ARCH-124"),
                 TransitionRequest {
@@ -2094,6 +2127,7 @@ mod tests {
         // FR-07 & FR-10: add comment and verify FTS5 content search finds it
         let comment = svc
             .add_comment(
+                session(&svc).await,
                 &transitioned,
                 "Verified zero-copy flatbuffers serialization",
             )
@@ -2117,7 +2151,7 @@ mod tests {
         assert_eq!(offline_detail.source, DataSource::LocalCache);
 
         let offline_comment = svc
-            .add_comment(&transitioned, "Unsent offline comment")
+            .add_comment(session(&svc).await, &transitioned, "Unsent offline comment")
             .await
             .expect_err("offline write blocked");
         assert!(matches!(offline_comment, JiraError::Offline { .. }));
@@ -3390,6 +3424,11 @@ mod tests {
             .count()
     }
 
+    /// The session the service is in now, as the UI holds it after loading the workspace.
+    async fn session(svc: &WorkspaceService) -> Generation {
+        svc.connection_snapshot().await.session
+    }
+
     fn is_wrong_site(result: &Result<impl std::fmt::Debug, JiraError>) -> bool {
         matches!(result, Err(JiraError::WrongSite { .. }))
     }
@@ -3415,16 +3454,17 @@ mod tests {
         };
         for force in [false, true] {
             let saved = svc
-                .save_issue_patch(&demo_issue, patch.clone(), force)
+                .save_issue_patch(session(&svc).await, &demo_issue, patch.clone(), force)
                 .await;
             assert!(is_wrong_site(&saved), "save (force {force}): {saved:?}");
         }
         let commented = svc
-            .add_comment(&demo_issue, "Meant for the demo issue")
+            .add_comment(session(&svc).await, &demo_issue, "Meant for the demo issue")
             .await;
         assert!(is_wrong_site(&commented), "comment: {commented:?}");
         let moved = svc
             .execute_transition(
+                session(&svc).await,
                 &demo_issue.site_id,
                 &demo_issue.key,
                 transition_request("21"),
@@ -3435,11 +3475,11 @@ mod tests {
         // Offline, a refused write is not kept as a draft of the active site either.
         svc.set_offline(true).await;
         assert!(is_wrong_site(
-            &svc.save_issue_patch(&demo_issue, patch.clone(), false)
+            &svc.save_issue_patch(session(&svc).await, &demo_issue, patch.clone(), false)
                 .await
         ));
         assert!(is_wrong_site(
-            &svc.add_comment(&demo_issue, "Meant for the demo issue")
+            &svc.add_comment(session(&svc).await, &demo_issue, "Meant for the demo issue")
                 .await
         ));
 
@@ -3473,11 +3513,12 @@ mod tests {
         live_issue.site_id = SiteId::new("example.atlassian.net");
 
         assert!(is_wrong_site(
-            &svc.add_comment(&live_issue, "Meant for the live issue")
+            &svc.add_comment(session(&svc).await, &live_issue, "Meant for the live issue")
                 .await
         ));
         assert!(is_wrong_site(
             &svc.save_issue_patch(
+                session(&svc).await,
                 &live_issue,
                 IssuePatch {
                     summary: Some("Meant for the live issue".into()),
@@ -3488,14 +3529,138 @@ mod tests {
             .await
         ));
         assert!(is_wrong_site(
-            &svc.execute_transition(&live_issue.site_id, &key, transition_request("21"))
-                .await
+            &svc.execute_transition(
+                session(&svc).await,
+                &live_issue.site_id,
+                &key,
+                transition_request("21")
+            )
+            .await
         ));
 
         let after = svc.load_issue_detail(&key).await.expect("detail");
         assert_eq!(after.issue.summary, before.issue.summary);
         assert_eq!(after.issue.status, before.issue.status);
         assert_eq!(after.comments.len(), before.comments.len());
+    }
+
+    /// Mounts write endpoints for `key` on `server` that must never be called.
+    async fn refuse_any_write_to(server: &MockServer, key: &str) {
+        for (verb, route) in [
+            ("PUT", format!("/rest/api/3/issue/{key}")),
+            ("POST", format!("/rest/api/3/issue/{key}/comment")),
+            ("POST", format!("/rest/api/3/issue/{key}/transitions")),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// Sends a save (normal and forced), a comment and a transition for `issue` under
+    /// `session`, and checks that each is refused as belonging to a site no longer active.
+    async fn assert_every_write_refused(
+        svc: &WorkspaceService,
+        session: Generation,
+        issue: &Issue,
+    ) {
+        let patch = IssuePatch {
+            summary: Some("Meant for the previous session".into()),
+            ..Default::default()
+        };
+        for force in [false, true] {
+            let saved = svc
+                .save_issue_patch(session, issue, patch.clone(), force)
+                .await;
+            assert!(is_wrong_site(&saved), "save (force {force}): {saved:?}");
+        }
+        let commented = svc
+            .add_comment(session, issue, "Meant for the previous session")
+            .await;
+        assert!(is_wrong_site(&commented), "comment: {commented:?}");
+        let moved = svc
+            .execute_transition(
+                session,
+                &issue.site_id,
+                &issue.key,
+                transition_request("21"),
+            )
+            .await;
+        assert!(is_wrong_site(&moved), "transition: {moved:?}");
+    }
+
+    #[tokio::test]
+    async fn a_write_loaded_under_one_account_is_refused_after_signing_in_as_another() {
+        let server = MockServer::start().await;
+        // The first sign-in is account A; every later one is LIVE_ACCOUNT (account B).
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-first",
+                "displayName": "First Developer"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _) = demo_service().await;
+        connect_to(&svc, &server).await;
+        let under_a = svc.connection_snapshot().await;
+        assert_eq!(under_a.site.account_id.as_str(), "acc-first");
+        let issue = live_baseline(&svc).await;
+
+        connect_to(&svc, &server).await;
+        let under_b = svc.connection_snapshot().await;
+        assert_eq!(under_b.site.account_id.as_str(), LIVE_ACCOUNT);
+        assert_eq!(under_b.site.site_id, issue.site_id, "the same site");
+        refuse_any_write_to(&server, LIVE_KEY).await;
+        let before = requests_for(&server, LIVE_KEY).await;
+
+        assert_every_write_refused(&svc, under_a.session, &issue).await;
+
+        assert_eq!(
+            requests_for(&server, LIVE_KEY).await,
+            before,
+            "nothing about the issue is sent as account B"
+        );
+        server.verify().await;
+    }
+
+    /// The port is not part of a site's ID: a Jira Cloud site is always on the default HTTPS
+    /// port, and the ID keys the site's cache and its token in the OS keyring. Two sites that
+    /// differ only by port are still different sessions, so a write loaded on one is refused
+    /// on the other.
+    #[tokio::test]
+    async fn a_write_loaded_on_one_port_is_refused_after_connecting_to_another_port() {
+        let first = MockServer::start().await;
+        let second = MockServer::start().await;
+        mount_live_handshake(&first).await;
+        mount_live_handshake(&second).await;
+        let (svc, _, _) = demo_service().await;
+        connect_to(&svc, &first).await;
+        let on_first = svc.connection_snapshot().await;
+        let issue = live_baseline(&svc).await;
+
+        connect_to(&svc, &second).await;
+        let on_second = svc.connection_snapshot().await;
+        assert_ne!(first.uri(), second.uri());
+        assert_eq!(
+            on_second.site.site_id, on_first.site.site_id,
+            "the site ID is the host, without the port"
+        );
+        refuse_any_write_to(&second, LIVE_KEY).await;
+
+        assert_every_write_refused(&svc, on_first.session, &issue).await;
+
+        assert_eq!(
+            requests_for(&second, LIVE_KEY).await,
+            0,
+            "nothing about the issue reaches the second port"
+        );
+        second.verify().await;
     }
 
     // ---------------------------------------------------------------------
@@ -3519,12 +3684,14 @@ mod tests {
         };
         for force in [false, true] {
             assert!(matches!(
-                svc.save_issue_patch(&baseline, patch.clone(), force).await,
+                svc.save_issue_patch(session(&svc).await, &baseline, patch.clone(), force)
+                    .await,
                 Err(JiraError::Offline { .. })
             ));
         }
         assert!(matches!(
             svc.execute_transition(
+                session(&svc).await,
                 &baseline.site_id,
                 &baseline.key,
                 TransitionRequest {
@@ -3537,7 +3704,8 @@ mod tests {
             Err(JiraError::Offline { .. })
         ));
         assert!(matches!(
-            svc.add_comment(&baseline, "Offline comment").await,
+            svc.add_comment(session(&svc).await, &baseline, "Offline comment")
+                .await,
             Err(JiraError::Offline { .. })
         ));
         assert!(matches!(
@@ -5434,6 +5602,7 @@ mod tests {
 
         // Another user changes the priority.
         svc.save_issue_patch(
+            session(&svc).await,
             &stale,
             IssuePatch {
                 priority_name: Some("Low".into()),
@@ -5449,7 +5618,10 @@ mod tests {
             priority_name: Some("Highest".into()),
             ..Default::default()
         };
-        match svc.save_issue_patch(&stale, patch.clone(), false).await {
+        match svc
+            .save_issue_patch(session(&svc).await, &stale, patch.clone(), false)
+            .await
+        {
             Err(JiraError::Conflict { fields, .. }) => {
                 assert_eq!(fields, vec!["priority".to_owned()]);
             }
@@ -5466,7 +5638,7 @@ mod tests {
 
         // Explicit overwrite applies the draft and clears it.
         let saved = svc
-            .save_issue_patch(&stale, patch, true)
+            .save_issue_patch(session(&svc).await, &stale, patch, true)
             .await
             .expect("forced save");
         assert_eq!(saved.summary, "My summary");
@@ -5489,6 +5661,7 @@ mod tests {
             .expect("detail")
             .issue;
         svc.save_issue_patch(
+            session(&svc).await,
             &stale,
             IssuePatch {
                 labels: Some(vec!["changed-elsewhere".into()]),
@@ -5501,6 +5674,7 @@ mod tests {
 
         let saved = svc
             .save_issue_patch(
+                session(&svc).await,
                 &stale,
                 IssuePatch {
                     summary: Some("Only summary".into()),
@@ -5560,7 +5734,10 @@ mod tests {
             ]),
             ..Default::default()
         };
-        match svc.save_issue_patch(&baseline, patch, false).await {
+        match svc
+            .save_issue_patch(session(&svc).await, &baseline, patch, false)
+            .await
+        {
             Err(JiraError::Conflict { fields, .. }) => {
                 assert_eq!(
                     fields,
@@ -5586,7 +5763,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        svc.save_issue_patch(&baseline, only_unchanged, false)
+        svc.save_issue_patch(session(&svc).await, &baseline, only_unchanged, false)
             .await
             .expect("no overlap with server changes");
         server.verify().await;
@@ -5665,7 +5842,10 @@ mod tests {
         ];
         for (patch, field) in rejected {
             for force in [false, true] {
-                match svc.save_issue_patch(&baseline, patch.clone(), force).await {
+                match svc
+                    .save_issue_patch(session(&svc).await, &baseline, patch.clone(), force)
+                    .await
+                {
                     Err(JiraError::Validation { field_errors, .. }) => {
                         assert!(
                             field_errors.contains_key(field),
@@ -5687,6 +5867,7 @@ mod tests {
 
         // Allowed values and editable fields go through.
         svc.save_issue_patch(
+            session(&svc).await,
             &baseline,
             IssuePatch {
                 priority_name: Some("High".into()),
@@ -5723,6 +5904,7 @@ mod tests {
 
         let err = svc
             .save_issue_patch(
+                session(&svc).await,
                 &baseline,
                 IssuePatch {
                     summary: Some("Unverified edit".into()),
@@ -5768,6 +5950,7 @@ mod tests {
 
         // Assignment uses PUT /assignee (Assign Issues permission), not the edit screen.
         svc.save_issue_patch(
+            session(&svc).await,
             &baseline,
             IssuePatch {
                 assignee_account_id: Some(Some(UserAccountId::new("acc-me"))),
@@ -5789,7 +5972,7 @@ mod tests {
         let before = request_count(&server).await;
 
         let unchanged = svc
-            .save_issue_patch(&baseline, IssuePatch::default(), false)
+            .save_issue_patch(session(&svc).await, &baseline, IssuePatch::default(), false)
             .await
             .expect("no-op");
         assert_eq!(unchanged, baseline);
@@ -5811,6 +5994,7 @@ mod tests {
 
         let err = svc
             .save_issue_patch(
+                session(&svc).await,
                 &baseline,
                 IssuePatch {
                     summary: Some("Keep me".into()),
@@ -5861,6 +6045,7 @@ mod tests {
 
         let err = svc
             .save_issue_patch(
+                session(&svc).await,
                 &baseline,
                 IssuePatch {
                     summary: Some("Maybe applied".into()),
@@ -5933,7 +6118,12 @@ mod tests {
 
         // "Done" (31) was offered earlier but has since disappeared from the workflow.
         match svc
-            .execute_transition(&live_site(), &key, transition_request("31"))
+            .execute_transition(
+                session(&svc).await,
+                &live_site(),
+                &key,
+                transition_request("31"),
+            )
             .await
         {
             Err(JiraError::Validation { message, .. }) => {
@@ -5942,9 +6132,14 @@ mod tests {
             other => panic!("expected a stale-transition validation error, got {other:?}"),
         }
 
-        svc.execute_transition(&live_site(), &key, transition_request("21"))
-            .await
-            .expect("still-available transition is posted");
+        svc.execute_transition(
+            session(&svc).await,
+            &live_site(),
+            &key,
+            transition_request("21"),
+        )
+        .await
+        .expect("still-available transition is posted");
         server.verify().await;
     }
 
@@ -5963,12 +6158,12 @@ mod tests {
             .issue;
 
         assert!(matches!(
-            svc.add_comment(&issue, "   \n ").await,
+            svc.add_comment(session(&svc).await, &issue, "   \n ").await,
             Err(JiraError::Validation { .. })
         ));
 
         let comment = svc
-            .add_comment(&issue, "  Looks good  ")
+            .add_comment(session(&svc).await, &issue, "  Looks good  ")
             .await
             .expect("comment");
         assert_eq!(comment.issue_id, issue.id);
@@ -5994,7 +6189,11 @@ mod tests {
         let (svc, storage, _, tenant) = connect_live(&server).await;
         let baseline = live_baseline(&svc).await;
 
-        assert!(svc.add_comment(&baseline, "Unsent reply").await.is_err());
+        assert!(
+            svc.add_comment(session(&svc).await, &baseline, "Unsent reply")
+                .await
+                .is_err()
+        );
         assert!(
             storage
                 .list_drafts_for_issue(&tenant, &baseline.id)
@@ -6152,7 +6351,7 @@ mod tests {
         issue.id = IssueId::new("50404");
 
         let comment = svc
-            .add_comment(&issue, "Posted once")
+            .add_comment(session(&svc).await, &issue, "Posted once")
             .await
             .expect("Jira accepted the comment");
         assert_eq!(comment.id.as_str(), "70001");
@@ -6187,7 +6386,7 @@ mod tests {
         override_issue_read(&server, ResponseTemplate::new(404)).await;
 
         let saved = svc
-            .save_issue_patch(&baseline, patch, true)
+            .save_issue_patch(session(&svc).await, &baseline, patch, true)
             .await
             .expect("Jira accepted the edit");
         assert_eq!(saved.key, baseline.key);
@@ -6221,6 +6420,7 @@ mod tests {
 
         let saved = svc
             .save_issue_patch(
+                session(&svc).await,
                 &baseline,
                 IssuePatch {
                     summary: Some("Renamed".into()),
@@ -6249,6 +6449,7 @@ mod tests {
 
         let moved = svc
             .execute_transition(
+                session(&svc).await,
                 &live_site(),
                 &IssueKey::new(LIVE_KEY),
                 transition_request("21"),
@@ -6283,6 +6484,7 @@ mod tests {
 
         let moved = svc
             .execute_transition(
+                session(&svc).await,
                 &live_site(),
                 &IssueKey::new(LIVE_KEY),
                 transition_request("21"),
@@ -6309,6 +6511,7 @@ mod tests {
 
         let moved = svc
             .execute_transition(
+                session(&svc).await,
                 &live_site(),
                 &IssueKey::new(LIVE_KEY),
                 transition_request("21"),
@@ -6538,8 +6741,12 @@ mod tests {
         );
         svc.set_offline(true).await;
         assert!(matches!(
-            svc.add_comment(&arch_124, "Demo draft kept across sites")
-                .await,
+            svc.add_comment(
+                session(svc).await,
+                &arch_124,
+                "Demo draft kept across sites"
+            )
+            .await,
             Err(JiraError::Offline { .. })
         ));
         svc.set_offline(false).await;
@@ -6668,11 +6875,16 @@ mod tests {
         let (svc, storage, _) = full_content_demo_service().await;
         let key = IssueKey::new("ARCH-124");
         let issue = svc.load_issue_detail(&key).await.expect("detail").issue;
-        svc.add_comment(&issue, "Demo note that must survive switching")
-            .await
-            .expect("comment");
+        svc.add_comment(
+            session(&svc).await,
+            &issue,
+            "Demo note that must survive switching",
+        )
+        .await
+        .expect("comment");
         let done = svc
             .execute_transition(
+                session(&svc).await,
                 &demo_tenant().site_id,
                 &key,
                 TransitionRequest {

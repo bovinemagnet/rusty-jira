@@ -296,6 +296,11 @@ pub struct WorkspaceView {
     /// Bumped whenever the workspace leaves a site (sign-out, connecting, switching to the
     /// demo), so results of reads and writes started for the old site are dropped.
     session_generation: Generation,
+    /// The service's session the shown issues were loaded under, sent with each write so the
+    /// service refuses it once the user has moved on ([`ConnectionSnapshot::session`]). Set
+    /// only when a site's workspace is loaded, never from a later snapshot, so issues still
+    /// shown from the previous session cannot borrow the next session's value.
+    service_session: Generation,
     /// In-flight read for each generation above, aborted when a newer request supersedes it.
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
@@ -403,6 +408,10 @@ pub struct WorkspaceView {
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
+    /// When set, a switch to the demo reports that the demo could not be seeded once the
+    /// service has switched, as when its cache cannot be written.
+    #[cfg(test)]
+    demo_seed_fails: bool,
 }
 
 impl WorkspaceView {
@@ -643,6 +652,7 @@ impl WorkspaceView {
             detail_generation: Generation::default(),
             search_generation: Generation::default(),
             session_generation: Generation::default(),
+            service_session: Generation::default(),
             list_task: None,
             detail_task: None,
             search_task: None,
@@ -717,6 +727,8 @@ impl WorkspaceView {
             stale_writes_dropped: 0,
             #[cfg(test)]
             stale_restores_dropped: 0,
+            #[cfg(test)]
+            demo_seed_fails: false,
         };
 
         view.bootstrap_load(None, window, cx);
@@ -1046,8 +1058,9 @@ impl WorkspaceView {
         self.session_generation != session
     }
 
-    /// Drops the result of a write sent for a site the workspace has since left. Its issue and
-    /// tab are gone, so nothing is shown; the in-flight mark went with the old site.
+    /// Drops the result of a write sent for a site the workspace has since left: a save,
+    /// comment or transition, a saved view, or a change to the site's settings. Its issue, tab
+    /// or screen is gone, so nothing is shown; the in-flight mark went with the old site.
     fn drop_stale_write(&mut self) {
         #[cfg(test)]
         {
@@ -1101,6 +1114,7 @@ impl WorkspaceView {
                             .update(cx, |s, cx| s.set_value(em, window, cx));
                     }
                 }
+                this.service_session = conn.session;
                 this.connection = Some(conn);
                 // A refused or failed listing is said in the sidebar, not left as an empty one.
                 let projects_error = match projects {
@@ -2041,12 +2055,18 @@ impl WorkspaceView {
         cx.notify();
 
         let session = self.session_generation;
+        let service_session = self.service_session;
         let svc = self.service.clone();
         let patch_clone = patch.clone();
         let baseline_clone = baseline.clone();
         let handle = self.run_write(async move {
-            svc.save_issue_patch(&baseline_clone, patch_clone, force_overwrite)
-                .await
+            svc.save_issue_patch(
+                service_session,
+                &baseline_clone,
+                patch_clone,
+                force_overwrite,
+            )
+            .await
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -2248,10 +2268,13 @@ impl WorkspaceView {
         cx.notify();
 
         let session = self.session_generation;
+        let service_session = self.service_session;
         let svc = self.service.clone();
         let key_clone = issue_key.clone();
-        let handle = self
-            .run_write(async move { svc.execute_transition(&site_id, &key_clone, request).await });
+        let handle = self.run_write(async move {
+            svc.execute_transition(service_session, &site_id, &key_clone, request)
+                .await
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -2305,8 +2328,10 @@ impl WorkspaceView {
         cx.notify();
 
         let session = self.session_generation;
+        let service_session = self.service_session;
         let svc = self.service.clone();
-        let handle = self.run_write(async move { svc.add_comment(&issue, &text).await });
+        let handle =
+            self.run_write(async move { svc.add_comment(service_session, &issue, &text).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -2788,6 +2813,7 @@ impl WorkspaceView {
             let joined = h.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(session) {
+                    this.drop_stale_write();
                     return;
                 }
                 let Some(snap) = this.task_output(joined) else {
@@ -3569,18 +3595,39 @@ impl WorkspaceView {
     }
 
     /// Switches to the built-in demo workspace, keeping the site's token and cache.
+    ///
+    /// A failure is reported, and the screen is reset anyway: seeding the demo comes after
+    /// the service has switched, so the previous site may already have been left. The
+    /// workspace then reloads whichever site is active.
     fn switch_to_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let svc = self.service.clone();
-        let h = self.run_tokio(async move { svc.switch_to_demo().await });
+        #[cfg(test)]
+        let seed_fails = self.demo_seed_fails;
+        let h = self.run_tokio(async move {
+            let switched = svc.switch_to_demo().await;
+            #[cfg(test)]
+            if seed_fails && switched.is_ok() {
+                return Err(JiraError::Storage(
+                    "the demo workspace's cache could not be written".into(),
+                ));
+            }
+            switched
+        });
         cx.spawn_in(window, async move |this, cx| {
             let joined = h.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let Some(Ok(_)) = this.task_output(joined) else {
+                let Some(res) = this.task_output(joined) else {
                     return;
                 };
                 this.close_overlay(window, cx);
                 this.leave_site(window, cx);
-                this.bootstrap_load(None, window, cx);
+                let failure = res.err().map(|e| {
+                    format!(
+                        "The demo workspace could not be fully opened. {}",
+                        e.actionable_message()
+                    )
+                });
+                this.bootstrap_load(failure, window, cx);
             });
         })
         .detach();
@@ -4863,40 +4910,7 @@ impl WorkspaceView {
                                         .items_center()
                                         .child("Save")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let name = this
-                                                .save_view_name_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_owned();
-                                            let jql =
-                                                this.jql_input.read(cx).value().trim().to_owned();
-                                            if name.is_empty() || jql.is_empty() {
-                                                return;
-                                            }
-                                            let svc = this.service.clone();
-                                            let h = this.run_tokio(async move {
-                                                let _ = svc.save_view(&name, &jql, None).await;
-                                                svc.list_saved_views().await.unwrap_or_default()
-                                            });
-                                            cx.spawn_in(window, async move |this, cx| {
-                                                let joined = h.await;
-                                                let _ = this.update_in(cx, |this, window, cx| {
-                                                    let Some(views) = this.task_output(joined)
-                                                    else {
-                                                        return;
-                                                    };
-                                                    this.saved_views = views;
-                                                    this.save_view_name_input
-                                                        .update(cx, |s, cx| {
-                                                            s.set_value("", window, cx)
-                                                        });
-                                                    this.toast_banner =
-                                                        Some("Saved search view.".into());
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
+                                            this.save_view_from_inputs(window, cx)
                                         })),
                                 ),
                         )
@@ -8124,6 +8138,39 @@ impl WorkspaceView {
         )
     }
 
+    /// Saves the JQL typed in the query bar as a view named in the view-name field.
+    fn save_view_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.save_view_name_input.read(cx).value().trim().to_owned();
+        let jql = self.jql_input.read(cx).value().trim().to_owned();
+        if name.is_empty() || jql.is_empty() {
+            return;
+        }
+        let session = self.session_generation;
+        let svc = self.service.clone();
+        let h = self.run_tokio(async move {
+            let _ = svc.save_view(&name, &jql, None).await;
+            svc.list_saved_views().await.unwrap_or_default()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = h.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    this.drop_stale_write();
+                    return;
+                }
+                let Some(views) = this.task_output(joined) else {
+                    return;
+                };
+                this.saved_views = views;
+                this.save_view_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                this.toast_banner = Some("Saved search view.".into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Applies the cache policy picked in Settings to the active site.
     fn choose_cache_policy(
         &mut self,
@@ -8138,6 +8185,7 @@ impl WorkspaceView {
             allow_offline_reads: self.settings_allow_offline,
             ..Default::default()
         };
+        let session = self.session_generation;
         let svc = self.service.clone();
         let h = self.run_tokio(async move {
             let _ = svc.update_cache_config(cfg).await;
@@ -8146,6 +8194,10 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = h.await;
             let _ = this.update_in(cx, |this, _, cx| {
+                if this.left_site_since(session) {
+                    this.drop_stale_write();
+                    return;
+                }
                 let Some(cov) = this.task_output(joined) else {
                     return;
                 };
@@ -13688,6 +13740,58 @@ mod tests {
         });
     }
 
+    /// Comments posted to `server`, as opposed to the comment reads of an issue load.
+    fn comments_posted(demo: &DemoWorkspace, server: &wiremock::MockServer) -> usize {
+        demo.runtime
+            .block_on(server.received_requests())
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/comment"))
+            .count()
+    }
+
+    /// Reconnecting to the same site starts a new session, as signing in there as another
+    /// account does, so a comment typed before it and held until after it is not sent.
+    #[gpui::test]
+    fn a_comment_held_across_reconnecting_to_the_same_site_is_not_sent(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+        type_comment(&mut demo, "Typed in the previous session");
+        let gate = hold_writes(&mut demo);
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        assert_eq!(writes_sent(&mut demo), 1);
+
+        let session = demo.read(|view| view.session_generation);
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+        demo.update_in(|view, window, cx| view.connect_jira_from_settings(window, cx));
+        demo.run_until("the site to load again", move |view| {
+            view.session_generation != session
+                && view.busy_label.is_none()
+                && view.listed_request.is_some()
+        });
+        demo.update(|view| {
+            view.toast_banner = None;
+            view.error_banner = None;
+        });
+        release_and_settle(&mut demo, &gate);
+
+        assert_eq!(
+            comments_posted(&demo, &server),
+            0,
+            "the comment was sent in the new session"
+        );
+        assert_eq!(demo.read(|view| view.stale_writes_dropped), 1);
+    }
+
     #[gpui::test]
     fn a_comment_answered_after_signing_out_is_not_shown(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
@@ -15472,6 +15576,130 @@ mod tests {
             assert_eq!(view.issues_source, DataSource::LocalCache);
             assert!(!view.issues.is_empty());
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Late results of settings and saved views, and a failed switch to the demo (issue #48)
+    // -------------------------------------------------------------------------
+
+    /// Runs `start`, then leaves the site in the same update, as a site switch that finishes
+    /// before `start`'s result arrives. Waits for that result to be dropped, or to be applied
+    /// as `applied` shows, and fails unless it was dropped.
+    fn start_then_leave_site(
+        demo: &mut DemoWorkspace,
+        start: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+        applied: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let dropped = demo.read(|view| view.stale_writes_dropped);
+        demo.update_in(|view, window, cx| {
+            start(view, window, cx);
+            view.leave_site(window, cx);
+        });
+        demo.run_until("the late result to arrive", move |view| {
+            view.stale_writes_dropped > dropped || applied(view)
+        });
+        assert_eq!(
+            demo.read(|view| view.stale_writes_dropped),
+            dropped + 1,
+            "the result for the site left was applied"
+        );
+    }
+
+    #[gpui::test]
+    fn a_view_saved_before_a_site_switch_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.save_view_name_input
+                .update(cx, |s, cx| s.set_value("Saved on the old site", window, cx));
+            view.jql_input
+                .update(cx, |s, cx| s.set_value("project = ARCH", window, cx));
+        });
+
+        start_then_leave_site(
+            &mut demo,
+            |view, window, cx| view.save_view_from_inputs(window, cx),
+            |view| view.toast_banner.as_deref() == Some("Saved search view."),
+        );
+
+        demo.read(|view| {
+            assert!(
+                view.saved_views.is_empty(),
+                "the old site's views are listed"
+            );
+            assert_ne!(view.toast_banner.as_deref(), Some("Saved search view."));
+        });
+    }
+
+    #[gpui::test]
+    fn a_cache_policy_chosen_before_a_site_switch_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        start_then_leave_site(
+            &mut demo,
+            |view, window, cx| {
+                view.choose_cache_policy(CachePolicy::FullSelectedProjects, window, cx)
+            },
+            |view| view.coverage.is_some(),
+        );
+
+        demo.read(|view| {
+            assert!(view.coverage.is_none(), "the old site's coverage is shown");
+            assert!(
+                !view
+                    .toast_banner
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Cache policy")),
+                "{:?}",
+                view.toast_banner
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn going_offline_before_a_site_switch_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        start_then_leave_site(
+            &mut demo,
+            |view, window, cx| view.set_network_offline(true, window, cx),
+            |view| view.connection.as_ref().is_some_and(|c| c.offline),
+        );
+
+        assert!(
+            demo.read(|view| view.connection.as_ref().is_some_and(|c| !c.offline)),
+            "the old site's offline snapshot was applied"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_switch_to_the_demo_is_reported_and_leaves_nothing_of_the_site(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+        assert!(!non_demo_state(&mut demo).is_empty());
+
+        demo.update(|view| view.demo_seed_fails = true);
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        wait_for_demo_loaded(&mut demo);
+
+        assert_eq!(non_demo_state(&mut demo), Vec::<String>::new());
+        let error = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(error.contains("demo workspace"), "{error}");
     }
 
     // -------------------------------------------------------------------------
