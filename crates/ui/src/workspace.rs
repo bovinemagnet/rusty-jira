@@ -635,9 +635,6 @@ impl WorkspaceView {
             });
         });
 
-        let mut expanded_projects = HashSet::new();
-        expanded_projects.insert(ProjectKey::new("ARCH"));
-
         let focus_handle = cx.focus_handle();
         let app_menu = cx.new(|_| AppMenu::new(focus_handle.clone()));
 
@@ -652,7 +649,7 @@ impl WorkspaceView {
             coverage: None,
             sidebar_collapsed: false,
             last_project_key: None,
-            expanded_projects,
+            expanded_projects: HashSet::new(),
             density: ListDensity::Compact,
             theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
@@ -671,10 +668,8 @@ impl WorkspaceView {
             saved_views: Vec::new(),
             recent_issues: Vec::new(),
             favourite_keys: Vec::new(),
-            active_view: ActiveView::Project {
-                key: ProjectKey::new("ARCH"),
-                preset: ProjectPreset::All,
-            },
+            // No project is listed until the start-up load delivers; it then opens the first.
+            active_view: ActiveView::MyWork,
             status_filter: "All".into(),
             type_filter: "All".into(),
             show_jql_bar: false,
@@ -887,16 +882,14 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn active_project_key(&self) -> ProjectKey {
+    /// The project a sync acts on: the one on screen, else the first listed as a stand-in;
+    /// `None` when no project is listed.
+    fn active_project_key(&self) -> Option<ProjectKey> {
         match &self.active_view {
             ActiveView::Project { key, .. }
             | ActiveView::Releases(key)
-            | ActiveView::Hierarchy(key) => key.clone(),
-            _ => self
-                .projects
-                .first()
-                .map(|p| p.key.clone())
-                .unwrap_or_else(|| ProjectKey::new("ARCH")),
+            | ActiveView::Hierarchy(key) => Some(key.clone()),
+            _ => self.projects.first().map(|p| p.key.clone()),
         }
     }
 
@@ -1765,13 +1758,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         // If opening a ticket from Releases or Hierarchy, switch back to Issues workspace
-        if matches!(
-            self.active_view,
-            ActiveView::Releases(_) | ActiveView::Hierarchy(_)
-        ) {
-            let pk = self.active_project_key();
+        if let ActiveView::Releases(pk) | ActiveView::Hierarchy(pk) = &self.active_view {
             self.active_view = ActiveView::Project {
-                key: pk,
+                key: pk.clone(),
                 preset: ProjectPreset::All,
             };
             if self.issues.is_empty() {
@@ -2790,7 +2779,13 @@ impl WorkspaceView {
     /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
     /// say.
     fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let project_key = self.active_project_key();
+        let Some(project_key) = self.active_project_key() else {
+            self.toast_banner = Some(
+                "No project is selected, so there is nothing to sync. Open a project first.".into(),
+            );
+            cx.notify();
+            return;
+        };
         self.busy_label = Some(if full {
             format!("Full resync of {project_key}…")
         } else {
@@ -2803,8 +2798,8 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
-        // Away from a project's screens the key synced is a stand-in, and may not be a project
-        // at all; only one listed before can have been removed.
+        // Away from a project's screens the key synced is a stand-in, the first one listed;
+        // only a project listed before can have been removed.
         let listed_before = self.projects.iter().any(|p| p.key == project_key);
         let handle = self.run_tokio(async move {
             // A complete listing removes from this device the projects Jira no longer lists,
@@ -16272,7 +16267,7 @@ mod tests {
         connect_from_settings(&mut demo, &server);
         assert_eq!(
             demo.read(|view| view.active_project_key()),
-            ProjectKey::new("ARCH")
+            Some(ProjectKey::new("ARCH"))
         );
         // Jira now lists only another project, and none of ARCH's issues.
         demo.runtime.block_on(
@@ -16369,6 +16364,79 @@ mod tests {
             let toast = view.toast_banner.clone().unwrap_or_default();
             assert!(!toast.contains("no longer available"), "{toast}");
         });
+    }
+
+    #[gpui::test]
+    fn with_no_project_listed_sync_says_so_and_asks_jira_nothing(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        // The site lists no projects at all.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "values": [], "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(&server),
+        );
+        connect_from_settings(&mut demo, &server);
+        assert_eq!(demo.read(|view| view.active_project_key()), None);
+        let requests = |demo: &DemoWorkspace| {
+            demo.runtime
+                .block_on(server.received_requests())
+                .unwrap_or_default()
+                .len()
+        };
+        let before = requests(&demo);
+
+        for full in [false, true] {
+            demo.update(|view| view.toast_banner = None);
+            demo.update_in(|view, window, cx| view.run_sync(full, window, cx));
+            demo.run_until("the sync to end", |view| view.busy_label.is_none());
+
+            let toast = demo.read(|view| view.toast_banner.clone().unwrap_or_default());
+            assert!(toast.contains("No project is selected"), "{toast}");
+        }
+        assert_eq!(requests(&demo), before, "Jira was asked to sync a project");
+    }
+
+    #[gpui::test]
+    fn before_the_workspace_loads_no_project_is_taken_as_selected(cx: &mut TestAppContext) {
+        let runtime = DemoWorkspace::runtime(cx);
+        let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+        let service = Arc::new(
+            runtime
+                .block_on(WorkspaceService::bootstrap(
+                    storage,
+                    Arc::new(InMemoryCredentialStore::new()),
+                ))
+                .expect("bootstrap demo workspace"),
+        );
+        // Holding the one Tokio worker keeps the start-up load from delivering.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("tokio worker held");
+
+        let (view, vcx) = open_view(cx, service, runtime.handle().clone());
+        let (projects, key) = vcx.update(|_, cx| {
+            let view = view.read(cx);
+            (view.projects.len(), view.active_project_key())
+        });
+        drop(release_tx);
+
+        assert_eq!(projects, 0, "the projects are not listed yet");
+        assert_eq!(key, None);
     }
 
     #[gpui::test]
