@@ -30,6 +30,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub enum JiraAuth {
@@ -49,6 +50,40 @@ impl std::fmt::Debug for JiraAuth {
                 .debug_struct("OAuthBearer")
                 .field("access_token", &"[REDACTED]")
                 .finish(),
+        }
+    }
+}
+
+/// The `Authorization` value for `auth`. Each buffer that holds the credential is sized
+/// before it is filled, so none is reallocated and leaves a copy behind, and each is wiped
+/// when dropped. The `HeaderValue` built from it is a copy the HTTP client owns; it is marked
+/// sensitive but not wiped.
+fn authorization_value(auth: &JiraAuth) -> Result<Zeroizing<Vec<u8>>, JiraError> {
+    let too_long = || JiraError::InvalidConfiguration("credentials are too long".into());
+    match auth {
+        JiraAuth::PersonalBasic { email, token } => {
+            let secret = token.expose().as_bytes();
+            let mut raw = Zeroizing::new(Vec::with_capacity(email.len() + 1 + secret.len()));
+            raw.extend_from_slice(email.as_bytes());
+            raw.push(b':');
+            raw.extend_from_slice(secret);
+
+            const PREFIX: &[u8] = b"Basic ";
+            let encoded_len = base64::encoded_len(raw.len(), true).ok_or_else(too_long)?;
+            let mut value = Zeroizing::new(vec![0u8; PREFIX.len() + encoded_len]);
+            value[..PREFIX.len()].copy_from_slice(PREFIX);
+            base64::engine::general_purpose::STANDARD
+                .encode_slice(raw.as_slice(), &mut value[PREFIX.len()..])
+                .map_err(|_| too_long())?;
+            Ok(value)
+        }
+        JiraAuth::OAuthBearer { access_token } => {
+            const PREFIX: &[u8] = b"Bearer ";
+            let secret = access_token.expose().as_bytes();
+            let mut value = Zeroizing::new(Vec::with_capacity(PREFIX.len() + secret.len()));
+            value.extend_from_slice(PREFIX);
+            value.extend_from_slice(secret);
+            Ok(value)
         }
     }
 }
@@ -208,19 +243,10 @@ impl JiraCloudClient {
     }
 
     fn auth_header(&self) -> Result<HeaderValue, JiraError> {
-        let value = match &self.auth {
-            JiraAuth::PersonalBasic { email, token } => {
-                let raw = format!("{email}:{}", token.expose());
-                let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
-                format!("Basic {encoded}")
-            }
-            JiraAuth::OAuthBearer { access_token } => {
-                format!("Bearer {}", access_token.expose())
-            }
-        };
-        let mut hv = HeaderValue::from_str(&value).map_err(|_| {
-            JiraError::InvalidConfiguration("invalid auth header characters".into())
-        })?;
+        let invalid = || JiraError::InvalidConfiguration("invalid auth header characters".into());
+        let value = authorization_value(&self.auth)?;
+        let text = std::str::from_utf8(&value).map_err(|_| invalid())?;
+        let mut hv = HeaderValue::from_str(text).map_err(|_| invalid())?;
         hv.set_sensitive(true);
         Ok(hv)
     }
@@ -4013,6 +4039,35 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     // ---------------------------------------------------------------------
     // Authentication, redirects and URL safety
     // ---------------------------------------------------------------------
+
+    #[test]
+    fn the_authorization_value_is_built_in_a_buffer_wiped_on_drop() {
+        // Credentials of every length modulo 3, so each padding case is built in place.
+        for token in ["tok", "toke", "token"] {
+            let auth = JiraAuth::PersonalBasic {
+                email: "dev@example.com".into(),
+                token: SecretToken::new(token),
+            };
+            let expected = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("dev@example.com:{token}"))
+            );
+            let value: zeroize::Zeroizing<Vec<u8>> =
+                authorization_value(&auth).expect("authorization value");
+            assert_eq!(value.as_slice(), expected.as_bytes());
+        }
+        let bearer = JiraAuth::OAuthBearer {
+            access_token: SecretToken::new("oauth-access"),
+        };
+        let value = authorization_value(&bearer).expect("authorization value");
+        assert_eq!(value.as_slice(), b"Bearer oauth-access");
+
+        let header = test_client("https://example.atlassian.net")
+            .auth_header()
+            .expect("header");
+        assert!(header.is_sensitive());
+    }
 
     #[tokio::test]
     async fn sends_basic_auth_for_personal_tokens_and_bearer_for_oauth() {
