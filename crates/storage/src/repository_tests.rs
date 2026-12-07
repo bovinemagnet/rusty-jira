@@ -3759,3 +3759,64 @@ fn every_connection_to_a_memory_database_gets_the_same_settings() {
         .expect("second connection");
     assert_connection_settings(&second, false);
 }
+
+/// Connections opened to an in-memory storage share its database, so pooled readers and a
+/// writer can use one in tests (ADR-011).
+#[test]
+fn connections_to_a_memory_database_see_each_others_committed_writes() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Shared ticket", None)],
+    );
+
+    let second = storage
+        .location
+        .open_connection()
+        .expect("second connection");
+    let summary: String = second
+        .query_row(
+            "SELECT summary FROM issues WHERE issue_key = 'ARCH-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the second connection reads the first's write");
+    assert_eq!(summary, "Shared ticket");
+
+    second
+        .execute(
+            "UPDATE issues SET summary = 'Changed elsewhere' WHERE issue_key = 'ARCH-1'",
+            [],
+        )
+        .expect("update from the second connection");
+    assert_eq!(
+        storage
+            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .map(|i| i.summary),
+        Some("Changed elsewhere".to_owned())
+    );
+}
+
+/// Each in-memory storage has a database of its own.
+#[test]
+fn separate_memory_databases_do_not_share_data() {
+    let one = SqliteStorage::open_in_memory().expect("one");
+    let two = SqliteStorage::open_in_memory().expect("two");
+    let t = tenant(&one, "acc", "site");
+    upsert(
+        &one,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Only in one", None)],
+    );
+
+    assert!(two.list_account_sites().expect("sites").is_empty());
+    assert_eq!(
+        two.get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .map(|i| i.key),
+        None
+    );
+}

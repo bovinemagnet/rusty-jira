@@ -13,6 +13,7 @@ use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -164,11 +165,23 @@ impl MatchSql {
 enum DatabaseLocation {
     /// A database file, kept in WAL mode.
     File(PathBuf),
-    /// An in-memory database.
-    Memory,
+    /// An in-memory database, named by its `file:/…?vfs=memdb` URI. The memdb VFS shares it
+    /// between every connection in this process that opens the same URI and frees it when the
+    /// last one closes. It cannot use WAL, so a commit waits for active readers.
+    Memory(String),
 }
 
 impl DatabaseLocation {
+    /// A memory database no other storage in this process uses.
+    fn new_memory() -> Self {
+        static NEXT_MEMORY_DATABASE: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT_MEMORY_DATABASE.fetch_add(1, Ordering::Relaxed);
+        Self::Memory(format!(
+            "file:/rusty-jira-{}-{number}?vfs=memdb",
+            std::process::id()
+        ))
+    }
+
     /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
     fn is_file(&self) -> bool {
         matches!(self, Self::File(_))
@@ -183,7 +196,7 @@ impl DatabaseLocation {
         let conn = match self {
             Self::File(path) => Connection::open(path)
                 .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?,
-            Self::Memory => Connection::open_in_memory()
+            Self::Memory(uri) => Connection::open(uri)
                 .map_err(|e| JiraError::Storage(format!("open in-memory sqlite: {e}")))?,
         };
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -252,8 +265,10 @@ impl SqliteStorage {
         Ok(storage)
     }
 
+    /// Opens a new, empty in-memory database of its own, named uniquely so that further
+    /// connections to it can be opened (ADR-011). It is freed when its last connection closes.
     pub fn open_in_memory() -> Result<Self, JiraError> {
-        Self::initialize(DatabaseLocation::Memory)
+        Self::initialize(DatabaseLocation::new_memory())
     }
 
     fn initialize(location: DatabaseLocation) -> Result<Self, JiraError> {
