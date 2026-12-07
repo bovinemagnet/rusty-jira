@@ -4694,6 +4694,7 @@ impl WorkspaceView {
             (SortField::Key, SortDirection::Asc) => "Sort: Key ↑",
             _ => "Sort: Updated ↓",
         };
+        let chips_reason = list_chips_unavailable_reason(&self.active_view);
 
         // Only the rows in view are built, straight from the cached filter result.
         let row_mono = mono.clone();
@@ -4937,47 +4938,85 @@ impl WorkspaceView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .child(filter_chip(
-                                "chip-status",
-                                &chip_label("Status", &self.status_filter),
-                                self.status_filter != "All",
-                                pal,
-                                cx.listener(|this, _, window, cx| {
-                                    this.status_filter = match this.status_filter.as_str() {
-                                        "All" => "In Progress".into(),
-                                        "In Progress" => "To Do".into(),
-                                        "To Do" => "In Review".into(),
-                                        "In Review" => "Done".into(),
-                                        _ => "All".into(),
-                                    };
-                                    this.load_active_view(None, window, cx);
-                                }),
-                            ))
-                            .child(filter_chip(
-                                "chip-type",
-                                &chip_label("Type", &self.type_filter),
-                                self.type_filter != "All",
-                                pal,
-                                cx.listener(|this, _, window, cx| {
-                                    this.type_filter = match this.type_filter.as_str() {
-                                        "All" => "Story".into(),
-                                        "Story" => "Bug".into(),
-                                        "Bug" => "Task".into(),
-                                        "Task" => "Epic".into(),
-                                        _ => "All".into(),
-                                    };
-                                    this.load_active_view(None, window, cx);
-                                }),
-                            ))
-                            .child(filter_chip(
-                                "chip-jql",
-                                "JQL",
-                                self.show_jql_bar,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_jql_bar = !this.show_jql_bar;
-                                    cx.notify();
-                                }),
+                            .when(chips_reason.is_none(), |row| {
+                                row.child(div().debug_selector(|| "chip-status".to_owned()).child(
+                                    filter_chip(
+                                        "chip-status",
+                                        &chip_label("Status", &self.status_filter),
+                                        self.status_filter != "All",
+                                        pal,
+                                        cx.listener(|this, _, window, cx| {
+                                            if list_chips_unavailable_reason(&this.active_view)
+                                                .is_some()
+                                            {
+                                                return;
+                                            }
+                                            this.status_filter = match this.status_filter.as_str() {
+                                                "All" => "In Progress".into(),
+                                                "In Progress" => "To Do".into(),
+                                                "To Do" => "In Review".into(),
+                                                "In Review" => "Done".into(),
+                                                _ => "All".into(),
+                                            };
+                                            this.load_active_view(None, window, cx);
+                                        }),
+                                    ),
+                                ))
+                                .child(
+                                    div().debug_selector(|| "chip-type".to_owned()).child(
+                                        filter_chip(
+                                            "chip-type",
+                                            &chip_label("Type", &self.type_filter),
+                                            self.type_filter != "All",
+                                            pal,
+                                            cx.listener(|this, _, window, cx| {
+                                                if list_chips_unavailable_reason(&this.active_view)
+                                                    .is_some()
+                                                {
+                                                    return;
+                                                }
+                                                this.type_filter = match this.type_filter.as_str() {
+                                                    "All" => "Story".into(),
+                                                    "Story" => "Bug".into(),
+                                                    "Bug" => "Task".into(),
+                                                    "Task" => "Epic".into(),
+                                                    _ => "All".into(),
+                                                };
+                                                this.load_active_view(None, window, cx);
+                                            }),
+                                        ),
+                                    ),
+                                )
+                            })
+                            .when_some(chips_reason, |row, reason| {
+                                row.child(
+                                    div()
+                                        .id("list-chips-project-only")
+                                        .debug_selector(|| "list-chips-project-only".to_owned())
+                                        .aria_label("Status, type and sort")
+                                        .aria_description(reason)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(reason).build(window, cx)
+                                        })
+                                        .h(px(26.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child("Status, type and sort: project lists only"),
+                                )
+                            })
+                            .child(div().debug_selector(|| "chip-jql".to_owned()).child(
+                                filter_chip(
+                                    "chip-jql",
+                                    "JQL",
+                                    self.show_jql_bar,
+                                    pal,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_jql_bar = !this.show_jql_bar;
+                                        cx.notify();
+                                    }),
+                                ),
                             ))
                             // Fills the space before Sort, so it never wraps the row.
                             .child(
@@ -4987,31 +5026,39 @@ impl WorkspaceView {
                                     .min_w(px(72.0))
                                     .child(Input::new(&self.local_filter_input).small()),
                             )
-                            .child(
-                                div()
-                                    .id("sort-cycle")
-                                    .h(px(26.0))
-                                    .px_2()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_secondary)
-                                    .child(sort_label)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.sort = match this.sort {
-                                            (SortField::Updated, _) => {
-                                                (SortField::Priority, SortDirection::Desc)
+                            .when(chips_reason.is_none(), |row| {
+                                row.child(
+                                    div()
+                                        .id("sort-cycle")
+                                        .debug_selector(|| "sort-cycle".to_owned())
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_secondary)
+                                        .child(sort_label)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if list_chips_unavailable_reason(&this.active_view)
+                                                .is_some()
+                                            {
+                                                return;
                                             }
-                                            (SortField::Priority, _) => {
-                                                (SortField::Key, SortDirection::Asc)
-                                            }
-                                            _ => (SortField::Updated, SortDirection::Desc),
-                                        };
-                                        this.load_active_view(None, window, cx);
-                                    })),
-                            )
+                                            this.sort = match this.sort {
+                                                (SortField::Updated, _) => {
+                                                    (SortField::Priority, SortDirection::Desc)
+                                                }
+                                                (SortField::Priority, _) => {
+                                                    (SortField::Key, SortDirection::Asc)
+                                                }
+                                                _ => (SortField::Updated, SortDirection::Desc),
+                                            };
+                                            this.load_active_view(None, window, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("density-toggle")
@@ -9118,6 +9165,24 @@ fn local_filter_placeholder() -> String {
     format!("Filter ({})", shortcut_label("secondary-f"))
 }
 
+/// Why the Status, Type and Sort chips do not apply to `view`, or `None` on a project list,
+/// the only list they narrow and order. My Work, saved views and custom JQL are read with
+/// their own JQL, whose clauses and `ORDER BY` are not rewritten; Recent and Favourites are
+/// kept on this device in their own order.
+fn list_chips_unavailable_reason(view: &ActiveView) -> Option<&'static str> {
+    match view {
+        ActiveView::Project { .. } | ActiveView::Releases(_) | ActiveView::Hierarchy(_) => None,
+        ActiveView::MyWork | ActiveView::SavedView { .. } | ActiveView::CustomJql(_) => Some(
+            "Status, type and sort apply to project lists only. This list is read with its own \
+             JQL query, which sets what it shows and its order.",
+        ),
+        ActiveView::Recent | ActiveView::Favourites => Some(
+            "Status, type and sort apply to project lists only. This list is kept on this \
+             device, in its own order.",
+        ),
+    }
+}
+
 /// A filter chip's label: just `{name} ▾` while it filters nothing, as in the design, and
 /// `{name}: {value} ▾` once it does.
 fn chip_label(name: &str, value: &str) -> String {
@@ -10223,6 +10288,65 @@ mod tests {
             row.size.height < px(40.0),
             "the chip row should stay on one line, not {:?}",
             row.size.height
+        );
+    }
+
+    #[test]
+    fn status_type_and_sort_chips_apply_to_project_lists_only() {
+        let project = ActiveView::Project {
+            key: ProjectKey::new("ARCH"),
+            preset: ProjectPreset::All,
+        };
+        assert_eq!(list_chips_unavailable_reason(&project), None);
+        for view in [
+            ActiveView::MyWork,
+            ActiveView::Recent,
+            ActiveView::Favourites,
+            ActiveView::SavedView {
+                id: SavedViewId::new("v1"),
+                name: "Mine".into(),
+                jql: "assignee = currentUser()".into(),
+            },
+            ActiveView::CustomJql("project = ARCH".into()),
+        ] {
+            let reason = list_chips_unavailable_reason(&view);
+            assert!(
+                reason.is_some_and(|r| r.contains("project lists")),
+                "{view:?}: {reason:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn on_my_work_the_type_chip_is_replaced_by_its_reason(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(rendered(&mut demo, "chip-type"), "shown on a project list");
+        assert!(!rendered(&mut demo, "list-chips-project-only"));
+
+        demo.update_in(|view, window, cx| {
+            view.type_filter = "Bug".into();
+            view.select_my_work(window, cx);
+        });
+        demo.run_until("My Work to be listed", |view| {
+            view.busy_label.is_none()
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::MyWork)
+        });
+
+        for chip in ["chip-status", "chip-type", "sort-cycle"] {
+            assert!(!rendered(&mut demo, chip), "{chip} is shown on My Work");
+        }
+        assert!(rendered(&mut demo, "list-chips-project-only"));
+        assert!(
+            rendered(&mut demo, "chip-jql"),
+            "the JQL chip still applies"
+        );
+        assert!(
+            rendered(&mut demo, "local-filter"),
+            "the filter still applies"
         );
     }
 

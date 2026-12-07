@@ -247,6 +247,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now be chosen. If the edit screen has no priority, or the priorities cannot be read, the
   picker says so instead of offering any. The check against the edit screen before saving is
   unchanged.
+- The Status, Type and Sort chips are shown only on project lists, the only lists they change
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). On My Work, saved views,
+  custom JQL, Recent and Favourites they could be clicked but did nothing; there, the chip row
+  now says "Status, type and sort: project lists only", with the reason in its tooltip and
+  accessible description. The JQL chip and the local filter still work on every list.
 
 ### Security
 
