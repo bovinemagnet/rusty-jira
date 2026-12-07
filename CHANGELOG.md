@@ -102,6 +102,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transition for an issue loaded from a site other than the active one is refused before
   anything is sent, so it can no longer reach the issue with the same key on another site
   ([#15](https://github.com/bovinemagnet/rusty-jira/issues/15)).
+- A save, comment or transition is now also refused, before anything is sent, if you have
+  connected, signed out or switched since its issue was loaded. This covers signing in to the
+  same site as another account, and a site on the same host with another port. A saved view,
+  the Network switch and the cache policy no longer show their result once you have moved to
+  another site. A switch to the demo workspace that fails is now reported, and nothing of the
+  previous site stays on screen
+  ([#48](https://github.com/bovinemagnet/rusty-jira/issues/48)).
 - The cache policy and the offline-reads setting now apply to every read. Offline, quick lookup
   (including the recent issues it shows for an empty query), content search and the recent issues
   list are refused when offline reads are off, and nothing is read from a `Disabled` cache. When Jira cannot list
@@ -208,6 +215,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   resync removes the project on screen, the workspace moves to the first project left, or My
   Work, and says why
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
+- A version dated far in the future or past, such as 9999-12-31 for "someday", no longer makes
+  the Releases timeline draw one tick for every month in between (about 95,000 for 9999). The
+  timeline covers today and the dates within ten years of it. A version outside that range is
+  drawn at the edge, with its real start or release date written next to its name. The timeline
+  draws at most 36 ticks: every month up to three years, then every few months, labelled with the
+  year, or every few years. Versions without a release date no longer take a lane, so the dated
+  versions' bars sit in consecutive rows inside the timeline. Dates at the very limits of the
+  calendar no longer crash the view
+  ([#30](https://github.com/bovinemagnet/rusty-jira/issues/30)).
 - A 4xx answer from Jira other than 400, 401, 403, 404, 408, 425 or 429 (for example 405, 409,
   410 or 422) is no longer treated as a temporary failure and sent three times: it is reported
   once as a refused request with Jira's message. A TLS failure, such as a certificate that is
