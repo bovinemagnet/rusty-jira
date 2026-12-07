@@ -348,7 +348,7 @@ impl WorkspaceService {
             .sync_projects(&tenant, site.cache_config.policy, &gateway, &cancel)
             .await;
 
-        info!(site = %site.display_name, user = %identity.display_name, "connected to Jira Cloud");
+        info!("connected to Jira Cloud");
         Ok(ConnectionSnapshot {
             site,
             identity,
@@ -480,20 +480,35 @@ impl WorkspaceService {
 
     /// Clears OS credentials, local cache, FTS5 index, and drafts for the active site (FR-15).
     /// Purging a live site returns to the demo workspace; purging the demo reseeds it.
+    ///
+    /// Every step is attempted even if an earlier one fails, so a locked keyring never leaves
+    /// the site's data on disk or the site active. The first failure is returned afterwards;
+    /// a keyring failure says that the stored token may remain.
     pub async fn sign_out_and_purge(&self) -> Result<(), JiraError> {
         let (tenant, is_demo) = {
             let s = self.session.read().await;
             (s.site.tenant_key(), s.is_demo)
         };
-        self.credentials.purge_tenant(&tenant)?;
-        self.storage.purge_tenant(&tenant, !is_demo)?;
-        if is_demo {
-            // Reseed so the demo workspace stays usable after its cache is purged.
-            self.seed_demo_cache().await?;
+        // Leave the site before purging it, so no new request reads or caches its data.
+        let switched = if is_demo {
+            Ok(())
         } else {
-            let _ = self.switch_to_demo().await?;
-        }
-        Ok(())
+            self.switch_to_demo().await.map(|_| ())
+        };
+        let purged = self.storage.purge_tenant(&tenant, !is_demo);
+        let forgotten = self.credentials.purge_tenant(&tenant).map_err(|e| {
+            JiraError::Credential(format!(
+                "local data was deleted, but the stored API token may remain in the OS \
+                 keyring: {e}"
+            ))
+        });
+        // Reseed so the demo workspace stays usable after its cache is purged.
+        let reseeded = if is_demo {
+            self.seed_demo_cache().await
+        } else {
+            Ok(())
+        };
+        switched.and(purged).and(forgotten).and(reseeded)
     }
 
     // -------------------------------------------------------------------------
@@ -887,7 +902,8 @@ impl WorkspaceService {
         patch: IssuePatch,
         force_overwrite: bool,
     ) -> Result<Issue, JiraError> {
-        let (tenant, policy, offline, _, gateway) = self.session_parts().await;
+        let (tenant, policy, offline, gateway) =
+            self.write_session(&baseline.site_id, &baseline.key).await?;
         if offline {
             self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
             return Err(JiraError::Offline {
@@ -995,10 +1011,11 @@ impl WorkspaceService {
     /// Executes a validated workflow transition and refreshes authoritative issue state (FR-06).
     pub async fn execute_transition(
         &self,
+        site_id: &SiteId,
         issue_key: &IssueKey,
         request: TransitionRequest,
     ) -> Result<Issue, JiraError> {
-        let (tenant, policy, offline, _, gateway) = self.session_parts().await;
+        let (tenant, policy, offline, gateway) = self.write_session(site_id, issue_key).await?;
         if offline {
             return Err(JiraError::Offline {
                 operation: format!("transition {}", issue_key),
@@ -1051,7 +1068,8 @@ impl WorkspaceService {
                 field_errors: Default::default(),
             });
         }
-        let (tenant, policy, offline, _, gateway) = self.session_parts().await;
+        let (tenant, policy, offline, gateway) =
+            self.write_session(&issue.site_id, &issue.key).await?;
         let draft_id = DraftId::new(format!("comment:{}", issue.id.as_str()));
         let draft = Draft {
             id: draft_id.clone(),
@@ -1309,6 +1327,29 @@ impl WorkspaceService {
             s.site.cache_config.allow_offline_reads,
             s.gateway.clone(),
         )
+    }
+
+    /// The session parts a write to `key` needs, read under one lock so the gateway returned
+    /// is the one checked. Refuses the write, before anything is sent or kept as a draft, if
+    /// the issue was loaded from a site other than the active one.
+    async fn write_session(
+        &self,
+        site_id: &SiteId,
+        key: &IssueKey,
+    ) -> Result<(TenantKey, CachePolicy, bool, Arc<dyn JiraGateway>), JiraError> {
+        let s = self.session.read().await;
+        if &s.site.site_id != site_id {
+            warn!(issue_key = %key, "refused a write for an issue from a site that is no longer active");
+            return Err(JiraError::WrongSite {
+                issue_key: key.as_str().to_owned(),
+            });
+        }
+        Ok((
+            s.site.tenant_key(),
+            s.site.cache_config.policy,
+            s.offline,
+            s.gateway.clone(),
+        ))
     }
 
     /// [`Self::session_parts`] plus the signed-in user's account ID, read under the same lock.
@@ -1602,6 +1643,7 @@ mod tests {
         // FR-06: workflow transition requires `resolution` for Done
         let missing_req = svc
             .execute_transition(
+                &demo_tenant().site_id,
                 &IssueKey::new("ARCH-124"),
                 TransitionRequest {
                     transition_id: TransitionId::new("31"),
@@ -1615,6 +1657,7 @@ mod tests {
 
         let transitioned = svc
             .execute_transition(
+                &demo_tenant().site_id,
                 &IssueKey::new("ARCH-124"),
                 TransitionRequest {
                     transition_id: TransitionId::new("31"),
@@ -1854,6 +1897,11 @@ mod tests {
             .await
             .expect("live search");
         page.issues.into_iter().next().expect("one issue")
+    }
+
+    /// The site the mock Jira is connected as: its host, without the port.
+    fn live_site() -> SiteId {
+        SiteId::new("127.0.0.1")
     }
 
     fn live_site_record(uri: &str) -> AccountSite {
@@ -2206,6 +2254,324 @@ mod tests {
         );
     }
 
+    /// Credential store that keeps tokens in memory but cannot delete them, as when the OS
+    /// keyring locks after the site was connected.
+    struct DeleteFailingCredentialStore(InMemoryCredentialStore);
+
+    impl CredentialStore for DeleteFailingCredentialStore {
+        fn store(
+            &self,
+            tenant: &TenantKey,
+            purpose: CredentialPurpose,
+            secret: &SecretToken,
+        ) -> Result<(), JiraError> {
+            self.0.store(tenant, purpose, secret)
+        }
+        fn load(
+            &self,
+            tenant: &TenantKey,
+            purpose: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            self.0.load(tenant, purpose)
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            Err(JiraError::Credential("secret service locked".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_purges_local_data_even_when_the_keyring_cannot_delete_the_token() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let creds = Arc::new(DeleteFailingCredentialStore(InMemoryCredentialStore::new()));
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds)
+            .await
+            .expect("bootstrap");
+        connect_to(&svc, &server).await;
+        let tenant = svc.connection_snapshot().await.site.tenant_key();
+        let issue = live_baseline(&svc).await;
+        storage
+            .save_draft(
+                &tenant,
+                CachePolicy::FullSelectedProjects,
+                &Draft {
+                    id: DraftId::new(format!("comment:{}", issue.id.as_str())),
+                    issue_id: issue.id.clone(),
+                    issue_key: issue.key.clone(),
+                    kind: DraftKind::Comment,
+                    payload_json: json!({ "text": "unsent" }).to_string(),
+                    updated_at: Utc::now(),
+                },
+            )
+            .expect("draft");
+
+        let err = svc
+            .sign_out_and_purge()
+            .await
+            .expect_err("the keyring failure is reported");
+
+        let message = err.actionable_message();
+        assert!(message.contains("may remain"), "{message}");
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &issue.key)
+                .expect("lookup")
+                .is_none(),
+            "the cached issue is purged"
+        );
+        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
+        assert!(
+            storage
+                .list_drafts_for_issue(&tenant, &issue.id)
+                .expect("drafts")
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_account_sites()
+                .expect("sites")
+                .iter()
+                .all(|s| s.site_id != tenant.site_id)
+        );
+        assert!(
+            svc.connection_snapshot().await.is_demo,
+            "the session still returns to the demo workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_answered_after_sign_out_does_not_cache_the_purged_site() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(live_issue_json())
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let reader = svc.clone();
+        let read =
+            tokio::spawn(async move { reader.load_issue_detail(&IssueKey::new(LIVE_KEY)).await });
+        while requests_for(&server, LIVE_KEY).await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        svc.sign_out_and_purge().await.expect("sign out");
+        let _ = read.await;
+
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("lookup")
+                .is_none(),
+            "the late read cached the purged site's issue"
+        );
+        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
+        assert!(
+            storage
+                .list_recent_issues(&tenant, 10)
+                .expect("recent")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+                .expect("coverage")
+                .indexed_issues,
+            0,
+            "the late read indexed the purged site's issue"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Writes are sent only to the site their issue came from
+    // ---------------------------------------------------------------------
+
+    /// Answers every write to `key` on `server` with success, so a write sent to the wrong
+    /// site would go through rather than fail by chance.
+    async fn accept_writes_to(server: &MockServer, key: &str) {
+        let issue = json!({
+            "id": "70001",
+            "key": key,
+            "fields": {
+                "summary": "Live issue sharing a demo key",
+                "project": { "id": "10001", "key": "ARCH" },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": "Task", "subtask": false },
+                "labels": []
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}/editmeta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "fields": { "summary": { "name": "Summary" } }
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/rest/api/3/issue/{key}")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{key}/comment")))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "90001",
+                "author": { "accountId": LIVE_ACCOUNT, "displayName": "Live Developer" },
+                "body": { "type": "doc", "version": 1, "content": [] },
+                "created": "2026-01-01T00:00:00.000+0000",
+                "updated": "2026-01-01T00:00:00.000+0000"
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}/transitions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "transitions": [{
+                    "id": "21",
+                    "name": "Start",
+                    "to": { "id": "3", "name": "In Progress", "statusCategory": { "key": "indeterminate" } }
+                }]
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/issue/{key}/transitions")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(server)
+            .await;
+    }
+
+    /// Requests `server` received that mention `key`.
+    async fn requests_for(server: &MockServer, key: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().contains(key))
+            .count()
+    }
+
+    fn is_wrong_site(result: &Result<impl std::fmt::Debug, JiraError>) -> bool {
+        matches!(result, Err(JiraError::WrongSite { .. }))
+    }
+
+    #[tokio::test]
+    async fn writes_for_an_issue_from_another_site_are_refused_without_contacting_jira() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let demo_key = "ARCH-124";
+        accept_writes_to(&server, demo_key).await;
+        let (svc, storage, _) = demo_service().await;
+        let demo_issue = svc
+            .load_issue_detail(&IssueKey::new(demo_key))
+            .await
+            .expect("demo detail")
+            .issue;
+        connect_to(&svc, &server).await;
+        let live_tenant = svc.connection_snapshot().await.site.tenant_key();
+
+        let patch = IssuePatch {
+            summary: Some("Meant for the demo issue".into()),
+            ..Default::default()
+        };
+        for force in [false, true] {
+            let saved = svc
+                .save_issue_patch(&demo_issue, patch.clone(), force)
+                .await;
+            assert!(is_wrong_site(&saved), "save (force {force}): {saved:?}");
+        }
+        let commented = svc
+            .add_comment(&demo_issue, "Meant for the demo issue")
+            .await;
+        assert!(is_wrong_site(&commented), "comment: {commented:?}");
+        let moved = svc
+            .execute_transition(
+                &demo_issue.site_id,
+                &demo_issue.key,
+                transition_request("21"),
+            )
+            .await;
+        assert!(is_wrong_site(&moved), "transition: {moved:?}");
+
+        // Offline, a refused write is not kept as a draft of the active site either.
+        svc.set_offline(true).await;
+        assert!(is_wrong_site(
+            &svc.save_issue_patch(&demo_issue, patch.clone(), false)
+                .await
+        ));
+        assert!(is_wrong_site(
+            &svc.add_comment(&demo_issue, "Meant for the demo issue")
+                .await
+        ));
+
+        assert_eq!(
+            requests_for(&server, demo_key).await,
+            0,
+            "nothing about the demo issue reaches the live site"
+        );
+        assert!(
+            storage
+                .list_drafts_for_issue(&live_tenant, &demo_issue.id)
+                .expect("drafts")
+                .is_empty(),
+            "no draft is stored under the live site"
+        );
+        let message = JiraError::WrongSite {
+            issue_key: demo_key.into(),
+        }
+        .actionable_message();
+        assert!(message.contains(demo_key), "{message}");
+        assert!(message.contains("nothing was sent"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn writes_for_a_live_issue_are_refused_after_returning_to_the_demo() {
+        let (svc, _, _) = demo_service().await;
+        let key = IssueKey::new("ARCH-124");
+        let before = svc.load_issue_detail(&key).await.expect("detail");
+        // The same key, as loaded from a live site the user has since left.
+        let mut live_issue = before.issue.clone();
+        live_issue.site_id = SiteId::new("example.atlassian.net");
+
+        assert!(is_wrong_site(
+            &svc.add_comment(&live_issue, "Meant for the live issue")
+                .await
+        ));
+        assert!(is_wrong_site(
+            &svc.save_issue_patch(
+                &live_issue,
+                IssuePatch {
+                    summary: Some("Meant for the live issue".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+        ));
+        assert!(is_wrong_site(
+            &svc.execute_transition(&live_issue.site_id, &key, transition_request("21"))
+                .await
+        ));
+
+        let after = svc.load_issue_detail(&key).await.expect("detail");
+        assert_eq!(after.issue.summary, before.issue.summary);
+        assert_eq!(after.issue.status, before.issue.status);
+        assert_eq!(after.comments.len(), before.comments.len());
+    }
+
     // ---------------------------------------------------------------------
     // Offline policy
     // ---------------------------------------------------------------------
@@ -2233,6 +2599,7 @@ mod tests {
         }
         assert!(matches!(
             svc.execute_transition(
+                &baseline.site_id,
                 &baseline.key,
                 TransitionRequest {
                     transition_id: TransitionId::new("21"),
@@ -3941,14 +4308,17 @@ mod tests {
         let key = IssueKey::new(LIVE_KEY);
 
         // "Done" (31) was offered earlier but has since disappeared from the workflow.
-        match svc.execute_transition(&key, transition_request("31")).await {
+        match svc
+            .execute_transition(&live_site(), &key, transition_request("31"))
+            .await
+        {
             Err(JiraError::Validation { message, .. }) => {
                 assert!(message.contains("no longer available"), "{message}");
             }
             other => panic!("expected a stale-transition validation error, got {other:?}"),
         }
 
-        svc.execute_transition(&key, transition_request("21"))
+        svc.execute_transition(&live_site(), &key, transition_request("21"))
             .await
             .expect("still-available transition is posted");
         server.verify().await;
@@ -4254,7 +4624,11 @@ mod tests {
         override_issue_read(&server, ResponseTemplate::new(404)).await;
 
         let moved = svc
-            .execute_transition(&IssueKey::new(LIVE_KEY), transition_request("21"))
+            .execute_transition(
+                &live_site(),
+                &IssueKey::new(LIVE_KEY),
+                transition_request("21"),
+            )
             .await
             .expect("Jira accepted the transition");
         assert_eq!(moved.key.as_str(), LIVE_KEY);
@@ -4284,7 +4658,11 @@ mod tests {
             .await;
 
         let moved = svc
-            .execute_transition(&IssueKey::new(LIVE_KEY), transition_request("21"))
+            .execute_transition(
+                &live_site(),
+                &IssueKey::new(LIVE_KEY),
+                transition_request("21"),
+            )
             .await
             .expect("Jira accepted the transition");
         assert_eq!(moved.key.as_str(), LIVE_KEY);
@@ -4306,7 +4684,11 @@ mod tests {
         .await;
 
         let moved = svc
-            .execute_transition(&IssueKey::new(LIVE_KEY), transition_request("21"))
+            .execute_transition(
+                &live_site(),
+                &IssueKey::new(LIVE_KEY),
+                transition_request("21"),
+            )
             .await
             .expect("Jira accepted the transition");
         assert_eq!(
@@ -4666,6 +5048,7 @@ mod tests {
             .expect("comment");
         let done = svc
             .execute_transition(
+                &demo_tenant().site_id,
                 &key,
                 TransitionRequest {
                     transition_id: TransitionId::new("31"),

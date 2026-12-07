@@ -154,7 +154,9 @@ impl JiraCloudClient {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rusty-jira/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|e| JiraError::Internal(format!("build HTTP client: {e}")))?;
+            .map_err(|e| {
+                JiraError::Internal(format!("build HTTP client: {}", transport_failure(e)))
+            })?;
 
         let concurrency = config.max_concurrency.max(1);
         Ok(Self {
@@ -211,7 +213,10 @@ impl JiraCloudClient {
                 Ok(resp) => {
                     return resp.json::<R>().await.map_err(|e| JiraError::Transient {
                         status: None,
-                        message: format!("failed to decode Jira response: {e}"),
+                        message: format!(
+                            "failed to decode Jira response: {}",
+                            transport_failure(e)
+                        ),
                     });
                 }
                 Err(err) if err.is_retryable_read() && attempt < self.config.max_read_retries => {
@@ -294,7 +299,7 @@ impl JiraCloudClient {
             } else {
                 JiraError::Transient {
                     status: None,
-                    message: e.to_string(),
+                    message: transport_failure(e),
                 }
             }
         })?;
@@ -601,7 +606,8 @@ impl JiraGateway for JiraCloudClient {
         let resp = self.send_mutation(Method::POST, &path, &payload).await?;
         let dto: CommentDto = resp.json().await.map_err(|e| {
             JiraError::AmbiguousMutation(format!(
-                "Jira accepted the comment but its response could not be read: {e}"
+                "Jira accepted the comment but its response could not be read: {}",
+                transport_failure(e)
             ))
         })?;
         Ok(map_comment_dto(&IssueId::new(id_or_key), dto))
@@ -730,7 +736,8 @@ impl JiraGateway for JiraCloudClient {
         let resp = self.send_mutation(Method::POST, "issue", &payload).await?;
         let created: Value = resp.json().await.map_err(|e| {
             JiraError::AmbiguousMutation(format!(
-                "Jira accepted the new issue but its response could not be read: {e}"
+                "Jira accepted the new issue but its response could not be read: {}",
+                transport_failure(e)
             ))
         })?;
         let key = created.get("key").and_then(Value::as_str).ok_or_else(|| {
@@ -761,6 +768,13 @@ impl JiraGateway for JiraCloudClient {
             }
         }
     }
+}
+
+/// Describes a `reqwest` failure without its request URL, which carries the site host,
+/// issue keys and query parameters. Only the error's own text is kept; its source chain
+/// is left out because connection errors can name the host too.
+fn transport_failure(e: reqwest::Error) -> String {
+    e.without_url().to_string()
 }
 
 fn map_http_error(
@@ -1908,6 +1922,24 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             matches!(comment, Err(JiraError::Transient { status: None, .. })),
             "{comment:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_name_the_request_url() {
+        // Nothing listens on the port, so the request fails in the transport layer.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let client = test_client(&format!("http://127.0.0.1:{port}"));
+        let err = client
+            .add_comment("SECRETKEY-77", json!({"type": "doc"}))
+            .await
+            .expect_err("nothing is listening");
+        let message = err.to_string();
+        for leaked in ["127.0.0.1", &port.to_string(), "http", "SECRETKEY-77"] {
+            assert!(!message.contains(leaked), "{leaked} in {message:?}");
+        }
     }
 
     #[tokio::test]
