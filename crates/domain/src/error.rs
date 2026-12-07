@@ -64,8 +64,10 @@ pub enum JiraError {
     #[error("Operation cancelled")]
     Cancelled,
 
-    /// A write for an issue loaded from a site other than the one now signed in to. It is
-    /// refused before anything is sent, so it can never reach the same key on another site.
+    /// A write for an issue loaded from a site other than the one now signed in to, or loaded
+    /// before the user last connected, signed out or switched (perhaps to the same site as
+    /// another account). It is refused before anything is sent, so it can never reach the same
+    /// key on another site or be sent as another account.
     #[error("{issue_key} belongs to a Jira site that is no longer active")]
     WrongSite { issue_key: String },
 
