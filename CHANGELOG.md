@@ -102,6 +102,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transition for an issue loaded from a site other than the active one is refused before
   anything is sent, so it can no longer reach the issue with the same key on another site
   ([#15](https://github.com/bovinemagnet/rusty-jira/issues/15)).
+- A save, comment or transition is now also refused, before anything is sent, if you have
+  connected, signed out or switched since its issue was loaded. This covers signing in to the
+  same site as another account, and a site on the same host with another port. A saved view,
+  the Network switch and the cache policy no longer show their result once you have moved to
+  another site. A switch to the demo workspace that fails is now reported, and nothing of the
+  previous site stays on screen
+  ([#48](https://github.com/bovinemagnet/rusty-jira/issues/48)).
 - The cache policy and the offline-reads setting now apply to every read. Offline, quick lookup
   (including the recent issues it shows for an empty query), content search and the recent issues
   list are refused when offline reads are off, and nothing is read from a `Disabled` cache. When Jira cannot list
