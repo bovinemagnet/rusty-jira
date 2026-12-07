@@ -256,6 +256,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). Away from a project, Sync and
   Full resync still act on the first project listed; with none listed, or before the projects
   have loaded at start-up, they say that no project is selected and ask Jira nothing.
+- At start-up, before the workspace has loaded, the title bar no longer shows a made-up demo
+  site and person, and the status bar no longer says "Connected"
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). The title bar names the saved
+  site being connected to, or the app, with no avatar, and the status bar says "Loading…" until
+  the first workspace is shown.
 
 ### Security
 

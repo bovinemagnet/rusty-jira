@@ -122,6 +122,14 @@ enum PriorityChoices {
     Failed(String),
 }
 
+/// What the title bar names: the site, its host, and the person signed in, if known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitleBarIdentity {
+    site: String,
+    host: String,
+    user: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveOverlay {
     None,
@@ -3890,25 +3898,37 @@ impl WorkspaceView {
     // Chrome: Title Bar (48 px) & Status Bar (28 px)
     // -------------------------------------------------------------------------
 
+    /// The title bar's site, host and signed-in person: those of the workspace loaded. Before
+    /// the start-up load delivers, nothing is loaded, so no site or person is claimed: the
+    /// saved site being connected to is named, else the app.
+    fn title_bar_identity(&self) -> TitleBarIdentity {
+        match (&self.connection, &self.connecting_to) {
+            (Some(c), _) => TitleBarIdentity {
+                site: c.site.display_name.clone(),
+                host: host_from_url(&c.site.base_url),
+                user: Some(c.identity.display_name.clone()),
+            },
+            (None, Some(site)) => TitleBarIdentity {
+                site: site.clone(),
+                host: "Connecting…".into(),
+                user: None,
+            },
+            (None, None) => TitleBarIdentity {
+                site: "Rusty Jira".into(),
+                host: "Loading workspace…".into(),
+                user: None,
+            },
+        }
+    }
+
     fn render_title_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = mono_font(cx);
-        let site_name = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.display_name.clone())
-            .unwrap_or_else(|| "Demo Workspace".into());
-        let host = self
-            .connection
-            .as_ref()
-            .map(|c| host_from_url(&c.site.base_url))
-            .unwrap_or_else(|| "demo.atlassian.net".into());
-        let user_name = self
-            .connection
-            .as_ref()
-            .map(|c| c.identity.display_name.clone())
-            .unwrap_or_else(|| "Priya Nair".into());
-        let initials = user_initials(&user_name);
-        let av_bg = user_avatar_bg(&user_name, pal.dark);
+        let TitleBarIdentity {
+            site: site_name,
+            host,
+            user,
+        } = self.title_bar_identity();
+        let avatar = user.map(|name| (user_initials(&name), user_avatar_bg(&name, pal.dark)));
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
 
         div()
@@ -4070,31 +4090,37 @@ impl WorkspaceView {
                             this.open_settings(window, cx);
                         }),
                     ))
-                    .child(
-                        div()
-                            .id("hdr-user-avatar")
-                            .ml_1()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(14.0))
-                            .bg(av_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_strong)
-                            .child(initials),
-                    ),
+                    .when_some(avatar, |el, (initials, av_bg)| {
+                        el.child(
+                            div()
+                                .id("hdr-user-avatar")
+                                .ml_1()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(14.0))
+                                .bg(av_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_strong)
+                                .child(initials),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
     /// The status bar's connection state: the saved site being connected to at startup, else
-    /// whether the active site is offline, the demo, or connected.
+    /// loading until the start-up load delivers, else whether the active site is offline, the
+    /// demo, or connected.
     fn connection_label(&self) -> String {
         if let Some(site) = &self.connecting_to {
             return format!("Connecting to {site}…");
+        }
+        if self.connection.is_none() {
+            return "Loading…".into();
         }
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
         let is_demo = self.connection.as_ref().is_some_and(|c| c.is_demo);
@@ -4111,13 +4137,14 @@ impl WorkspaceView {
         let now = Utc::now();
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
         let conn_label = self.connection_label();
-        let (dot_color, conn_text_color) = if self.connecting_to.is_some() {
-            (pal.info, pal.info_text)
-        } else if is_offline {
-            (pal.warning, pal.warning_text)
-        } else {
-            (pal.success, pal.success_text)
-        };
+        let (dot_color, conn_text_color) =
+            if self.connecting_to.is_some() || self.connection.is_none() {
+                (pal.info, pal.info_text)
+            } else if is_offline {
+                (pal.warning, pal.warning_text)
+            } else {
+                (pal.success, pal.success_text)
+            };
 
         let last_sync = self
             .coverage
@@ -14690,6 +14717,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn while_connecting_the_title_names_the_demo_on_screen(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_held_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_workspace_loaded(&mut demo);
+        assert!(demo.read(|view| view.connecting_to.is_some()));
+
+        let (identity, snapshot) = demo.read(|view| {
+            let connection = view.connection.clone().expect("the demo is loaded");
+            (view.title_bar_identity(), connection)
+        });
+
+        assert!(snapshot.is_demo);
+        assert_eq!(identity.site, snapshot.site.display_name);
+        assert_eq!(identity.user, Some(snapshot.identity.display_name));
+        assert_eq!(
+            demo.read(|view| view.connection_label()),
+            format!("Connecting to {SAVED_SITE_NAME}…")
+        );
+    }
+
+    #[gpui::test]
+    fn before_the_start_up_load_the_title_names_no_demo_site_or_person(cx: &mut TestAppContext) {
+        let runtime = DemoWorkspace::runtime(cx);
+        let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+        let site = AccountSite {
+            account_id: AccountId::new("acc-live"),
+            site_id: SiteId::new("127.0.0.1"),
+            display_name: SAVED_SITE_NAME.into(),
+            base_url: unreachable_origin(),
+            cloud_id: None,
+            auth_mode: AuthMode::PersonalApiToken {
+                email: "dev@example.com".into(),
+            },
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        };
+        storage.upsert_account_site(&site).expect("saved site");
+        let service = Arc::new(
+            runtime
+                .block_on(WorkspaceService::bootstrap(
+                    storage,
+                    Arc::new(InMemoryCredentialStore::new()),
+                ))
+                .expect("bootstrap"),
+        );
+        // Holding the one Tokio worker keeps the start-up load and the restore from delivering.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("tokio worker held");
+
+        let (view, vcx) = open_view(cx, service, runtime.handle().clone());
+        let (loaded, identity) = vcx.update(|_, cx| {
+            let view = view.read(cx);
+            (view.connection.is_some(), view.title_bar_identity())
+        });
+        drop(release_tx);
+
+        assert!(!loaded, "the start-up load has not delivered");
+        assert_eq!(
+            identity,
+            TitleBarIdentity {
+                site: SAVED_SITE_NAME.into(),
+                host: "Connecting…".into(),
+                user: None,
+            },
+            "no demo site or person is claimed before anything has loaded"
+        );
+    }
+
+    #[gpui::test]
     fn choosing_the_demo_while_connecting_wins(cx: &mut TestAppContext) {
         let (mut demo, jira) = restart_with_held_saved_site(
             cx,
@@ -16406,7 +16512,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn before_the_workspace_loads_no_project_is_taken_as_selected(cx: &mut TestAppContext) {
+    fn before_the_workspace_loads_no_project_site_or_connection_is_claimed(
+        cx: &mut TestAppContext,
+    ) {
         let runtime = DemoWorkspace::runtime(cx);
         let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
         let service = Arc::new(
@@ -16429,14 +16537,28 @@ mod tests {
             .expect("tokio worker held");
 
         let (view, vcx) = open_view(cx, service, runtime.handle().clone());
-        let (projects, key) = vcx.update(|_, cx| {
+        let (projects, key, identity, label) = vcx.update(|_, cx| {
             let view = view.read(cx);
-            (view.projects.len(), view.active_project_key())
+            (
+                view.projects.len(),
+                view.active_project_key(),
+                view.title_bar_identity(),
+                view.connection_label(),
+            )
         });
         drop(release_tx);
 
         assert_eq!(projects, 0, "the projects are not listed yet");
         assert_eq!(key, None);
+        assert_eq!(
+            identity,
+            TitleBarIdentity {
+                site: "Rusty Jira".into(),
+                host: "Loading workspace…".into(),
+                user: None,
+            }
+        );
+        assert_eq!(label, "Loading…", "nothing is connected yet");
     }
 
     #[gpui::test]
