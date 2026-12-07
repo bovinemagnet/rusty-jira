@@ -1878,7 +1878,7 @@ fn sync_checkpoint_round_trips_and_overwrites() {
 }
 
 #[test]
-fn index_coverage_reports_per_project_state_and_latest_sync() {
+fn index_coverage_reports_per_project_state_and_oldest_sync() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
 
@@ -1946,7 +1946,8 @@ fn index_coverage_reports_per_project_state_and_latest_sync() {
             (ProjectKey::new("WEB"), ProjectIndexState::SyncFailed),
         ]
     );
-    assert_eq!(coverage.last_sync_at, Some(ts("2026-02-03T00:00:00Z")));
+    // Staleness is that of the least recently synced project, not the newest (#18).
+    assert_eq!(coverage.last_sync_at, Some(ts("2026-02-01T00:00:00Z")));
     assert!(!coverage.comments_complete);
 
     storage
@@ -1956,10 +1957,206 @@ fn index_coverage_reports_per_project_state_and_latest_sync() {
         )
         .expect("b complete");
     assert!(
+        !storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete,
+        "a project whose last sync failed is not complete (#18)"
+    );
+    storage
+        .upsert_sync_state(
+            &t,
+            &state("project:WEB", "2026-02-02T00:00:00Z", true, None),
+        )
+        .expect("c recovered");
+    assert!(
         storage
             .index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete
+    );
+}
+
+/// A project sync row for coverage tests.
+fn synced(scope: &str, at: Option<&str>, complete: bool, err: Option<&str>) -> SyncState {
+    SyncState {
+        scope: scope.into(),
+        watermark: at.map(ts),
+        last_completed_at: at.map(ts),
+        indexed_issues: 0,
+        indexed_comments: 0,
+        comments_complete: complete,
+        last_error: err.map(str::to_owned),
+    }
+}
+
+#[test]
+fn coverage_is_stale_while_any_synced_project_has_never_completed() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "a", None),
+            issue("2", "OPS-1", "OPS", "b", None),
+        ],
+    );
+    storage
+        .upsert_sync_state(
+            &t,
+            &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
+        )
+        .expect("arch");
+    // OPS's first sync failed, so it has never completed.
+    storage
+        .upsert_sync_state(&t, &synced("project:OPS", None, false, Some("HTTP 503")))
+        .expect("ops");
+
+    let coverage = storage.index_coverage(&t, FULL).expect("coverage");
+    assert_eq!(coverage.last_sync_at, None);
+    assert_eq!(
+        coverage.project_sync_times,
+        vec![
+            (ProjectKey::new("ARCH"), Some(ts("2026-02-03T00:00:00Z"))),
+            (ProjectKey::new("OPS"), None),
+        ]
+    );
+}
+
+#[test]
+fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "a", None),
+            issue("2", "OPS-1", "OPS", "b", None),
+        ],
+    );
+    assert!(
+        !storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete,
+        "issues cached without any sync have no comment coverage"
+    );
+
+    storage
+        .upsert_sync_state(
+            &t,
+            &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
+        )
+        .expect("arch");
+    assert!(
+        !storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete,
+        "OPS issues are cached but OPS was never synced"
+    );
+
+    storage
+        .upsert_sync_state(
+            &t,
+            &synced("project:OPS", Some("2026-02-03T00:00:00Z"), true, None),
+        )
+        .expect("ops");
+    assert!(
+        storage
+            .index_coverage(&t, FULL)
+            .expect("coverage")
+            .comments_complete
+    );
+    assert!(
+        !storage
+            .index_coverage(&t, CachePolicy::MetadataOnly)
+            .expect("coverage")
+            .comments_complete,
+        "MetadataOnly keeps no comments, so they are never complete"
+    );
+}
+
+#[test]
+fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let other = tenant(&storage, "acc", "other-site");
+    let mut row = synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None);
+    row.indexed_issues = 5;
+    row.indexed_comments = 7;
+    storage.upsert_sync_state(&t, &row).expect("t");
+    storage.upsert_sync_state(&other, &row).expect("other");
+
+    storage.reset_sync_checkpoints(&t).expect("reset");
+
+    let reset = storage
+        .get_sync_state(&t, "project:ARCH")
+        .expect("get")
+        .expect("row kept");
+    assert_eq!(reset.watermark, None);
+    assert_eq!(reset.last_completed_at, None);
+    assert!(!reset.comments_complete);
+    assert_eq!(reset.indexed_comments, 0);
+    assert_eq!(
+        storage.get_sync_state(&other, "project:ARCH").expect("get"),
+        Some(row),
+        "another tenant's checkpoint is untouched"
+    );
+}
+
+#[test]
+fn project_index_counts_cover_only_that_project() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let arch = issue("1", "ARCH-1", "ARCH", "a", None);
+    let ops = issue("3", "OPS-1", "OPS", "c", None);
+    upsert(
+        &storage,
+        &t,
+        &[
+            arch.clone(),
+            issue("2", "ARCH-2", "ARCH", "b", None),
+            ops.clone(),
+        ],
+    );
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &arch.id,
+            &arch.key,
+            &arch.project_key,
+            &[comment("c1", "1", "hello", "Ann", "2026-02-02T00:00:00Z")],
+        )
+        .expect("arch comments");
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &ops.id,
+            &ops.key,
+            &ops.project_key,
+            &[
+                comment("c2", "3", "one", "Ann", "2026-02-02T00:00:00Z"),
+                comment("c3", "3", "two", "Ann", "2026-02-02T00:00:00Z"),
+            ],
+        )
+        .expect("ops comments");
+
+    assert_eq!(
+        storage
+            .project_index_counts(&t, &ProjectKey::new("ARCH"))
+            .expect("counts"),
+        (2, 1)
+    );
+    assert_eq!(
+        storage
+            .project_index_counts(&t, &ProjectKey::new("OPS"))
+            .expect("counts"),
+        (1, 2)
     );
 }
 
