@@ -3902,3 +3902,149 @@ fn a_write_transaction_holds_the_write_lock_from_its_start() {
         .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
         .expect("the lock is released when the transaction ends");
 }
+
+// -----------------------------------------------------------------------------
+// Read pool (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// How long a test waits for something that must happen before it fails. It only turns a
+/// hang into a failure; no test passes because the wait ran out.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A pooled read held open, after its first statement, until it is released.
+struct HeldRead {
+    release: std::sync::mpsc::Sender<()>,
+    reader: std::thread::JoinHandle<Result<(), JiraError>>,
+}
+
+impl HeldRead {
+    /// Ends the read and waits for its connection to go back to the pool.
+    fn finish(self) {
+        let _ = self.release.send(());
+        self.reader
+            .join()
+            .expect("the held read's thread")
+            .expect("the held read");
+    }
+}
+
+/// Starts a read on another thread and returns once it has a connection and has run a
+/// statement, so that it holds a snapshot of the database until it is released.
+fn hold_read(storage: &SqliteStorage) -> HeldRead {
+    let (entered, has_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let storage = storage.clone();
+    let reader = std::thread::spawn(move || {
+        storage.with_reader(|conn| {
+            let _: i64 = conn
+                .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let _ = entered.send(());
+            let _ = released.recv();
+            Ok(())
+        })
+    });
+    has_entered
+        .recv_timeout(HANG_GUARD)
+        .expect("the held read gets a connection while the others run");
+    HeldRead { release, reader }
+}
+
+/// Runs `work` on another thread and returns a receiver for its result.
+fn in_background<T: Send + 'static>(
+    storage: &SqliteStorage,
+    work: impl FnOnce(&SqliteStorage) -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (done, result) = std::sync::mpsc::channel();
+    let storage = storage.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(work(&storage));
+    });
+    result
+}
+
+/// How many pooled readers are free.
+fn idle_readers(storage: &SqliteStorage) -> usize {
+    storage
+        .readers
+        .state
+        .lock()
+        .expect("read pool state")
+        .idle
+        .len()
+}
+
+#[test]
+fn a_slow_read_does_not_block_a_concurrent_read() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+    let slow = hold_read(&storage);
+
+    let sites = in_background(&storage, |s| s.list_account_sites())
+        .recv_timeout(HANG_GUARD)
+        .expect("a second read completes while the first is still running")
+        .expect("list sites");
+    assert_eq!(sites.len(), 1);
+
+    slow.finish();
+}
+
+#[test]
+fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+    let mut held: Vec<HeldRead> = (0..4).map(|_| hold_read(&storage)).collect();
+    assert_eq!(idle_readers(&storage), 0, "the four reads use every reader");
+
+    let fifth = in_background(&storage, |s| s.list_account_sites());
+    if let Some(one) = held.pop() {
+        one.finish();
+    }
+    let sites = fifth
+        .recv_timeout(HANG_GUARD)
+        .expect("the fifth read runs once a reader is free")
+        .expect("list sites");
+    assert_eq!(sites.len(), 1);
+
+    for read in held {
+        read.finish();
+    }
+    assert_eq!(
+        idle_readers(&storage),
+        4,
+        "the fifth read used a pooled reader, not a connection of its own"
+    );
+}
+
+#[test]
+fn a_pooled_read_cannot_write() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+
+    let refused = storage
+        .with_reader(|conn| Ok(conn.execute("DELETE FROM accounts_sites", [])))
+        .expect("the read itself runs")
+        .expect_err("a reader is query-only");
+    assert_eq!(
+        refused.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly),
+        "{refused}"
+    );
+    assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+}
+
+#[test]
+fn pooled_readers_get_the_connection_settings_and_are_query_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open file");
+    let memory = SqliteStorage::open_in_memory().expect("open memory");
+    for (storage, is_file) in [(&file, true), (&memory, false)] {
+        storage
+            .with_reader(|conn| {
+                assert_connection_settings(conn, is_file);
+                assert_eq!(connection_pragma(conn, "query_only"), "1", "query_only");
+                Ok(())
+            })
+            .expect("read");
+    }
+}
