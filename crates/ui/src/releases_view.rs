@@ -25,6 +25,33 @@ pub struct ReleasesState {
     pub show_done_issues: bool,
 }
 
+impl ReleasesState {
+    /// Selects the listed release after the selected one, or before it when `forward` is false,
+    /// staying put at either end, as clicking it would. A selection that is not listed counts
+    /// as the first listed release, which is the one shown for it.
+    pub fn step_selection(&mut self, forward: bool) {
+        let listed: Vec<&ProjectVersion> = self
+            .versions
+            .iter()
+            .filter(|v| v.archived == self.show_archived)
+            .collect();
+        let at = self
+            .selected_version_id
+            .as_deref()
+            .and_then(|id| listed.iter().position(|v| v.id == id))
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1).min(listed.len().saturating_sub(1))
+        } else {
+            at.saturating_sub(1)
+        };
+        if let Some(version) = listed.get(next) {
+            self.selected_version_id = Some(version.id.clone());
+            self.show_done_issues = false;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VersionStats<'a> {
     pub version: &'a ProjectVersion,
@@ -1118,6 +1145,88 @@ fn legend_swatch(color: gpui::Rgba, label: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn version(id: &str, archived: bool) -> ProjectVersion {
+        ProjectVersion {
+            id: id.into(),
+            project_key: ProjectKey::new("ARCH"),
+            name: id.into(),
+            description: None,
+            archived,
+            released: false,
+            start_date: None,
+            release_date: None,
+            overdue: false,
+        }
+    }
+
+    fn releases(selected: Option<&str>) -> ReleasesState {
+        ReleasesState {
+            versions: vec![
+                version("1", false),
+                version("2", true),
+                version("3", false),
+                version("4", false),
+            ],
+            selected_version_id: selected.map(Into::into),
+            ..ReleasesState::default()
+        }
+    }
+
+    #[test]
+    fn stepping_the_selection_moves_through_the_listed_releases() {
+        let mut state = releases(Some("1"));
+        state.show_done_issues = true;
+
+        state.step_selection(true);
+        assert_eq!(
+            state.selected_version_id.as_deref(),
+            Some("3"),
+            "archived releases are not listed"
+        );
+        assert!(!state.show_done_issues, "as when a release is clicked");
+
+        state.step_selection(true);
+        state.step_selection(true);
+        assert_eq!(
+            state.selected_version_id.as_deref(),
+            Some("4"),
+            "the last stays selected"
+        );
+
+        state.step_selection(false);
+        state.step_selection(false);
+        state.step_selection(false);
+        assert_eq!(
+            state.selected_version_id.as_deref(),
+            Some("1"),
+            "the first stays selected"
+        );
+    }
+
+    #[test]
+    fn stepping_without_a_listed_selection_starts_from_the_first_shown() {
+        let mut state = releases(None);
+        state.step_selection(true);
+        assert_eq!(state.selected_version_id.as_deref(), Some("3"));
+
+        let mut state = releases(Some("2"));
+        state.step_selection(true);
+        assert_eq!(
+            state.selected_version_id.as_deref(),
+            Some("3"),
+            "an archived selection is shown as the first listed release"
+        );
+
+        let mut state = releases(Some("2"));
+        state.show_archived = true;
+        state.step_selection(true);
+        assert_eq!(
+            state.selected_version_id.as_deref(),
+            Some("2"),
+            "the only archived release stays selected"
+        );
+    }
 
     #[test]
     fn release_notes_groups_by_type() {
