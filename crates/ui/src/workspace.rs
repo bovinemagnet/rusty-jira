@@ -33,7 +33,7 @@ use gpui_component::input::{
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, Sizable};
+use gpui_component::{ActiveTheme, Disableable, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
     ConnectionSnapshot, IssueDetailBundle, StartupOutcome, WorkspaceService,
@@ -57,6 +57,11 @@ const NO_PROJECT_TO_SYNC: &str =
 /// Said when Sync or Full resync is asked for while a sync is still running.
 const SYNC_ALREADY_RUNNING: &str =
     "A sync is already running. Wait for it to finish before starting another.";
+
+/// Why the inspector's edit, comment and status controls are disabled offline.
+const OFFLINE_WRITES_REASON: &str = "You are offline, so edits, comments and status changes \
+     cannot be sent to Jira. What you type is kept. Turn the network back on in Settings to \
+     send it.";
 
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
@@ -2074,6 +2079,11 @@ impl WorkspaceView {
         }
         self.refresh_inputs_dirty(cx);
         cx.notify();
+    }
+
+    /// Whether the active site is offline, when no change can be sent to Jira.
+    fn writes_offline(&self) -> bool {
+        self.connection.as_ref().is_some_and(|c| c.offline)
     }
 
     /// Opens the summary editor with focus in its field.
@@ -5659,8 +5669,11 @@ impl WorkspaceView {
                             .text_size(px(12.0))
                             .text_color(tr_sc.text)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.trigger_transition(tr_c.clone(), window, cx);
+                                if !this.writes_offline() {
+                                    this.trigger_transition(tr_c.clone(), window, cx);
+                                }
                             }))
+                            .when(is_offline, |el| offline_disabled(el, "tr-drop-offline"))
                             .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(tr_sc.dot))
                             .child(tr.name.clone()),
                     );
@@ -5905,8 +5918,11 @@ impl WorkspaceView {
                     .text_color(pal.text_muted)
                     .child("+")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_labels_editor(window, cx);
-                    })),
+                        if !this.writes_offline() {
+                            this.toggle_labels_editor(window, cx);
+                        }
+                    }))
+                    .when(is_offline, |el| offline_disabled(el, "edit-labels-offline")),
             )
             .child(div().flex_1())
             .child(format!(
@@ -6117,7 +6133,13 @@ impl WorkspaceView {
                                                     .opacity(0.5)
                                                     .child("Sending…")
                                                 })
-                                                .when(!sending, |el| {
+                                                .when(!sending && is_offline, |el| {
+                                                    offline_disabled(
+                                                        el.child("Comment"),
+                                                        "comment-offline",
+                                                    )
+                                                })
+                                                .when(!sending && !is_offline, |el| {
                                                     el.cursor_pointer().child("Comment").on_click(
                                                         cx.listener(|this, _, window, cx| {
                                                             this.submit_comment(window, cx);
@@ -6369,8 +6391,13 @@ impl WorkspaceView {
                                             .items_center()
                                             .child("Save")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_active_edits(false, window, cx);
-                                            })),
+                                                if !this.writes_offline() {
+                                                    this.save_active_edits(false, window, cx);
+                                                }
+                                            }))
+                                            .when(is_offline, |el| {
+                                                offline_disabled(el, "save-summary-inline-offline")
+                                            }),
                                     )
                                     .into_any_element()
                             } else {
@@ -6383,8 +6410,13 @@ impl WorkspaceView {
                                     .text_color(pal.text_strong)
                                     .child(issue.summary.clone())
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_summary_edit(window, cx);
+                                        if !this.writes_offline() {
+                                            this.start_summary_edit(window, cx);
+                                        }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "summary-heading-offline")
+                                    })
                                     .into_any_element()
                             }),
                     )
@@ -6436,6 +6468,10 @@ impl WorkspaceView {
                                                 .danger()
                                                 .small()
                                                 .label("Overwrite Server")
+                                                .disabled(is_offline)
+                                                .when(is_offline, |b| {
+                                                    b.tooltip(OFFLINE_WRITES_REASON)
+                                                })
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.submit_issue_patch(
@@ -6449,6 +6485,25 @@ impl WorkspaceView {
                                                 )),
                                         ),
                                 ),
+                        )
+                    })
+                    .when(is_offline, |el| {
+                        el.child(
+                            div()
+                                .id("offline-writes-note")
+                                .debug_selector(|| "offline-writes-note".to_owned())
+                                .role(gpui::Role::Note)
+                                .aria_label("Offline")
+                                .aria_description(OFFLINE_WRITES_REASON)
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.0))
+                                .bg(pal.warning_bg)
+                                .border_1()
+                                .border_color(pal.warning_border)
+                                .text_size(px(12.0))
+                                .text_color(pal.warning_text)
+                                .child(OFFLINE_WRITES_REASON),
                         )
                     })
                     // Three dropdown field cards: Status, Priority, Assignee (§2.1)
@@ -6486,6 +6541,9 @@ impl WorkspaceView {
                                             cx.notify();
                                         }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "card-status-offline")
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -6543,6 +6601,9 @@ impl WorkspaceView {
                                             this.open_priority_picker(window, cx);
                                         }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "card-priority-offline")
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -6594,6 +6655,9 @@ impl WorkspaceView {
                                             this.open_assignee_picker(window, cx);
                                         }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "card-assignee-offline")
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -6655,8 +6719,13 @@ impl WorkspaceView {
                                         .items_center()
                                         .child("Save")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_active_edits(false, window, cx);
-                                        })),
+                                            if !this.writes_offline() {
+                                                this.save_active_edits(false, window, cx);
+                                            }
+                                        }))
+                                        .when(is_offline, |el| {
+                                            offline_disabled(el, "save-labels-btn-offline")
+                                        }),
                                 ),
                         )
                     })
@@ -6690,11 +6759,16 @@ impl WorkspaceView {
                                             // A note starts empty (see `description_editor_text`),
                                             // so previewing and returning keeps what was typed.
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                if is_offline {
+                                                if this.writes_offline()
+                                                    && !this.editing_description
+                                                {
                                                     return;
                                                 }
                                                 this.toggle_description_editor(window, cx);
-                                            })),
+                                            }))
+                                            .when(is_offline && !self.editing_description, |el| {
+                                                offline_disabled(el, "toggle-desc-edit-offline")
+                                            }),
                                     ),
                             )
                             .child(if self.editing_description {
@@ -6722,8 +6796,13 @@ impl WorkspaceView {
                                                 shortcut_label("secondary-s")
                                             ))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_active_edits(false, window, cx);
-                                            })),
+                                                if !this.writes_offline() {
+                                                    this.save_active_edits(false, window, cx);
+                                                }
+                                            }))
+                                            .when(is_offline, |el| {
+                                                offline_disabled(el, "save-desc-btn-offline")
+                                            }),
                                     )
                                     .into_any_element()
                             } else {
@@ -6987,8 +7066,13 @@ impl WorkspaceView {
             .font_weight(FontWeight::SEMIBOLD)
             .child("Confirm Transition")
             .on_click(cx.listener(|this, _, window, cx| {
-                this.confirm_pending_transition(window, cx);
-            }));
+                if !this.writes_offline() {
+                    this.confirm_pending_transition(window, cx);
+                }
+            }))
+            .when(self.writes_offline(), |el| {
+                offline_disabled(el, "confirm-tr-offline")
+            });
         panel = panel.child(div().flex().flex_row().gap_2().child(confirm).child(cancel));
         Some(panel.into_any_element())
     }
@@ -9100,6 +9184,22 @@ fn caption_label(text: &str, pal: &Palette) -> AnyElement {
         .text_color(pal.text_caption)
         .child(text.to_owned())
         .into_any_element()
+}
+
+/// Shows `control`, which sends a change to Jira, as disabled while offline: dimmed, without
+/// the pointer, and with [`OFFLINE_WRITES_REASON`] as its tooltip and accessible description,
+/// so the reason is given in words and not by colour alone. Its click handler must also refuse
+/// offline. `selector` names it for tests.
+fn offline_disabled(
+    control: gpui::Stateful<gpui::Div>,
+    selector: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    control
+        .debug_selector(move || selector.to_owned())
+        .opacity(0.5)
+        .cursor_default()
+        .aria_description(OFFLINE_WRITES_REASON)
+        .tooltip(|window, cx| Tooltip::new(OFFLINE_WRITES_REASON).build(window, cx))
 }
 
 /// One key cap for each key of the shortcut `keys` (as in the binding table), named as the
@@ -16453,6 +16553,86 @@ mod tests {
         demo.read(|view| {
             assert_eq!(view.issues_source, DataSource::LocalCache);
             assert!(!view.issues.is_empty());
+        });
+    }
+
+    /// Takes the workspace offline with the Settings switch's method and waits for it to show.
+    fn switch_offline(demo: &mut DemoWorkspace) {
+        demo.update_in(|view, window, cx| view.set_network_offline(true, window, cx));
+        demo.run_until("the workspace to show it is offline", |view| {
+            view.connection.as_ref().is_some_and(|c| c.offline) && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn offline_the_write_controls_are_disabled_with_a_reason_and_text_is_kept(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // Edits and a comment begun online.
+        click(&mut demo, "summary-heading".to_owned());
+        demo.cx.simulate_input(" edited");
+        click(&mut demo, "edit-labels-btn".to_owned());
+        demo.cx.simulate_input(", offline-label");
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        demo.cx.simulate_input("Offline note");
+        focus_textarea(&mut demo, |view| view.comment_input.clone());
+        demo.cx.simulate_input("Typed before going offline");
+        demo.cx.run_until_parked();
+        let texts = |demo: &mut DemoWorkspace| {
+            (
+                input_text(demo, |view| view.summary_input.clone()),
+                input_text(demo, |view| view.labels_input.clone()),
+                description_text(demo),
+                comment_text(demo),
+            )
+        };
+        let typed = texts(&mut demo);
+
+        switch_offline(&mut demo);
+        let sent = writes_sent(&mut demo);
+
+        assert!(
+            rendered(&mut demo, "offline-writes-note"),
+            "the inspector says in words why changes cannot be made"
+        );
+        assert!(OFFLINE_WRITES_REASON.contains("offline"));
+        for control in [
+            "save-summary-inline-offline",
+            "save-labels-btn-offline",
+            "save-desc-btn-offline",
+            "comment-offline",
+            "card-status-offline",
+            "card-priority-offline",
+            "card-assignee-offline",
+        ] {
+            assert!(rendered(&mut demo, control), "{control} is shown disabled");
+            click(&mut demo, control.to_owned());
+        }
+        assert_eq!(writes_sent(&mut demo), sent, "nothing is sent offline");
+        assert_eq!(texts(&mut demo), typed, "what was typed is kept");
+        demo.read(|view| {
+            assert!(view.editing_summary && view.editing_labels && view.editing_description);
+            assert_eq!(view.open_dropdown, ActiveDropdown::None);
+        });
+
+        // With the editors closed, starting an edit is disabled too.
+        update_and_redraw(&mut demo, |view| {
+            view.editing_summary = false;
+            view.editing_labels = false;
+            view.editing_description = false;
+        });
+        for control in [
+            "summary-heading-offline",
+            "edit-labels-offline",
+            "toggle-desc-edit-offline",
+        ] {
+            assert!(rendered(&mut demo, control), "{control} is shown disabled");
+            click(&mut demo, control.to_owned());
+        }
+        demo.read(|view| {
+            assert!(!view.editing_summary && !view.editing_labels && !view.editing_description);
         });
     }
 
