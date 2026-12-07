@@ -154,7 +154,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   than falling back to the demo. If Jira rejects the saved sign-in, the demo stays and an error
   asks you to sign in again instead of falling back silently. Startup restores the most recently
   used site rather than the oldest, and the app quits with an error if its window cannot be
-  opened rather than running with no window
+  opened, or if there is no display server to show it on (Linux), rather than running with no
+  window. A connection being typed in Settings is left alone when the saved site opens
   ([#23](https://github.com/bovinemagnet/rusty-jira/issues/23)).
 
 ### Security

@@ -40,21 +40,37 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
-/// The exit code for a window that failed to open, after logging why; `None` once it is open.
+/// The exit code for a window that failed to open, or opened with no display server to show it
+/// on (`on_display` false), after logging why; `None` once it is open on screen.
 ///
 /// gpui drops a window that fails to open without its quit-when-the-last-window-closes check,
-/// so without this the process would keep running with nothing on screen. `main` exits at once
-/// rather than calling `cx.quit()`: on macOS quitting terminates with status 0, and on Linux the
-/// event loop has not started yet.
-fn exit_code_if_window_failed<T, E: std::fmt::Display>(opened: Result<T, E>) -> Option<i32> {
+/// and on Linux with no display server it starts headless, where windows open but are never
+/// drawn. Either way the process would keep running with nothing on screen. `main` exits at
+/// once rather than calling `cx.quit()`: on macOS quitting terminates with status 0, and on
+/// Linux the event loop has not started yet.
+fn exit_code_if_window_failed<T, E: std::fmt::Display>(
+    opened: Result<T, E>,
+    on_display: bool,
+) -> Option<i32> {
     match opened {
-        Ok(_) => None,
-        Err(e) => {
-            // gpui's error names the platform failure (for example no display server); it
-            // carries no issue data or account details.
-            error!(error = %e, "failed to open the Rusty Jira window; quitting");
-            Some(1)
-        }
+        // gpui's error names the platform failure; it carries no issue data or account details.
+        Err(e) => error!(error = %e, "failed to open the Rusty Jira window; quitting"),
+        Ok(_) if !on_display => error!(
+            "no display server was found (on Linux, set WAYLAND_DISPLAY or DISPLAY); quitting"
+        ),
+        Ok(_) => return None,
+    }
+    Some(1)
+}
+
+/// Whether gpui is connected to a display server. On Linux it starts headless when the
+/// environment names none, and `graphical_environment` is `None` only while headless. Other
+/// platforms always have a display (there it is always `None` on Windows, so it is not used).
+fn on_display(cx: &gpui::App) -> bool {
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        cx.graphical_environment().is_some()
+    } else {
+        true
     }
 }
 
@@ -140,7 +156,7 @@ fn main() {
             let workspace = cx.new(|cx| WorkspaceView::new(svc, handle, window, cx));
             cx.new(|cx| Root::new(workspace, window, cx))
         });
-        if let Some(code) = exit_code_if_window_failed(opened) {
+        if let Some(code) = exit_code_if_window_failed(opened, on_display(cx)) {
             std::process::exit(code);
         }
         cx.activate(true);
@@ -174,14 +190,24 @@ mod tests {
     #[test]
     fn a_window_that_fails_to_open_ends_the_process_with_a_failure_code() {
         assert_eq!(
-            exit_code_if_window_failed::<(), _>(Err("no display server")),
+            exit_code_if_window_failed::<(), _>(Err("no display server"), true),
+            Some(1)
+        );
+    }
+
+    /// With no display server gpui starts headless on Linux, and the window opens without
+    /// being shown anywhere.
+    #[test]
+    fn a_window_opened_without_a_display_server_ends_the_process_with_a_failure_code() {
+        assert_eq!(
+            exit_code_if_window_failed::<_, &str>(Ok(()), false),
             Some(1)
         );
     }
 
     #[test]
     fn an_open_window_keeps_the_process_running() {
-        assert_eq!(exit_code_if_window_failed::<_, &str>(Ok(())), None);
+        assert_eq!(exit_code_if_window_failed::<_, &str>(Ok(()), true), None);
     }
 
     /// The cache lives in the app's folder in the local data directory.
