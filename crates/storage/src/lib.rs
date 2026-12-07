@@ -1139,9 +1139,9 @@ impl SqliteStorage {
     /// restricts matching to keys and summaries, as `MetadataOnly` requires, before
     /// counting. `total_issues` counts every matching issue, not just this page.
     ///
-    /// The page's documents come back grouped by issue in rank order, best first within
-    /// each issue, with [`RawSearchMatch::score`] set.
-    #[allow(clippy::too_many_arguments)]
+    /// The page holds up to `limit` issues from `filter.offset`. Its documents come back
+    /// grouped by issue in rank order, best first within each issue, with
+    /// [`RawSearchMatch::score`] set.
     pub fn search_page(
         &self,
         tenant: &TenantKey,
@@ -1149,9 +1149,9 @@ impl SqliteStorage {
         query_key: &str,
         filter: &SearchFilter,
         include_content: bool,
-        offset: usize,
         limit: usize,
     ) -> Result<SearchPage, JiraError> {
+        let offset = filter.offset;
         let conn = self.lock_conn()?;
         let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("search page: {e}"));
         let base = MatchSql::new(text, tenant, filter, include_content);

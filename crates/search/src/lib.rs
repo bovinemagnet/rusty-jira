@@ -148,9 +148,10 @@ pub fn bound_query(query: &str) -> (&str, bool) {
 /// Whether the search index's tokenizer keeps `c` inside a token. The migration uses
 /// `unicode61 tokenchars '._-'`: letters, numbers (Unicode categories `L*` and `N*`),
 /// private-use characters (`Co`) and `.`, `_` and `-` are token characters, and
-/// everything else separates tokens. Rust's `is_alphanumeric` also accepts a few
-/// combining marks that unicode61 treats as separators; FTS5 re-tokenises each quoted
-/// term, so such a term still matches, as a phrase.
+/// everything else separates tokens. Rust's `is_alphanumeric` also accepts some
+/// characters unicode61 treats as separators (combining marks, circled letters such as
+/// `ⓐ`). FTS5 re-tokenises each quoted term, so a term mixing them with letters still
+/// matches, as a phrase, but a term made only of them is empty and matches nothing.
 fn is_token_char(c: char) -> bool {
     c.is_alphanumeric()
         || matches!(c, '.' | '_' | '-')
@@ -318,15 +319,8 @@ impl SearchService {
         // even if an index entry from a fuller policy has not been purged yet.
         let include_content = cache_config.policy != CachePolicy::MetadataOnly;
         let page = |text: TextMatch<'_>| {
-            self.storage.search_page(
-                tenant,
-                text,
-                trimmed,
-                filter,
-                include_content,
-                filter.offset,
-                limit,
-            )
+            self.storage
+                .search_page(tenant, text, trimmed, filter, include_content, limit)
         };
 
         let page = if filter.literal_substring {
