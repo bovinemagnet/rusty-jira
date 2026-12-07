@@ -12,6 +12,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Pushing a version tag builds release binaries for Linux x86_64, macOS on Apple silicon and
   Windows x86_64, and publishes them as a GitHub release with checksums
   ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).
+- **Full resync** (View › Full resync, `Ctrl/Cmd+Shift+R`) lists the projects again and re-reads
+  every issue of the active project, removing from this device the projects and issues Jira no
+  longer has, instead of waiting for the weekly reconcile
+  ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 
 ### Changed
 
@@ -197,6 +201,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     Opening an issue no longer reads assignable users at all.
   - Turning the Network switch off or on reloads the issue list and drops the page token, so
     "load more" no longer sends a Jira token to the cache or a cache token to Jira.
+- A project or issue removed from this device by a sync no longer stays on screen as if it
+  were still there. A tab whose issue was removed is closed with a notice, unless it holds
+  unsaved edits or a typed comment: it then stays open, marked Unavailable, keeps the text and
+  refuses to send it. When a full resync removes the active project, the workspace moves to
+  the first project left, or My Work, and says why
+  ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 
 ### Security
 

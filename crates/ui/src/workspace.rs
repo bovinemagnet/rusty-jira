@@ -135,6 +135,10 @@ struct OpenIssueTab {
     draft: Option<TabDraft>,
     /// A save conflict waiting to be shown when this tab is next on screen.
     conflict: Option<ConflictState>,
+    /// Set when a sync removed the issue from the cache because Jira no longer has it (or no
+    /// longer shows it to this account). The tab stays only to keep unsaved text; nothing is
+    /// sent for it.
+    unavailable: bool,
 }
 
 /// An open tab's unsaved inspector state, kept while the shared inputs show another issue and
@@ -1648,6 +1652,7 @@ impl WorkspaceView {
                 dirty: false,
                 draft: None,
                 conflict: None,
+                unavailable: false,
             });
         }
         // Keep the unsaved inspector state of the issue being left (or reloaded) on its tab
@@ -1954,6 +1959,17 @@ impl WorkspaceView {
     /// Marks a write to `key` as in flight, or refuses it with a notice while another write to
     /// that issue has not finished.
     fn begin_write(&mut self, key: &IssueKey, cx: &mut Context<Self>) -> bool {
+        if self
+            .open_tabs
+            .iter()
+            .any(|t| &t.key == key && t.unavailable)
+        {
+            self.record_error(format!(
+                "{key} is no longer available in Jira, so nothing was sent."
+            ));
+            cx.notify();
+            return false;
+        }
         if !self.writes_in_flight.insert(key.clone()) {
             self.toast_banner = Some(format!("A change to {key} is still being sent."));
             cx.notify();
@@ -2546,19 +2562,61 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Re-reads every issue of the active project, and the project list, removing from this
+    /// device what Jira no longer has.
+    fn full_resync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_sync(true, window, cx);
+    }
+
     fn sync_active_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_sync(false, window, cx);
+    }
+
+    /// Syncs the active project: incrementally, or with `full` every issue re-read, after
+    /// listing the projects again. Removed issues open in tabs, and a removed active project,
+    /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
+    /// say.
+    fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
         let project_key = self.active_project_key();
-        self.busy_label = Some(format!("Syncing {project_key}…"));
+        self.busy_label = Some(if full {
+            format!("Full resync of {project_key}…")
+        } else {
+            format!("Syncing {project_key}…")
+        });
         self.error_banner = None;
         cx.notify();
 
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
+        let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
         let handle = self.run_tokio(async move {
-            let report = svc.sync_project_now(&pk, false).await;
+            // A complete listing removes from this device the projects Jira no longer lists,
+            // the active one included; only the stored projects are returned.
+            let listing = if full {
+                Some(svc.list_projects_with_source().await)
+            } else {
+                None
+            };
+            let project_gone = matches!(
+                &listing,
+                Some(Ok((projects, _))) if !projects.iter().any(|p| p.key == pk)
+            );
+            let report = if project_gone {
+                None
+            } else {
+                Some(svc.sync_project_now(&pk, full).await)
+            };
+            let evicted = project_gone || matches!(&report, Some(Ok(r)) if r.issues_evicted > 0);
+            let removed = if evicted {
+                svc.issues_missing_from_cache(&open_keys)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let cov = svc.index_coverage().await.ok();
-            (report, cov)
+            (listing, report, removed, cov)
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -2567,22 +2625,108 @@ impl WorkspaceView {
                 if this.left_site_since(session) {
                     return;
                 }
-                let Some((res, cov)) = this.task_output(joined) else {
+                let Some((listing, report, removed, cov)) = this.task_output(joined) else {
                     return;
                 };
                 this.busy_label = None;
                 this.coverage = cov;
-                match res {
-                    Ok(report) => {
-                        this.toast_banner = Some(sync_toast(&project_key, &report));
+                match listing {
+                    Some(Ok((projects, source))) => {
+                        this.projects = projects;
+                        this.projects_source = Some(source);
+                        this.projects_error = None;
+                    }
+                    Some(Err(e)) => this.record_error(format!(
+                        "Projects could not be listed again. {}",
+                        e.actionable_message()
+                    )),
+                    None => {}
+                }
+                let tabs_notice = this.drop_removed_tabs(&removed, window, cx);
+                match report {
+                    None => this.leave_removed_project(&project_key, tabs_notice, window, cx),
+                    Some(Ok(report)) => {
+                        this.toast_banner = Some(format!(
+                            "{}{tabs_notice}",
+                            sync_toast(&project_key, &report)
+                        ));
                         this.load_active_view(None, window, cx);
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Some(Err(e)) => this.record_error(e.actionable_message()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Deals with tabs whose issues a sync removed from this device because Jira no longer has
+    /// them, or no longer shows them to this account. A tab with nothing unsaved is closed. A
+    /// tab with unsaved edits or a typed comment stays open, marked as no longer available, so
+    /// the text is not lost; nothing is sent for it. Returns what to tell the user, if anything.
+    fn drop_removed_tabs(
+        &mut self,
+        removed: &[IssueKey],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let mut closed = Vec::new();
+        let mut kept = Vec::new();
+        for key in removed {
+            let Some(tab) = self.open_tabs.iter().find(|t| &t.key == key) else {
+                continue;
+            };
+            if self.tab_unsaved(tab, cx) {
+                if let Some(tab) = self.tab_mut(key) {
+                    tab.unavailable = true;
+                }
+                kept.push(key.as_str());
+            } else {
+                closed.push(key.clone());
+            }
+        }
+        let mut notice = String::new();
+        if !closed.is_empty() {
+            let names: Vec<&str> = closed.iter().map(IssueKey::as_str).collect();
+            notice.push_str(&format!(
+                " Closed {}: no longer available in Jira.",
+                names.join(", ")
+            ));
+        }
+        if !kept.is_empty() {
+            notice.push_str(&format!(
+                " {} no longer available in Jira: kept open for your unsaved text, which cannot \
+                 be sent.",
+                kept.join(", ")
+            ));
+        }
+        for key in closed {
+            self.close_tab(key, true, window, cx);
+        }
+        notice
+    }
+
+    /// Moves the workspace off `project_key` once a project listing has removed it from this
+    /// device: to the first project left, or My Work when there is none.
+    fn leave_removed_project(
+        &mut self,
+        project_key: &ProjectKey,
+        tabs_notice: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_banner = Some(format!(
+            "{project_key} is no longer available in Jira, so it was removed from this \
+             device.{tabs_notice}"
+        ));
+        self.expanded_projects.remove(project_key);
+        if self.last_project_key.as_ref() == Some(project_key) {
+            self.last_project_key = None;
+        }
+        match self.projects.first().map(|p| p.key.clone()) {
+            Some(next) => self.select_project(next, ProjectPreset::All, window, cx),
+            None => self.select_my_work(window, cx),
+        }
     }
 
     /// Takes the workspace offline, or back online, as the Settings Network switch does.
@@ -2768,7 +2912,14 @@ impl WorkspaceView {
         self.drop_conflict(&key);
         self.open_tabs.retain(|t| t.key != key);
         if self.active_tab_key.as_ref() == Some(&key) {
-            if let Some(next) = self.open_tabs.last().cloned() {
+            // A tab whose issue Jira no longer has cannot be loaded again.
+            if let Some(next) = self
+                .open_tabs
+                .iter()
+                .rev()
+                .find(|t| !t.unavailable)
+                .cloned()
+            {
                 self.open_issue_in_tab(next.key, Some(next.summary), window, cx);
             } else {
                 self.active_tab_key = None;
@@ -3276,6 +3427,13 @@ impl WorkspaceView {
             return;
         }
         self.sync_active_project(window, cx);
+    }
+
+    fn on_full_resync(&mut self, _: &FullResync, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
+        self.full_resync(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -4868,6 +5026,14 @@ impl WorkspaceView {
                                         .child(tab.summary.clone()),
                                 )
                             })
+                            .when(tab.unavailable, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.warning_text)
+                                        .child("Unavailable"),
+                                )
+                            })
                             // Retained draft accent dot (§2.1)
                             .when(tab.dirty, |el| {
                                 el.child(
@@ -4906,6 +5072,10 @@ impl WorkspaceView {
                 })),
         );
 
+        let active_unavailable = self
+            .open_tabs
+            .iter()
+            .any(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable);
         let Some(bundle) = self.active_detail.as_ref() else {
             return div()
                 .w(px(560.0))
@@ -5511,6 +5681,24 @@ impl WorkspaceView {
             .flex_col()
             .bg(pal.bg_inspector)
             .child(tab_strip)
+            .when(active_unavailable, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "issue-unavailable".to_owned())
+                        .px_4()
+                        .py_2()
+                        .bg(pal.warning_bg)
+                        .border_b_1()
+                        .border_color(pal.warning_border)
+                        .text_size(px(12.5))
+                        .text_color(pal.warning_text)
+                        .child(
+                            "No longer available: Jira no longer has this issue, or no longer \
+                             shows it to you. Your unsaved text is kept here but cannot be sent; \
+                             copy it, then close the tab.",
+                        ),
+                )
+            })
             // Unsaved tab close warning
             .when_some(self.close_tab_warning.clone(), |el, warn_key| {
                 el.child(
@@ -8065,6 +8253,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_full_resync))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_row_menu))
             .on_action(cx.listener(Self::on_open_help))
@@ -9906,6 +10095,7 @@ mod tests {
                 dirty: true,
                 draft: None,
                 conflict: None,
+                unavailable: false,
             });
         });
     }
@@ -15089,6 +15279,152 @@ mod tests {
         demo.read(|view| {
             assert_eq!(view.issues_source, DataSource::LocalCache);
             assert!(!view.issues.is_empty());
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Full resync and evicted issues and projects (issue #22)
+    // -------------------------------------------------------------------------
+
+    /// Makes `server` answer its issue searches with no issues, as when Jira no longer has them.
+    fn list_no_issues(demo: &DemoWorkspace, server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        demo.runtime.block_on(
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "issues": [], "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(server),
+        );
+    }
+
+    #[gpui::test]
+    fn full_resync_closes_removed_issues_but_keeps_one_with_unsaved_text(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let (kept, closed) = (IssueKey::new(LIVE_ISSUE), IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &closed);
+        open_tab_and_wait(&mut demo, &kept);
+        type_comment(&mut demo, "Unsent note");
+        list_no_issues(&demo, &server);
+
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the resync to remove the issues", |view| {
+            view.busy_label.is_none() && view.open_tabs.iter().all(|t| t.key != closed)
+        });
+
+        demo.read(|view| {
+            let tab = view.open_tabs.iter().find(|t| t.key == kept);
+            assert!(
+                tab.is_some_and(|t| t.unavailable),
+                "the tab with unsaved text stays, marked as no longer available"
+            );
+            assert_eq!(view.active_tab_key.as_ref(), Some(&kept));
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(toast.contains(LIVE_OTHER_ISSUE), "{toast}");
+            assert!(toast.contains(LIVE_ISSUE), "{toast}");
+        });
+        assert_eq!(comment_text(&mut demo), "Unsent note");
+        assert!(rendered(&mut demo, "issue-unavailable"));
+
+        let writes = demo.read(|view| view.writes_sent);
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        assert_eq!(
+            demo.read(|view| view.writes_sent),
+            writes,
+            "nothing is sent for an issue Jira no longer has"
+        );
+        assert_eq!(comment_text(&mut demo), "Unsent note");
+    }
+
+    #[gpui::test]
+    fn full_resync_of_a_project_removed_from_jira_moves_off_it(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        assert_eq!(
+            demo.read(|view| view.active_project_key()),
+            ProjectKey::new("ARCH")
+        );
+        // Jira now lists only another project, and none of ARCH's issues.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "values": [{ "id": "10002", "key": "OPS", "name": "Operations" }],
+                    "isLast": true
+                })))
+                .with_priority(1)
+                .mount(&server),
+        );
+        list_no_issues(&demo, &server);
+
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the workspace to move off the removed project", |view| {
+            view.busy_label.is_none()
+                && view.active_view
+                    == ActiveView::Project {
+                        key: ProjectKey::new("OPS"),
+                        preset: ProjectPreset::All,
+                    }
+        });
+
+        demo.read(|view| {
+            assert_eq!(
+                view.projects
+                    .iter()
+                    .map(|p| p.key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["OPS"]
+            );
+            assert!(
+                view.open_tabs.iter().all(|t| t.key.as_str() != LIVE_ISSUE),
+                "the removed project's issue, with nothing unsaved, is closed"
+            );
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(toast.contains("ARCH"), "{toast}");
+        });
+    }
+
+    #[gpui::test]
+    fn secondary_shift_r_runs_a_full_resync_of_the_active_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // Holding the one Tokio worker keeps the resync in flight, so its label can be read.
+        let release = hold_tokio_worker(&demo);
+
+        demo.press("secondary-shift-r");
+        let busy = demo.read(|view| view.busy_label.clone());
+        let _ = release.send(());
+
+        assert_eq!(busy.as_deref(), Some("Full resync of ARCH…"));
+        demo.run_until("the resync to finish", |view| {
+            view.busy_label.is_none()
+                && view
+                    .toast_banner
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Synced ARCH"))
         });
     }
 }

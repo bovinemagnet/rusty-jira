@@ -1528,6 +1528,25 @@ impl WorkspaceService {
             .await
     }
 
+    /// The `keys` no longer in the active site's cache, as after a sync evicted them. Under
+    /// `Disabled` nothing is cached, so absence proves nothing and none are returned.
+    pub async fn issues_missing_from_cache(
+        &self,
+        keys: &[IssueKey],
+    ) -> Result<Vec<IssueKey>, JiraError> {
+        let (tenant, policy, _, _, _) = self.session_parts().await;
+        if policy == CachePolicy::Disabled {
+            return Ok(Vec::new());
+        }
+        let mut missing = Vec::new();
+        for key in keys {
+            if self.storage.get_issue_by_key(&tenant, key)?.is_none() {
+                missing.push(key.clone());
+            }
+        }
+        Ok(missing)
+    }
+
     pub async fn index_coverage(&self) -> Result<IndexCoverage, JiraError> {
         let (tenant, policy, _, _, _) = self.session_parts().await;
         self.storage.index_coverage(&tenant, policy)
@@ -6982,5 +7001,34 @@ mod tests {
             check.visible_projects
         );
         assert!(check.permissions.as_ref().expect("checked").can_write);
+    }
+
+    #[tokio::test]
+    async fn issues_missing_from_the_cache_are_named_except_under_disabled() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let cached = live_baseline(&svc).await.key;
+        let removed = IssueKey::new("ARCH-999");
+
+        let missing = svc
+            .issues_missing_from_cache(&[cached.clone(), removed.clone()])
+            .await
+            .expect("cache read");
+        assert_eq!(missing, vec![removed.clone()]);
+
+        svc.update_cache_config(CacheConfig {
+            policy: CachePolicy::Disabled,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("config");
+        assert!(
+            svc.issues_missing_from_cache(&[cached, removed])
+                .await
+                .expect("cache read")
+                .is_empty(),
+            "nothing is cached under Disabled, so nothing counts as removed"
+        );
     }
 }
