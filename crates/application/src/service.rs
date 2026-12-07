@@ -1324,6 +1324,7 @@ mod tests {
     #[tokio::test]
     async fn full_mvp_workflow_browse_edit_transition_comment_search_offline() {
         let storage = SqliteStorage::open_in_memory().expect("db");
+        store_full_content_demo_site(&storage);
         let creds = Arc::new(InMemoryCredentialStore::new());
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
@@ -1562,8 +1563,53 @@ mod tests {
         (svc, storage, creds)
     }
 
+    fn full_content_config() -> CacheConfig {
+        CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..CacheConfig::default()
+        }
+    }
+
+    /// Stores the demo site with `FullSelectedProjects` before bootstrap, as an install that
+    /// chose it would have, so the seeded demo caches descriptions, comments and their
+    /// search entries.
+    fn store_full_content_demo_site(storage: &SqliteStorage) {
+        let mut site = WorkspaceService::demo_site(storage);
+        site.cache_config = full_content_config();
+        storage
+            .upsert_account_site(&site)
+            .expect("full-content demo site");
+    }
+
+    /// A demo workspace whose stored cache policy is `FullSelectedProjects`.
+    async fn full_content_demo_service() -> (
+        WorkspaceService,
+        SqliteStorage,
+        Arc<InMemoryCredentialStore>,
+    ) {
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        store_full_content_demo_site(&storage);
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds.clone())
+            .await
+            .expect("bootstrap");
+        (svc, storage, creds)
+    }
+
     async fn connect_live(
         server: &MockServer,
+    ) -> (
+        WorkspaceService,
+        SqliteStorage,
+        Arc<InMemoryCredentialStore>,
+        TenantKey,
+    ) {
+        connect_live_with(server, CacheConfig::default()).await
+    }
+
+    async fn connect_live_with(
+        server: &MockServer,
+        cache_config: CacheConfig,
     ) -> (
         WorkspaceService,
         SqliteStorage,
@@ -1576,7 +1622,7 @@ mod tests {
                 &server.uri(),
                 "dev@example.com",
                 SecretToken::new("test-token"),
-                CacheConfig::default(),
+                cache_config,
             )
             .await
             .expect("connect");
@@ -2222,7 +2268,7 @@ mod tests {
 
     #[tokio::test]
     async fn downgrading_to_metadata_only_purges_content_but_keeps_metadata() {
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         let other = seed_content_in_two_tenants(&svc, &storage).await;
         let demo = svc.active_tenant().await;
         let before = cached_content(&storage, &demo);
@@ -2276,7 +2322,7 @@ mod tests {
 
     #[tokio::test]
     async fn keeping_or_raising_the_cache_policy_purges_nothing() {
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         seed_content_in_two_tenants(&svc, &storage).await;
         let demo = svc.active_tenant().await;
         let full_content = cached_content(&storage, &demo);
@@ -2284,7 +2330,7 @@ mod tests {
         // Full -> Full (another setting changes) keeps all content.
         svc.update_cache_config(CacheConfig {
             max_age_hours: 1,
-            ..CacheConfig::default()
+            ..full_content_config()
         })
         .await
         .expect("keep full");
@@ -2299,7 +2345,7 @@ mod tests {
         .expect("downgrade");
         let metadata = all_cached(&svc).await;
         let projects = storage.list_projects(&demo).expect("projects");
-        svc.update_cache_config(CacheConfig::default())
+        svc.update_cache_config(full_content_config())
             .await
             .expect("upgrade");
         assert_eq!(all_cached(&svc).await, metadata);
@@ -2310,7 +2356,7 @@ mod tests {
     async fn reconnecting_with_metadata_only_purges_content_cached_under_full() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
         let _ = live_baseline(&svc).await;
         let issue = storage
             .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
@@ -2404,9 +2450,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_demo_keeps_no_issue_content_and_offers_metadata_only_to_new_sites() {
+        // Settings connects a new site with the active site's policy, so a fresh demo
+        // must carry the MetadataOnly default (#16).
+        let (svc, storage, _) = demo_service().await;
+        let snap = svc.connection_snapshot().await;
+        assert!(snap.is_demo);
+        assert_eq!(snap.site.cache_config.policy, CachePolicy::MetadataOnly);
+        assert_eq!(cached_content(&storage, &demo_tenant()), (0, 0, 0, 0));
+        assert!(
+            !storage
+                .list_issues(&demo_tenant(), None, None, 10_000, 0)
+                .expect("issues")
+                .is_empty(),
+            "issue metadata is still cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_only_demo_still_shows_descriptions_and_comments_online() {
+        let (svc, _, _) = demo_service().await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("detail");
+        assert!(detail.issue.description_adf.is_some(), "description");
+        assert!(!detail.comments.is_empty(), "comments");
+    }
+
+    #[tokio::test]
+    async fn a_stored_full_content_demo_policy_is_kept_on_bootstrap() {
+        let (svc, storage, _) = full_content_demo_service().await;
+        assert_eq!(
+            svc.connection_snapshot().await.site.cache_config,
+            full_content_config()
+        );
+        let (descriptions, _, comments, docs) = cached_content(&storage, &demo_tenant());
+        assert!(descriptions > 0 && comments > 0 && docs > 0);
+    }
+
+    #[tokio::test]
     async fn bootstrap_purges_content_left_in_a_metadata_only_tenant() {
         // Content cached before MetadataOnly kept no issue content must not survive.
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         let other = seed_content_in_two_tenants(&svc, &storage).await;
         let mut site = storage
             .list_account_sites()
@@ -3475,7 +3561,7 @@ mod tests {
     async fn seeded_demo_data_survives_connecting_to_a_live_site() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         let before = demo_content(&storage);
         assert!(!before.projects.is_empty());
         assert!(!before.issues.is_empty());
@@ -3571,7 +3657,7 @@ mod tests {
     async fn demo_edits_survive_switching_within_a_session() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         let key = IssueKey::new("ARCH-124");
         let issue = svc.load_issue_detail(&key).await.expect("detail").issue;
         svc.add_comment(&issue, "Demo note that must survive switching")

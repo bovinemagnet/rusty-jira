@@ -16,14 +16,18 @@ pub enum AuthMode {
 }
 
 /// Policy-controlled local persistence mode (PRD Section 9 & 12).
+///
+/// The default is `MetadataOnly`: until the cache is encrypted at rest (#35), sites keep no
+/// issue content on disk unless the user chooses `FullSelectedProjects`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CachePolicy {
     /// No ticket/comment persistence on disk.
     Disabled,
     /// Projects, saved views, and issue metadata without full descriptions/comments.
-    MetadataOnly,
-    /// Full descriptions, comments, and SQLite FTS5 index for selected projects.
     #[default]
+    MetadataOnly,
+    /// Full descriptions, comments, and SQLite FTS5 index for selected projects. The cache is
+    /// not encrypted yet, so this content is stored on disk unencrypted.
     FullSelectedProjects,
 }
 
@@ -42,7 +46,7 @@ pub struct CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            policy: CachePolicy::FullSelectedProjects,
+            policy: CachePolicy::default(),
             allow_offline_reads: true,
             max_age_hours: 72,
             active_refresh_secs: 60,
@@ -835,9 +839,10 @@ mod tests {
 
     #[test]
     fn cache_defaults_match_policy() {
-        assert_eq!(CachePolicy::default(), CachePolicy::FullSelectedProjects);
+        // Until the cache is encrypted (#35), new sites keep no issue content on disk (#16).
+        assert_eq!(CachePolicy::default(), CachePolicy::MetadataOnly);
         let cfg = CacheConfig::default();
-        assert_eq!(cfg.policy, CachePolicy::FullSelectedProjects);
+        assert_eq!(cfg.policy, CachePolicy::MetadataOnly);
         assert!(cfg.allow_offline_reads);
         assert_eq!(cfg.max_age_hours, 72);
         assert_eq!(cfg.active_refresh_secs, 60);

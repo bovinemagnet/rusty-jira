@@ -61,6 +61,14 @@ struct Fixture {
     tenant: TenantKey,
 }
 
+/// The fixture indexes full content, so it searches under `FullSelectedProjects`.
+fn full_content() -> CacheConfig {
+    CacheConfig {
+        policy: CachePolicy::FullSelectedProjects,
+        ..CacheConfig::default()
+    }
+}
+
 fn fixture(issues: &[Issue]) -> Fixture {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let site = AccountSite {
@@ -70,7 +78,7 @@ fn fixture(issues: &[Issue]) -> Fixture {
         base_url: "https://example.atlassian.net".into(),
         cloud_id: None,
         auth_mode: AuthMode::Demo,
-        cache_config: CacheConfig::default(),
+        cache_config: full_content(),
         created_at: ts("2026-01-01T00:00:00Z"),
     };
     storage.upsert_account_site(&site).expect("site");
@@ -104,7 +112,7 @@ fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
 
 fn search(fx: &Fixture, query: &str, filter: &SearchFilter) -> SearchResponse {
     fx.service
-        .local_content_search(&fx.tenant, query, filter, &CacheConfig::default())
+        .local_content_search(&fx.tenant, query, filter, &full_content())
         .expect("search")
 }
 

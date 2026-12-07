@@ -473,7 +473,10 @@ mod tests {
                 &tenant,
                 "ARCH-124",
                 &SearchFilter::default(),
-                &CacheConfig::default(),
+                &CacheConfig {
+                    policy: CachePolicy::FullSelectedProjects,
+                    ..CacheConfig::default()
+                },
             )
             .expect("search");
         assert_eq!(resp.hits.len(), 2);
