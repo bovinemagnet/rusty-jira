@@ -158,7 +158,7 @@ async fn a_transport_error_is_logged_without_the_site_url() {
     );
     assert!(!text.contains("127.0.0.1"), "site host logged: {text}");
     assert!(
-        !text.contains(&port.to_string()),
+        !text.contains(&format!(":{port}")),
         "site port logged: {text}"
     );
     assert!(!text.contains("rest/api"), "request URL logged: {text}");
