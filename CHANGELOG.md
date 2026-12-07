@@ -255,6 +255,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     restored only when no other saved site is left.
   - Numbered lists that start at a very large number no longer crash in debug builds or
     show wrong numbers.
+- Display fixes ([#80](https://github.com/bovinemagnet/rusty-jira/issues/80)):
+  - Times are shown in your local time zone instead of UTC: when an issue was fetched, the
+    date of an older update, when a release's issues were counted, and which day the
+    Releases view treats as today. Release start and release dates are calendar dates and
+    are shown as they are, never moved to another day.
+  - The application menu no longer gets a negative height in a window shorter than the
+    title bar.
+  - Strike-through and underlined text in descriptions and comments is drawn with a line
+    through or under it, instead of as plain text.
 
 ### Security
 
