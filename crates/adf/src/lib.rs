@@ -8,8 +8,9 @@
 //!    placeholders for unsupported nodes and sanitized links (`https://`, `http://`,
 //!    `mailto:` only — `javascript:`, `data:`, `file:` rejected).
 //! 3. Plain-text extraction is strictly read-only and never round-trips through Markdown.
-//! 4. Safe edits either check `is_losslessly_editable()` before replacing text or
-//!    mutate/append supported nodes while preserving untouched unknown nodes.
+//! 4. Safe edits map edited plain text back onto the existing blocks
+//!    (`replace_plain_text_lossless`) or append paragraphs, preserving every untouched node,
+//!    mark and attribute; edits that cannot be mapped without loss are refused.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -28,6 +29,11 @@ pub enum AdfError {
         "Document contains unsupported ADF nodes ({nodes:?}); open in Jira browser to edit without data loss"
     )]
     UnsupportedNodesForFullEdit { nodes: Vec<String> },
+
+    #[error(
+        "This edit cannot be saved without rewriting the description's structure ({reason}); change lines in place or add text at the end, or open in Jira browser to edit"
+    )]
+    UnmappableEdit { reason: String },
 }
 
 /// Lossless wrapper around an ADF JSON document (`{"type": "doc", "version": 1, "content": [...]}`).
@@ -59,25 +65,7 @@ impl AdfDocument {
             Vec::new()
         } else {
             text.split("\n\n")
-                .map(|para| {
-                    let mut inline_nodes = Vec::new();
-                    let lines: Vec<&str> = para.split('\n').collect();
-                    for (idx, line) in lines.iter().enumerate() {
-                        if !line.is_empty() {
-                            inline_nodes.push(json!({
-                                "type": "text",
-                                "text": *line,
-                            }));
-                        }
-                        if idx + 1 < lines.len() {
-                            inline_nodes.push(json!({ "type": "hardBreak" }));
-                        }
-                    }
-                    json!({
-                        "type": "paragraph",
-                        "content": inline_nodes,
-                    })
-                })
+                .map(|para| plain_paragraph(&para.split('\n').collect::<Vec<_>>()))
                 .collect()
         };
 
@@ -135,20 +123,106 @@ impl AdfDocument {
         Ok(())
     }
 
-    /// Replaces the document text ONLY if the existing document contains no unsupported
-    /// nodes that would be silently lost. Otherwise returns `UnsupportedNodesForFullEdit`.
+    /// Applies an edit made to the [`AdfDocument::extract_plain_text`] projection of this
+    /// document without rewriting anything the edit did not touch (ADR-005).
+    ///
+    /// The extracted text separates top-level blocks with a single `\n`, the same character a
+    /// hard break produces, so the edit is mapped back onto the existing blocks by line position:
+    ///
+    /// - Whitespace at the start and end of `new_text` is ignored, as extraction trims it.
+    /// - Unchanged text is a no-op: the JSON stays byte-for-byte identical.
+    /// - Text added after the existing text is appended as new paragraphs, as
+    ///   [`AdfDocument::append_paragraph`] does.
+    /// - With the same number of lines, every block keeps its lines and only blocks whose lines
+    ///   changed are rewritten. A changed block must be a plain paragraph (text and hard breaks
+    ///   without marks or attributes) that rebuilding from its old lines reproduces exactly, so
+    ///   only its text changes.
+    ///
+    /// Anything else (removed or inserted lines, a changed block that is not a plain paragraph,
+    /// or a document whose extracted lines cannot be attributed to its blocks) is refused with
+    /// [`AdfError::UnsupportedNodesForFullEdit`] or [`AdfError::UnmappableEdit`] and the
+    /// document is left untouched. The document is never rebuilt from the text.
     pub fn replace_plain_text_lossless(&mut self, new_text: &str) -> Result<(), AdfError> {
-        let unsupported = self.unsupported_editable_nodes();
-        if !unsupported.is_empty() {
-            return Err(AdfError::UnsupportedNodesForFullEdit { nodes: unsupported });
+        // The extracted text is trimmed, so trim the edit the same way: whitespace at the edges
+        // can neither be shown nor be attributed to a block.
+        let new_text = new_text.trim();
+        let old_text = self.extract_plain_text();
+        if new_text == old_text {
+            return Ok(());
         }
-        let replacement = Self::from_plain_text(new_text);
-        if let Some(obj) = self.raw.as_object_mut()
-            && let Some(new_content) = replacement.raw.get("content")
+        if old_text.is_empty() {
+            return self.append_paragraph(new_text.trim_matches('\n'));
+        }
+        if let Some(added) = new_text
+            .strip_prefix(old_text.as_str())
+            .and_then(|rest| rest.strip_prefix('\n'))
         {
-            obj.insert("content".to_owned(), new_content.clone());
+            return self.append_paragraph(added.trim_matches('\n'));
+        }
+
+        let blocks: Vec<Value> = self
+            .raw
+            .get("content")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let block_lines: Vec<Vec<String>> = blocks.iter().map(top_level_block_lines).collect();
+        let old_lines: Vec<&str> = block_lines.iter().flatten().map(String::as_str).collect();
+        let new_lines: Vec<&str> = new_text.split('\n').collect();
+        if old_lines.join("\n") != old_text {
+            return Err(
+                self.structural_refusal("its existing lines cannot be matched to its paragraphs")
+            );
+        }
+        if new_lines.len() != old_lines.len() {
+            return Err(self.structural_refusal("lines were removed or inserted"));
+        }
+
+        let mut updated = blocks.clone();
+        let mut start = 0;
+        for (idx, block) in blocks.iter().enumerate() {
+            let range = start..start + block_lines[idx].len();
+            start = range.end;
+            let old = &old_lines[range.clone()];
+            let edited = &new_lines[range];
+            if edited == old {
+                continue;
+            }
+            let mut unsupported = Vec::new();
+            collect_unsupported_nodes(block, &mut unsupported);
+            if !unsupported.is_empty() {
+                unsupported.sort();
+                unsupported.dedup();
+                return Err(AdfError::UnsupportedNodesForFullEdit { nodes: unsupported });
+            }
+            if *block != plain_paragraph(old) {
+                return Err(AdfError::UnmappableEdit {
+                    reason: format!(
+                        "block {} has structure that its text does not show",
+                        idx + 1
+                    ),
+                });
+            }
+            updated[idx] = plain_paragraph(edited);
+        }
+
+        if let Some(obj) = self.raw.as_object_mut() {
+            obj.insert("content".to_owned(), Value::Array(updated));
         }
         Ok(())
+    }
+
+    /// Refusal for an edit whose line structure cannot be mapped onto the existing blocks: a
+    /// document with unsupported content reports it, as a full rewrite would lose it.
+    fn structural_refusal(&self, reason: &str) -> AdfError {
+        let nodes = self.unsupported_editable_nodes();
+        if nodes.is_empty() {
+            AdfError::UnmappableEdit {
+                reason: reason.to_owned(),
+            }
+        } else {
+            AdfError::UnsupportedNodesForFullEdit { nodes }
+        }
     }
 
     /// Extracts clean plain text suitable for SQLite FTS5 indexing (separate from editing).
@@ -253,25 +327,74 @@ pub fn sanitize_url(raw: &str) -> Option<String> {
     }
 }
 
+/// Builds a plain paragraph whose lines are separated by hard breaks (empty lines add no text node).
+fn plain_paragraph(lines: &[&str]) -> Value {
+    let mut inline_nodes = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            inline_nodes.push(json!({
+                "type": "text",
+                "text": *line,
+            }));
+        }
+        if idx + 1 < lines.len() {
+            inline_nodes.push(json!({ "type": "hardBreak" }));
+        }
+    }
+    json!({
+        "type": "paragraph",
+        "content": inline_nodes,
+    })
+}
+
+/// The lines a top-level block contributes to [`AdfDocument::extract_plain_text`]; a block
+/// without text contributes none.
+fn top_level_block_lines(block: &Value) -> Vec<String> {
+    let mut buf = String::new();
+    extract_text_node(block, &mut buf);
+    let text = buf.strip_suffix('\n').unwrap_or(&buf);
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').map(ToOwned::to_owned).collect()
+    }
+}
+
+/// Reports what a plain-text rewrite would lose: node types outside the plain-paragraph subset,
+/// marks or attributes on paragraph, text and hard-break nodes (as `"<type>.marks"` and
+/// `"<type>.attrs"`), children that are not objects (`"invalid"`) and content that is not an
+/// array (`"<type>.content"`). The root's own keys are kept by every edit and are not reported.
 fn collect_unsupported_nodes(node: &Value, out: &mut Vec<String>) {
     let Some(obj) = node.as_object() else {
+        out.push("invalid".to_owned());
         return;
     };
     let node_type = obj.get("type").and_then(Value::as_str).unwrap_or("unknown");
-    let editable_basic = matches!(node_type, "doc" | "paragraph" | "text" | "hardBreak");
-    if !editable_basic {
-        out.push(node_type.to_owned());
-    }
-    if node_type == "text"
-        && let Some(marks) = obj.get("marks").and_then(Value::as_array)
-        && !marks.is_empty()
-    {
-        out.push("text.marks".to_owned());
-    }
-    if let Some(children) = obj.get("content").and_then(Value::as_array) {
-        for child in children {
-            collect_unsupported_nodes(child, out);
+    match node_type {
+        "doc" => {}
+        "paragraph" | "text" | "hardBreak" => {
+            for key in ["marks", "attrs"] {
+                let present = match obj.get(key) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Array(items)) => !items.is_empty(),
+                    Some(Value::Object(fields)) => !fields.is_empty(),
+                    Some(_) => true,
+                };
+                if present {
+                    out.push(format!("{node_type}.{key}"));
+                }
+            }
         }
+        other => out.push(other.to_owned()),
+    }
+    match obj.get("content") {
+        None => {}
+        Some(Value::Array(children)) => {
+            for child in children {
+                collect_unsupported_nodes(child, out);
+            }
+        }
+        Some(_) => out.push(format!("{node_type}.content")),
     }
 }
 
@@ -906,8 +1029,11 @@ mod fixture_and_robustness_tests {
         }))
         .expect("valid");
         assert!(doc.is_plain_editable());
+        // Changing a line and adding lines in one edit cannot be mapped onto the existing
+        // paragraphs (issue #10), so change the line in place, then append.
+        doc.replace_plain_text_lossless("new").expect("replace");
         doc.replace_plain_text_lossless("new\n\nsecond")
-            .expect("replace");
+            .expect("append");
         assert_eq!(doc.as_value()["x-custom"], json!({"keep": true}));
         assert_eq!(doc.as_value()["version"], 1);
         assert_eq!(doc.extract_plain_text(), "new\nsecond");
@@ -1219,7 +1345,7 @@ mod fixture_and_robustness_tests {
         let _ = doc.replace_plain_text_lossless("x");
     }
 
-    fn arb_json() -> impl Strategy<Value = Value> {
+    pub(super) fn arb_json() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Null),
             any::<bool>().prop_map(Value::Bool),
@@ -1297,6 +1423,274 @@ mod fixture_and_robustness_tests {
             doc.append_paragraph(&text).expect("array content accepts appends");
             let updated = doc.as_value()["content"].as_array().expect("content").clone();
             prop_assert_eq!(&updated[..content.len()], content.as_slice());
+        }
+    }
+}
+
+/// Paragraph-level plain-text edits (issue #10): untouched blocks must stay byte-for-byte
+/// identical, and edits that cannot be mapped back without loss are refused.
+#[cfg(test)]
+mod plain_text_edit_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Synthetic multi-paragraph description: an aligned paragraph with a local id, a paragraph
+    /// with a hard break, and a plain paragraph.
+    fn multi_paragraph_raw() -> Value {
+        json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {
+                    "type": "paragraph",
+                    "attrs": { "localId": "para-1" },
+                    "marks": [{ "type": "alignment", "attrs": { "align": "center" } }],
+                    "content": [{ "type": "text", "text": "Centred overview." }]
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        { "type": "text", "text": "Line one" },
+                        { "type": "hardBreak" },
+                        { "type": "text", "text": "Line two" }
+                    ]
+                },
+                {
+                    "type": "paragraph",
+                    "content": [{ "type": "text", "text": "Closing paragraph." }]
+                }
+            ]
+        })
+    }
+
+    fn plain_paragraphs(texts: &[&str]) -> Value {
+        let content: Vec<Value> = texts
+            .iter()
+            .map(|t| json!({"type": "paragraph", "content": [{"type": "text", "text": *t}]}))
+            .collect();
+        json!({"version": 1, "type": "doc", "content": content})
+    }
+
+    #[test]
+    fn unchanged_text_leaves_multi_paragraph_description_byte_identical() {
+        let raw = multi_paragraph_raw();
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+        let text = doc.extract_plain_text();
+        assert_eq!(
+            text,
+            "Centred overview.\nLine one\nLine two\nClosing paragraph."
+        );
+
+        doc.replace_plain_text_lossless(&text).expect("no-op edit");
+
+        assert_eq!(doc.as_value(), &raw);
+    }
+
+    #[test]
+    fn editing_one_paragraph_rewrites_only_that_paragraph() {
+        let raw = multi_paragraph_raw();
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        doc.replace_plain_text_lossless("Centred overview.\nLine one\nLine two\nRevised closing.")
+            .expect("in-place edit of a plain paragraph");
+
+        let v = doc.as_value();
+        assert_eq!(v["version"], raw["version"]);
+        assert_eq!(
+            v["content"][0], raw["content"][0],
+            "aligned paragraph untouched"
+        );
+        assert_eq!(
+            v["content"][1], raw["content"][1],
+            "hard-break paragraph untouched"
+        );
+        assert_eq!(
+            v["content"][2],
+            json!({"type": "paragraph", "content": [{"type": "text", "text": "Revised closing."}]})
+        );
+        assert_eq!(v["content"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn editing_a_line_inside_a_hard_break_paragraph_keeps_the_break() {
+        let raw = multi_paragraph_raw();
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        doc.replace_plain_text_lossless("Centred overview.\nLine one\nLine 2\nClosing paragraph.")
+            .expect("in-place edit");
+
+        let v = doc.as_value();
+        assert_eq!(v["content"][0], raw["content"][0]);
+        assert_eq!(
+            v["content"][1]["content"],
+            json!([
+                {"type": "text", "text": "Line one"},
+                {"type": "hardBreak"},
+                {"type": "text", "text": "Line 2"}
+            ])
+        );
+        assert_eq!(v["content"][2], raw["content"][2]);
+    }
+
+    #[test]
+    fn changing_a_paragraph_with_block_marks_or_attrs_is_refused_untouched() {
+        let raw = multi_paragraph_raw();
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        let err = doc
+            .replace_plain_text_lossless("Left overview.\nLine one\nLine two\nClosing paragraph.")
+            .expect_err("block-level mark and attrs cannot be kept on rewritten text");
+
+        assert!(
+            matches!(&err, AdfError::UnsupportedNodesForFullEdit { nodes }
+                if nodes.contains(&"paragraph.marks".to_owned())
+                    && nodes.contains(&"paragraph.attrs".to_owned())),
+            "{err:?}"
+        );
+        assert_eq!(doc.as_value(), &raw);
+    }
+
+    #[test]
+    fn edit_that_changes_the_line_structure_is_refused_untouched() {
+        let raw = plain_paragraphs(&["First", "Second", "Third"]);
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        for edited in [
+            "First\nThird",
+            "First\nInserted\nSecond\nThird",
+            "Rewritten",
+        ] {
+            let err = doc
+                .replace_plain_text_lossless(edited)
+                .expect_err("line structure change cannot be mapped onto paragraphs");
+            assert!(
+                matches!(err, AdfError::UnmappableEdit { .. }),
+                "{edited:?}: {err:?}"
+            );
+            assert_eq!(doc.as_value(), &raw, "{edited:?}");
+        }
+    }
+
+    #[test]
+    fn appending_lines_adds_paragraphs_and_keeps_existing_ones() {
+        let raw = plain_paragraphs(&["First", "Second"]);
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        doc.replace_plain_text_lossless("First\nSecond\n\nAdded note\nwith a break")
+            .expect("append at the end");
+
+        let content = doc.as_value()["content"].as_array().expect("content");
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0], raw["content"][0]);
+        assert_eq!(content[1], raw["content"][1]);
+        assert_eq!(
+            content[2],
+            json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "Added note"},
+                {"type": "hardBreak"},
+                {"type": "text", "text": "with a break"}
+            ]})
+        );
+    }
+
+    #[test]
+    fn paragraph_that_text_cannot_reproduce_is_refused_when_changed() {
+        // A trailing hard break is invisible in the extracted text, so rewriting this paragraph
+        // from its lines would silently drop it.
+        let raw = json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Trailing"},
+                {"type": "hardBreak"}
+            ]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "Next"}]}
+        ]});
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+        assert_eq!(doc.extract_plain_text(), "Trailing\nNext");
+
+        let err = doc
+            .replace_plain_text_lossless("Changed\nNext")
+            .expect_err("trailing hard break would be lost");
+        assert!(matches!(err, AdfError::UnmappableEdit { .. }), "{err:?}");
+        assert_eq!(doc.as_value(), &raw);
+    }
+
+    #[test]
+    fn block_level_marks_attrs_and_non_object_children_are_unsupported() {
+        let doc = AdfDocument::from_value(multi_paragraph_raw()).expect("valid");
+        assert_eq!(
+            doc.unsupported_editable_nodes(),
+            vec!["paragraph.attrs", "paragraph.marks"]
+        );
+        assert!(!doc.is_plain_editable());
+
+        let doc = AdfDocument::from_value(json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "hardBreak", "attrs": {"text": "\n"}},
+                7
+            ]},
+            "loose"
+        ]}))
+        .expect("valid");
+        assert_eq!(
+            doc.unsupported_editable_nodes(),
+            vec!["hardBreak.attrs", "invalid"]
+        );
+        assert!(!doc.is_plain_editable());
+
+        let doc = AdfDocument::from_value(json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": "not an array"}
+        ]}))
+        .expect("valid");
+        assert_eq!(doc.unsupported_editable_nodes(), vec!["paragraph.content"]);
+        let doc =
+            AdfDocument::from_value(json!({"type": "doc", "content": "oops"})).expect("valid");
+        assert_eq!(doc.unsupported_editable_nodes(), vec!["doc.content"]);
+    }
+
+    #[test]
+    fn edge_whitespace_and_trailing_newlines_are_trimmed_like_the_extracted_text() {
+        let raw = plain_paragraphs(&["First", "Second", "Third"]);
+        let mut doc = AdfDocument::from_value(raw.clone()).expect("valid");
+
+        doc.replace_plain_text_lossless("First\nSecond\nThird \n\n")
+            .expect("only edge whitespace added");
+        assert_eq!(doc.as_value(), &raw);
+
+        doc.replace_plain_text_lossless("First\nChanged  \n")
+            .expect_err("still one line fewer");
+        doc.replace_plain_text_lossless("First\nChanged\nThird\n")
+            .expect("in-place edit with a trailing newline");
+        let content = doc.as_value()["content"].as_array().expect("content");
+        assert_eq!(content[0], raw["content"][0]);
+        assert_eq!(content[1], plain_paragraphs(&["Changed"])["content"][0]);
+        assert_eq!(content[2], raw["content"][2]);
+
+        doc.replace_plain_text_lossless(" First\nChanged\nThird changed \n")
+            .expect("in-place edit with edge whitespace");
+        assert_eq!(
+            doc.extract_plain_text(),
+            "First\nChanged\nThird changed",
+            "saved text stays editable in place"
+        );
+        assert_eq!(doc.as_value()["content"][0], raw["content"][0]);
+    }
+
+    #[test]
+    fn plain_multi_paragraph_document_stays_plain_editable() {
+        let doc = AdfDocument::from_value(plain_paragraphs(&["One", "Two"])).expect("valid");
+        assert!(doc.is_plain_editable());
+    }
+
+    proptest! {
+        #[test]
+        fn saving_unchanged_extracted_text_never_changes_any_document(
+            content in prop::collection::vec(super::fixture_and_robustness_tests::arb_json(), 0..5)
+        ) {
+            let raw = json!({"version": 1, "type": "doc", "content": content});
+            let mut doc = AdfDocument::from_value(raw.clone()).expect("valid root");
+            let text = doc.extract_plain_text();
+            prop_assert!(doc.replace_plain_text_lossless(&text).is_ok());
+            prop_assert_eq!(doc.as_value(), &raw);
         }
     }
 }

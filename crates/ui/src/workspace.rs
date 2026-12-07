@@ -118,7 +118,40 @@ enum ContentSearchMode {
 struct OpenIssueTab {
     key: IssueKey,
     summary: String,
+    /// Whether the tab holds edits or a comment that have not been saved or submitted.
     dirty: bool,
+    /// The inspector state kept for this tab while the shared inputs show another issue.
+    draft: Option<TabDraft>,
+    /// A save conflict waiting to be shown when this tab is next on screen.
+    conflict: Option<ConflictState>,
+}
+
+/// An open tab's unsaved inspector state, kept while the shared inputs show another issue and
+/// put back when its detail loads again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TabDraft {
+    /// Summary text, when it differs from the issue's summary.
+    summary: Option<String>,
+    /// Labels text, when it names different labels from the issue's.
+    labels: Option<String>,
+    /// Description editor text, when it differs from the text the editor starts with.
+    description: Option<String>,
+    /// The comment typed but not yet submitted.
+    comment: String,
+    editing_summary: bool,
+    editing_labels: bool,
+    editing_description: bool,
+}
+
+impl TabDraft {
+    /// Whether the draft still holds an edit or a typed comment. Only edits that differ from the
+    /// issue are kept, and the description counts only while its editor is open, as for Save.
+    fn is_unsaved(&self) -> bool {
+        self.summary.is_some()
+            || self.labels.is_some()
+            || (self.editing_description && self.description.is_some())
+            || !self.comment.trim().is_empty()
+    }
 }
 
 /// The context menu open on an issue list row.
@@ -234,13 +267,20 @@ pub struct WorkspaceView {
     open_tabs: Vec<OpenIssueTab>,
     active_tab_key: Option<IssueKey>,
     active_detail: Option<IssueDetailBundle>,
+    /// The issue whose values the shared inspector inputs hold. `None` while a detail loads,
+    /// so nothing typed in that time is kept for, or marks, the wrong tab.
+    inputs_issue: Option<IssueKey>,
     activity_tab: ActivityTab,
     open_dropdown: ActiveDropdown,
     editing_summary: bool,
     editing_labels: bool,
     editing_description: bool,
+    /// The save conflict shown on the active tab; other tabs keep theirs on `OpenIssueTab`.
     conflict_state: Option<ConflictState>,
     pending_transition: Option<PendingTransitionPrompt>,
+    /// Issues with a save, comment or transition still in flight. Another write to the same
+    /// issue is refused until it finishes.
+    writes_in_flight: HashSet<IssueKey>,
 
     // Overlays
     /// The menu button at the left of the title bar, and the menus it opens into.
@@ -292,6 +332,13 @@ pub struct WorkspaceView {
     /// How many times the local filter has been applied to the loaded issues.
     #[cfg(test)]
     filter_recomputes: std::cell::Cell<usize>,
+    /// When set, every write waits for a permit from it before calling the service, so a test
+    /// decides when a write's result arrives.
+    #[cfg(test)]
+    write_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// How many writes have been handed to the service.
+    #[cfg(test)]
+    writes_sent: usize,
 }
 
 impl WorkspaceView {
@@ -400,22 +447,24 @@ impl WorkspaceView {
             },
         ));
 
+        // Unsaved state is worked out against the loaded issue on every change, so editing a
+        // field back to its original value clears the tab's mark.
         for input_ent in [&summary_input, &labels_input] {
             subscriptions.push(cx.subscribe(input_ent, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.mark_active_tab_dirty(true);
+                    this.refresh_inputs_dirty(cx);
                     cx.notify();
                 }
             }));
         }
-        subscriptions.push(
-            cx.subscribe(&description_input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) && this.editing_description {
-                    this.mark_active_tab_dirty(true);
+        for input_ent in [&description_input, &comment_input] {
+            subscriptions.push(cx.subscribe(input_ent, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_inputs_dirty(cx);
                     cx.notify();
                 }
-            }),
-        );
+            }));
+        }
 
         // A Verify result describes the form as it was checked; editing it drops the result.
         for input in [
@@ -520,6 +569,7 @@ impl WorkspaceView {
             open_tabs: Vec::new(),
             active_tab_key: None,
             active_detail: None,
+            inputs_issue: None,
             activity_tab: ActivityTab::Comments,
             open_dropdown: ActiveDropdown::None,
             editing_summary: false,
@@ -527,6 +577,7 @@ impl WorkspaceView {
             editing_description: false,
             conflict_state: None,
             pending_transition: None,
+            writes_in_flight: HashSet::new(),
             app_menu,
             brand_icon: Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
@@ -569,6 +620,10 @@ impl WorkspaceView {
             _subscriptions: subscriptions,
             #[cfg(test)]
             filter_recomputes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            write_gate: None,
+            #[cfg(test)]
+            writes_sent: 0,
         };
 
         view.bootstrap_load(window, cx);
@@ -600,13 +655,10 @@ impl WorkspaceView {
     /// a comment typed but not submitted, it asks first and answers no; discarding then closes
     /// the window (or quits), and Cancel keeps the window and its edits.
     fn may_leave(&mut self, leaving: Leaving, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let comment_typed = !self.comment_input.read(cx).value().trim().is_empty();
         let unsaved: Vec<String> = self
             .open_tabs
             .iter()
-            .filter(|tab| {
-                tab.dirty || (comment_typed && self.active_tab_key.as_ref() == Some(&tab.key))
-            })
+            .filter(|tab| self.tab_unsaved(tab, cx))
             .map(|tab| tab.key.to_string())
             .collect();
         if unsaved.is_empty() {
@@ -781,6 +833,29 @@ impl WorkspaceView {
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
         self.tokio.spawn(fut)
+    }
+
+    /// Runs a write's service call. Writes are never registered with
+    /// [`Self::supersede_read`]: once sent they are always left to finish.
+    fn run_write<T, Fut>(&mut self, fut: Fut) -> tokio::task::JoinHandle<T>
+    where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        #[cfg(test)]
+        let fut = {
+            self.writes_sent += 1;
+            let gate = self.write_gate.clone();
+            async move {
+                if let Some(gate) = gate
+                    && let Ok(permit) = gate.acquire().await
+                {
+                    permit.forget();
+                }
+                fut.await
+            }
+        };
+        self.run_tokio(fut)
     }
 
     /// Records `task` as the in-flight read in `slot` and aborts the read it supersedes, whose
@@ -1228,14 +1303,25 @@ impl WorkspaceView {
                 key: key.clone(),
                 summary: summary_hint.unwrap_or_else(|| key.as_str().to_owned()),
                 dirty: false,
+                draft: None,
+                conflict: None,
             });
+        }
+        // Keep the unsaved inspector state of the issue being left (or reloaded) on its tab
+        // before the editors are reset; the load below puts it back.
+        self.stash_inputs(cx);
+        // A conflict stays with its tab, shown again whenever that tab is on screen.
+        if let Some(conflict) = self.conflict_state.take()
+            && let Some(tab) = self.tab_mut(&conflict.baseline.key)
+        {
+            tab.conflict = Some(conflict);
         }
         self.active_tab_key = Some(key.clone());
         self.open_dropdown = ActiveDropdown::None;
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
-        self.conflict_state = None;
+        self.conflict_state = self.tab_mut(&key).and_then(|tab| tab.conflict.take());
         self.pending_transition = None;
         self.close_tab_warning = None;
 
@@ -1265,17 +1351,15 @@ impl WorkspaceView {
                 this.recent_issues = recents;
                 match res {
                     Ok(bundle) => {
-                        let has_draft = !bundle.drafts.is_empty();
-                        if let Some(tab) = this
-                            .open_tabs
-                            .iter_mut()
-                            .find(|t| t.key == bundle.issue.key)
-                        {
+                        let key = bundle.issue.key.clone();
+                        if let Some(tab) = this.open_tabs.iter_mut().find(|t| t.key == key) {
                             tab.summary = bundle.issue.summary.clone();
-                            tab.dirty = has_draft;
                         }
                         this.populate_inspector_inputs(&bundle, window, cx);
                         this.active_detail = Some(bundle);
+                        this.restore_tab_draft(&key, window, cx);
+                        this.inputs_issue = Some(key.clone());
+                        this.refresh_tab_dirty(&key, cx);
                     }
                     Err(e) => this.record_error(e.actionable_message()),
                 }
@@ -1293,13 +1377,7 @@ impl WorkspaceView {
     ) {
         let sum = bundle.issue.summary.clone();
         let labels = bundle.issue.labels.join(", ");
-        let desc_plain = bundle
-            .issue
-            .description_adf
-            .as_ref()
-            .and_then(|v| AdfDocument::from_value(v.clone()).ok())
-            .map(|d| d.extract_plain_text())
-            .unwrap_or_default();
+        let desc_plain = description_editor_text(bundle.issue.description_adf.as_ref());
         let comment_draft = bundle
             .drafts
             .iter()
@@ -1322,6 +1400,168 @@ impl WorkspaceView {
             .update(cx, |s, cx| s.set_value(comment_draft, window, cx));
     }
 
+    /// The tab open on `key`, if any.
+    fn tab_mut(&mut self, key: &IssueKey) -> Option<&mut OpenIssueTab> {
+        self.open_tabs.iter_mut().find(|t| &t.key == key)
+    }
+
+    /// The loaded issue the shared inputs were filled from, when they hold `key`'s values.
+    fn inputs_baseline(&self, key: &IssueKey) -> Option<&Issue> {
+        if self.inputs_issue.as_ref() != Some(key) {
+            return None;
+        }
+        self.active_detail
+            .as_ref()
+            .map(|d| &d.issue)
+            .filter(|issue| &issue.key == key)
+    }
+
+    /// The changes Save would send for the shared inputs against `baseline`. The description
+    /// counts only while its editor is open, as Save reads it only then.
+    fn inputs_patch(
+        &self,
+        baseline: &Issue,
+        cx: &App,
+    ) -> Result<IssuePatch, rusty_jira_adf::AdfError> {
+        let description = self
+            .editing_description
+            .then(|| self.description_input.read(cx).value().to_string());
+        inspector_patch(
+            baseline,
+            &self.summary_input.read(cx).value(),
+            &self.labels_input.read(cx).value(),
+            description.as_deref(),
+        )
+    }
+
+    /// Whether the shared inputs hold edits Save would send, or an edit it cannot apply, or a
+    /// comment that has not been submitted.
+    fn inputs_unsaved(&self, baseline: &Issue, cx: &App) -> bool {
+        let edited = !self.inputs_patch(baseline, cx).is_ok_and(|p| p.is_empty());
+        edited || !self.comment_input.read(cx).value().trim().is_empty()
+    }
+
+    /// Whether `tab` has anything unsaved, reading the shared inputs live when they hold its
+    /// values (a value set without a change event still counts). While the inputs are detached,
+    /// as after a failed load, a comment typed into the issue still on screen counts for it.
+    fn tab_unsaved(&self, tab: &OpenIssueTab, cx: &App) -> bool {
+        let detached_comment = || {
+            self.inputs_issue.is_none()
+                && self
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.key == tab.key)
+                && !self.comment_input.read(cx).value().trim().is_empty()
+        };
+        tab.dirty
+            || self
+                .inputs_baseline(&tab.key)
+                .is_some_and(|baseline| self.inputs_unsaved(baseline, cx))
+            || detached_comment()
+    }
+
+    /// Re-works out whether `key`'s tab is unsaved, when the shared inputs hold its values.
+    /// Tabs kept in the background keep the state they had when they were left.
+    fn refresh_tab_dirty(&mut self, key: &IssueKey, cx: &App) {
+        let Some(dirty) = self
+            .inputs_baseline(key)
+            .map(|baseline| self.inputs_unsaved(baseline, cx))
+        else {
+            return;
+        };
+        if let Some(tab) = self.tab_mut(key) {
+            tab.dirty = dirty;
+        }
+    }
+
+    /// Re-works out the unsaved state of the tab whose values the shared inputs hold.
+    fn refresh_inputs_dirty(&mut self, cx: &App) {
+        if let Some(key) = self.inputs_issue.clone() {
+            self.refresh_tab_dirty(&key, cx);
+        }
+    }
+
+    /// Keeps the shared inputs' unsaved state on the tab they belong to, then detaches them
+    /// from it until another detail loads.
+    fn stash_inputs(&mut self, cx: &App) {
+        let Some(key) = self.inputs_issue.clone() else {
+            return;
+        };
+        let draft = self.inputs_baseline(&key).map(|baseline| {
+            let summary = self.summary_input.read(cx).value().to_string();
+            let labels = self.labels_input.read(cx).value().to_string();
+            let description = self.description_input.read(cx).value().to_string();
+            TabDraft {
+                summary: (summary.trim() != baseline.summary).then_some(summary),
+                labels: (parse_labels(&labels) != baseline.labels).then_some(labels),
+                description: (description
+                    != description_editor_text(baseline.description_adf.as_ref()))
+                .then_some(description),
+                comment: self.comment_input.read(cx).value().to_string(),
+                editing_summary: self.editing_summary,
+                editing_labels: self.editing_labels,
+                editing_description: self.editing_description,
+            }
+        });
+        self.refresh_tab_dirty(&key, cx);
+        self.inputs_issue = None;
+        if let (Some(draft), Some(tab)) = (draft, self.tab_mut(&key)) {
+            tab.draft = Some(draft);
+        }
+    }
+
+    /// Puts back the unsaved state kept for `key`'s tab over the freshly loaded inputs.
+    fn restore_tab_draft(&mut self, key: &IssueKey, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.tab_mut(key).and_then(|tab| tab.draft.take()) else {
+            return;
+        };
+        if let Some(summary) = draft.summary {
+            self.summary_input
+                .update(cx, |s, cx| s.set_value(summary, window, cx));
+        }
+        if let Some(labels) = draft.labels {
+            self.labels_input
+                .update(cx, |s, cx| s.set_value(labels, window, cx));
+        }
+        if let Some(description) = draft.description {
+            self.description_input
+                .update(cx, |s, cx| s.set_value(description, window, cx));
+        }
+        self.comment_input
+            .update(cx, |s, cx| s.set_value(draft.comment, window, cx));
+        self.editing_summary = draft.editing_summary;
+        self.editing_labels = draft.editing_labels;
+        self.editing_description = draft.editing_description;
+    }
+
+    /// Drops the summary, labels and description kept for `key`'s tab, once they are saved.
+    /// A comment typed meanwhile is kept.
+    fn discard_field_drafts(&mut self, key: &IssueKey) {
+        if let Some(draft) = self.tab_mut(key).and_then(|tab| tab.draft.as_mut()) {
+            *draft = TabDraft {
+                comment: std::mem::take(&mut draft.comment),
+                ..TabDraft::default()
+            };
+        }
+    }
+
+    /// Shows or hides the labels editor. Hiding it discards its edit, so a label typed there
+    /// is never saved unseen with another field.
+    fn toggle_labels_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_labels = !self.editing_labels;
+        if !self.editing_labels
+            && let Some(labels) = self
+                .active_detail
+                .as_ref()
+                .map(|d| d.issue.labels.join(", "))
+        {
+            self.labels_input
+                .update(cx, |s, cx| s.set_value(labels, window, cx));
+        }
+        self.refresh_inputs_dirty(cx);
+        cx.notify();
+    }
+
     fn save_active_edits(
         &mut self,
         force_overwrite: bool,
@@ -1332,45 +1572,14 @@ impl WorkspaceView {
             return;
         };
         let baseline = bundle.issue.clone();
-        let new_summary = self.summary_input.read(cx).value().trim().to_owned();
-        let new_labels: Vec<String> = self
-            .labels_input
-            .read(cx)
-            .value()
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let new_desc_adf = if self.editing_description {
-            let text = self.description_input.read(cx).value().to_string();
-            match baseline
-                .description_adf
-                .as_ref()
-                .and_then(|v| AdfDocument::from_value(v.clone()).ok())
-            {
-                Some(mut existing) => {
-                    if existing.is_plain_editable() {
-                        let _ = existing.replace_plain_text_lossless(&text);
-                        Some(existing.into_value())
-                    } else {
-                        let _ = existing.append_paragraph(&text);
-                        Some(existing.into_value())
-                    }
-                }
-                None => Some(AdfDocument::from_plain_text(&text).into_value()),
+        let patch = match self.inputs_patch(&baseline, cx) {
+            Ok(patch) => patch,
+            Err(e) => {
+                self.record_error(e.to_string());
+                cx.notify();
+                return;
             }
-        } else {
-            baseline.description_adf.clone()
         };
-
-        let patch = IssuePatch::diff(
-            &baseline,
-            &new_summary,
-            baseline.priority.as_ref().map(|p| p.name.as_str()),
-            &new_labels,
-            new_desc_adf,
-        );
 
         if patch.is_empty() {
             self.editing_summary = false;
@@ -1380,8 +1589,63 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        // The edit now sits on a reloaded issue, so saving it would overwrite the change Jira
+        // reported without going through Overwrite Server.
+        if self
+            .conflict_state
+            .as_ref()
+            .is_some_and(|c| c.baseline.key == baseline.key)
+        {
+            self.toast_banner = Some(format!(
+                "Resolve the conflict on {} first: Reload Server State or Overwrite Server.",
+                baseline.key
+            ));
+            cx.notify();
+            return;
+        }
 
         self.submit_issue_patch(baseline, patch, force_overwrite, window, cx);
+    }
+
+    /// Marks a write to `key` as in flight, or refuses it with a notice while another write to
+    /// that issue has not finished.
+    fn begin_write(&mut self, key: &IssueKey, cx: &mut Context<Self>) -> bool {
+        if !self.writes_in_flight.insert(key.clone()) {
+            self.toast_banner = Some(format!("A change to {key} is still being sent."));
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    /// Ends the write to `key` begun with `busy` as its busy label. The label is cleared only if
+    /// no newer request has replaced it.
+    fn finish_write(&mut self, key: &IssueKey, busy: &str) {
+        self.writes_in_flight.remove(key);
+        if self.busy_label.as_deref() == Some(busy) {
+            self.busy_label = None;
+        }
+    }
+
+    /// Records a failed write to `key`, naming the issue when it is not the one on screen.
+    fn record_write_error(&mut self, key: &IssueKey, message: String) {
+        if self.active_tab_key.as_ref() == Some(key) {
+            self.record_error(message);
+        } else {
+            self.record_error(format!("{key}: {message}"));
+        }
+    }
+
+    /// Whether the shared inputs hold `key`'s values, or are detached with `key` still on screen
+    /// (as while another issue loads, or after a failed load).
+    fn inputs_show(&self, key: &IssueKey) -> bool {
+        match &self.inputs_issue {
+            Some(held) => held == key,
+            None => self
+                .active_detail
+                .as_ref()
+                .is_some_and(|d| &d.issue.key == key),
+        }
     }
 
     fn submit_issue_patch(
@@ -1392,16 +1656,20 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy_label = Some(format!("Saving {}…", baseline.key));
+        let key = baseline.key.clone();
+        if !self.begin_write(&key, cx) {
+            return;
+        }
+        let busy = format!("Saving {key}…");
+        self.busy_label = Some(busy.clone());
         self.error_banner = None;
-        self.conflict_state = None;
         self.open_dropdown = ActiveDropdown::None;
         cx.notify();
 
         let svc = self.service.clone();
         let patch_clone = patch.clone();
         let baseline_clone = baseline.clone();
-        let handle = self.run_tokio(async move {
+        let handle = self.run_write(async move {
             svc.save_issue_patch(&baseline_clone, patch_clone, force_overwrite)
                 .await
         });
@@ -1409,34 +1677,104 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_write(&key, &busy);
                 let Some(res) = this.task_output(joined) else {
+                    cx.notify();
                     return;
                 };
-                this.busy_label = None;
                 match res {
                     Ok(updated) => {
-                        this.replace_issue_in_state(updated.clone());
-                        this.editing_summary = false;
-                        this.editing_labels = false;
-                        this.editing_description = false;
-                        this.mark_active_tab_dirty(false);
-                        this.toast_banner = Some(format!("Saved {}", updated.key));
-                        this.open_issue_in_tab(updated.key, Some(updated.summary), window, cx);
+                        // A conflict is resolved only once Overwrite Server has saved; any
+                        // other save, or a failed one, leaves it waiting.
+                        if force_overwrite {
+                            this.drop_conflict(&key);
+                        }
+                        this.apply_saved_issue(updated, window, cx);
                     }
                     Err(JiraError::Conflict { message, fields }) => {
-                        this.conflict_state = Some(ConflictState {
+                        this.apply_conflict(ConflictState {
                             baseline,
                             patch,
                             fields,
                             message,
                         });
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Err(e) => this.record_write_error(&key, e.actionable_message()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Applies a confirmed save to the issue it was made on, whichever tab is now active. A tab
+    /// in the background drops its saved field edits and keeps a typed comment; a closed tab is
+    /// not reopened.
+    fn apply_saved_issue(&mut self, updated: Issue, window: &mut Window, cx: &mut Context<Self>) {
+        let key = updated.key.clone();
+        self.toast_banner = Some(format!("Saved {key}"));
+        self.replace_issue_in_state(updated.clone());
+        if self.active_tab_key.as_ref() == Some(&key) {
+            self.editing_summary = false;
+            self.editing_labels = false;
+            self.editing_description = false;
+            self.open_issue_in_tab(key.clone(), Some(updated.summary), window, cx);
+            // The reload keeps only what is still unsaved, such as a typed comment.
+            self.discard_field_drafts(&key);
+        } else if self.tab_mut(&key).is_some() {
+            self.discard_field_drafts(&key);
+            if let Some(tab) = self.tab_mut(&key) {
+                tab.summary = updated.summary;
+                if let Some(draft) = &tab.draft {
+                    tab.dirty = draft.is_unsaved();
+                }
+            }
+        }
+    }
+
+    /// Forgets the save conflict on `key`, shown or kept on its tab.
+    fn drop_conflict(&mut self, key: &IssueKey) {
+        if self
+            .conflict_state
+            .as_ref()
+            .is_some_and(|c| &c.baseline.key == key)
+        {
+            self.conflict_state = None;
+        }
+        if let Some(tab) = self.tab_mut(key) {
+            tab.conflict = None;
+        }
+    }
+
+    /// Shows a save conflict on the tab it belongs to. A conflict for a tab in the background
+    /// waits on that tab and is announced by name; for a closed tab it is only announced.
+    fn apply_conflict(&mut self, conflict: ConflictState) {
+        let key = conflict.baseline.key.clone();
+        if self.active_tab_key.as_ref() == Some(&key) {
+            self.conflict_state = Some(conflict);
+            return;
+        }
+        let notice = format!(
+            "{key}: {} ({}). The edit was not saved.",
+            conflict.message,
+            conflict.fields.join(", ")
+        );
+        match self.tab_mut(&key) {
+            Some(tab) => {
+                tab.conflict = Some(conflict);
+                self.record_error(format!("{notice} Open its tab to reload or overwrite."));
+            }
+            None => self.record_error(notice),
+        }
+    }
+
+    /// Answers a save conflict by reloading `key` from the server. The conflicting field edits
+    /// are dropped, so a later Save cannot overwrite the server's change without
+    /// **Overwrite Server**; a typed comment is kept.
+    fn reload_server_state(&mut self, key: IssueKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.conflict_state = None;
+        self.open_issue_in_tab(key.clone(), None, window, cx);
+        self.discard_field_drafts(&key);
     }
 
     fn trigger_transition(
@@ -1479,7 +1817,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy_label = Some(format!("Transitioning {issue_key}…"));
+        if !self.begin_write(&issue_key, cx) {
+            return;
+        }
+        let busy = format!("Transitioning {issue_key}…");
+        self.busy_label = Some(busy.clone());
         self.error_banner = None;
         self.pending_transition = None;
         cx.notify();
@@ -1487,23 +1829,30 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let key_clone = issue_key.clone();
         let handle =
-            self.run_tokio(async move { svc.execute_transition(&key_clone, request).await });
+            self.run_write(async move { svc.execute_transition(&key_clone, request).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_write(&issue_key, &busy);
                 let Some(res) = this.task_output(joined) else {
+                    cx.notify();
                     return;
                 };
-                this.busy_label = None;
                 match res {
                     Ok(updated) => {
                         this.replace_issue_in_state(updated.clone());
                         this.toast_banner =
                             Some(format!("{} moved to {}", updated.key, updated.status.name));
-                        this.open_issue_in_tab(updated.key, Some(updated.summary), window, cx);
+                        // Only the active tab reloads; a background tab loads when next shown,
+                        // and a closed one stays closed.
+                        if this.active_tab_key.as_ref() == Some(&issue_key) {
+                            this.open_issue_in_tab(updated.key, Some(updated.summary), window, cx);
+                        } else if let Some(tab) = this.tab_mut(&issue_key) {
+                            tab.summary = updated.summary;
+                        }
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Err(e) => this.record_write_error(&issue_key, e.actionable_message()),
                 }
                 cx.notify();
             });
@@ -1519,41 +1868,69 @@ impl WorkspaceView {
         if text.trim().is_empty() {
             return;
         }
+        let key = issue.key.clone();
+        if !self.begin_write(&key, cx) {
+            return;
+        }
 
-        self.busy_label = Some(format!("Posting comment on {}…", issue.key));
+        let busy = format!("Posting comment on {key}…");
+        self.busy_label = Some(busy.clone());
         self.error_banner = None;
         cx.notify();
 
         let svc = self.service.clone();
-        let handle = self.run_tokio(async move { svc.add_comment(&issue, &text).await });
+        let handle = self.run_write(async move { svc.add_comment(&issue, &text).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_write(&key, &busy);
                 let Some(res) = this.task_output(joined) else {
+                    cx.notify();
                     return;
                 };
-                this.busy_label = None;
                 match res {
                     Ok(comment) => {
-                        if let Some(detail) = this.active_detail.as_mut() {
-                            detail.comments.push(comment);
-                            detail.issue.comment_count += 1;
-                        }
-                        this.comment_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.mark_active_tab_dirty(false);
-                        this.toast_banner = Some("Comment posted.".into());
+                        this.apply_posted_comment(&key, comment, window, cx);
+                        this.toast_banner = Some(format!("Comment posted on {key}."));
                     }
                     Err(e) => {
-                        this.mark_active_tab_dirty(true);
-                        this.record_error(e.actionable_message());
+                        this.refresh_tab_dirty(&key, cx);
+                        this.record_write_error(&key, e.actionable_message());
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Adds a posted comment to `key`'s issue and clears the text that was posted, wherever it
+    /// is kept: in the shared comment box while it shows `key`, and in the tab's draft.
+    fn apply_posted_comment(
+        &mut self,
+        key: &IssueKey,
+        comment: Comment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(detail) = self.active_detail.as_mut()
+            && &detail.issue.key == key
+        {
+            detail.comments.push(comment);
+            detail.issue.comment_count += 1;
+        }
+        if self.inputs_show(key) {
+            self.comment_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if let Some(tab) = self.tab_mut(key)
+            && let Some(draft) = tab.draft.as_mut()
+        {
+            draft.comment.clear();
+            tab.dirty = draft.is_unsaved();
+        }
+        self.refresh_tab_dirty(key, cx);
     }
 
     fn run_quick_lookup(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1862,14 +2239,6 @@ impl WorkspaceView {
         }
     }
 
-    fn mark_active_tab_dirty(&mut self, dirty: bool) {
-        if let Some(active) = &self.active_tab_key
-            && let Some(tab) = self.open_tabs.iter_mut().find(|t| &t.key == active)
-        {
-            tab.dirty = dirty;
-        }
-    }
-
     fn close_tab(
         &mut self,
         key: IssueKey,
@@ -1881,13 +2250,14 @@ impl WorkspaceView {
             .open_tabs
             .iter()
             .find(|t| t.key == key)
-            .is_some_and(|t| t.dirty);
+            .is_some_and(|t| self.tab_unsaved(t, cx));
         if is_dirty && !force {
             self.close_tab_warning = Some(key);
             cx.notify();
             return;
         }
         self.close_tab_warning = None;
+        self.drop_conflict(&key);
         self.open_tabs.retain(|t| t.key != key);
         if self.active_tab_key.as_ref() == Some(&key) {
             if let Some(next) = self.open_tabs.last().cloned() {
@@ -1895,6 +2265,7 @@ impl WorkspaceView {
             } else {
                 self.active_tab_key = None;
                 self.active_detail = None;
+                self.inputs_issue = None;
             }
         }
         cx.notify();
@@ -4205,6 +4576,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("edit-labels-btn")
+                    .debug_selector(|| "edit-labels-btn".to_owned())
                     .h(px(22.0))
                     .px(px(7.0))
                     .rounded(px(4.0))
@@ -4216,9 +4588,8 @@ impl WorkspaceView {
                     .items_center()
                     .text_color(pal.text_muted)
                     .child("+")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.editing_labels = !this.editing_labels;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_labels_editor(window, cx);
                     })),
             )
             .child(div().flex_1())
@@ -4298,6 +4669,7 @@ impl WorkspaceView {
         // Comments / History section + Freshness label (§2.1)
         let activity_body: AnyElement = match self.activity_tab {
             ActivityTab::Comments => {
+                let sending = self.writes_in_flight.contains(&issue.key);
                 let mut col = div().flex().flex_col().gap_3();
                 for c in &bundle.comments {
                     col = col.child(
@@ -4382,7 +4754,7 @@ impl WorkspaceView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(pal.text_muted)
-                                        .child("Draft kept locally until you submit"),
+                                        .child("Kept while this tab is open, until you submit"),
                                 )
                                 .child(
                                     div()
@@ -4402,13 +4774,24 @@ impl WorkspaceView {
                                                 .text_color(pal.accent_on)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_size(px(12.5))
-                                                .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .child("Comment")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit_comment(window, cx);
-                                                })),
+                                                // While a write to this issue is in flight the
+                                                // button is shown disabled and clicks are ignored.
+                                                .when(sending, |el| {
+                                                    el.debug_selector(|| {
+                                                        "comment-sending".to_owned()
+                                                    })
+                                                    .opacity(0.5)
+                                                    .child("Sending…")
+                                                })
+                                                .when(!sending, |el| {
+                                                    el.cursor_pointer().child("Comment").on_click(
+                                                        cx.listener(|this, _, window, cx| {
+                                                            this.submit_comment(window, cx);
+                                                        }),
+                                                    )
+                                                }),
                                         ),
                                 ),
                         ),
@@ -4670,6 +5053,7 @@ impl WorkspaceView {
                         let key_reload = conflict.baseline.key.clone();
                         el.child(
                             div()
+                                .debug_selector(|| "conflict-banner".to_owned())
                                 .p_3()
                                 .rounded(px(8.0))
                                 .bg(pal.warning_bg)
@@ -4698,10 +5082,8 @@ impl WorkspaceView {
                                                 .small()
                                                 .label("Reload Server State")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.conflict_state = None;
-                                                    this.open_issue_in_tab(
+                                                    this.reload_server_state(
                                                         key_reload.clone(),
-                                                        None,
                                                         window,
                                                         cx,
                                                     );
@@ -5062,6 +5444,7 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .id("toggle-desc-edit")
+                                            .debug_selector(|| "toggle-desc-edit".to_owned())
                                             .cursor_pointer()
                                             .text_size(px(11.5))
                                             .text_color(pal.text_muted)
@@ -5072,17 +5455,15 @@ impl WorkspaceView {
                                             } else {
                                                 "Append note"
                                             })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                            // A note starts empty (see `description_editor_text`),
+                                            // so previewing and returning keeps what was typed.
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 if is_offline {
                                                     return;
                                                 }
                                                 this.editing_description =
                                                     !this.editing_description;
-                                                if this.editing_description && !is_plain_editable {
-                                                    this.description_input.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx)
-                                                    });
-                                                }
+                                                this.refresh_inputs_dirty(cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -7009,6 +7390,76 @@ impl Render for WorkspaceView {
 // Reusable Chrome & Typography Helpers
 // -----------------------------------------------------------------------------
 
+/// The description to save once the description editor holds `text` (ADR-005).
+///
+/// A plain-editable description treats `text` as an edit of its extracted text, which leaves
+/// untouched paragraphs byte-for-byte identical, and the whole document when the text is
+/// unchanged; any other description gets `text` appended as a note. Without a description, blank
+/// text keeps it absent and other text becomes a new description. A description that is not a
+/// readable ADF document is kept for blank text and never overwritten. An edit that cannot be
+/// applied without loss is returned as an error, never dropped.
+fn edited_description_adf(
+    baseline: Option<&serde_json::Value>,
+    text: &str,
+) -> Result<Option<serde_json::Value>, rusty_jira_adf::AdfError> {
+    let Some(baseline) = baseline else {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(AdfDocument::from_plain_text(text).into_value()));
+    };
+    let mut existing = match AdfDocument::from_value(baseline.clone()) {
+        Ok(doc) => doc,
+        Err(_) if text.trim().is_empty() => return Ok(Some(baseline.clone())),
+        Err(e) => return Err(e),
+    };
+    if existing.is_plain_editable() {
+        existing.replace_plain_text_lossless(text)?;
+    } else {
+        existing.append_paragraph(text)?;
+    }
+    Ok(Some(existing.into_value()))
+}
+
+/// The text the description editor starts with: the extracted text of a description that can
+/// be edited as plain text, and nothing for one that takes an appended note instead.
+fn description_editor_text(description: Option<&serde_json::Value>) -> String {
+    description
+        .and_then(|v| AdfDocument::from_value(v.clone()).ok())
+        .filter(AdfDocument::is_plain_editable)
+        .map(|d| d.extract_plain_text())
+        .unwrap_or_default()
+}
+
+/// The labels named by the comma-separated labels editor text.
+fn parse_labels(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The changes Save sends for the inspector's summary, labels and, while its editor is open,
+/// description text, against `baseline`. Text that matches the baseline is not a change.
+fn inspector_patch(
+    baseline: &Issue,
+    summary: &str,
+    labels: &str,
+    description: Option<&str>,
+) -> Result<IssuePatch, rusty_jira_adf::AdfError> {
+    let description = match description {
+        Some(text) => edited_description_adf(baseline.description_adf.as_ref(), text)?,
+        None => baseline.description_adf.clone(),
+    };
+    Ok(IssuePatch::diff(
+        baseline,
+        summary.trim(),
+        baseline.priority.as_ref().map(|p| p.name.as_str()),
+        &parse_labels(labels),
+        description,
+    ))
+}
+
 fn caption_label(text: &str, pal: &Palette) -> AnyElement {
     div()
         .px(px(10.0))
@@ -8573,6 +9024,8 @@ mod tests {
                 key: IssueKey::new("ARCH-124"),
                 summary: "Design event integration for the order lifecycle".into(),
                 dirty: true,
+                draft: None,
+                conflict: None,
             });
         });
     }
@@ -10245,6 +10698,1046 @@ mod tests {
             graph.offset(),
             scrolled,
             "showing the panel again should bring back the graph's scroll"
+        );
+    }
+
+    /// Synthetic three-paragraph description (one paragraph has a hard break), the shape that
+    /// saving used to flatten into one paragraph (issue #10).
+    fn multi_paragraph_description() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "First"}]},
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Second"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "continued"}
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Third"}]}
+            ]
+        })
+    }
+
+    /// Opens the loaded issue's description editor as if Jira had returned `description`: the
+    /// detail's description is replaced and the inspector inputs are refilled from it.
+    fn edit_description_of_loaded_issue(
+        demo: &mut DemoWorkspace,
+        description: Option<serde_json::Value>,
+    ) {
+        demo.update_in(|view, window, cx| {
+            let mut bundle = view.active_detail.clone().expect("an issue is loaded");
+            bundle.issue.description_adf = description;
+            view.populate_inspector_inputs(&bundle, window, cx);
+            view.active_detail = Some(bundle);
+            view.editing_description = true;
+        });
+    }
+
+    fn description_text(demo: &mut DemoWorkspace) -> String {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|_, cx| view.read(cx).description_input.read(cx).value().to_string())
+    }
+
+    fn save_outcome(demo: &mut DemoWorkspace) -> (Option<String>, Option<String>, Option<String>) {
+        demo.update_in(|view, window, cx| view.save_active_edits(false, window, cx));
+        demo.read(|view| {
+            (
+                view.toast_banner.clone(),
+                view.busy_label.clone(),
+                view.error_banner.clone(),
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn saving_an_unchanged_multi_paragraph_description_sends_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        edit_description_of_loaded_issue(&mut demo, Some(multi_paragraph_description()));
+        assert_eq!(
+            description_text(&mut demo),
+            "First\nSecond\ncontinued\nThird"
+        );
+
+        let (toast, busy, error) = save_outcome(&mut demo);
+
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "nothing should be submitted to Jira");
+        assert_eq!(error, None);
+    }
+
+    #[gpui::test]
+    fn saving_an_untouched_empty_description_sends_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        edit_description_of_loaded_issue(&mut demo, None);
+
+        let (toast, busy, error) = save_outcome(&mut demo);
+
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "an empty document should not be sent");
+        assert_eq!(error, None);
+    }
+
+    #[gpui::test]
+    fn a_description_edit_that_cannot_be_mapped_is_refused_with_an_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        edit_description_of_loaded_issue(&mut demo, Some(multi_paragraph_description()));
+        let edited = "First\nThird";
+        demo.update_in(|view, window, cx| {
+            view.description_input
+                .update(cx, |s, cx| s.set_value(edited, window, cx));
+        });
+
+        let (_, busy, error) = save_outcome(&mut demo);
+
+        assert_eq!(busy, None, "nothing should be submitted to Jira");
+        let error = error.expect("the refusal should be shown");
+        assert!(error.contains("cannot be saved"), "{error}");
+        assert!(
+            demo.read(|view| view.editing_description),
+            "the editor stays open"
+        );
+        assert_eq!(description_text(&mut demo), edited, "the draft is kept");
+    }
+
+    #[test]
+    fn an_unreadable_description_is_never_overwritten_by_editor_text() {
+        let unreadable = serde_json::json!({"type": "paragraph", "content": []});
+
+        assert!(
+            edited_description_adf(Some(&unreadable), "New text").is_err(),
+            "replacing a description that cannot be read would lose it"
+        );
+        assert_eq!(
+            edited_description_adf(Some(&unreadable), "").expect("blank text"),
+            Some(unreadable)
+        );
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_appended_is_reported() {
+        let broken = serde_json::json!({"type": "doc", "content": "oops"});
+
+        assert!(edited_description_adf(Some(&broken), "Note").is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-tab edits (issue #13)
+    // -------------------------------------------------------------------------
+
+    /// Moves keyboard focus into the multi-line text area chosen by `input`.
+    fn focus_textarea(
+        demo: &mut DemoWorkspace,
+        input: impl FnOnce(&WorkspaceView) -> Entity<TextareaState>,
+    ) {
+        let input = demo.read(input);
+        demo.cx.update(|window, cx| {
+            let handle = input.focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        demo.cx.run_until_parked();
+    }
+
+    /// Opens `key` in a tab and waits until its detail has loaded into the inspector.
+    fn open_tab_and_wait(demo: &mut DemoWorkspace, key: &IssueKey) {
+        let target = key.clone();
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(target, None, window, cx));
+        let target = key.clone();
+        demo.run_until("the issue detail to load", move |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.key == target)
+        });
+    }
+
+    /// The loaded issue and another listed issue, for switching between two tabs.
+    fn two_issue_keys(demo: &mut DemoWorkspace) -> (IssueKey, IssueKey) {
+        wait_for_workspace_loaded(demo);
+        demo.read(|view| {
+            let a = view.active_tab_key.clone().expect("an issue is open");
+            let b = view
+                .issues
+                .iter()
+                .map(|i| i.key.clone())
+                .find(|k| k != &a)
+                .expect("a second issue is listed");
+            (a, b)
+        })
+    }
+
+    fn input_text(
+        demo: &mut DemoWorkspace,
+        input: impl FnOnce(&WorkspaceView) -> Entity<InputState>,
+    ) -> String {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|_, cx| input(view.read(cx)).read(cx).value().to_string())
+    }
+
+    fn comment_text(demo: &mut DemoWorkspace) -> String {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|_, cx| view.read(cx).comment_input.read(cx).value().to_string())
+    }
+
+    fn tab_dirty(demo: &mut DemoWorkspace, key: &IssueKey) -> bool {
+        demo.read(|view| {
+            view.open_tabs
+                .iter()
+                .find(|t| &t.key == key)
+                .is_some_and(|t| t.dirty)
+        })
+    }
+
+    /// Opens the summary editor of the loaded issue and types `text` into it.
+    fn type_into_summary(demo: &mut DemoWorkspace, text: &str) {
+        update_and_redraw(demo, |view| view.editing_summary = true);
+        focus_input(demo, |view| view.summary_input.clone());
+        demo.cx.simulate_input(text);
+        demo.cx.run_until_parked();
+    }
+
+    fn type_comment(demo: &mut DemoWorkspace, text: &str) {
+        focus_textarea(demo, |view| view.comment_input.clone());
+        demo.cx.simulate_input(text);
+        demo.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_summary_edit_survives_switching_tabs(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        type_into_summary(&mut demo, " edited");
+        let edited = input_text(&mut demo, |view| view.summary_input.clone());
+        assert!(edited.contains("edited"), "{edited}");
+
+        open_tab_and_wait(&mut demo, &b);
+        assert_ne!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            edited,
+            "tab B shows its own summary"
+        );
+        open_tab_and_wait(&mut demo, &a);
+
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            edited,
+            "the edit on A is still there"
+        );
+        assert!(
+            demo.read(|view| view.editing_summary),
+            "A's editor is open again"
+        );
+        assert!(tab_dirty(&mut demo, &a), "A is still marked unsaved");
+        assert!(!tab_dirty(&mut demo, &b), "B has no edits");
+    }
+
+    #[gpui::test]
+    fn a_comment_typed_on_another_tab_comes_back(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        type_comment(&mut demo, "Half-written comment");
+
+        open_tab_and_wait(&mut demo, &b);
+        assert_eq!(comment_text(&mut demo), "", "B has its own comment box");
+        assert!(tab_dirty(&mut demo, &a), "A's comment counts as unsaved");
+        open_tab_and_wait(&mut demo, &a);
+
+        assert_eq!(comment_text(&mut demo), "Half-written comment");
+    }
+
+    #[gpui::test]
+    fn closing_a_tab_with_a_typed_comment_asks_first(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        type_comment(&mut demo, "Half-written comment");
+
+        let target = a.clone();
+        demo.update_in(|view, window, cx| view.close_tab(target, false, window, cx));
+
+        assert_eq!(
+            demo.read(|view| view.close_tab_warning.clone()),
+            Some(a.clone())
+        );
+        assert!(
+            demo.read(|view| view.open_tabs.iter().any(|t| t.key == a)),
+            "the tab stays open while asking"
+        );
+        assert!(tab_dirty(&mut demo, &a), "a typed comment marks the tab");
+    }
+
+    #[gpui::test]
+    fn changing_a_field_back_to_its_original_clears_the_dirty_mark(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        type_into_summary(&mut demo, "x");
+        assert!(tab_dirty(&mut demo, &a), "typing marks the tab");
+
+        demo.press("backspace");
+
+        assert!(
+            !tab_dirty(&mut demo, &a),
+            "the summary is back to its original value"
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_edit_clears_but_a_typed_comment_survives_the_reload(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        type_into_summary(&mut demo, " saved");
+        let edited = input_text(&mut demo, |view| view.summary_input.clone());
+        type_comment(&mut demo, "Still typing");
+
+        demo.update_in(|view, window, cx| view.save_active_edits(false, window, cx));
+        let expected = edited.trim().to_owned();
+        demo.run_until("the saved issue to reload", move |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.summary == expected)
+        });
+
+        assert!(
+            !demo.read(|view| view.editing_summary),
+            "the saved editor closes"
+        );
+        assert_eq!(comment_text(&mut demo), "Still typing");
+        assert!(tab_dirty(&mut demo, &a), "the comment is still unsaved");
+    }
+
+    #[gpui::test]
+    fn a_summary_edit_survives_the_reload_after_a_transition(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        type_into_summary(&mut demo, " moving");
+        let edited = input_text(&mut demo, |view| view.summary_input.clone());
+        let transition = demo.read(|view| {
+            let detail = view.active_detail.as_ref().expect("an issue is loaded");
+            detail
+                .transitions
+                .iter()
+                .find(|t| {
+                    t.required_fields().is_empty() && t.to_status.name != detail.issue.status.name
+                })
+                .cloned()
+                .expect("a transition without required fields")
+        });
+        let target = transition.to_status.name.clone();
+
+        let key = a.clone();
+        demo.update_in(|view, window, cx| {
+            let request = TransitionRequest {
+                transition_id: transition.id,
+                fields: BTreeMap::new(),
+                comment_adf: None,
+            };
+            view.execute_transition_request(key, request, window, cx);
+        });
+        demo.run_until("the transitioned issue to reload", move |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.status.name == target)
+        });
+
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            edited
+        );
+        assert!(
+            demo.read(|view| view.editing_summary),
+            "the editor stays open"
+        );
+        assert!(tab_dirty(&mut demo, &a));
+    }
+
+    #[gpui::test]
+    fn reloading_server_state_after_a_conflict_drops_the_edit_but_keeps_the_comment(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.summary_input.clone());
+        type_into_summary(&mut demo, " conflicting");
+        type_comment(&mut demo, "Still typing");
+
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.reload_server_state(key, window, cx));
+        let key = a.clone();
+        demo.run_until("the issue to reload", move |view| {
+            view.busy_label.is_none() && view.inputs_issue.as_ref() == Some(&key)
+        });
+
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            original,
+            "the server's summary replaces the conflicting edit"
+        );
+        assert!(!demo.read(|view| view.editing_summary));
+        assert_eq!(comment_text(&mut demo), "Still typing");
+    }
+
+    #[gpui::test]
+    fn quit_asks_about_a_comment_typed_after_a_failed_load(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // A failed load leaves the previous issue on screen with the inputs detached from it.
+        demo.update(|view| view.inputs_issue = None);
+        let comment_input = demo.read(|view| view.comment_input.clone());
+        demo.cx.update(|window, cx| {
+            comment_input.update(cx, |input, cx| {
+                input.set_value("Typed after the failure", window, cx)
+            })
+        });
+        demo.cx.run_until_parked();
+
+        demo.press("secondary-q");
+
+        assert!(
+            demo.cx.has_pending_prompt(),
+            "the comment on screen should not be lost unasked"
+        );
+    }
+
+    /// A description with a panel, which cannot be edited as plain text, so the editor appends
+    /// a note instead.
+    fn panel_description() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "panel", "attrs": {"panelType": "info"}, "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Read me"}]}
+                ]}
+            ]
+        })
+    }
+
+    #[gpui::test]
+    fn preview_then_append_note_keeps_the_typed_note(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            let mut bundle = view.active_detail.clone().expect("an issue is loaded");
+            bundle.issue.description_adf = Some(panel_description());
+            view.populate_inspector_inputs(&bundle, window, cx);
+            view.active_detail = Some(bundle);
+            cx.notify();
+        });
+
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        assert!(demo.read(|view| view.editing_description));
+        assert_eq!(description_text(&mut demo), "", "a note starts empty");
+        focus_textarea(&mut demo, |view| view.description_input.clone());
+        demo.cx.simulate_input("My note");
+        demo.cx.run_until_parked();
+
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        assert!(!demo.read(|view| view.editing_description), "previewing");
+        click(&mut demo, "toggle-desc-edit".to_owned());
+
+        assert!(demo.read(|view| view.editing_description));
+        assert_eq!(description_text(&mut demo), "My note");
+    }
+
+    #[gpui::test]
+    fn hiding_the_labels_editor_discards_its_edit(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.labels_input.clone());
+
+        click(&mut demo, "edit-labels-btn".to_owned());
+        assert!(demo.read(|view| view.editing_labels));
+        focus_input(&mut demo, |view| view.labels_input.clone());
+        demo.cx.simulate_input(", hidden-label");
+        demo.cx.run_until_parked();
+        assert!(tab_dirty(&mut demo, &a), "the label edit is unsaved");
+
+        click(&mut demo, "edit-labels-btn".to_owned());
+
+        assert!(!demo.read(|view| view.editing_labels));
+        assert_eq!(
+            input_text(&mut demo, |view| view.labels_input.clone()),
+            original,
+            "hiding the editor discards the label edit"
+        );
+        assert!(!tab_dirty(&mut demo, &a));
+        let (toast, busy, _) = save_outcome(&mut demo);
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "the hidden label is never submitted");
+    }
+
+    #[gpui::test]
+    fn inspector_text_matching_the_baseline_is_not_an_edit(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let mut issue = demo.read(|view| view.issues[0].clone());
+        issue.summary = "Ship it".into();
+        issue.labels = vec!["alpha".into(), "beta".into()];
+        issue.description_adf = Some(AdfDocument::from_plain_text("Body").into_value());
+
+        let unchanged = inspector_patch(&issue, " Ship it ", "alpha,  beta, ", Some("Body\n"))
+            .expect("mappable");
+        assert!(unchanged.is_empty(), "{unchanged:?}");
+
+        let edited = inspector_patch(&issue, "Ship it now", "alpha, beta", None).expect("mappable");
+        assert_eq!(edited.summary.as_deref(), Some("Ship it now"));
+        assert_eq!(edited.labels, None);
+        assert_eq!(edited.description_adf, None);
+    }
+
+    #[test]
+    fn a_blank_note_on_a_rich_description_changes_nothing() {
+        let rich = panel_description();
+
+        assert_eq!(
+            edited_description_adf(Some(&rich), "").expect("blank note"),
+            Some(rich)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Write results per tab (issue #12)
+    // -------------------------------------------------------------------------
+
+    /// Holds every write back until the returned gate is given permits, so a test can switch
+    /// tabs before a write's result arrives.
+    fn hold_writes(demo: &mut DemoWorkspace) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = gate.clone();
+        demo.update(|view| view.write_gate = Some(held));
+        gate
+    }
+
+    fn writes_sent(demo: &mut DemoWorkspace) -> usize {
+        demo.read(|view| view.writes_sent)
+    }
+
+    /// The comments loaded for the issue on screen.
+    fn shown_comments(demo: &mut DemoWorkspace) -> Vec<Comment> {
+        demo.read(|view| {
+            view.active_detail
+                .as_ref()
+                .map(|d| d.comments.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// A transition of the loaded issue that needs no extra fields and changes its status.
+    fn simple_transition(demo: &mut DemoWorkspace) -> Transition {
+        demo.read(|view| {
+            let detail = view.active_detail.as_ref().expect("an issue is loaded");
+            detail
+                .transitions
+                .iter()
+                .find(|t| {
+                    t.required_fields().is_empty() && t.to_status.name != detail.issue.status.name
+                })
+                .cloned()
+                .expect("a transition without required fields")
+        })
+    }
+
+    fn transition_request(transition: &Transition) -> TransitionRequest {
+        TransitionRequest {
+            transition_id: transition.id.clone(),
+            fields: BTreeMap::new(),
+            comment_adf: None,
+        }
+    }
+
+    fn comment_posted(view: &WorkspaceView) -> bool {
+        view.toast_banner
+            .as_deref()
+            .is_some_and(|t| t.starts_with("Comment posted"))
+    }
+
+    fn transition_done(view: &WorkspaceView) -> bool {
+        view.toast_banner
+            .as_deref()
+            .is_some_and(|t| t.contains("moved to"))
+    }
+
+    /// Sends a summary edit for the loaded issue against a baseline Jira no longer matches, as
+    /// if someone else had changed the summary meanwhile, so the save meets a conflict.
+    fn save_against_a_stale_baseline(demo: &mut DemoWorkspace) {
+        let mut stale = demo.read(|view| {
+            view.active_detail
+                .as_ref()
+                .map(|d| d.issue.clone())
+                .expect("an issue is loaded")
+        });
+        stale.summary.push_str(" (stale)");
+        let patch = IssuePatch {
+            summary: Some("Mine".into()),
+            ..Default::default()
+        };
+        demo.update_in(|view, window, cx| view.submit_issue_patch(stale, patch, false, window, cx));
+    }
+
+    #[gpui::test]
+    fn a_comment_posted_on_a_lands_on_a_after_switching_to_b(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let a_comments = shown_comments(&mut demo).len();
+        let gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "Posted on A");
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+
+        open_tab_and_wait(&mut demo, &b);
+        type_comment(&mut demo, "Typing on B");
+        let b_comments = shown_comments(&mut demo).len();
+        gate.add_permits(1);
+        demo.run_until("the comment on A to be posted", comment_posted);
+
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(b.clone())
+        );
+        assert_eq!(
+            comment_text(&mut demo),
+            "Typing on B",
+            "B's comment box is kept"
+        );
+        assert!(
+            tab_dirty(&mut demo, &b),
+            "B's typed comment is still unsaved"
+        );
+        assert_eq!(
+            shown_comments(&mut demo).len(),
+            b_comments,
+            "the comment is not added to B"
+        );
+        assert!(!tab_dirty(&mut demo, &a), "A has nothing left unsaved");
+
+        open_tab_and_wait(&mut demo, &a);
+        assert_eq!(
+            comment_text(&mut demo),
+            "",
+            "the posted text is not put back"
+        );
+        let comments = shown_comments(&mut demo);
+        assert_eq!(comments.len(), a_comments + 1);
+        assert!(
+            comments
+                .iter()
+                .any(|c| c.body_adf.to_string().contains("Posted on A")),
+            "the comment is on A"
+        );
+    }
+
+    #[gpui::test]
+    fn a_save_on_a_does_not_switch_tabs_or_touch_b(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let gate = hold_writes(&mut demo);
+        type_into_summary(&mut demo, " saved on A");
+        let saved = input_text(&mut demo, |view| view.summary_input.clone())
+            .trim()
+            .to_owned();
+        demo.update_in(|view, window, cx| view.save_active_edits(false, window, cx));
+
+        open_tab_and_wait(&mut demo, &b);
+        type_into_summary(&mut demo, " typing on B");
+        let b_summary = input_text(&mut demo, |view| view.summary_input.clone());
+        gate.add_permits(1);
+        let expected = format!("Saved {a}");
+        demo.run_until("the save on A to finish", move |view| {
+            view.toast_banner.as_deref() == Some(expected.as_str())
+        });
+
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(b.clone()),
+            "the result does not switch tabs"
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            b_summary
+        );
+        assert!(
+            demo.read(|view| view.editing_summary),
+            "B's editor stays open"
+        );
+        assert!(tab_dirty(&mut demo, &b));
+        assert!(
+            !tab_dirty(&mut demo, &a),
+            "A's saved edit is no longer unsaved"
+        );
+        let a_title = demo.read(|view| {
+            view.open_tabs
+                .iter()
+                .find(|t| t.key == a)
+                .map(|t| t.summary.clone())
+        });
+        assert_eq!(a_title, Some(saved.clone()), "A's tab shows its new title");
+
+        open_tab_and_wait(&mut demo, &a);
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            saved
+        );
+        assert!(
+            !demo.read(|view| view.editing_summary),
+            "A's saved editor is closed"
+        );
+    }
+
+    #[gpui::test]
+    fn a_transition_on_a_does_not_switch_tabs_or_touch_b(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let transition = simple_transition(&mut demo);
+        let target = transition.to_status.name.clone();
+        let gate = hold_writes(&mut demo);
+        let key = a.clone();
+        demo.update_in(|view, window, cx| {
+            view.execute_transition_request(key, transition_request(&transition), window, cx)
+        });
+
+        open_tab_and_wait(&mut demo, &b);
+        let shown = |view: &WorkspaceView| {
+            view.active_detail
+                .as_ref()
+                .map(|d| (d.issue.key.clone(), d.issue.status.name.clone()))
+        };
+        let b_shown = demo.read(shown);
+        gate.add_permits(1);
+        demo.run_until("the transition on A to finish", transition_done);
+
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(b.clone())
+        );
+        assert_eq!(demo.read(shown), b_shown, "B still shows its own status");
+        let listed = demo.read(|view| {
+            view.issues
+                .iter()
+                .find(|i| i.key == a)
+                .map(|i| i.status.name.clone())
+        });
+        assert_eq!(
+            listed.as_deref(),
+            Some(target.as_str()),
+            "A's row shows its new status"
+        );
+
+        open_tab_and_wait(&mut demo, &a);
+        assert_eq!(demo.read(shown), Some((a, target)));
+    }
+
+    #[gpui::test]
+    fn a_save_finishing_after_its_tab_closed_does_not_reopen_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let gate = hold_writes(&mut demo);
+        type_into_summary(&mut demo, " saved then closed");
+        demo.update_in(|view, window, cx| view.save_active_edits(false, window, cx));
+        open_tab_and_wait(&mut demo, &b);
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.close_tab(key, true, window, cx));
+
+        gate.add_permits(1);
+        let expected = format!("Saved {a}");
+        demo.run_until("the save on A to finish", move |view| {
+            view.toast_banner.as_deref() == Some(expected.as_str())
+        });
+
+        assert!(
+            !demo.read(|view| view.open_tabs.iter().any(|t| t.key == a)),
+            "the closed tab stays closed"
+        );
+        assert_eq!(demo.read(|view| view.active_tab_key.clone()), Some(b));
+    }
+
+    #[gpui::test]
+    fn saving_twice_while_a_save_is_in_flight_sends_one_write(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let gate = hold_writes(&mut demo);
+        type_into_summary(&mut demo, " once");
+
+        demo.press("secondary-s");
+        demo.press("secondary-s");
+        assert_eq!(writes_sent(&mut demo), 1, "the second Save is ignored");
+
+        gate.add_permits(2);
+        let expected = format!("Saved {a}");
+        demo.run_until("the save to finish", move |view| {
+            view.toast_banner.as_deref() == Some(expected.as_str())
+        });
+        let key = a.clone();
+        demo.run_until("the saved issue to reload", move |view| {
+            view.inputs_issue.as_ref() == Some(&key)
+        });
+        type_into_summary(&mut demo, " again");
+        demo.press("secondary-s");
+        assert_eq!(
+            writes_sent(&mut demo),
+            2,
+            "Save works again once the write is done"
+        );
+    }
+
+    #[gpui::test]
+    fn submitting_a_comment_twice_while_it_posts_sends_one_write(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let before = shown_comments(&mut demo).len();
+        let gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "Only once");
+
+        // Ctrl+Enter inside the comment box types a new line, so the action is sent directly.
+        demo.cx.dispatch_action(SubmitComment);
+        demo.cx.dispatch_action(SubmitComment);
+        demo.cx.run_until_parked();
+        assert_eq!(writes_sent(&mut demo), 1, "the second submit is ignored");
+        assert!(
+            demo.cx.debug_bounds("comment-sending").is_some(),
+            "the Comment button shows the issue is busy"
+        );
+
+        gate.add_permits(2);
+        demo.run_until("the comment to be posted", comment_posted);
+        assert!(demo.cx.debug_bounds("comment-sending").is_none());
+        open_tab_and_wait(&mut demo, &a);
+        assert_eq!(shown_comments(&mut demo).len(), before + 1, "posted once");
+    }
+
+    #[gpui::test]
+    fn a_conflict_on_a_is_shown_on_a_not_on_b(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let gate = hold_writes(&mut demo);
+        save_against_a_stale_baseline(&mut demo);
+
+        open_tab_and_wait(&mut demo, &b);
+        let errors = demo.read(|view| view.error_count);
+        gate.add_permits(1);
+        demo.run_until("the conflict on A to be reported", move |view| {
+            view.error_count > errors || view.conflict_state.is_some()
+        });
+
+        assert!(
+            demo.read(|view| view.conflict_state.is_none()),
+            "B shows no conflict banner"
+        );
+        assert!(demo.cx.debug_bounds("conflict-banner").is_none());
+        let error = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(error.contains(a.as_str()), "the notice names A: {error}");
+        assert!(
+            demo.read(|view| view.writes_in_flight.is_empty()),
+            "A takes writes again after the conflict"
+        );
+
+        open_tab_and_wait(&mut demo, &a);
+        assert!(
+            demo.read(|view| view
+                .conflict_state
+                .as_ref()
+                .is_some_and(|c| c.baseline.key == a)),
+            "A's conflict is waiting on A"
+        );
+        assert!(demo.cx.debug_bounds("conflict-banner").is_some());
+    }
+
+    #[gpui::test]
+    fn saving_while_a_conflict_is_unresolved_sends_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        type_into_summary(&mut demo, " mine");
+        let gate = hold_writes(&mut demo);
+        save_against_a_stale_baseline(&mut demo);
+        open_tab_and_wait(&mut demo, &b);
+        let errors = demo.read(|view| view.error_count);
+        gate.add_permits(1);
+        demo.run_until("the conflict on A to be reported", move |view| {
+            view.error_count > errors || view.conflict_state.is_some()
+        });
+        // Coming back reloads A, so its kept edit now sits on Jira's newer values.
+        open_tab_and_wait(&mut demo, &a);
+        assert!(tab_dirty(&mut demo, &a), "the edit is kept");
+
+        let sent = writes_sent(&mut demo);
+        demo.press("secondary-s");
+
+        assert_eq!(
+            writes_sent(&mut demo),
+            sent,
+            "Save must not overwrite Jira's change without Overwrite Server"
+        );
+    }
+
+    #[gpui::test]
+    fn an_error_on_a_while_b_is_active_names_a_and_leaves_b_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "Posted on A");
+        let svc = demo.read(|view| view.service.clone());
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+
+        open_tab_and_wait(&mut demo, &b);
+        type_comment(&mut demo, "Typing on B");
+        // The comment on A fails: Jira cannot be reached once the write is let through.
+        demo.runtime.block_on(svc.set_offline(true));
+        let errors = demo.read(|view| view.error_count);
+        gate.add_permits(1);
+        demo.run_until("the comment on A to fail", move |view| {
+            view.error_count > errors
+        });
+
+        let error = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            error.starts_with(&format!("{a}: ")),
+            "the error names A: {error}"
+        );
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(b.clone())
+        );
+        assert_eq!(comment_text(&mut demo), "Typing on B");
+        assert!(tab_dirty(&mut demo, &b));
+        assert!(
+            demo.read(|view| view.writes_in_flight.is_empty()),
+            "A takes writes again after the failure"
+        );
+    }
+
+    /// Saves a stale summary edit on the active issue and waits for its conflict banner.
+    fn show_a_conflict(demo: &mut DemoWorkspace) {
+        save_against_a_stale_baseline(demo);
+        demo.run_until("the conflict banner", |view| view.conflict_state.is_some());
+    }
+
+    #[gpui::test]
+    fn closing_a_tab_drops_its_conflict(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        show_a_conflict(&mut demo);
+
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.close_tab(key, true, window, cx));
+        open_tab_and_wait(&mut demo, &a);
+
+        assert!(
+            demo.read(|view| view.conflict_state.is_none()),
+            "a reopened issue does not bring back the abandoned conflict"
+        );
+        assert!(demo.cx.debug_bounds("conflict-banner").is_none());
+    }
+
+    #[gpui::test]
+    fn a_failed_save_keeps_the_unresolved_conflict(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        show_a_conflict(&mut demo);
+        let svc = demo.read(|view| view.service.clone());
+        demo.runtime.block_on(svc.set_offline(true));
+        let baseline = demo.read(|view| {
+            view.active_detail
+                .as_ref()
+                .map(|d| d.issue.clone())
+                .expect("an issue is loaded")
+        });
+        let errors = demo.read(|view| view.error_count);
+
+        demo.update_in(|view, window, cx| {
+            let patch = IssuePatch {
+                priority_name: Some("Low".into()),
+                ..Default::default()
+            };
+            view.submit_issue_patch(baseline, patch, false, window, cx)
+        });
+        demo.run_until("the priority change to fail", move |view| {
+            view.error_count > errors
+        });
+
+        assert!(
+            demo.read(|view| view
+                .conflict_state
+                .as_ref()
+                .is_some_and(|c| c.baseline.key == a)),
+            "the conflict is still waiting for Reload Server State or Overwrite Server"
+        );
+    }
+
+    #[gpui::test]
+    fn overwrite_server_clears_the_conflict_once_saved(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        show_a_conflict(&mut demo);
+        let conflict = demo
+            .read(|view| view.conflict_state.clone())
+            .expect("a conflict is shown");
+
+        demo.update_in(|view, window, cx| {
+            view.submit_issue_patch(conflict.baseline, conflict.patch, true, window, cx)
+        });
+        let key = a.clone();
+        let expected = format!("Saved {a}");
+        demo.run_until("the overwrite to save and reload", move |view| {
+            view.toast_banner.as_deref() == Some(expected.as_str())
+                && view.inputs_issue.as_ref() == Some(&key)
+        });
+
+        assert!(demo.read(|view| view.conflict_state.is_none()));
+        assert!(demo.cx.debug_bounds("conflict-banner").is_none());
+    }
+
+    #[gpui::test]
+    fn a_transition_finishing_after_its_tab_closed_does_not_reopen_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let transition = simple_transition(&mut demo);
+        let gate = hold_writes(&mut demo);
+        let key = a.clone();
+        demo.update_in(|view, window, cx| {
+            view.execute_transition_request(key, transition_request(&transition), window, cx)
+        });
+        open_tab_and_wait(&mut demo, &b);
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.close_tab(key, true, window, cx));
+
+        gate.add_permits(1);
+        demo.run_until("the transition on A to finish", transition_done);
+
+        assert!(
+            !demo.read(|view| view.open_tabs.iter().any(|t| t.key == a)),
+            "the closed tab stays closed"
+        );
+        assert_eq!(demo.read(|view| view.active_tab_key.clone()), Some(b));
+    }
+
+    #[gpui::test]
+    fn a_write_result_keeps_the_busy_label_of_a_newer_request(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let gate = hold_writes(&mut demo);
+        type_comment(&mut demo, "A comment");
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        // Another request has taken over the busy state since the write started.
+        demo.update(|view| view.busy_label = Some("Loading OTHER-1…".into()));
+
+        gate.add_permits(1);
+        demo.run_until("the comment to be posted", comment_posted);
+
+        assert_eq!(
+            demo.read(|view| view.busy_label.clone()).as_deref(),
+            Some("Loading OTHER-1…")
         );
     }
 }

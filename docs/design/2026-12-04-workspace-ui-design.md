@@ -176,7 +176,7 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - unsupported nodes render as a dashed placeholder: `Unsupported block: {node type}` and `not shown, preserved unchanged on save`;
   - `LINKED ISSUES` rows show the relation, key, summary and status;
   - a `Comments {n}` / `History` tab pair sits beside a freshness label (section 3);
-  - the comment composer has a visible label, the hint `Draft kept locally until you submit`, `Ctrl Enter` and a `Comment` button.
+  - the comment composer has a visible label, the hint `Kept while this tab is open, until you submit`, `Ctrl Enter` and a `Comment` button.
 - **Status bar:**
   - connection dot and label;
   - `Last sync {age} ago`;
