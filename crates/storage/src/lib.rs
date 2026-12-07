@@ -2069,8 +2069,7 @@ impl SqliteStorage {
 
     /// The tenant's notifications, newest change first.
     pub fn notifications(&self, tenant: &TenantKey) -> Result<Vec<IssueNotification>, JiraError> {
-        let conn = self.lock_conn()?;
-        read_notifications(&conn, tenant)
+        self.with_reader(|conn| read_notifications(conn, tenant))
     }
 
     /// Marks the notification for `key` read at `read_at`, or unread when `None`.
@@ -2113,16 +2112,16 @@ impl SqliteStorage {
         &self,
         tenant: &TenantKey,
     ) -> Result<Option<NotificationCheckpoint>, JiraError> {
-        let conn = self.lock_conn()?;
-        let row: Option<(String, String)> = conn
-            .query_row(
+        let row: Option<(String, String)> = self.with_reader(|conn| {
+            conn.query_row(
                 "SELECT checked_at, seen_through FROM notification_checkpoints
                  WHERE account_id = ?1 AND site_id = ?2",
                 params![tenant.account_id.as_str(), tenant.site_id.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        })?;
         row.map(|(checked_at, seen_through)| {
             Ok(NotificationCheckpoint {
                 checked_at: parse_rfc3339(&checked_at)?,

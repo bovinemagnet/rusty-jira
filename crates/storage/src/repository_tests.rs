@@ -4346,3 +4346,20 @@ fn pooled_readers_get_the_connection_settings_and_are_query_only() {
             .expect("read");
     }
 }
+
+#[test]
+fn notification_reads_do_not_wait_for_the_writer() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let key = tenant(&storage, "acc", "site");
+    let writer = storage.lock_conn().expect("hold the writer");
+
+    let (notifications, checkpoint) = in_background(&storage, move |s| {
+        (s.notifications(&key), s.notification_checkpoint(&key))
+    })
+    .recv_timeout(HANG_GUARD)
+    .expect("notification reads finish while the writer is held");
+    drop(writer);
+
+    assert!(notifications.expect("notifications").is_empty());
+    assert!(checkpoint.expect("checkpoint").is_none());
+}
