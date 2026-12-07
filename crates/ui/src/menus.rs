@@ -84,6 +84,13 @@ const MENUS: &[(&str, &[Entry])] = &[
             Separator,
             Item("Refresh", || Box::new(RefreshWorkspace)),
             Item("Full resync", || Box::new(FullResync)),
+            Separator,
+            Item("Zoom timeline in", || Box::new(ZoomTimelineIn)),
+            Item("Zoom timeline out", || Box::new(ZoomTimelineOut)),
+            Item("Fit timeline", || Box::new(FitTimeline)),
+            Item("Zoom to release", || Box::new(ZoomToRelease)),
+            Item("Show today on timeline", || Box::new(ShowTodayOnTimeline)),
+            Item("Focus timeline", || Box::new(ToggleTimelineFocus)),
         ],
     ),
     (
@@ -119,6 +126,8 @@ const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::TreeExpandNode",
     "rusty_jira::DismissOverlay",
     "rusty_jira::OpenRowMenu",
+    "rusty_jira::PanTimelineEarlier",
+    "rusty_jira::PanTimelineLater",
 ];
 
 /// An item of a menu as shown.
@@ -471,6 +480,13 @@ mod tests {
                 "-",
                 "Refresh",
                 "Full resync",
+                "-",
+                "Zoom timeline in",
+                "Zoom timeline out",
+                "Fit timeline",
+                "Zoom to release",
+                "Show today on timeline",
+                "Focus timeline",
             ]
         );
         assert_eq!(

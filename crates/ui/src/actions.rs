@@ -36,6 +36,14 @@ actions!(
         OpenInHierarchy,
         ShowKeyboardShortcuts,
         FullResync,
+        ZoomTimelineIn,
+        ZoomTimelineOut,
+        FitTimeline,
+        ZoomToRelease,
+        ShowTodayOnTimeline,
+        PanTimelineEarlier,
+        PanTimelineLater,
+        ToggleTimelineFocus,
     ]
 );
 
@@ -182,6 +190,49 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
         ),
         binding("f1", Box::new(OpenHelp), "Workspace", "Help"),
         binding("secondary-/", Box::new(OpenHelp), "Workspace", "Help"),
+        // The Releases timeline's keys apply only while Releases is shown (#9).
+        binding(
+            "secondary-=",
+            Box::new(ZoomTimelineIn),
+            "Releases",
+            "Zoom the timeline in",
+        ),
+        binding(
+            "secondary--",
+            Box::new(ZoomTimelineOut),
+            "Releases",
+            "Zoom the timeline out",
+        ),
+        binding(
+            "secondary-0",
+            Box::new(FitTimeline),
+            "Releases",
+            "Fit the timeline to every release",
+        ),
+        binding(
+            "secondary-9",
+            Box::new(ZoomToRelease),
+            "Releases",
+            "Zoom the timeline to the selected release",
+        ),
+        binding(
+            "left",
+            Box::new(PanTimelineEarlier),
+            "Releases",
+            "Show earlier dates on a zoomed timeline",
+        ),
+        binding(
+            "right",
+            Box::new(PanTimelineLater),
+            "Releases",
+            "Show later dates on a zoomed timeline",
+        ),
+        binding(
+            "secondary-shift-t",
+            Box::new(ToggleTimelineFocus),
+            "Releases",
+            "Give the timeline the Release Detail pane's width, or bring the pane back",
+        ),
     ];
     // Windows quits with Alt-F4, which closes the window, and gives Quit no key of its own.
     if !cfg!(target_os = "windows") {
@@ -229,7 +280,19 @@ pub(crate) struct ShortcutRow {
 
 /// `keys` from the binding table as the platform names them, such as `Ctrl+Shift+F`.
 pub(crate) fn shortcut_label(keys: &str) -> String {
-    keys.split('-')
+    // The minus key is written `-`, like the separator, so a binding for it ends in `--`.
+    let (modifiers, key) = match keys.strip_suffix("--") {
+        Some(modifiers) => (Some(modifiers), "-"),
+        None if keys == "-" => (None, "-"),
+        None => match keys.rsplit_once('-') {
+            Some((modifiers, key)) => (Some(modifiers), key),
+            None => (None, keys),
+        },
+    };
+    modifiers
+        .into_iter()
+        .flat_map(|modifiers| modifiers.split('-'))
+        .chain(std::iter::once(key))
         .map(|part| match part {
             "secondary" if cfg!(target_os = "macos") => "Cmd".to_owned(),
             "secondary" => "Ctrl".to_owned(),
@@ -292,6 +355,10 @@ mod tests {
         assert_eq!(shortcut_label("escape"), "Esc");
         assert_eq!(shortcut_label("down"), "Down");
         assert_eq!(shortcut_label("menu"), "Menu");
+        // The minus key is written as a hyphen, the separator, so it ends the binding with two.
+        assert_eq!(shortcut_label("secondary--"), format!("{ctrl}+-"));
+        assert_eq!(shortcut_label("secondary-="), format!("{ctrl}+="));
+        assert_eq!(shortcut_label("-"), "-");
     }
 
     #[test]
@@ -329,7 +396,7 @@ mod tests {
             register_keybindings(cx);
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
-            let actions: [&dyn Action; 19] = [
+            let actions: [&dyn Action; 25] = [
                 &OpenQuickLookup,
                 &OpenContentSearch,
                 &FocusLocalFilter,
@@ -349,6 +416,12 @@ mod tests {
                 &TreeExpandNode,
                 &OpenRowMenu,
                 &OpenHelp,
+                &ZoomTimelineIn,
+                &ZoomTimelineOut,
+                &FitTimeline,
+                &ZoomToRelease,
+                &PanTimelineEarlier,
+                &PanTimelineLater,
             ];
             for action in actions {
                 assert!(
@@ -408,6 +481,41 @@ mod tests {
             found.is_empty(),
             "hard-coded key names:\n{}",
             found.join("\n")
+        );
+    }
+
+    /// The timeline's keys apply only while Releases is shown, so Left and Right, and the zoom
+    /// keys, do nothing elsewhere (#9).
+    #[test]
+    fn timeline_keys_are_bound_only_on_releases() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [
+                    &ZoomTimelineIn as &dyn Action,
+                    &ZoomTimelineOut,
+                    &FitTimeline,
+                    &ZoomToRelease,
+                    &PanTimelineEarlier,
+                    &PanTimelineLater,
+                    &ToggleTimelineFocus,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("secondary-=", "Releases"),
+                ("secondary--", "Releases"),
+                ("secondary-0", "Releases"),
+                ("secondary-9", "Releases"),
+                ("left", "Releases"),
+                ("right", "Releases"),
+                ("secondary-shift-t", "Releases"),
+            ]
         );
     }
 

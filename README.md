@@ -105,10 +105,19 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+,` | Open Settings |
 | `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |
 | `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link); right-click opens it too |
+| `Ctrl/Cmd+=` / `Ctrl/Cmd+-` | On Releases: zoom the timeline in or out (Year, Quarter, Month) |
+| `Ctrl/Cmd+0` | On Releases: fit the timeline to every release |
+| `Ctrl/Cmd+9` | On Releases: zoom the timeline to the selected release |
+| `Left` / `Right` | On Releases: show earlier or later dates on a zoomed timeline |
+| `Ctrl/Cmd+Shift+T` | On Releases: Focus timeline, hiding the Release Detail pane to give the timeline its width |
 | `Ctrl/Cmd+Q` | Quit, asking first if a tab has unsaved edits (Windows uses `Alt+F4`) |
 | `Esc` | Dismiss modal / overlay |
 
 Every command is also in the application menu: the button at the left of the title bar opens File, Edit, View, Go and Help, and each item shows its shortcut. Help › Keyboard shortcuts lists the shortcuts in the app, built from the same key-binding table.
+
+### Releases
+
+The Releases screen lists a project's versions beside a timeline that fills its pane, with the selected release's issues in the Release Detail pane. The timeline opens fitted to every release. Its header names the zoom level and the dates shown, and has Zoom out, Zoom in, Fit all, Today and Focus timeline buttons; the same commands are in the View menu. With the mouse, `Ctrl/Cmd` and the scroll wheel zoom around the pointer, scrolling or dragging a zoomed timeline pans it, double-clicking a bar zooms to its release, and right-clicking a bar or row offers Zoom to release. While zoomed, the list shows only the releases with dates in view and says how many are hidden. Each project keeps its zoom until the app quits.
 
 In Settings, `Verify` checks the site address, email and API token without connecting or storing anything: it shows who you are signed in as, how many projects you can see, and which of the permissions Rusty Jira uses (browse projects, create, edit, transition and assign issues, add comments) your account holds in at least one project.
 
