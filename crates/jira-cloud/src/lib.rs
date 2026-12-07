@@ -210,18 +210,26 @@ impl JiraCloudClient {
                 .send_once(method.clone(), relative_path, query, body, false)
                 .await;
             match result {
-                Ok(resp) => {
-                    return resp.json::<R>().await.map_err(|e| JiraError::Transient {
+                // Neither a body cut short nor one that will not decode is retried: the same
+                // request is likely to get the same answer.
+                Ok(Ok(bytes)) => {
+                    return serde_json::from_slice::<R>(&bytes).map_err(|e| JiraError::Transient {
                         status: None,
-                        message: format!(
-                            "failed to decode Jira response: {}",
-                            transport_failure(e)
-                        ),
+                        message: format!("failed to decode Jira response: {}", decode_failure(&e)),
+                    });
+                }
+                Ok(Err(BodyError::TooLarge)) => return Err(response_too_large()),
+                Ok(Err(BodyError::Transport(message))) => {
+                    return Err(JiraError::Transient {
+                        status: None,
+                        message,
                     });
                 }
                 Err(err) if err.is_retryable_read() && attempt < self.config.max_read_retries => {
                     attempt += 1;
-                    let delay = compute_backoff(&err, attempt);
+                    let Some(delay) = compute_backoff(&err, attempt) else {
+                        return Err(err);
+                    };
                     warn!(
                         attempt,
                         delay_ms = delay.as_millis() as u64,
@@ -237,12 +245,15 @@ impl JiraCloudClient {
 
     /// Executes a non-idempotent or state-mutating request.
     /// NEVER blindly retries on timeout or ambiguous 5xx (PRD Section 7.5 & ADR-008).
+    ///
+    /// `Ok` means Jira confirmed the change. The inner result is its answer, which may still
+    /// have failed to arrive; callers that need it must treat that as ambiguous (#11).
     async fn send_mutation<B>(
         &self,
         method: Method,
         relative_path: &str,
         body: &B,
-    ) -> Result<reqwest::Response, JiraError>
+    ) -> Result<Result<Vec<u8>, BodyError>, JiraError>
     where
         B: Serialize + ?Sized,
     {
@@ -257,10 +268,12 @@ impl JiraCloudClient {
         query: &[(&str, String)],
         body: Option<&B>,
         is_mutation: bool,
-    ) -> Result<reqwest::Response, JiraError>
+    ) -> Result<Result<Vec<u8>, BodyError>, JiraError>
     where
         B: Serialize + ?Sized,
     {
+        // Held until the body has been read, so no more than `max_concurrency` responses are
+        // ever downloading at once.
         let _permit = self
             .semaphore
             .acquire()
@@ -287,6 +300,14 @@ impl JiraCloudClient {
             // A failure to build the request or to connect means nothing reached Jira.
             // Any later failure (timeout, reset, closed connection) may follow delivery.
             let never_sent = e.is_builder() || e.is_connect();
+            // A handshake that fails while connecting (an untrusted certificate, or something
+            // other than Jira answering) is not a network outage and repeating it will not help.
+            // A TLS error after connecting is left to the rules below, as delivery is unknown.
+            if e.is_connect()
+                && let Some(reason) = tls_failure(&e)
+            {
+                return JiraError::Tls(reason);
+            }
             if is_mutation && !never_sent {
                 let cause = if e.is_timeout() {
                     "timed out"
@@ -306,7 +327,7 @@ impl JiraCloudClient {
 
         let status = resp.status();
         if status.is_success() {
-            return Ok(resp);
+            return Ok(read_capped(resp).await);
         }
 
         if status.is_redirection() {
@@ -325,7 +346,7 @@ impl JiraCloudClient {
         }
 
         let headers = resp.headers().clone();
-        let raw_body = resp.text().await.unwrap_or_default();
+        let raw_body = read_error_body(resp).await;
         Err(map_http_error(status, &headers, &raw_body, relative_path))
     }
 
@@ -500,16 +521,25 @@ impl JiraGateway for JiraCloudClient {
             fields.insert(k, v);
         }
 
-        if !fields.is_empty() {
-            let path = format!("issue/{}", path_segment(id_or_key)?);
-            let body = json!({ "fields": Value::Object(fields) });
-            self.send_mutation(Method::PUT, &path, &body).await?;
-        }
-
         if let Some(assignee_change) = patch.assignee_account_id {
-            self.assign(id_or_key, assignee_change.as_ref()).await?;
+            if fields.is_empty() {
+                // The assign endpoint needs only the Assign Issues permission, so a change of
+                // assignee alone still works for people who cannot edit the issue.
+                return self.assign(id_or_key, assignee_change.as_ref()).await;
+            }
+            // Sent with the other fields so Jira applies the whole edit or none of it. Edit
+            // issue takes `assignee` like any other field; `null` unassigns.
+            let assignee = match assignee_change {
+                Some(account_id) => json!({ "accountId": account_id.as_str() }),
+                None => Value::Null,
+            };
+            fields.insert("assignee".into(), assignee);
         }
 
+        let path = format!("issue/{}", path_segment(id_or_key)?);
+        let body = json!({ "fields": Value::Object(fields) });
+        // Jira confirmed the change; its answer is not needed.
+        let _answer = self.send_mutation(Method::PUT, &path, &body).await?;
         Ok(())
     }
 
@@ -522,7 +552,8 @@ impl JiraGateway for JiraCloudClient {
         let body = json!({
             "accountId": account_id.map(|a| a.as_str())
         });
-        self.send_mutation(Method::PUT, &path, &body).await?;
+        // Jira confirmed the change; its answer is not needed.
+        let _answer = self.send_mutation(Method::PUT, &path, &body).await?;
         Ok(())
     }
 
@@ -571,7 +602,9 @@ impl JiraGateway for JiraCloudClient {
                 }),
             );
         }
-        self.send_mutation(Method::POST, &path, &Value::Object(body))
+        // Jira confirmed the change; its answer is not needed.
+        let _answer = self
+            .send_mutation(Method::POST, &path, &Value::Object(body))
             .await?;
         Ok(())
     }
@@ -585,14 +618,13 @@ impl JiraGateway for JiraCloudClient {
         let dto: CommentsPageDto = self
             .send_read::<(), _>(Method::GET, &path, &query, None)
             .await?;
-        let issue_id = IssueId::new(id_or_key);
         let fetched = dto.comments.len() as u32;
         let is_last = dto.start_at.saturating_add(fetched) >= dto.total || fetched == 0;
         Ok(CommentPage {
             comments: dto
                 .comments
                 .into_iter()
-                .map(|c| map_comment_dto(&issue_id, c))
+                .map(|c| map_comment_dto(id_or_key, c))
                 .collect(),
             start_at: dto.start_at,
             total: dto.total,
@@ -603,14 +635,13 @@ impl JiraGateway for JiraCloudClient {
     async fn add_comment(&self, id_or_key: &str, body_adf: Value) -> Result<Comment, JiraError> {
         let path = format!("issue/{}/comment", path_segment(id_or_key)?);
         let payload = json!({ "body": body_adf });
-        let resp = self.send_mutation(Method::POST, &path, &payload).await?;
-        let dto: CommentDto = resp.json().await.map_err(|e| {
-            JiraError::AmbiguousMutation(format!(
-                "Jira accepted the comment but its response could not be read: {}",
-                transport_failure(e)
-            ))
-        })?;
-        Ok(map_comment_dto(&IssueId::new(id_or_key), dto))
+        let answer = self
+            .send_mutation(Method::POST, &path, &payload)
+            .await?
+            .map_err(|e| unreadable_answer("the comment", e))?;
+        let dto: CommentDto = serde_json::from_slice(&answer)
+            .map_err(|e| unreadable_answer("the comment", decode_failure(&e)))?;
+        Ok(map_comment_dto(id_or_key, dto))
     }
 
     async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError> {
@@ -643,7 +674,7 @@ impl JiraGateway for JiraCloudClient {
             .into_iter()
             .map(|e| HistoryEntry {
                 id: e.id,
-                author: e.author.map(UserRef::from),
+                author: e.author.and_then(UserDto::into_user_ref),
                 created_at: e
                     .created
                     .as_deref()
@@ -683,13 +714,14 @@ impl JiraGateway for JiraCloudClient {
             if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
                 params.push(("query", q.to_owned()));
             }
-            let dtos: Vec<UserDto> = self
+            let records: Vec<Value> = self
                 .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
                 .await?;
-            if dtos.is_empty() {
+            // Paging follows what Jira returned, not what could be read from it.
+            if records.is_empty() {
                 break;
             }
-            for user in dtos.into_iter().map(UserRef::from) {
+            for user in read_user_records(records) {
                 if seen.insert(user.account_id.clone()) {
                     users.push(user);
                 }
@@ -711,10 +743,10 @@ impl JiraGateway for JiraCloudClient {
         if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             params.push(("query", q.to_owned()));
         }
-        let dtos: Vec<UserDto> = self
+        let records: Vec<Value> = self
             .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
             .await?;
-        Ok(dtos.into_iter().map(UserRef::from).collect())
+        Ok(read_user_records(records))
     }
 
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
@@ -758,13 +790,12 @@ impl JiraGateway for JiraCloudClient {
         }
 
         let payload = json!({ "fields": Value::Object(fields.clone()) });
-        let resp = self.send_mutation(Method::POST, "issue", &payload).await?;
-        let created: Value = resp.json().await.map_err(|e| {
-            JiraError::AmbiguousMutation(format!(
-                "Jira accepted the new issue but its response could not be read: {}",
-                transport_failure(e)
-            ))
-        })?;
+        let answer = self
+            .send_mutation(Method::POST, "issue", &payload)
+            .await?
+            .map_err(|e| unreadable_answer("the new issue", e))?;
+        let created: Value = serde_json::from_slice(&answer)
+            .map_err(|e| unreadable_answer("the new issue", decode_failure(&e)))?;
         let key = created.get("key").and_then(Value::as_str).ok_or_else(|| {
             JiraError::AmbiguousMutation(
                 "Jira accepted the new issue but did not return its key".into(),
@@ -795,11 +826,164 @@ impl JiraGateway for JiraCloudClient {
     }
 }
 
+/// Largest response body read from Jira, counted after decompression.
+///
+/// The biggest pages the app asks for are issue searches and comment pages of up to 100
+/// entries with full fields; sync's membership pages of up to 1,000 issues ask only for
+/// ids, about 100 KiB. Jira caps a text field at 32,767 characters, which is about
+/// 200 KiB as ADF JSON at worst, so even a pathological page is about 20 MiB; a typical one
+/// is well under 1 MiB. 32 MiB leaves headroom while bounding memory to 32 MiB a request, and
+/// to 32 MiB × `max_concurrency` (192 MiB at the default of 6) in all, since the permit is
+/// held while the body is read.
+///
+/// A declared `Content-Length` over the limit is refused before reading. Compressed bytes
+/// are decompressed as they arrive and never buffered, so a small gzip body that expands
+/// past the limit is stopped at the limit, and the request timeout bounds how long any body
+/// can take.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most of an error body read: enough for Jira's error JSON. The rest is ignored, so an
+/// error answer is still classified by its status however large it is.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Why a successful answer's body could not be read in full.
+#[derive(Debug)]
+enum BodyError {
+    /// Longer than [`MAX_RESPONSE_BYTES`]; reading stopped there.
+    TooLarge,
+    /// The connection failed part way through.
+    Transport(String),
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => write!(f, "it was larger than {MAX_RESPONSE_BYTES} bytes"),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
+fn response_too_large() -> JiraError {
+    JiraError::ResponseTooLarge {
+        limit_bytes: MAX_RESPONSE_BYTES as u64,
+    }
+}
+
+/// Reads a successful answer's body, stopping as soon as it passes [`MAX_RESPONSE_BYTES`].
+async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, BodyError> {
+    if resp
+        .content_length()
+        .is_some_and(|declared| declared > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(BodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BodyError::Transport(transport_failure(e)))?
+    {
+        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+            return Err(BodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Reads at most [`MAX_ERROR_BODY_BYTES`] of an error answer. A failure part way keeps what
+/// arrived, as the status alone still classifies the error.
+async fn read_error_body(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        let Ok(Some(chunk)) = resp.chunk().await else {
+            break;
+        };
+        let room = MAX_ERROR_BODY_BYTES - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// Describes a JSON decoding failure by kind and position only: `serde_json`'s own text can
+/// quote values from the body, which may be ticket content.
+fn decode_failure(e: &serde_json::Error) -> String {
+    let kind = match e.classify() {
+        serde_json::error::Category::Io => "it could not be read",
+        serde_json::error::Category::Syntax => "it is not valid JSON",
+        serde_json::error::Category::Data => "it is not in the expected shape",
+        serde_json::error::Category::Eof => "it ended early",
+    };
+    format!("{kind} (line {}, column {})", e.line(), e.column())
+}
+
+/// A write Jira confirmed whose answer could not be read. The change was made, so this is
+/// ambiguous rather than a failure, and must not invite a resubmission (#11).
+fn unreadable_answer(what: &str, reason: impl std::fmt::Display) -> JiraError {
+    JiraError::AmbiguousMutation(format!(
+        "Jira accepted {what} but its response could not be read: {reason}"
+    ))
+}
+
+/// Maps assignable-user records, logging only how many could not be used: the records
+/// themselves hold names and email addresses.
+fn read_user_records(records: Vec<Value>) -> Vec<UserRef> {
+    let (users, skipped) = map_user_records(records);
+    if skipped > 0 {
+        debug!(
+            skipped,
+            "skipped assignable users without a readable account id"
+        );
+    }
+    users
+}
+
 /// Describes a `reqwest` failure without its request URL, which carries the site host,
 /// issue keys and query parameters. Only the error's own text is kept; its source chain
 /// is left out because connection errors can name the host too.
 fn transport_failure(e: reqwest::Error) -> String {
     e.without_url().to_string()
+}
+
+/// Describes a TLS failure found anywhere in `err`'s cause chain, or `None` if there is none.
+///
+/// The transport wraps the rustls error in `io::Error`s, whose `source()` skips the wrapped
+/// error, so those are opened with `get_ref()`. Only fixed phrases are returned: rustls's own
+/// text can name the host the certificate was presented for.
+fn tls_failure(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(describe_tls_error(tls));
+        }
+        current = match e.downcast_ref::<std::io::Error>() {
+            Some(io) => match io.get_ref() {
+                Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+                None => std::error::Error::source(io),
+            },
+            None => e.source(),
+        };
+    }
+    None
+}
+
+fn describe_tls_error(err: &rustls::Error) -> String {
+    use rustls::CertificateError as C;
+    let rustls::Error::InvalidCertificate(cert) = err else {
+        return "the TLS handshake failed".to_owned();
+    };
+    let reason = match cert {
+        C::Expired | C::ExpiredContext { .. } => "it has expired",
+        C::NotValidYet | C::NotValidYetContext { .. } => "it is not valid yet",
+        C::UnknownIssuer => "it is not signed by a trusted authority",
+        C::NotValidForName | C::NotValidForNameContext { .. } => {
+            "it does not match the site address"
+        }
+        C::Revoked => "it has been revoked",
+        _ => "it is not valid",
+    };
+    format!("the site's certificate was not accepted: {reason}")
 }
 
 fn map_http_error(
@@ -831,8 +1015,15 @@ fn map_http_error(
                 .and_then(|s| parse_retry_after(s, chrono::Utc::now()));
             JiraError::RateLimited { retry_after_secs }
         }
-        s if s.is_server_error() => JiraError::Transient {
-            status: Some(s.as_u16()),
+        // 408 (the server gave up waiting for the request) and 425 (it declined to process a
+        // possibly replayed request) both say the request was not acted on, so a read may be
+        // repeated. Every other 4xx is a refusal that repeating will not change.
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY => JiraError::Transient {
+            status: Some(status.as_u16()),
+            message: msg,
+        },
+        s if s.is_client_error() => JiraError::ClientError {
+            status: s.as_u16(),
             message: msg,
         },
         s => JiraError::Transient {
@@ -856,16 +1047,37 @@ fn parse_retry_after(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u6
     Some(u64::try_from(delta_ms).map_or(0, |ms| ms.div_ceil(1000)))
 }
 
-fn compute_backoff(err: &JiraError, attempt: u32) -> Duration {
+/// Longest wait before retrying a read after `Retry-After`, jitter included.
+///
+/// Reads are retried while the user waits, up to `max_read_retries` times, so this bounds one
+/// wait to 30 s and a whole read to about 90 s. Jira's rate limits usually ask for a few
+/// seconds. A longer request is not waited for: the read fails at once with `RateLimited`,
+/// carrying Jira's value, so a hostile or mistaken header cannot stall the app, and Jira is
+/// never asked again sooner than it said.
+const RETRY_AFTER_CEILING: Duration = Duration::from_secs(30);
+
+/// Most random delay added to `Retry-After`, so clients told the same time do not all retry
+/// at once. It is only ever added: a retry never comes before the time Jira gave.
+const RETRY_AFTER_MAX_JITTER: Duration = Duration::from_millis(1_000);
+
+/// The wait before retrying after `Retry-After: retry_after_secs`, given the random `jitter`,
+/// or `None` when Jira asked for longer than [`RETRY_AFTER_CEILING`].
+fn retry_after_delay(retry_after_secs: u64, jitter: Duration) -> Option<Duration> {
+    let asked = Duration::from_secs(retry_after_secs);
+    (asked <= RETRY_AFTER_CEILING).then(|| (asked + jitter).min(RETRY_AFTER_CEILING))
+}
+
+fn compute_backoff(err: &JiraError, attempt: u32) -> Option<Duration> {
     if let JiraError::RateLimited {
         retry_after_secs: Some(secs),
     } = err
     {
-        return Duration::from_secs((*secs).min(30));
+        let jitter = rand::rng().random_range(Duration::ZERO..=RETRY_AFTER_MAX_JITTER);
+        return retry_after_delay(*secs, jitter);
     }
     let base_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
     let jitter: u64 = rand::rng().random_range(0..=150);
-    Duration::from_millis((base_ms + jitter).min(5_000))
+    Some(Duration::from_millis((base_ms + jitter).min(5_000)))
 }
 
 /// Validates and percent-encodes a dynamic path segment (issue key/id, project key).
@@ -1578,6 +1790,93 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     }
 
     #[tokio::test]
+    async fn unexpected_client_errors_on_reads_are_sent_once_and_keep_their_message() {
+        for status in [405u16, 409, 410, 413, 415, 422] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/ARCH-1"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "errorMessages": ["The issue is in a state that refuses this"]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let err = test_client(&server.uri())
+                .issue("ARCH-1")
+                .await
+                .expect_err("refused");
+            match &err {
+                JiraError::ClientError {
+                    status: got,
+                    message,
+                } => {
+                    assert_eq!(*got, status);
+                    assert_eq!(message, "The issue is in a state that refuses this");
+                }
+                other => panic!("HTTP {status}: expected ClientError, got {other:?}"),
+            }
+            assert!(!err.is_retryable_read(), "HTTP {status}");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_request_and_not_found_on_reads_are_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessages": ["Error in the JQL Query"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/GONE-1"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let search = client.search(IssueQuery::for_jql("project = ")).await;
+        assert!(
+            matches!(&search, Err(JiraError::Validation { message, .. }) if message == "Error in the JQL Query"),
+            "{search:?}"
+        );
+        let missing = client.issue("GONE-1").await;
+        assert!(
+            matches!(missing, Err(JiraError::NotFound(_))),
+            "{missing:?}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn request_timeout_and_too_early_on_reads_are_retried_as_transient() {
+        for status in [408u16, 425] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/ARCH-1"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(3)
+                .mount(&server)
+                .await;
+
+            let err = test_client(&server.uri())
+                .issue("ARCH-1")
+                .await
+                .expect_err("still failing");
+            assert!(
+                matches!(err, JiraError::Transient { status: Some(s), .. } if s == status),
+                "HTTP {status}: {err:?}"
+            );
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
     async fn rate_limited_read_gives_up_after_bounded_retries() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1967,6 +2266,87 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         }
     }
 
+    /// Starts a plain TCP listener that answers every connection at once with a plaintext
+    /// HTTP response, so a TLS client fails its handshake. Returns an `https://` origin for it
+    /// and a count of the connections it accepted.
+    fn start_plaintext_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+            }
+        });
+        (format!("https://{addr}"), accepted)
+    }
+
+    #[tokio::test]
+    async fn tls_failure_on_a_read_is_not_retried_and_is_reported_distinctly() {
+        use std::sync::atomic::Ordering;
+
+        let (origin, accepted) = start_plaintext_listener();
+        let err = test_client(&origin)
+            .issue("ARCH-1")
+            .await
+            .expect_err("the handshake fails");
+        let JiraError::Tls(message) = &err else {
+            panic!("expected a TLS failure, got {err:?}");
+        };
+        assert!(!err.is_retryable_read());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "sent once");
+        let port = origin.rsplit(':').next().unwrap_or_default();
+        for leaked in ["127.0.0.1", port, "ARCH-1"] {
+            assert!(!message.contains(leaked), "{leaked} in {message:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_failure_on_a_mutation_is_not_ambiguous() {
+        use std::sync::atomic::Ordering;
+
+        // The handshake fails before any request bytes are written, so nothing reached Jira.
+        let (origin, accepted) = start_plaintext_listener();
+        let comment = test_client(&origin)
+            .add_comment("ARCH-1", json!({"type": "doc"}))
+            .await;
+        assert!(matches!(comment, Err(JiraError::Tls(_))), "{comment:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn certificate_errors_are_recognised_inside_wrapped_io_errors() {
+        use rustls::CertificateError;
+        use std::io::{Error, ErrorKind};
+
+        // The shape hyper-util and tokio-rustls give a handshake failure: io errors wrapping
+        // the rustls error, whose `source()` skips the inner error.
+        let wrapped = |e: rustls::Error| Error::other(Error::new(ErrorKind::InvalidData, e));
+        let cases = [
+            (CertificateError::UnknownIssuer, "trusted authority"),
+            (CertificateError::Expired, "expired"),
+            (CertificateError::NotValidForName, "site address"),
+            (CertificateError::Revoked, "revoked"),
+        ];
+        for (cert, expected) in cases {
+            let err = wrapped(rustls::Error::InvalidCertificate(cert));
+            let message = tls_failure(&err).unwrap_or_default();
+            assert!(message.contains("certificate"), "{message:?}");
+            assert!(message.contains(expected), "{message:?}");
+        }
+        let handshake = wrapped(rustls::Error::HandshakeNotComplete);
+        assert!(tls_failure(&handshake).is_some_and(|m| !m.contains("certificate")));
+
+        let refused = Error::new(ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(tls_failure(&refused), None);
+    }
+
     #[tokio::test]
     async fn create_issue_returns_the_created_key_when_the_refresh_fails() {
         let server = MockServer::start().await;
@@ -2016,33 +2396,36 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     }
 
     #[test]
-    fn backoff_honours_retry_after_with_cap_and_bounds_exponential_delay() {
+    fn backoff_honours_retry_after_up_to_the_ceiling_and_bounds_exponential_delay() {
         let rl = |secs| JiraError::RateLimited {
             retry_after_secs: Some(secs),
         };
-        assert_eq!(compute_backoff(&rl(7), 1), Duration::from_secs(7));
-        assert_eq!(compute_backoff(&rl(600), 1), Duration::from_secs(30));
+        let seven = compute_backoff(&rl(7), 1).expect("within the ceiling");
+        assert!(seven >= Duration::from_secs(7) && seven <= Duration::from_secs(8));
+        assert_eq!(compute_backoff(&rl(600), 1), None, "beyond the ceiling");
 
         let transient = JiraError::Transient {
             status: Some(503),
             message: "x".into(),
         };
-        let first = compute_backoff(&transient, 1);
+        let first = compute_backoff(&transient, 1).expect("delay");
         assert!(first >= Duration::from_millis(400) && first <= Duration::from_millis(550));
         for attempt in 1..=20 {
-            assert!(compute_backoff(&transient, attempt) <= Duration::from_secs(5));
+            let delay = compute_backoff(&transient, attempt).expect("delay");
+            assert!(delay <= Duration::from_secs(5));
         }
         let no_header = compute_backoff(
             &JiraError::RateLimited {
                 retry_after_secs: None,
             },
             2,
-        );
+        )
+        .expect("delay");
         assert!(no_header >= Duration::from_millis(800));
     }
 
     #[test]
-    fn retry_after_http_date_is_honoured_relative_to_now_and_capped() {
+    fn retry_after_http_date_is_honoured_relative_to_now_up_to_the_ceiling() {
         let rate_limited = |value: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(RETRY_AFTER, HeaderValue::from_str(value).expect("header"));
@@ -2057,9 +2440,10 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 retry_after_secs: Some(0)
             }
         ));
-        assert_eq!(compute_backoff(&past, 1), Duration::ZERO);
+        let now = compute_backoff(&past, 1).expect("retry now");
+        assert!(now <= RETRY_AFTER_MAX_JITTER);
 
-        // A far-future date is honoured but capped at 30 seconds.
+        // A far-future date is beyond the ceiling, so it is reported rather than waited for.
         let future = rate_limited("Wed, 01 Jan 2098 00:00:00 GMT");
         assert!(matches!(
             future,
@@ -2067,7 +2451,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 retry_after_secs: Some(s)
             } if s > 30
         ));
-        assert_eq!(compute_backoff(&future, 1), Duration::from_secs(30));
+        assert_eq!(compute_backoff(&future, 1), None);
 
         // Garbage is ignored rather than trusted.
         assert!(matches!(
@@ -2116,6 +2500,315 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             started.elapsed() >= Duration::from_millis(600),
             "requests must be serialised when max_concurrency = 1"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Response size and body reading (#67)
+    // ---------------------------------------------------------------------
+
+    /// A valid `/myself` answer preceded by `padding` bytes of JSON whitespace.
+    fn padded_myself(padding: usize) -> Vec<u8> {
+        let mut body = vec![b' '; padding];
+        body.extend_from_slice(br#"{"accountId":"acc-1","displayName":"Ada"}"#);
+        body
+    }
+
+    #[tokio::test]
+    async fn body_over_the_limit_is_refused_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(padded_myself(MAX_RESPONSE_BYTES + 1), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .myself()
+            .await
+            .expect_err("over-size body must be refused");
+        assert!(matches!(err, JiraError::ResponseTooLarge { .. }), "{err:?}");
+        assert_eq!(request_count(&server).await, 1, "never retried");
+    }
+
+    #[tokio::test]
+    async fn gzip_body_that_expands_past_the_limit_is_refused() {
+        use std::io::Write;
+
+        // About 40 KiB on the wire, but larger than the limit once decompressed.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&padded_myself(MAX_RESPONSE_BYTES + 1024))
+            .expect("compress");
+        let compressed = encoder.finish().expect("finish");
+        assert!(compressed.len() < 1024 * 1024);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Encoding", "gzip")
+                    .set_body_raw(compressed, "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .myself()
+            .await
+            .expect_err("decompressed size counts against the limit");
+        assert!(matches!(err, JiraError::ResponseTooLarge { .. }), "{err:?}");
+        assert_eq!(request_count(&server).await, 1, "never retried");
+    }
+
+    /// Starts a plain TCP listener that answers every request with a chunked body of JSON
+    /// whitespace that never ends.
+    fn start_endless_body_listener() -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                transfer-encoding: chunked\r\n\r\n";
+                    if stream.write_all(head.as_bytes()).is_err() {
+                        return;
+                    }
+                    let mut chunk = format!("{:x}\r\n", 64 * 1024).into_bytes();
+                    chunk.extend(std::iter::repeat_n(b' ', 64 * 1024));
+                    chunk.extend_from_slice(b"\r\n");
+                    while stream.write_all(&chunk).is_ok() {}
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn endless_body_is_cut_off_at_the_limit_rather_than_read_until_timeout() {
+        let client = test_client(&start_endless_body_listener());
+        let outcome = tokio::time::timeout(Duration::from_secs(10), client.myself())
+            .await
+            .expect("the read must stop at the size limit, well before the request timeout");
+        assert!(
+            matches!(outcome, Err(JiraError::ResponseTooLarge { .. })),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_body_error_does_not_quote_the_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": "acc-1",
+                "displayName": "Ada",
+                "active": "PRIVATE-TICKET-TEXT"
+            })))
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .myself()
+            .await
+            .expect_err("wrong type");
+        assert!(matches!(err, JiraError::Transient { status: None, .. }));
+        let message = err.to_string();
+        assert!(!message.contains("PRIVATE-TICKET-TEXT"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn over_size_answer_to_an_accepted_comment_is_ambiguous() {
+        let server = MockServer::start().await;
+        let mut body = vec![b' '; MAX_RESPONSE_BYTES + 1];
+        body.extend_from_slice(br#"{"id":"c1"}"#);
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_raw(body, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let comment = test_client(&server.uri())
+            .add_comment("ARCH-1", json!({"type": "doc"}))
+            .await;
+        assert!(
+            matches!(comment, Err(JiraError::AmbiguousMutation(_))),
+            "{comment:?}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn over_size_error_body_keeps_its_status_classification() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_raw(vec![b' '; MAX_RESPONSE_BYTES + 1], "text/html"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .myself()
+            .await
+            .expect_err("unauthorised");
+        assert!(matches!(err, JiraError::Unauthorized(_)), "{err:?}");
+        server.verify().await;
+    }
+
+    /// Starts a plain TCP listener that answers each request on its own connection with a
+    /// `/myself` body sent slowly in pieces. It records the most bodies it was sending at
+    /// once: from the moment the headers go out until just before the last piece.
+    fn start_slow_body_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let most_seen = most.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let in_flight = in_flight.clone();
+                let most = most.clone();
+                std::thread::spawn(move || {
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body = padded_myself(300);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.flush();
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    let pieces: Vec<&[u8]> = body.chunks(100).collect();
+                    let (last, first) = pieces.split_last().expect("pieces");
+                    for piece in first {
+                        let _ = stream.write_all(piece);
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = stream.write_all(last);
+                });
+            }
+        });
+        (format!("http://{addr}"), most_seen)
+    }
+
+    #[tokio::test]
+    async fn no_more_than_max_concurrency_bodies_are_read_at_once() {
+        use std::sync::atomic::Ordering;
+
+        let (uri, most_in_flight) = start_slow_body_listener();
+        let client = client_with(&uri, |c| c.max_concurrency = 2);
+        let (a, b, c, d) = tokio::join!(
+            client.myself(),
+            client.myself(),
+            client.myself(),
+            client.myself()
+        );
+        for outcome in [a, b, c, d] {
+            assert_eq!(outcome.expect("read").display_name, "Ada");
+        }
+        let most = most_in_flight.load(Ordering::SeqCst);
+        assert!(most <= 2, "{most} bodies were being read at once");
+    }
+
+    // ---------------------------------------------------------------------
+    // Retry-After jitter and ceiling (#67)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn retry_after_delay_adds_jitter_and_respects_the_ceiling() {
+        let ms = Duration::from_millis;
+        assert_eq!(retry_after_delay(7, ms(250)), Some(ms(7_250)));
+        assert_eq!(retry_after_delay(0, ms(900)), Some(ms(900)));
+        // The ceiling bounds the whole wait, jitter included.
+        assert_eq!(retry_after_delay(29, ms(500)), Some(ms(29_500)));
+        assert_eq!(retry_after_delay(29, ms(1_000)), Some(RETRY_AFTER_CEILING));
+        assert_eq!(retry_after_delay(30, ms(500)), Some(RETRY_AFTER_CEILING));
+        // A request to wait longer than the ceiling is not waited for at all, so a hostile
+        // or mistaken header cannot stall the app, and Jira is never asked again early.
+        assert_eq!(retry_after_delay(31, ms(0)), None);
+        assert_eq!(retry_after_delay(u64::MAX, ms(0)), None);
+    }
+
+    #[test]
+    fn retry_after_backoff_is_jittered_upwards_only() {
+        let rate_limited = JiraError::RateLimited {
+            retry_after_secs: Some(2),
+        };
+        let delays: Vec<Duration> = (0..50)
+            .map(|_| compute_backoff(&rate_limited, 1).expect("within the ceiling"))
+            .collect();
+        for delay in &delays {
+            assert!(
+                *delay >= Duration::from_secs(2)
+                    && *delay <= Duration::from_secs(2) + RETRY_AFTER_MAX_JITTER,
+                "{delay:?}"
+            );
+        }
+        assert!(
+            delays.iter().any(|d| *d != delays[0]),
+            "every delay was the same, so there is no jitter"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_beyond_the_ceiling_is_reported_without_waiting() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), test_client(&server.uri()).myself())
+                .await
+                .expect("must not wait for an over-long Retry-After");
+        assert!(
+            matches!(
+                outcome,
+                Err(JiraError::RateLimited {
+                    retry_after_secs: Some(3600)
+                })
+            ),
+            "{outcome:?}"
+        );
+        server.verify().await;
     }
 
     // ---------------------------------------------------------------------
@@ -2191,7 +2884,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     }
 
     #[tokio::test]
-    async fn update_puts_changed_fields_then_assigns_by_account_id() {
+    async fn update_sends_changed_fields_and_assignee_in_one_put() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/ARCH-1"))
@@ -2200,7 +2893,8 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                     "summary": "Refined",
                     "priority": { "name": "High" },
                     "labels": ["backend"],
-                    "customfield_10020": 5
+                    "customfield_10020": 5,
+                    "assignee": { "accountId": "acc-7" }
                 }
             })))
             .respond_with(ResponseTemplate::new(204))
@@ -2209,9 +2903,8 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .await;
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/ARCH-1/assignee"))
-            .and(body_json(json!({ "accountId": "acc-7" })))
             .respond_with(ResponseTemplate::new(204))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -2229,6 +2922,100 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             )
             .await
             .expect("update ok");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn unassigning_alongside_field_edits_sends_a_null_assignee_in_the_same_put() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .and(body_json(json!({
+                "fields": { "summary": "Refined", "assignee": null }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        test_client(&server.uri())
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    summary: Some("Refined".into()),
+                    assignee_account_id: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update ok");
+        assert_eq!(
+            request_count(&server).await,
+            1,
+            "one request, nothing split"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn refused_field_and_assignee_edit_applies_neither() {
+        // One request means Jira applies the whole edit or none of it: a refusal can no
+        // longer leave the fields saved and the assignee not, or the other way round.
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessages": [],
+                "errors": { "assignee": "User cannot be assigned issues." }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = test_client(&server.uri())
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    summary: Some("Refined".into()),
+                    assignee_account_id: Some(Some(UserAccountId::new("acc-7"))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, JiraError::Validation { .. }), "{err:?}");
+        assert_eq!(
+            request_count(&server).await,
+            1,
+            "no second write was attempted"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn assignee_only_patch_uses_the_assign_endpoint() {
+        // Jira's assign endpoint needs only the Assign Issues permission, so a change of
+        // assignee alone keeps working for people who cannot edit the issue.
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/ARCH-1/assignee"))
+            .and(body_json(json!({ "accountId": "acc-7" })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        test_client(&server.uri())
+            .update(
+                "ARCH-1",
+                IssuePatch {
+                    assignee_account_id: Some(Some(UserAccountId::new("acc-7"))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("assign ok");
+        assert_eq!(request_count(&server).await, 1);
         server.verify().await;
     }
 
@@ -2751,13 +3538,341 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert_eq!(issue.links[1].target_summary, "");
     }
 
+    #[tokio::test]
+    async fn comments_take_their_issue_id_from_jira_not_from_the_requested_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [
+                    {
+                        "id": "1",
+                        "self": "https://example.atlassian.net/rest/api/3/issue/10010/comment/1"
+                    },
+                    { "id": "2" }
+                ],
+                "startAt": 0, "total": 2, "maxResults": 50
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "3",
+                "self": "https://example.atlassian.net/rest/api/3/issue/10010/comment/3"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let page = client
+            .comments("ARCH-1", PageRequest::default())
+            .await
+            .expect("comments");
+        assert_eq!(page.comments[0].issue_id.as_str(), "10010");
+        // Without Jira's link the id is unknown, and a key is never passed off as one.
+        assert_eq!(page.comments[1].issue_id.as_str(), "");
+        let added = client
+            .add_comment("ARCH-1", json!({"type": "doc"}))
+            .await
+            .expect("added");
+        assert_eq!(added.issue_id.as_str(), "10010");
+    }
+
+    #[test]
+    fn comment_issue_id_is_read_only_from_a_numeric_issue_segment() {
+        let id_from = |link: Option<&str>, requested: &str| {
+            let dto: CommentDto =
+                serde_json::from_value(json!({ "id": "c1", "self": link })).expect("dto");
+            map_comment_dto(requested, dto).issue_id
+        };
+        let link = "https://example.atlassian.net/rest/api/3/issue/10010/comment/c1";
+        assert_eq!(id_from(Some(link), "ARCH-1").as_str(), "10010");
+        // A requested numeric id is the issue id; a key is not.
+        assert_eq!(id_from(None, "10020").as_str(), "10020");
+        assert_eq!(id_from(None, "ARCH-1").as_str(), "");
+        let keyed = "https://example.atlassian.net/rest/api/3/issue/ARCH-1/comment/c1";
+        assert_eq!(id_from(Some(keyed), "ARCH-1").as_str(), "");
+        assert_eq!(id_from(Some("not a link"), "ARCH-1").as_str(), "");
+    }
+
+    #[test]
+    fn issue_mapping_does_not_claim_capabilities_jira_did_not_report() {
+        let dto: IssueDto =
+            serde_json::from_value(issue_json("1", "ARCH-1", "Summary")).expect("dto");
+        let issue = map_issue_dto(&SiteId::new("site"), dto);
+        assert_eq!(issue.capabilities, IssueCapabilities::default());
+    }
+
     #[test]
     fn comment_without_author_or_body_maps_to_safe_placeholders() {
         let dto: CommentDto = serde_json::from_value(json!({ "id": "c1" })).expect("dto");
-        let comment = map_comment_dto(&IssueId::new("10001"), dto);
+        let comment = map_comment_dto("10001", dto);
         assert_eq!(comment.author.display_name, "Unknown user");
         assert_eq!(comment.body_adf["type"], "doc");
         assert_eq!(comment.issue_id.as_str(), "10001");
+    }
+
+    #[test]
+    fn users_with_null_or_missing_names_map_to_a_former_user_placeholder() {
+        for record in [
+            json!({ "accountId": "acc-9", "displayName": null }),
+            json!({ "accountId": "acc-9" }),
+            json!({ "accountId": "acc-9", "displayName": "" }),
+            json!({ "accountId": "acc-9", "displayName": null, "avatarUrls": null,
+                    "emailAddress": null }),
+        ] {
+            let user = serde_json::from_value::<UserDto>(record.clone())
+                .ok()
+                .and_then(UserDto::into_user_ref);
+            let Some(user) = user else {
+                panic!("{record} should map");
+            };
+            assert_eq!(user.account_id.as_str(), "acc-9");
+            assert_eq!(user.display_name, "Former user");
+        }
+    }
+
+    #[test]
+    fn users_without_an_account_id_are_not_mapped() {
+        for record in [
+            json!({ "displayName": "No id" }),
+            json!({ "accountId": null, "displayName": "No id" }),
+            json!({ "accountId": "", "displayName": "No id" }),
+        ] {
+            let user = serde_json::from_value::<UserDto>(record.clone())
+                .ok()
+                .and_then(UserDto::into_user_ref);
+            assert!(user.is_none(), "{record}");
+        }
+    }
+
+    #[test]
+    fn unfamiliar_user_fields_are_ignored() {
+        let user = serde_json::from_value::<UserDto>(json!({
+            "accountId": "acc-1",
+            "displayName": "Ada Example",
+            "accountType": "something-new",
+            "timeZone": "Europe/London",
+            "active": null
+        }))
+        .ok()
+        .and_then(UserDto::into_user_ref);
+        assert_eq!(user.map(|u| u.display_name), Some("Ada Example".to_owned()));
+    }
+
+    #[test]
+    fn issue_assignee_with_a_null_name_is_kept_as_a_former_user() {
+        let dto: IssueDto = serde_json::from_value(json!({
+            "id": "1",
+            "key": "ARCH-1",
+            "fields": {
+                "assignee": { "accountId": "acc-gone", "displayName": null },
+                "reporter": { "displayName": "No account id" }
+            }
+        }))
+        .expect("dto");
+        let issue = map_issue_dto(&SiteId::new("s"), dto);
+        let assignee = issue.assignee.expect("assignee kept");
+        assert_eq!(assignee.account_id.as_str(), "acc-gone");
+        assert_eq!(assignee.display_name, "Former user");
+        assert!(issue.reporter.is_none());
+    }
+
+    #[test]
+    fn explicit_nulls_decode_like_missing_defaults() {
+        let meta: FieldMetaDto = serde_json::from_value(json!({
+            "name": "Priority",
+            "required": null,
+            "allowedValues": null
+        }))
+        .expect("allowedValues: null decodes");
+        assert!(meta.allowed_values.is_empty());
+        assert!(!meta.required);
+
+        let transitions: TransitionsResponseDto = serde_json::from_value(json!({
+            "transitions": [{
+                "id": "31",
+                "name": "Done",
+                "to": { "id": "3", "name": "Done" },
+                "hasScreen": null,
+                "fields": null
+            }]
+        }))
+        .expect("fields: null decodes");
+        assert!(transitions.transitions[0].fields.is_empty());
+
+        assert!(
+            serde_json::from_value::<TransitionsResponseDto>(json!({ "transitions": null }))
+                .is_ok()
+        );
+        assert!(serde_json::from_value::<EditMetaDto>(json!({ "fields": null })).is_ok());
+        let issue: IssueDto =
+            serde_json::from_value(json!({ "id": "1", "key": "A-1", "fields": null }))
+                .expect("issue fields: null decodes");
+        assert!(issue.fields.is_empty());
+        let comments: CommentsPageDto = serde_json::from_value(json!({
+            "comments": null, "startAt": null, "total": null, "maxResults": null
+        }))
+        .expect("comment page nulls decode");
+        assert!(comments.comments.is_empty());
+        let changelog: ChangelogPageDto = serde_json::from_value(json!({
+            "values": [{ "id": "1", "items": null }]
+        }))
+        .expect("changelog nulls decode");
+        assert!(changelog.values[0].items.is_empty());
+        let search: SearchJqlResponseDto =
+            serde_json::from_value(json!({ "issues": null })).expect("search nulls decode");
+        assert!(search.issues.is_empty());
+        let projects: ProjectSearchDto = serde_json::from_value(json!({
+            "values": null, "startAt": null, "isLast": null
+        }))
+        .expect("project page nulls decode");
+        assert!(projects.values.is_empty());
+        let errors: JiraErrorBodyDto =
+            serde_json::from_value(json!({ "errorMessages": null, "errors": null }))
+                .expect("error body nulls decode");
+        assert!(errors.error_messages.is_empty());
+        let me: MyselfDto = serde_json::from_value(json!({
+            "accountId": "acc-1", "displayName": "Ada", "active": null
+        }))
+        .expect("myself nulls decode");
+        assert!(
+            me.active,
+            "null `active` defaults to true like a missing one"
+        );
+    }
+
+    #[test]
+    fn issue_link_with_a_null_outward_issue_keeps_the_inward_link() {
+        let dto: IssueDto = serde_json::from_value(json!({
+            "id": "1",
+            "key": "ARCH-1",
+            "fields": {
+                "issuelinks": [{
+                    "id": "l1",
+                    "type": { "inward": "is blocked by", "outward": "blocks" },
+                    "outwardIssue": null,
+                    "inwardIssue": { "key": "ARCH-6" }
+                }]
+            }
+        }))
+        .expect("dto");
+        let issue = map_issue_dto(&SiteId::new("s"), dto);
+        assert_eq!(issue.links.len(), 1, "{:?}", issue.links);
+        assert_eq!(issue.links[0].relation, "is blocked by");
+        assert_eq!(issue.links[0].target_key.as_str(), "ARCH-6");
+    }
+
+    #[tokio::test]
+    async fn comment_page_with_unusual_authors_keeps_every_comment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 3,
+                "comments": [
+                    { "id": "c1", "author": { "accountId": "acc-1", "displayName": "Ada" } },
+                    { "id": "c2", "author": { "accountId": "acc-gone", "displayName": null } },
+                    { "id": "c3", "author": { "accountId": 42, "displayName": ["odd"] } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let page = test_client(&server.uri())
+            .comments("ARCH-1", PageRequest::default())
+            .await
+            .expect("the page decodes");
+        let names: Vec<_> = page
+            .comments
+            .iter()
+            .map(|c| c.author.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["Ada", "Former user", "Unknown user"]);
+        assert!(page.is_last);
+    }
+
+    #[tokio::test]
+    async fn changelog_page_with_unusual_authors_keeps_every_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "isLast": true,
+                "values": [
+                    { "id": "h1", "author": { "accountId": "acc-gone", "displayName": null },
+                      "items": [] },
+                    { "id": "h2", "author": "not a user", "items": [] }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let history = test_client(&server.uri())
+            .changelog("ARCH-1")
+            .await
+            .expect("the page decodes");
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(
+            history.entries[0]
+                .author
+                .as_ref()
+                .map(|a| a.display_name.as_str()),
+            Some("Former user")
+        );
+        assert!(history.entries[1].author.is_none());
+    }
+
+    #[tokio::test]
+    async fn assignable_user_pages_skip_records_that_cannot_be_mapped() {
+        let server = MockServer::start().await;
+        // The first page holds nothing usable; paging must still go on to the next one.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                "not a user",
+                { "displayName": "No account id" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param(
+                "startAt",
+                ASSIGNABLE_USERS_PAGE_SIZE.to_string().as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "accountId": "acc-1", "displayName": "Ada Example", "accountType": "new-kind" },
+                { "accountId": 7 },
+                { "accountId": "acc-gone", "displayName": null }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let users = client
+            .assignable_users(&ProjectKey::new("ARCH"), None)
+            .await
+            .expect("users ok");
+        let ids: Vec<_> = users.iter().map(|u| u.account_id.as_str()).collect();
+        assert_eq!(ids, ["acc-1", "acc-gone"]);
+        assert_eq!(users[1].display_name, "Former user");
+
+        let searched = client
+            .search_assignable_users(&ProjectKey::new("ARCH"), None)
+            .await
+            .expect("search ok");
+        assert!(searched.is_empty(), "{searched:?}");
     }
 
     #[test]
