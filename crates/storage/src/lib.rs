@@ -241,7 +241,8 @@ const READERS: usize = 4;
 /// waiting while every one is in use, and the connection goes back when the read ends.
 struct ReadPool {
     state: Mutex<ReadPoolState>,
-    /// Signalled whenever a connection goes back or a scrub lets the readers go.
+    /// Signalled whenever the state changes: a connection goes back, a read starts waiting, or
+    /// a scrub starts or stops draining the pool.
     changed: Condvar,
 }
 
@@ -251,6 +252,8 @@ struct ReadPoolState {
     /// Set while a scrub of purged content needs every reader idle. New reads wait until it
     /// ends, so they cannot keep it waiting.
     draining: bool,
+    /// How many reads are waiting for a connection.
+    waiting: usize,
 }
 
 impl ReadPool {
@@ -263,6 +266,7 @@ impl ReadPool {
             state: Mutex::new(ReadPoolState {
                 idle,
                 draining: false,
+                waiting: 0,
             }),
             changed: Condvar::new(),
         })
@@ -274,23 +278,67 @@ impl ReadPool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes a free connection, waiting on this thread while none is free.
+    /// Takes a free connection, waiting on this thread while none is free or a scrub is
+    /// draining the pool.
     fn checkout(&self) -> PooledReader<'_> {
         let mut state = self.lock();
+        let mut counted = false;
         loop {
             if !state.draining
                 && let Some(conn) = state.idle.pop()
             {
+                if counted {
+                    state.waiting -= 1;
+                }
                 return PooledReader {
                     pool: self,
                     conn: Some(conn),
                 };
+            }
+            if !counted {
+                counted = true;
+                state.waiting += 1;
+                self.changed.notify_all();
             }
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Waits on this thread until no read is running, and keeps new reads waiting until the
+    /// returned guard is dropped. Running reads finish rather than being interrupted.
+    fn hold_all(&self) -> AllReaders<'_> {
+        let mut state = self.lock();
+        while state.draining {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.draining = true;
+        self.changed.notify_all();
+        while state.idle.len() < READERS {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        AllReaders { pool: self }
+    }
+}
+
+/// Every reader of a [`ReadPool`] held idle, from [`ReadPool::hold_all`]. Dropping it lets
+/// reads run again.
+struct AllReaders<'a> {
+    pool: &'a ReadPool,
+}
+
+impl Drop for AllReaders<'_> {
+    fn drop(&mut self) {
+        self.pool.lock().draining = false;
+        self.pool.changed.notify_all();
     }
 }
 
@@ -2334,7 +2382,13 @@ impl SqliteStorage {
     /// (sign-out, lowering the cache policy) or remove content left by an earlier version.
     /// Evictions follow complete reconciliation passes, which run at most every few days per
     /// project once its first scan is done. Each runs this only when it removed something.
+    ///
+    /// A read holding a snapshot from before the purge would make the checkpoints fail as
+    /// busy, so the scrub first waits for running reads to finish and keeps new ones waiting
+    /// until it ends (ADR-011). The caller holds the writer connection meanwhile; that cannot
+    /// deadlock, because a pooled read never waits for the writer.
     fn scrub_purged_content(&self, conn: &Connection) -> Result<(), JiraError> {
+        let _no_reads = self.readers.hold_all();
         conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
             .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
         if self.location.is_file() {

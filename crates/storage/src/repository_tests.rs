@@ -4063,6 +4063,131 @@ fn a_read_of_several_statements_sees_one_snapshot() {
     assert_eq!(next, 2, "the next read sees the committed write");
 }
 
+/// Waits, without polling, until the read pool's state satisfies `ready`. Returns `false` if
+/// it never does.
+fn wait_for_pool(storage: &SqliteStorage, ready: impl Fn(&ReadPoolState) -> bool) -> bool {
+    let state = storage.readers.lock();
+    let (_state, waited) = storage
+        .readers
+        .changed
+        .wait_timeout_while(state, HANG_GUARD, |s| !ready(s))
+        .unwrap_or_else(PoisonError::into_inner);
+    !waited.timed_out()
+}
+
+/// A file storage holding one issue with a description, and its tenant.
+fn purgeable_file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, TenantKey) {
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Purged", Some("secret body"))],
+    );
+    (storage, t)
+}
+
+/// The scrub after a purge checkpoints the WAL, which a read holding a snapshot from before
+/// the purge would make fail as busy. A purge that starts during a read waits for it, then
+/// scrubs.
+#[test]
+fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    let held = hold_read(&storage);
+
+    let purged_tenant = t.clone();
+    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    assert!(
+        wait_for_pool(&storage, |s| s.draining),
+        "the purge waits for the running read before it scrubs"
+    );
+    assert!(
+        purge.try_recv().is_err(),
+        "the purge has not finished while the read runs"
+    );
+
+    held.finish();
+    purge
+        .recv_timeout(HANG_GUARD)
+        .expect("the purge finishes once the read has")
+        .expect("the purge scrubs without a busy error once the read has finished");
+    assert_eq!(doc_count(&storage, &t), 0);
+    assert!(!storage.readers.lock().draining, "reads may run again");
+}
+
+/// While a scrub drains the pool, a read that starts waits until the scrub has ended.
+#[test]
+fn no_read_starts_while_a_scrub_drains_the_pool() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    let held = hold_read(&storage);
+    let purged_tenant = t.clone();
+    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    assert!(
+        wait_for_pool(&storage, |s| s.draining),
+        "the purge waits for the running read"
+    );
+
+    // Three readers are idle, but the new read must not take one.
+    let new_read = in_background(&storage, |s| {
+        s.with_reader(|conn| {
+            let draining = s.readers.lock().draining;
+            let sites: i64 = conn
+                .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            Ok((draining, sites))
+        })
+    });
+    assert!(
+        wait_for_pool(&storage, |s| s.waiting == 1),
+        "a read that starts while the pool drains waits"
+    );
+
+    held.finish();
+    purge
+        .recv_timeout(HANG_GUARD)
+        .expect("the purge finishes")
+        .expect("the purge scrubs");
+    let (draining, sites) = new_read
+        .recv_timeout(HANG_GUARD)
+        .expect("the waiting read runs after the scrub")
+        .expect("the waiting read");
+    assert!(!draining, "the waiting read ran only after the scrub ended");
+    assert_eq!(sites, 0, "and saw the purge");
+}
+
+/// A scrub that fails still lets reads run again.
+#[test]
+fn reads_still_run_after_a_scrub_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    // A connection outside the pool holds a snapshot from before the purge, so the scrub's
+    // WAL checkpoint fails at once rather than after the busy timeout.
+    let outside = storage.location.open_connection().expect("outside");
+    outside.execute_batch("BEGIN").expect("begin");
+    let _: i64 = outside
+        .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+        .expect("take a snapshot");
+    storage
+        .lock_conn()
+        .expect("lock")
+        .pragma_update(None, "busy_timeout", 0_i64)
+        .expect("do not wait for the outside reader");
+
+    match storage.purge_tenant(&t, true) {
+        Err(JiraError::Storage(message)) => assert!(message.contains("busy"), "{message}"),
+        other => panic!("expected the scrub to fail as busy, got {other:?}"),
+    }
+
+    let sites = in_background(&storage, |s| s.list_account_sites())
+        .recv_timeout(HANG_GUARD)
+        .expect("a read runs after the failed scrub")
+        .expect("list sites");
+    assert!(sites.is_empty(), "the purge itself was committed");
+    assert!(!storage.readers.lock().draining);
+}
+
 #[test]
 fn pooled_readers_get_the_connection_settings_and_are_query_only() {
     let dir = tempfile::tempdir().expect("tempdir");
