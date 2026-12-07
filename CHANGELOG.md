@@ -174,6 +174,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   opened, or if there is no display server to show it on (Linux), rather than running with no
   window. A connection being typed in Settings is left alone when the saved site opens
   ([#23](https://github.com/bovinemagnet/rusty-jira/issues/23)).
+- A 4xx answer from Jira other than 400, 401, 403, 404, 408, 425 or 429 (for example 405, 409,
+  410 or 422) is no longer treated as a temporary failure and sent three times: it is reported
+  once as a refused request with Jira's message. A TLS failure, such as a certificate that is
+  not accepted, is no longer retried or reported as a network error: it is reported as a secure
+  connection failure, and at startup the saved site is not opened offline in its place. A
+  comment, history or assignable-user page with a deleted or anonymised user no longer fails
+  as a whole: a user without a name shows as "Former user", and an assignable user without an
+  account id is left out. A `null` where Jira may leave a field out, such as `allowedValues`,
+  now reads as empty, and an issue link whose outward side is `null` keeps its inward issue
+  ([#24](https://github.com/bovinemagnet/rusty-jira/issues/24)).
 
 ### Security
 
