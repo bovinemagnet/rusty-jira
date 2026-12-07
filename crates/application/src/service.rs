@@ -7417,6 +7417,11 @@ mod tests {
             open_tab_keys: vec![IssueKey::new("ARCH-124")],
             active_tab_key: Some(IssueKey::new("ARCH-124")),
             selected_project_key: Some(ProjectKey::new("ARCH")),
+            pane_widths: PaneWidths {
+                sidebar: 300,
+                issue_panel: 640,
+                ..PaneWidths::default()
+            },
         }
     }
 
