@@ -6,7 +6,9 @@
 //! - `OsKeyringStore` stores secrets exclusively in the OS keychain/secret-service
 //!   and fails closed if the backend is unavailable.
 //! - Keys are strictly partitioned by `(account_id, site_id, purpose)` so multiple
-//!   sites or MCP vs REST credentials never collide.
+//!   sites or MCP vs REST credentials never collide. Each part is escaped, so a `:` inside
+//!   an ID cannot make two credentials share a key; entries stored under the earlier,
+//!   unescaped key are still read, and move to the new key when next stored.
 
 use rusty_jira_domain::{JiraError, TenantKey};
 use secrecy::{ExposeSecret, SecretString};
@@ -65,13 +67,98 @@ impl CredentialPurpose {
     }
 }
 
+/// The keyring key for a credential: `site:account:purpose`, with `%` and `:` in the site
+/// and account escaped as `%25` and `%3A`. No escaped part contains a `:` and the escaping is
+/// reversible, so different tenants or purposes never share a key. Parts without either
+/// character are unchanged, so their entries keep the key they had before escaping.
 fn entry_key(tenant: &TenantKey, purpose: CredentialPurpose) -> String {
     format!(
         "{}:{}:{}",
-        tenant.site_id.as_str(),
-        tenant.account_id.as_str(),
+        escape_key_part(tenant.site_id.as_str()),
+        escape_key_part(tenant.account_id.as_str()),
         purpose.as_str()
     )
+}
+
+fn escape_key_part(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for c in part.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The unescaped key an earlier release used for this credential, when it differs from
+/// [`entry_key`] and can only belong to this tenant and purpose.
+///
+/// That is when the account ID contains a `:` (Atlassian account IDs often do) and the site ID
+/// does not (site IDs are host names). The site then runs to the first `:` and the purpose
+/// follows the last one, so the old key names one credential. It also has more than three
+/// `:`-separated parts, so it is never the current key of any other credential. Without a `:`
+/// in the account the old key equals the current one, and with one in the site ID the old key
+/// is ambiguous, so neither has a fallback.
+fn legacy_entry_key(tenant: &TenantKey, purpose: CredentialPurpose) -> Option<String> {
+    let site = tenant.site_id.as_str();
+    let account = tenant.account_id.as_str();
+    (account.contains(':') && !site.contains(':'))
+        .then(|| format!("{site}:{account}:{}", purpose.as_str()))
+}
+
+/// Secrets held under raw keys, which [`CredentialStore`] implementations share so the key
+/// format and the fallback to the old format live in one place.
+trait SecretSlots {
+    fn read(&self, key: &str) -> Result<Option<SecretToken>, JiraError>;
+    fn write(&self, key: &str, secret: &SecretToken) -> Result<(), JiraError>;
+    /// Removing a missing entry is not an error.
+    fn remove(&self, key: &str) -> Result<(), JiraError>;
+}
+
+/// Stores under the current key, then removes any entry under the old key, so the
+/// credential is not left behind under a key that later reads would no longer prefer.
+fn store_slot(
+    slots: &impl SecretSlots,
+    tenant: &TenantKey,
+    purpose: CredentialPurpose,
+    secret: &SecretToken,
+) -> Result<(), JiraError> {
+    slots.write(&entry_key(tenant, purpose), secret)?;
+    match legacy_entry_key(tenant, purpose) {
+        Some(legacy) => slots.remove(&legacy),
+        None => Ok(()),
+    }
+}
+
+/// Reads the current key, falling back to the old key. Reading never writes: an old entry
+/// moves to the current key the next time the credential is stored.
+fn load_slot(
+    slots: &impl SecretSlots,
+    tenant: &TenantKey,
+    purpose: CredentialPurpose,
+) -> Result<Option<SecretToken>, JiraError> {
+    if let Some(secret) = slots.read(&entry_key(tenant, purpose))? {
+        return Ok(Some(secret));
+    }
+    match legacy_entry_key(tenant, purpose) {
+        Some(legacy) => slots.read(&legacy),
+        None => Ok(None),
+    }
+}
+
+/// Removes the credential under both the current and the old key.
+fn delete_slot(
+    slots: &impl SecretSlots,
+    tenant: &TenantKey,
+    purpose: CredentialPurpose,
+) -> Result<(), JiraError> {
+    slots.remove(&entry_key(tenant, purpose))?;
+    match legacy_entry_key(tenant, purpose) {
+        Some(legacy) => slots.remove(&legacy),
+        None => Ok(()),
+    }
 }
 
 /// A credential error for a failed keyring call, described by `context`.
@@ -139,6 +226,39 @@ impl OsKeyringStore {
     }
 }
 
+impl OsKeyringStore {
+    fn entry(&self, key: &str) -> Result<keyring::Entry, JiraError> {
+        keyring::Entry::new(&self.service, key)
+            .map_err(|e| keyring_failure("keyring init failed", &e))
+    }
+}
+
+impl SecretSlots for OsKeyringStore {
+    fn read(&self, key: &str) -> Result<Option<SecretToken>, JiraError> {
+        match self.entry(key)?.get_password() {
+            Ok(val) => Ok(Some(SecretToken::new(val))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(keyring_failure("failed to read secret from OS keyring", &e)),
+        }
+    }
+
+    fn write(&self, key: &str, secret: &SecretToken) -> Result<(), JiraError> {
+        self.entry(key)?
+            .set_password(secret.expose())
+            .map_err(|e| keyring_failure("failed to save secret to OS keyring", &e))
+    }
+
+    fn remove(&self, key: &str) -> Result<(), JiraError> {
+        match self.entry(key)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(keyring_failure(
+                "failed to delete secret from OS keyring",
+                &e,
+            )),
+        }
+    }
+}
+
 impl CredentialStore for OsKeyringStore {
     fn store(
         &self,
@@ -146,12 +266,7 @@ impl CredentialStore for OsKeyringStore {
         purpose: CredentialPurpose,
         secret: &SecretToken,
     ) -> Result<(), JiraError> {
-        let key = entry_key(tenant, purpose);
-        let entry = keyring::Entry::new(&self.service, &key)
-            .map_err(|e| keyring_failure("keyring init failed", &e))?;
-        entry
-            .set_password(secret.expose())
-            .map_err(|e| keyring_failure("failed to save secret to OS keyring", &e))
+        store_slot(self, tenant, purpose, secret)
     }
 
     fn load(
@@ -159,27 +274,11 @@ impl CredentialStore for OsKeyringStore {
         tenant: &TenantKey,
         purpose: CredentialPurpose,
     ) -> Result<Option<SecretToken>, JiraError> {
-        let key = entry_key(tenant, purpose);
-        let entry = keyring::Entry::new(&self.service, &key)
-            .map_err(|e| keyring_failure("keyring init failed", &e))?;
-        match entry.get_password() {
-            Ok(val) => Ok(Some(SecretToken::new(val))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(keyring_failure("failed to read secret from OS keyring", &e)),
-        }
+        load_slot(self, tenant, purpose)
     }
 
     fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
-        let key = entry_key(tenant, purpose);
-        let entry = keyring::Entry::new(&self.service, &key)
-            .map_err(|e| keyring_failure("keyring init failed", &e))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(keyring_failure(
-                "failed to delete secret from OS keyring",
-                &e,
-            )),
-        }
+        delete_slot(self, tenant, purpose)
     }
 }
 
@@ -195,6 +294,34 @@ impl InMemoryCredentialStore {
     }
 }
 
+impl SecretSlots for InMemoryCredentialStore {
+    fn read(&self, key: &str) -> Result<Option<SecretToken>, JiraError> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| JiraError::Credential("in-memory lock poisoned".to_owned()))?;
+        Ok(guard.get(key).cloned())
+    }
+
+    fn write(&self, key: &str, secret: &SecretToken) -> Result<(), JiraError> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| JiraError::Credential("in-memory lock poisoned".to_owned()))?;
+        guard.insert(key.to_owned(), secret.clone());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<(), JiraError> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| JiraError::Credential("in-memory lock poisoned".to_owned()))?;
+        guard.remove(key);
+        Ok(())
+    }
+}
+
 impl CredentialStore for InMemoryCredentialStore {
     fn store(
         &self,
@@ -202,13 +329,7 @@ impl CredentialStore for InMemoryCredentialStore {
         purpose: CredentialPurpose,
         secret: &SecretToken,
     ) -> Result<(), JiraError> {
-        let key = entry_key(tenant, purpose);
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| JiraError::Credential("in-memory lock poisoned".to_owned()))?;
-        guard.insert(key, secret.clone());
-        Ok(())
+        store_slot(self, tenant, purpose, secret)
     }
 
     fn load(
@@ -216,37 +337,93 @@ impl CredentialStore for InMemoryCredentialStore {
         tenant: &TenantKey,
         purpose: CredentialPurpose,
     ) -> Result<Option<SecretToken>, JiraError> {
-        let key = entry_key(tenant, purpose);
-        let guard = self
-            .entries
-            .read()
-            .map_err(|_| JiraError::Credential("in-memory lock poisoned".to_owned()))?;
-        Ok(guard.get(&key).cloned())
+        load_slot(self, tenant, purpose)
     }
 
     fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
-        let key = entry_key(tenant, purpose);
-        let mut guard = self
-            .entries
-            .write()
-            .map_err(|_| JiraError::Credential("in-memory lock poisoned".to_owned()))?;
-        guard.remove(&key);
-        Ok(())
+        delete_slot(self, tenant, purpose)
     }
 }
 
-/// Sanitizes arbitrary text before logging to strip accidental bearer/basic auth headers.
-/// Markers are matched case-insensitively (HTTP auth schemes are case-insensitive).
+const REDACTED_CREDENTIAL: &str = "[REDACTED_CREDENTIAL]";
+
+/// Sanitises untrusted text, such as an error body from Jira or a proxy in front of it, before
+/// it is logged or shown: everything from the first credential on is replaced with
+/// `[REDACTED_CREDENTIAL]`.
+///
+/// A credential is a `Basic` or `Bearer` scheme followed by spaces or tabs and a token (the
+/// scheme matched case-insensitively, as HTTP auth schemes are), an Atlassian API token
+/// (`ATATT3x…`), or a JSON Web Token (`eyJ…` with at least two dot-separated parts). After
+/// `Basic`, a word in lower-case letters, or capitalised, is prose ("Basic authentication
+/// is…"), not base64 credentials, so it is left alone. After `Bearer` any word counts as a
+/// token, so prose such as "Bearer token has expired" is hidden too.
 pub fn redact_sensitive_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    for marker in ["basic ", "bearer ", "atatt3x"] {
-        // ASCII lowercasing keeps byte offsets identical, so `idx` is valid in `out`.
-        if let Some(idx) = out.to_ascii_lowercase().find(marker) {
-            out.truncate(idx);
-            out.push_str("[REDACTED_CREDENTIAL]");
-        }
+    let text = input.as_bytes();
+    // Every match starts at an ASCII byte, which is always a `char` boundary.
+    match (0..text.len()).find(|&i| credential_starts_at(text, i)) {
+        Some(idx) => format!("{}{REDACTED_CREDENTIAL}", &input[..idx]),
+        None => input.to_owned(),
     }
-    out
+}
+
+fn credential_starts_at(text: &[u8], i: usize) -> bool {
+    let rest = &text[i..];
+    starts_with_ignoring_case(rest, b"atatt3x")
+        || is_json_web_token(rest)
+        || scheme_credential(text, i, b"basic", |token| {
+            let base64 = token
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                .count();
+            // A word, capitalised or not, is prose; base64 mixes cases, digits and symbols.
+            base64 > 0 && token[1..base64].iter().any(|b| !b.is_ascii_lowercase())
+        })
+        || scheme_credential(text, i, b"bearer", |token| !token.is_empty())
+}
+
+fn starts_with_ignoring_case(text: &[u8], prefix: &[u8]) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether `scheme` starts a word at `i` and is followed by spaces or tabs and a token that
+/// `is_credential` accepts.
+fn scheme_credential(
+    text: &[u8],
+    i: usize,
+    scheme: &[u8],
+    is_credential: impl Fn(&[u8]) -> bool,
+) -> bool {
+    let starts_word = i == 0 || !text[i - 1].is_ascii_alphanumeric();
+    if !starts_word || !starts_with_ignoring_case(&text[i..], scheme) {
+        return false;
+    }
+    let after = &text[i + scheme.len()..];
+    let gap = after
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    let token = &after[gap..];
+    let token_len = token
+        .iter()
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    gap > 0 && is_credential(&token[..token_len])
+}
+
+/// Whether `text` starts with a JSON Web Token: base64url segments joined by dots, the first
+/// starting `eyJ` (the encoding of `{"`).
+fn is_json_web_token(text: &[u8]) -> bool {
+    let segment = |part: &[u8]| {
+        part.iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count()
+    };
+    if !text.starts_with(b"eyJ") {
+        return false;
+    }
+    let header = segment(text);
+    text.get(header) == Some(&b'.') && segment(&text[header + 1..]) > 0
 }
 
 #[cfg(test)]
@@ -297,6 +474,151 @@ mod tests {
         assert!(message.contains("2"), "{message}");
         for leaked in ["private-account", "acme.example.net"] {
             assert!(!message.contains(leaked), "{leaked} in {message:?}");
+        }
+    }
+
+    const ALL_PURPOSES: [CredentialPurpose; 4] = [
+        CredentialPurpose::JiraApiToken,
+        CredentialPurpose::JiraOAuthAccess,
+        CredentialPurpose::JiraOAuthRefresh,
+        CredentialPurpose::RovoMcpToken,
+    ];
+
+    /// Real account IDs carry a colon (`557058:...`), so this is the common stored case.
+    const LEGACY_KEY: &str = "acme.example.net:557058:private-account:jira_api_token";
+
+    fn legacy_tenant() -> TenantKey {
+        TenantKey::new("557058:private-account", "acme.example.net")
+    }
+
+    /// Puts a secret straight under `key`, as an earlier release stored it.
+    fn seed(store: &InMemoryCredentialStore, key: &str, secret: &str) {
+        store
+            .entries
+            .write()
+            .expect("lock")
+            .insert(key.to_owned(), SecretToken::new(secret));
+    }
+
+    fn stored_keys(store: &InMemoryCredentialStore) -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .entries
+            .read()
+            .expect("lock")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn different_tenants_and_purposes_never_share_a_keyring_key() {
+        let tenants = [
+            ("acme.example.net", "acc-1"),
+            ("acme.example.net", "557058:private-account"),
+            // The separator inside a part must not move the boundaries between parts.
+            ("a:b", "c"),
+            ("a", "b:c"),
+            ("a", "b:c:jira_api_token"),
+            // Nor may the escape character itself, or an already escaped separator.
+            ("acme.example.net", "x:y"),
+            ("acme.example.net", "x%3Ay"),
+            ("acme.example.net", "x%253Ay"),
+            ("acme.example.net", "x%y"),
+            ("acme.example.net", "%"),
+            ("acme.example.net", ""),
+            ("", "acme.example.net"),
+        ];
+        let mut seen = HashMap::new();
+        for (site, account) in tenants {
+            for purpose in ALL_PURPOSES {
+                let key = entry_key(&TenantKey::new(account, site), purpose);
+                if let Some(earlier) = seen.insert(key.clone(), (site, account, purpose)) {
+                    panic!(
+                        "{key:?} names both {earlier:?} and {:?}",
+                        (site, account, purpose)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_without_separators_keep_their_existing_format() {
+        assert_eq!(
+            entry_key(
+                &TenantKey::new("acc-1", "acme.example.net"),
+                CredentialPurpose::JiraApiToken
+            ),
+            "acme.example.net:acc-1:jira_api_token"
+        );
+    }
+
+    #[test]
+    fn a_credential_stored_under_the_old_key_format_is_still_readable() {
+        let store = InMemoryCredentialStore::new();
+        seed(&store, LEGACY_KEY, "old-token");
+        let loaded = store
+            .load(&legacy_tenant(), CredentialPurpose::JiraApiToken)
+            .expect("load")
+            .expect("the old entry is found");
+        assert_eq!(loaded.expose(), "old-token");
+    }
+
+    #[test]
+    fn storing_a_credential_moves_it_off_the_old_key() {
+        let store = InMemoryCredentialStore::new();
+        seed(&store, LEGACY_KEY, "old-token");
+        store
+            .store(
+                &legacy_tenant(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("new-token"),
+            )
+            .expect("store");
+        let keys = stored_keys(&store);
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert_ne!(keys[0], LEGACY_KEY, "the old entry must be replaced");
+        assert_eq!(
+            store
+                .load(&legacy_tenant(), CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .expect("present")
+                .expose(),
+            "new-token"
+        );
+    }
+
+    #[test]
+    fn signing_out_removes_credentials_stored_under_the_old_key() {
+        let store = InMemoryCredentialStore::new();
+        seed(&store, LEGACY_KEY, "old-token");
+        store.purge_tenant(&legacy_tenant()).expect("purge");
+        assert!(stored_keys(&store).is_empty());
+    }
+
+    #[test]
+    fn the_old_key_fallback_never_reads_another_tenants_entry() {
+        let store = InMemoryCredentialStore::new();
+        let colon = TenantKey::new("x:y", "acme.example.net");
+        store
+            .store(
+                &colon,
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("colon-token"),
+            )
+            .expect("store");
+        // An account whose ID spells out the escaped colon must not find that entry.
+        for lookalike in ["x%3Ay", "x%3Ay:z"] {
+            let other = TenantKey::new(lookalike, "acme.example.net");
+            assert!(
+                store
+                    .load(&other, CredentialPurpose::JiraApiToken)
+                    .expect("load")
+                    .is_none(),
+                "{lookalike:?} read another tenant's credential"
+            );
         }
     }
 
@@ -391,6 +713,57 @@ mod tests {
         assert_eq!(
             redact_sensitive_text("Échec: BEARER abc"),
             "Échec: [REDACTED_CREDENTIAL]"
+        );
+    }
+
+    #[test]
+    fn redacts_credentials_separated_by_tabs() {
+        for raw in [
+            "Authorization:\tBearer\tsecret-access-token",
+            "Authorization: Basic\tdXNlcjpzZWNyZXQ=",
+            "failed: bearer \t secret-access-token",
+        ] {
+            let redacted = redact_sensitive_text(raw);
+            assert!(
+                !redacted.contains("secret-access-token") && !redacted.contains("dXNlcjpzZWNyZXQ"),
+                "{raw:?} -> {redacted:?}"
+            );
+            assert!(redacted.ends_with("[REDACTED_CREDENTIAL]"), "{redacted:?}");
+        }
+    }
+
+    #[test]
+    fn redacts_json_web_tokens_without_a_scheme() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl";
+        for raw in [
+            format!("token={jwt}"),
+            format!("rejected {jwt} after expiry"),
+            format!("access_token\t{jwt}"),
+        ] {
+            let redacted = redact_sensitive_text(&raw);
+            assert!(
+                !redacted.contains("eyJzdWIiOiJ4In0"),
+                "{raw:?} -> {redacted:?}"
+            );
+            assert!(redacted.contains("[REDACTED_CREDENTIAL]"), "{redacted:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_about_authentication_is_left_alone() {
+        for clean in [
+            "Basic authentication with passwords is deprecated. See the deprecation notice.",
+            "Use basic auth or an API token.",
+            "Basic Authentication has been disabled on this instance.",
+            "The key eyJ is not a token.",
+        ] {
+            assert_eq!(redact_sensitive_text(clean), clean);
+        }
+        // Any word after "Bearer" is treated as a token ("BEARER abc" must be hidden), so
+        // prose like this is over-redacted: hiding too much is the safe side.
+        assert_eq!(
+            redact_sensitive_text("Bearer token has expired"),
+            "[REDACTED_CREDENTIAL]"
         );
     }
 
@@ -561,6 +934,54 @@ mod tests {
         }
     }
 
+    /// Keyring entries that share one map, so an entry written under one key can be read
+    /// through another `Entry` for the same key, as with a real keyring.
+    #[derive(Default)]
+    struct SharedKeyring(std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>);
+
+    struct SharedItem {
+        key: String,
+        map: std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    }
+
+    impl keyring::credential::CredentialApi for SharedItem {
+        fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            let mut map = self.map.lock().expect("lock");
+            map.insert(self.key.clone(), secret.to_vec());
+            Ok(())
+        }
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            let map = self.map.lock().expect("lock");
+            map.get(&self.key).cloned().ok_or(keyring::Error::NoEntry)
+        }
+        fn delete_credential(&self) -> keyring::Result<()> {
+            let mut map = self.map.lock().expect("lock");
+            map.remove(&self.key)
+                .map(|_| ())
+                .ok_or(keyring::Error::NoEntry)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl keyring::credential::CredentialBuilderApi for SharedKeyring {
+        fn build(
+            &self,
+            _target: Option<&str>,
+            _service: &str,
+            user: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            Ok(Box::new(SharedItem {
+                key: user.to_owned(),
+                map: std::sync::Arc::clone(&self.0),
+            }))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     /// The keyring default builder is process-global, so every `OsKeyringStore`
     /// assertion lives in this single test and the real OS keyring is never touched.
     #[test]
@@ -576,6 +997,35 @@ mod tests {
         store.delete(&tenant, purpose).expect("delete missing");
         store.purge_tenant(&tenant).expect("purge missing");
         store.store(&tenant, purpose, &secret).expect("store");
+
+        // A keyring entry under the old, unescaped key is read, moved by the next store and
+        // removed by a purge.
+        let keyring = SharedKeyring::default();
+        let map = std::sync::Arc::clone(&keyring.0);
+        keyring::set_default_credential_builder(Box::new(keyring));
+        keyring::Entry::new("rusty-jira-test", LEGACY_KEY)
+            .expect("entry")
+            .set_password("old-token")
+            .expect("seed the old entry");
+        let tenant_with_colon = legacy_tenant();
+        assert_eq!(
+            store
+                .load(&tenant_with_colon, purpose)
+                .expect("load")
+                .expect("old entry read")
+                .expose(),
+            "old-token"
+        );
+        store
+            .store(&tenant_with_colon, purpose, &SecretToken::new("new-token"))
+            .expect("store");
+        let keys: Vec<String> = map.lock().expect("lock").keys().cloned().collect();
+        assert_eq!(keys, vec![entry_key(&tenant_with_colon, purpose)]);
+        map.lock()
+            .expect("lock")
+            .insert(LEGACY_KEY.to_owned(), b"old-token".to_vec());
+        store.purge_tenant(&tenant_with_colon).expect("purge");
+        assert!(map.lock().expect("lock").is_empty());
 
         // Locked backend: every operation fails closed with a credential error;
         // a read failure is never reported as "no credential".

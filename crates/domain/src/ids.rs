@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 macro_rules! opaque_id {
-    ($name:ident) => {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub String);
@@ -38,7 +39,16 @@ macro_rules! opaque_id {
 }
 
 opaque_id!(AccountId);
-opaque_id!(SiteId);
+opaque_id!(
+    /// A Jira site, identified by its host name in lower case (`acme.atlassian.net`).
+    ///
+    /// The port and path are not part of it, so two sites on one host that differ only by
+    /// port or path share an ID, and with it their cache and keyring entries. This is
+    /// deliberate (#48): Jira Cloud sites always use the default HTTPS port, and the ID keys
+    /// stored rows and credentials. Writes are still kept apart, because the service refuses
+    /// a write loaded under an earlier session.
+    SiteId
+);
 opaque_id!(ProjectId);
 opaque_id!(ProjectKey);
 opaque_id!(IssueId);

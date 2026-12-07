@@ -268,10 +268,45 @@ pub struct IssuePatch {
     pub labels: Option<Vec<String>>,
     /// `Some(Some(id))` assigns user, `Some(None)` unassigns, `None` leaves untouched.
     pub assignee_account_id: Option<Option<UserAccountId>>,
+    /// Custom field values keyed by field ID (`customfield_10020`). Other keys are refused by
+    /// [`Self::check_custom_field_keys`].
     pub custom_fields: BTreeMap<String, serde_json::Value>,
 }
 
+/// Whether `key` is a Jira custom field ID: `customfield_` followed by digits.
+fn is_custom_field_id(key: &str) -> bool {
+    key.strip_prefix("customfield_")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl IssuePatch {
+    /// Refuses a patch whose `custom_fields` names anything but a custom field ID.
+    ///
+    /// System fields have their own patch fields, each with its own conflict and edit-screen
+    /// checks, and status changes go through workflow transitions. A system field passed as a
+    /// custom field would skip those checks, or overwrite the typed value when sent.
+    pub fn check_custom_field_keys(&self) -> Result<(), crate::JiraError> {
+        let field_errors: BTreeMap<String, String> = self
+            .custom_fields
+            .keys()
+            .filter(|key| !is_custom_field_id(key))
+            .map(|key| {
+                (
+                    key.clone(),
+                    "Only custom fields can be edited this way".to_owned(),
+                )
+            })
+            .collect();
+        if field_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::JiraError::Validation {
+                message: "The edit names fields that are not custom fields".into(),
+                field_errors,
+            })
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.summary.is_none()
             && self.description_adf.is_none()
@@ -856,6 +891,40 @@ pub struct JqlParseResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_custom_field_ids_may_be_patched_as_custom_fields() {
+        let patch_with = |key: &str| IssuePatch {
+            custom_fields: BTreeMap::from([
+                ("customfield_10020".to_owned(), serde_json::json!(5)),
+                (key.to_owned(), serde_json::json!("x")),
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            patch_with("customfield_10021")
+                .check_custom_field_keys()
+                .is_ok()
+        );
+        for rejected in [
+            "summary",
+            "assignee",
+            "status",
+            "description",
+            "customfield_",
+            "customfield_10x",
+            "Customfield_10021",
+            "customfield_10021 ",
+            "",
+        ] {
+            match patch_with(rejected).check_custom_field_keys() {
+                Err(crate::JiraError::Validation { field_errors, .. }) => {
+                    assert_eq!(field_errors.keys().collect::<Vec<_>>(), vec![rejected]);
+                }
+                other => panic!("{rejected:?} must be refused, got {other:?}"),
+            }
+        }
+    }
 
     fn sample_issue() -> Issue {
         let at = DateTime::parse_from_rfc3339("2026-01-15T09:30:00Z")

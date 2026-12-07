@@ -54,7 +54,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Only to recognise TLS failures inside reqwest errors; reqwest selects the provider.
 rustls = { version = "0.23", default-features = false }
 rusqlite = { version = "0.35", features = ["bundled", "functions", "modern_sqlite"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+# `crypto-rust` encrypts the Secret Service session on Linux (a Diffie-Hellman session, not
+# plain text on the D-Bus), using pure-Rust crypto rather than OpenSSL.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 secrecy = { version = "0.10", features = ["serde"] }
 
 # GPUI & UI components (pinned compatible revisions matching AdocFoundry / ADR-001)

@@ -387,6 +387,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   instead of starting the browser on the UI thread; on Linux and Windows the browser is then
   launched in the background, so a slow launch no longer freezes the window. Copy link copies
   the same link Open in Jira opens.
+- Hardening ([#82](https://github.com/bovinemagnet/rusty-jira/issues/82)):
+  - On Linux, tokens now reach the Secret Service over an encrypted session rather than in plain
+    text on the session bus.
+  - Keyring entry names escape `%` and `:`, so no two sites, accounts or purposes can share an
+    entry. Tokens saved by earlier versions are still read, move to the new name when next saved,
+    and are removed on sign-out.
+  - Buffers that hold the token while the request's `Authorization` header is built are wiped
+    after use.
+  - Tokens echoed in a Jira error message, including after a tab and JSON Web Tokens, are
+    redacted before the message is logged or shown.
+  - The app no longer accepts a plain `http://` site address, even for this computer; only tests
+    can use one.
+  - An issue edit can no longer pass a system field, such as summary, assignee or status, as a
+    custom field to skip the conflict and edit-screen checks.
 
 ## [0.0.1] - 2026-12-07
 
