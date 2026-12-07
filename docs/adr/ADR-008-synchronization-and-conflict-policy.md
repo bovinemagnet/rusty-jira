@@ -23,6 +23,17 @@ These rules put decision 4 into practice ([#22](https://github.com/bovinemagnet/
 - Each eviction runs in one transaction that keeps `search_documents` and `search_fts` in step. When it removes anything, the content is scrubbed from the database files, as a purge is (ADR-004).
 - An explicit "Full resync" command is not provided yet.
 
+## Decision update: resuming a truncated project sync (2026-12-07)
+
+These rules refine "advance checkpoints only after committed traversal" for a project too large for one sync ([#20](https://github.com/bovinemagnet/rusty-jira/issues/20)):
+
+- **Order.** A project sync reads issues oldest `updated` first. A traversal that the page cap stops has then committed every issue updated before the newest one it reached.
+- **Checkpoint.** A truncated run moves the watermark to the newest `updated` time among the issues it committed, but never earlier than the previous watermark and never to the clock. The next incremental run starts there, less the usual overlap, and so resumes instead of fetching the same issues again. The run is not recorded as completed, keeps `last_error`, and coverage shows the project's sync as failed.
+- **Reporting.** `SyncReport::truncated` tells the caller the run was partial.
+- **Comments.** A truncated run fetches comments only for the issues it reached; the backfill of every cached issue waits for a run that reaches the end.
+- **Eviction.** A truncated traversal still evicts nothing.
+- **Limit.** If more issues than one sync can read were updated within the 5-minute overlap before the watermark, as after a bulk import, a run cannot get past them. A full reconcile ignores the watermark, as before, so it does not resume.
+
 ## Consequences
 
 - Reconcile ambiguous writes against Jira and show an unknown outcome when confirmation remains unavailable. Expose sync freshness and coverage.
