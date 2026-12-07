@@ -286,7 +286,25 @@ pub struct FieldMeta {
     pub name: String,
     pub required: bool,
     pub schema_type: Option<String>,
+    /// Display names of the field's allowed values.
     pub allowed_values: Vec<String>,
+    /// Allowed values that carry an id, which is what Jira expects when one is sent.
+    #[serde(default)]
+    pub allowed_options: Vec<AllowedValue>,
+    /// System field the schema describes (`schema.system`), such as `description`.
+    #[serde(default)]
+    pub schema_system: Option<String>,
+    /// Custom field type (`schema.custom`), such as
+    /// `com.atlassian.jira.plugin.system.customfieldtypes:textfield`.
+    #[serde(default)]
+    pub schema_custom: Option<String>,
+}
+
+/// One allowed value of a field, identified by the id Jira expects when it is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedValue {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1003,6 +1021,9 @@ mod tests {
             required,
             schema_type: None,
             allowed_values: Vec::new(),
+            allowed_options: Vec::new(),
+            schema_system: None,
+            schema_custom: None,
         };
         let mut fields = BTreeMap::new();
         fields.insert("resolution".into(), field("resolution", true));

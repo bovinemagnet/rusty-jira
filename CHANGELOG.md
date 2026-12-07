@@ -88,6 +88,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   database files to `0600`. If the local data directory cannot be found, the app exits with an
   error instead of keeping its cache in the current directory
   ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
+- The transition prompt no longer always asks for and sends **Resolution**. It asks for each
+  required field of the chosen transition, labelled with the field's name: a choice of the
+  field's allowed values, sent by id (as a one-item list for list fields such as Fix versions),
+  or a text box for single-line text fields. Nothing is preselected, and **Confirm Transition**
+  names the required fields still empty instead of sending them. A transition that needs a
+  field the prompt cannot set yet, such as a user, date, number or multi-line text field, or a
+  field with no allowed values, cannot be confirmed: the prompt names the field and offers
+  **Open in Jira**. A value is never guessed. Transitions without required fields still run
+  straight away. The demo's **In Review** transition now needs a **Review team**
+  ([#14](https://github.com/bovinemagnet/rusty-jira/issues/14)).
 
 ## [0.0.1] - 2026-12-07
 

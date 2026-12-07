@@ -15,6 +15,9 @@ use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
 use crate::releases_view::{ReleasesState, render_releases_panes};
 use crate::tokens::*;
+use crate::transition_prompt::{
+    FieldInput, PromptField, TransitionPlan, blocked_message, plan_transition, transition_fields,
+};
 use crate::verify::VerifyOutcome;
 use chrono::Utc;
 use gpui::prelude::FluentBuilder;
@@ -189,11 +192,23 @@ enum VerifyState {
     Done(VerifyOutcome),
 }
 
-#[derive(Debug, Clone)]
+/// The prompt for a transition's required fields, built from the transition's own field
+/// metadata.
+#[derive(Clone)]
 struct PendingTransitionPrompt {
     issue_key: IssueKey,
     transition: Transition,
-    selected_resolution: String,
+    /// Required fields the prompt asks for.
+    fields: Vec<PromptField>,
+    /// Names of required fields the prompt cannot set. While any are listed the transition
+    /// cannot be confirmed here.
+    blocked: Vec<String>,
+    /// The allowed value id chosen for each choice field.
+    choices: BTreeMap<String, String>,
+    /// The input for each text field.
+    text_inputs: BTreeMap<String, Entity<InputState>>,
+    /// Why the last confirm was refused.
+    error: Option<String>,
 }
 
 pub struct WorkspaceView {
@@ -1787,27 +1802,65 @@ impl WorkspaceView {
         let Some(bundle) = self.active_detail.as_ref() else {
             return;
         };
-        let required = transition.required_fields();
-        if !required.is_empty() {
-            let default_res = required
-                .first()
-                .and_then(|f| f.allowed_values.first())
-                .cloned()
-                .unwrap_or_else(|| "Done".into());
-            self.pending_transition = Some(PendingTransitionPrompt {
-                issue_key: bundle.issue.key.clone(),
-                transition,
-                selected_resolution: default_res,
-            });
-            cx.notify();
+        let issue_key = bundle.issue.key.clone();
+        let (fields, blocked) = match plan_transition(&transition) {
+            TransitionPlan::Direct => {
+                let req = TransitionRequest {
+                    transition_id: transition.id,
+                    fields: BTreeMap::new(),
+                    comment_adf: None,
+                };
+                self.execute_transition_request(issue_key, req, window, cx);
+                return;
+            }
+            TransitionPlan::Prompt(fields) => (fields, Vec::new()),
+            TransitionPlan::Blocked(names) => (Vec::new(), names),
+        };
+        let text_inputs = fields
+            .iter()
+            .filter(|f| f.input == FieldInput::Text)
+            .map(|f| (f.key.clone(), cx.new(|cx| InputState::new(window, cx))))
+            .collect();
+        self.pending_transition = Some(PendingTransitionPrompt {
+            issue_key,
+            transition,
+            fields,
+            blocked,
+            choices: BTreeMap::new(),
+            text_inputs,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Sends the prompted transition with the values entered for its required fields, or
+    /// keeps the prompt open naming the fields still empty. A blocked transition is never sent.
+    fn confirm_pending_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.pending_transition.as_mut() else {
+            return;
+        };
+        if !prompt.blocked.is_empty() {
             return;
         }
-        let req = TransitionRequest {
-            transition_id: transition.id,
-            fields: BTreeMap::new(),
-            comment_adf: None,
-        };
-        self.execute_transition_request(bundle.issue.key.clone(), req, window, cx);
+        let mut values = prompt.choices.clone();
+        for (key, input) in &prompt.text_inputs {
+            values.insert(key.clone(), input.read(cx).value().to_string());
+        }
+        match transition_fields(&prompt.fields, &values) {
+            Ok(fields) => {
+                let issue_key = prompt.issue_key.clone();
+                let req = TransitionRequest {
+                    transition_id: prompt.transition.id.clone(),
+                    fields,
+                    comment_adf: None,
+                };
+                self.execute_transition_request(issue_key, req, window, cx);
+            }
+            Err(message) => {
+                prompt.error = Some(message);
+                cx.notify();
+            }
+        }
     }
 
     fn execute_transition_request(
@@ -4348,6 +4401,7 @@ impl WorkspaceView {
             .map(|c| c.site.base_url.clone())
             .unwrap_or_else(|| "https://demo.atlassian.net".into());
         let browse_url = issue.browser_url(&base_url);
+        let transition_prompt = self.render_transition_prompt(&browse_url, pal, cx);
         let freshness = format_freshness(bundle.source, issue.fetched_at, now);
 
         // Active dropdown tray below the 3 field cards
@@ -4996,14 +5050,17 @@ impl WorkspaceView {
                                                     .text_size(px(12.0))
                                                     .text_color(pal.text_secondary)
                                                     .child("Open in Jira ↗")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Err(e) = open::that(&browse_url) {
-                                                            this.record_error(format!(
-                                                                "Failed to open browser: {e}"
-                                                            ));
-                                                            cx.notify();
-                                                        }
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Err(e) = open::that(&browse_url)
+                                                            {
+                                                                this.record_error(format!(
+                                                                    "Failed to open browser: {e}"
+                                                                ));
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
                                             ),
                                     ),
                             )
@@ -5081,28 +5138,32 @@ impl WorkspaceView {
                                                 .outline()
                                                 .small()
                                                 .label("Reload Server State")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.reload_server_state(
-                                                        key_reload.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.reload_server_state(
+                                                            key_reload.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             Button::new("conflict-overwrite")
                                                 .danger()
                                                 .small()
                                                 .label("Overwrite Server")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.submit_issue_patch(
-                                                        conflict.baseline.clone(),
-                                                        conflict.patch.clone(),
-                                                        true,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.submit_issue_patch(
+                                                            conflict.baseline.clone(),
+                                                            conflict.patch.clone(),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         ),
                                 ),
                         )
@@ -5285,121 +5346,7 @@ impl WorkspaceView {
                     )
                     .when_some(dropdown_tray, |el, tray| el.child(tray))
                     // Required transition fields prompt (FR-06)
-                    .when_some(self.pending_transition.clone(), |el, prompt| {
-                        let allowed = prompt
-                            .transition
-                            .required_fields()
-                            .first()
-                            .map(|f| f.allowed_values.clone())
-                            .unwrap_or_else(|| vec!["Done".into(), "Won't Do".into()]);
-                        let mut choices = div().flex().flex_row().gap_2();
-                        for opt in allowed {
-                            let active = prompt.selected_resolution == opt;
-                            let opt_c = opt.clone();
-                            choices = choices.child(
-                                div()
-                                    .id(SharedString::from(format!("res-choice-{opt}")))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(if active { pal.accent } else { pal.bg_input })
-                                    .text_color(if active {
-                                        pal.accent_on
-                                    } else {
-                                        pal.text_secondary
-                                    })
-                                    .border_1()
-                                    .border_color(pal.border_control)
-                                    .text_size(px(12.0))
-                                    .child(opt)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(p) = this.pending_transition.as_mut() {
-                                            p.selected_resolution = opt_c.clone();
-                                            cx.notify();
-                                        }
-                                    })),
-                            );
-                        }
-                        let p_confirm = prompt.clone();
-                        el.child(
-                            div()
-                                .p_3()
-                                .rounded(px(8.0))
-                                .bg(pal.bg_raised)
-                                .border_1()
-                                .border_color(pal.accent)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_strong)
-                                        .child(format!(
-                                            "Transition '{}' requires Resolution:",
-                                            prompt.transition.name
-                                        )),
-                                )
-                                .child(choices)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .id("confirm-tr-btn")
-                                                .px(px(12.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(pal.accent)
-                                                .text_color(pal.accent_on)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(12.0))
-                                                .cursor_pointer()
-                                                .child("Confirm Transition")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    let req = TransitionRequest {
-                                                        transition_id: p_confirm
-                                                            .transition
-                                                            .id
-                                                            .clone(),
-                                                        fields: BTreeMap::from([(
-                                                            "resolution".into(),
-                                                            serde_json::json!({
-                                                                "name": p_confirm.selected_resolution
-                                                            }),
-                                                        )]),
-                                                        comment_adf: None,
-                                                    };
-                                                    this.execute_transition_request(
-                                                        p_confirm.issue_key.clone(),
-                                                        req,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("cancel-tr-btn")
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(pal.text_muted)
-                                                .child("Cancel")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pending_transition = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
+                    .when_some(transition_prompt, |el, prompt| el.child(prompt))
                     .child(labels_row)
                     .when(self.editing_labels, |el| {
                         el.child(
@@ -5529,14 +5476,18 @@ impl WorkspaceView {
                                                     .cursor_pointer()
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .bg(if self.activity_tab == ActivityTab::Comments
-                                                    {
-                                                        pal.bg_selected
-                                                    } else {
-                                                        pal.bg_inspector
-                                                    })
+                                                    .bg(
+                                                        if self.activity_tab
+                                                            == ActivityTab::Comments
+                                                        {
+                                                            pal.bg_selected
+                                                        } else {
+                                                            pal.bg_inspector
+                                                        },
+                                                    )
                                                     .text_color(
-                                                        if self.activity_tab == ActivityTab::Comments
+                                                        if self.activity_tab
+                                                            == ActivityTab::Comments
                                                         {
                                                             pal.text_strong
                                                         } else {
@@ -5561,13 +5512,17 @@ impl WorkspaceView {
                                                     .cursor_pointer()
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .bg(if self.activity_tab == ActivityTab::History {
-                                                        pal.bg_selected
-                                                    } else {
-                                                        pal.bg_inspector
-                                                    })
+                                                    .bg(
+                                                        if self.activity_tab == ActivityTab::History
+                                                        {
+                                                            pal.bg_selected
+                                                        } else {
+                                                            pal.bg_inspector
+                                                        },
+                                                    )
                                                     .text_color(
-                                                        if self.activity_tab == ActivityTab::History {
+                                                        if self.activity_tab == ActivityTab::History
+                                                        {
                                                             pal.text_strong
                                                         } else {
                                                             pal.text_muted
@@ -5591,6 +5546,166 @@ impl WorkspaceView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The prompt for the chosen transition's required fields: a choice of allowed values or a
+    /// text input per field. A transition needing fields the prompt cannot set shows why and
+    /// offers Open in Jira instead of Confirm.
+    fn render_transition_prompt(
+        &self,
+        browse_url: &str,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = self.pending_transition.as_ref()?;
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(12.0))
+        };
+        let cancel = button("cancel-tr-btn")
+            .text_color(pal.text_muted)
+            .child("Cancel")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pending_transition = None;
+                cx.notify();
+            }));
+
+        let mut panel = div()
+            .p_3()
+            .rounded(px(8.0))
+            .bg(pal.bg_raised)
+            .border_1()
+            .border_color(pal.accent)
+            .flex()
+            .flex_col()
+            .gap_2();
+
+        if !prompt.blocked.is_empty() {
+            let url = browse_url.to_owned();
+            let open_jira = button("tr-open-jira")
+                .border_1()
+                .border_color(pal.border_control)
+                .text_color(pal.text_secondary)
+                .child("Open in Jira ↗")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = open::that(&url) {
+                        this.record_error(format!("Failed to open browser: {e}"));
+                        cx.notify();
+                    }
+                }));
+            panel = panel
+                .child(
+                    div()
+                        .debug_selector(|| "tr-blocked".to_owned())
+                        .text_size(px(12.0))
+                        .text_color(pal.warning_text)
+                        .child(blocked_message(&prompt.transition.name, &prompt.blocked)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(open_jira)
+                        .child(cancel),
+                );
+            return Some(panel.into_any_element());
+        }
+
+        panel = panel.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_strong)
+                .child(format!("Transition '{}' requires:", prompt.transition.name)),
+        );
+        for field in &prompt.fields {
+            let key = field.key.clone();
+            let mut row = div()
+                .debug_selector(move || format!("tr-field-{key}"))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_secondary)
+                        .child(format!("{} *", field.name)),
+                );
+            match &field.input {
+                FieldInput::Choice { options, .. } => {
+                    let chosen = prompt.choices.get(&field.key);
+                    let mut choices = div().flex().flex_row().flex_wrap().gap_2();
+                    for option in options {
+                        let active = chosen == Some(&option.id);
+                        let selector = format!("tr-opt-{}-{}", field.key, option.id);
+                        let (key, id) = (field.key.clone(), option.id.clone());
+                        choices = choices.child(
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(if active { pal.accent } else { pal.bg_input })
+                                .text_color(if active {
+                                    pal.accent_on
+                                } else {
+                                    pal.text_secondary
+                                })
+                                .border_1()
+                                .border_color(pal.border_control)
+                                .text_size(px(12.0))
+                                .child(option.name.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = this.pending_transition.as_mut() {
+                                        p.choices.insert(key.clone(), id.clone());
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                    row = row.child(choices);
+                }
+                FieldInput::Text => {
+                    if let Some(input) = prompt.text_inputs.get(&field.key) {
+                        let key = field.key.clone();
+                        row = row.child(
+                            div()
+                                .debug_selector(move || format!("tr-text-{key}"))
+                                .child(Input::new(input).small()),
+                        );
+                    }
+                }
+            }
+            panel = panel.child(row);
+        }
+        if let Some(error) = &prompt.error {
+            panel = panel.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.danger)
+                    .child(error.clone()),
+            );
+        }
+        let confirm = button("confirm-tr-btn")
+            .px(px(12.0))
+            .bg(pal.accent)
+            .text_color(pal.accent_on)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("Confirm Transition")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.confirm_pending_transition(window, cx);
+            }));
+        panel = panel.child(div().flex().flex_row().gap_2().child(confirm).child(cancel));
+        Some(panel.into_any_element())
     }
 
     // -------------------------------------------------------------------------
@@ -11738,6 +11853,178 @@ mod tests {
         assert_eq!(
             demo.read(|view| view.busy_label.clone()).as_deref(),
             Some("Loading OTHER-1…")
+        );
+    }
+
+    /// The loaded issue's transition with id `id`.
+    fn offered_transition(demo: &mut DemoWorkspace, id: &str) -> Transition {
+        demo.read(|view| {
+            view.active_detail
+                .as_ref()
+                .and_then(|d| d.transitions.iter().find(|t| t.id.as_str() == id))
+                .cloned()
+                .unwrap_or_else(|| panic!("transition {id} is offered"))
+        })
+    }
+
+    /// The demo's In Review transition (`25`) with `fields` as its screen instead.
+    fn in_review_needing(demo: &mut DemoWorkspace, fields: Vec<FieldMeta>) -> Transition {
+        Transition {
+            fields: fields.into_iter().map(|f| (f.key.clone(), f)).collect(),
+            ..offered_transition(demo, "25")
+        }
+    }
+
+    fn required_field(key: &str, name: &str, schema_type: &str) -> FieldMeta {
+        FieldMeta {
+            key: key.into(),
+            name: name.into(),
+            required: true,
+            schema_type: Some(schema_type.into()),
+            allowed_values: Vec::new(),
+            allowed_options: Vec::new(),
+            schema_system: None,
+            schema_custom: None,
+        }
+    }
+
+    fn trigger(demo: &mut DemoWorkspace, transition: Transition) {
+        demo.update_in(|view, window, cx| view.trigger_transition(transition, window, cx));
+    }
+
+    fn prompt_error(demo: &mut DemoWorkspace) -> Option<String> {
+        demo.read(|view| view.pending_transition.as_ref()?.error.clone())
+    }
+
+    #[gpui::test]
+    fn a_transition_requiring_another_field_prompts_for_it_and_sends_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let in_review = offered_transition(&mut demo, "25");
+
+        trigger(&mut demo, in_review);
+
+        assert!(rendered(&mut demo, "tr-field-customfield_10060"));
+        assert!(rendered(&mut demo, "tr-opt-customfield_10060-10601"));
+        assert!(
+            !rendered(&mut demo, "tr-field-resolution"),
+            "only the transition's own fields are asked for"
+        );
+
+        click(&mut demo, "confirm-tr-btn".into());
+        assert_eq!(writes_sent(&mut demo), 0, "nothing is chosen yet");
+        assert!(
+            prompt_error(&mut demo).is_some_and(|e| e.contains("Review team")),
+            "the empty field is named"
+        );
+
+        // The demo gateway refuses a value that is not one of the field's allowed values.
+        let key = demo.read(|view| view.active_tab_key.clone().expect("an issue is open"));
+        click(&mut demo, "tr-opt-customfield_10060-10601".into());
+        click(&mut demo, "confirm-tr-btn".into());
+        demo.run_until("the transition to finish", transition_done);
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()),
+            Some(format!("{key} moved to In Review"))
+        );
+    }
+
+    #[gpui::test]
+    fn a_transition_requiring_two_fields_shows_both(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let mut fields: Vec<FieldMeta> = offered_transition(&mut demo, "25")
+            .fields
+            .into_values()
+            .collect();
+        fields.extend(offered_transition(&mut demo, "31").fields.into_values());
+        let transition = in_review_needing(&mut demo, fields);
+
+        trigger(&mut demo, transition);
+
+        assert!(rendered(&mut demo, "tr-field-customfield_10060"));
+        assert!(rendered(&mut demo, "tr-field-resolution"));
+        assert!(rendered(&mut demo, "tr-opt-resolution-10001"));
+    }
+
+    #[gpui::test]
+    fn a_transition_without_required_fields_runs_without_a_prompt(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let transition = simple_transition(&mut demo);
+
+        trigger(&mut demo, transition);
+
+        assert!(demo.read(|view| view.pending_transition.is_none()));
+        assert_eq!(writes_sent(&mut demo), 1);
+        demo.run_until("the transition to finish", transition_done);
+    }
+
+    #[gpui::test]
+    fn a_required_field_the_prompt_cannot_set_blocks_the_transition(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let transition = in_review_needing(
+            &mut demo,
+            vec![
+                required_field("assignee", "Assignee", "user"),
+                required_field("resolution", "Resolution", "resolution"),
+            ],
+        );
+
+        trigger(&mut demo, transition);
+
+        assert!(rendered(&mut demo, "tr-blocked"));
+        let blocked = demo.read(|view| {
+            view.pending_transition
+                .as_ref()
+                .map(|p| p.blocked.clone())
+                .unwrap_or_default()
+        });
+        assert_eq!(
+            blocked,
+            vec!["Assignee".to_owned(), "Resolution".to_owned()]
+        );
+        assert!(
+            !rendered(&mut demo, "confirm-tr-btn"),
+            "a blocked transition cannot be confirmed"
+        );
+        assert!(rendered(&mut demo, "tr-open-jira"));
+        assert_eq!(writes_sent(&mut demo), 0);
+    }
+
+    #[gpui::test]
+    fn a_required_text_field_blocks_submit_until_it_is_filled_in(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let ticket = FieldMeta {
+            schema_custom: Some(
+                "com.atlassian.jira.plugin.system.customfieldtypes:textfield".into(),
+            ),
+            ..required_field("customfield_10080", "Change ticket", "string")
+        };
+        let transition = in_review_needing(&mut demo, vec![ticket]);
+        trigger(&mut demo, transition);
+        assert!(rendered(&mut demo, "tr-text-customfield_10080"));
+
+        click(&mut demo, "confirm-tr-btn".into());
+        assert_eq!(writes_sent(&mut demo), 0);
+        assert!(prompt_error(&mut demo).is_some_and(|e| e.contains("Change ticket")));
+
+        focus_input(&mut demo, |view| {
+            view.pending_transition
+                .as_ref()
+                .and_then(|p| p.text_inputs.get("customfield_10080"))
+                .cloned()
+                .expect("a text input for the field")
+        });
+        demo.cx.simulate_input("CHG-42");
+        demo.cx.run_until_parked();
+        click(&mut demo, "confirm-tr-btn".into());
+        assert_eq!(
+            writes_sent(&mut demo),
+            1,
+            "the filled-in transition is sent"
         );
     }
 }
