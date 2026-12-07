@@ -853,6 +853,38 @@ pub struct WorkspacePreferences {
     pub selected_project_key: Option<ProjectKey>,
     /// The widths the user gave the resizable panes (#21).
     pub pane_widths: PaneWidths,
+    /// How the resizable panes behave: the Settings › Layout options.
+    pub layout: LayoutSettings,
+}
+
+/// The Settings › Layout options for the resizable panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutSettings {
+    /// Whether the projects sidebar is one width on every screen or its own width on each.
+    pub sidebar_width: SidebarWidth,
+    /// Whether pane widths are kept between sessions; when off, every start uses the defaults.
+    pub remember_pane_widths: bool,
+    /// Whether a pane dragged past its minimum width collapses rather than stopping there.
+    pub collapse_past_minimum: bool,
+}
+
+impl Default for LayoutSettings {
+    fn default() -> Self {
+        Self {
+            sidebar_width: SidebarWidth::SameOnEveryScreen,
+            remember_pane_widths: true,
+            collapse_past_minimum: false,
+        }
+    }
+}
+
+/// Whether the projects sidebar shares one width across the screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SidebarWidth {
+    #[default]
+    SameOnEveryScreen,
+    PerScreen,
 }
 
 /// The widths of the resizable panes, in pixels, as the user last left them. The pane between
@@ -860,7 +892,8 @@ pub struct WorkspacePreferences {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneWidths {
-    /// The projects sidebar, shared by every screen.
+    /// The projects sidebar, when it is the same width on every screen. A collapsed pane is
+    /// stored as 0.
     pub sidebar: u32,
     /// The issue panel (tabs and inspector) on the Issues screen.
     pub issue_panel: u32,
@@ -868,6 +901,12 @@ pub struct PaneWidths {
     pub release_detail: u32,
     /// The tree on the Hierarchy screen.
     pub hierarchy_tree: u32,
+    /// The projects sidebar on the Issues screen, when each screen has its own sidebar width.
+    pub sidebar_issues: u32,
+    /// The projects sidebar on the Releases screen, when each screen has its own width.
+    pub sidebar_releases: u32,
+    /// The projects sidebar on the Hierarchy screen, when each screen has its own width.
+    pub sidebar_hierarchy: u32,
 }
 
 impl Default for PaneWidths {
@@ -877,6 +916,9 @@ impl Default for PaneWidths {
             issue_panel: 560,
             release_detail: 520,
             hierarchy_tree: 380,
+            sidebar_issues: 232,
+            sidebar_releases: 232,
+            sidebar_hierarchy: 232,
         }
     }
 }
@@ -891,6 +933,7 @@ impl Default for WorkspacePreferences {
             active_tab_key: None,
             selected_project_key: None,
             pane_widths: PaneWidths::default(),
+            layout: LayoutSettings::default(),
         }
     }
 }
@@ -1456,6 +1499,9 @@ mod tests {
                 issue_panel: 560,
                 release_detail: 520,
                 hierarchy_tree: 380,
+                sidebar_issues: 232,
+                sidebar_releases: 232,
+                sidebar_hierarchy: 232,
             }
         );
     }
@@ -1479,6 +1525,48 @@ mod tests {
 
         let mut stored = WorkspacePreferences::default();
         stored.pane_widths.hierarchy_tree = 450;
+        let json = serde_json::to_string(&stored).expect("serialise");
+        let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back, stored);
+    }
+
+    /// The Settings › Layout options default to a shared sidebar width, widths remembered
+    /// between sessions and panes that stop at their minimum. Preferences saved before the
+    /// options existed load with those defaults, and each screen's own sidebar width starts at
+    /// the shared default.
+    #[test]
+    fn layout_settings_default_and_load_from_older_preferences() {
+        let defaults = LayoutSettings::default();
+        assert_eq!(defaults.sidebar_width, SidebarWidth::SameOnEveryScreen);
+        assert!(defaults.remember_pane_widths);
+        assert!(!defaults.collapse_past_minimum);
+
+        let old = r#"{"pane_widths":{"sidebar":300,"issue_panel":700}}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(old).expect("old preferences");
+        assert_eq!(prefs.layout, LayoutSettings::default());
+        assert_eq!(prefs.pane_widths.sidebar, 300);
+        for width in [
+            prefs.pane_widths.sidebar_issues,
+            prefs.pane_widths.sidebar_releases,
+            prefs.pane_widths.sidebar_hierarchy,
+        ] {
+            assert_eq!(width, 232);
+        }
+
+        let partial = r#"{"layout":{"collapse_past_minimum":true}}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(partial).expect("partial");
+        assert!(prefs.layout.collapse_past_minimum);
+        assert!(prefs.layout.remember_pane_widths);
+
+        let mut stored = WorkspacePreferences {
+            layout: LayoutSettings {
+                sidebar_width: SidebarWidth::PerScreen,
+                remember_pane_widths: false,
+                collapse_past_minimum: true,
+            },
+            ..WorkspacePreferences::default()
+        };
+        stored.pane_widths.sidebar_releases = 400;
         let json = serde_json::to_string(&stored).expect("serialise");
         let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(back, stored);
