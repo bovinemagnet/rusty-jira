@@ -1507,11 +1507,28 @@ impl WorkspaceService {
     // Search (FR-08, FR-10)
     // -------------------------------------------------------------------------
 
+    /// Quick lookup as issues with one overall source: `LiveServer` when Jira supplied a
+    /// hit, otherwise `LocalCache`. [`Self::quick_lookup_hits`] labels each hit instead.
     pub async fn quick_lookup(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<(Vec<Issue>, DataSource), JiraError> {
+        let hits = self.quick_lookup_hits(query, limit).await?;
+        let source = if hits.iter().any(|h| h.source == DataSource::LiveServer) {
+            DataSource::LiveServer
+        } else {
+            DataSource::LocalCache
+        };
+        Ok((hits.into_iter().map(|h| h.issue).collect(), source))
+    }
+
+    /// Quick lookup returning at most `limit` hits, each labelled cached or live.
+    pub async fn quick_lookup_hits(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<QuickLookupHit>, JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline && !cached_reads_allowed(policy, allow_offline, true) {
             return Err(JiraError::Offline {
@@ -3026,6 +3043,138 @@ mod tests {
         );
     }
 
+    /// A file database, so a second connection can damage it as something outside the app
+    /// would: `lock_conn` is private to the storage crate.
+    fn file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, std::path::PathBuf) {
+        let path = dir.path().join("cache.db");
+        (SqliteStorage::open_file(&path).expect("db"), path)
+    }
+
+    fn corrupt_stored_time(path: &std::path::Path, sql: &str) {
+        rusqlite::Connection::open(path)
+            .expect("second connection")
+            .execute(sql, [])
+            .expect("corrupt a stored time");
+    }
+
+    #[tokio::test]
+    async fn a_saved_site_with_a_corrupt_time_neither_stops_start_up_nor_is_restored_first() {
+        for column in ["last_used_at", "created_at"] {
+            let healthy_server = MockServer::start().await;
+            let damaged_server = MockServer::start().await;
+            mount_myself(
+                &healthy_server,
+                "acc-healthy",
+                "Healthy User",
+                Duration::ZERO,
+            )
+            .await;
+            mount_myself(
+                &damaged_server,
+                "acc-damaged",
+                "Damaged User",
+                Duration::ZERO,
+            )
+            .await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (storage, path) = file_storage(&dir);
+            let creds = Arc::new(InMemoryCredentialStore::new());
+            // The damaged site is newer and was used more recently, so it would come first.
+            let healthy = AccountSite {
+                account_id: AccountId::new("acc-healthy"),
+                created_at: Utc::now() - chrono::Duration::days(30),
+                ..live_site_record(&healthy_server.uri())
+            };
+            let damaged = AccountSite {
+                account_id: AccountId::new("acc-damaged"),
+                created_at: Utc::now() - chrono::Duration::days(1),
+                ..live_site_record(&damaged_server.uri())
+            };
+            for (site, hours) in [(&healthy, 2), (&damaged, 1)] {
+                save_site(&storage, &creds, site);
+                storage
+                    .mark_site_used(
+                        &site.tenant_key(),
+                        Utc::now() - chrono::Duration::hours(hours),
+                    )
+                    .expect("mark used");
+            }
+            corrupt_stored_time(
+                &path,
+                &format!(
+                    "UPDATE accounts_sites SET {column} = 'not-a-time' \
+                     WHERE account_id = 'acc-damaged'"
+                ),
+            );
+
+            let svc = WorkspaceService::bootstrap(storage, creds)
+                .await
+                .unwrap_or_else(|e| panic!("{column}: a damaged site stops start-up: {e:?}"));
+            assert!(svc.connection_snapshot().await.is_demo, "{column}");
+            let StartupOutcome::Restored(snap) = svc.restore_saved_site().await else {
+                panic!("{column}: the healthy site should be restored");
+            };
+            assert_eq!(snap.identity.display_name, "Healthy User", "{column}");
+            assert_eq!(request_count(&damaged_server).await, 0, "{column}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnecting_to_a_site_with_a_corrupt_time_keeps_its_cache_policy() {
+        let server = MockServer::start().await;
+        mount_myself(&server, LIVE_ACCOUNT, "Live User", Duration::ZERO).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, path) = file_storage(&dir);
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds)
+            .await
+            .expect("bootstrap");
+        storage
+            .upsert_account_site(&AccountSite {
+                cache_config: full_content_config(),
+                ..live_site_record(&server.uri())
+            })
+            .expect("stored site");
+        corrupt_stored_time(
+            &path,
+            "UPDATE accounts_sites SET created_at = 'not-a-time', last_used_at = 'not-a-time' \
+             WHERE account_id = 'acc-live'",
+        );
+
+        let snap = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                None,
+            )
+            .await
+            .expect("a damaged time on the stored site does not stop connecting");
+        assert_eq!(
+            snap.site.cache_config.policy,
+            CachePolicy::FullSelectedProjects,
+            "the stored site is still found, so its cache policy carries over"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_demo_saved_view_with_a_corrupt_time_does_not_stop_start_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, path) = file_storage(&dir);
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        drop(
+            WorkspaceService::bootstrap(storage.clone(), creds.clone())
+                .await
+                .expect("first start"),
+        );
+        corrupt_stored_time(&path, "UPDATE saved_views SET created_at = 'not-a-time'");
+
+        let svc = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("a damaged saved view does not stop start-up");
+        assert_eq!(svc.list_saved_views().await.expect("views").len(), 3);
+    }
+
     /// Starts restoring the saved site on another task, and waits until its `/myself` request
     /// has reached `server`.
     async fn restore_in_background(
@@ -3935,6 +4084,24 @@ mod tests {
         })
         .await
         .expect("config");
+    }
+
+    #[tokio::test]
+    async fn quick_lookup_hits_are_labelled_and_kept_within_the_limit() {
+        let (svc, _, _) = demo_service().await;
+        let hits = svc.quick_lookup_hits("ARCH", 2).await.expect("lookup");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.source == DataSource::LocalCache));
+
+        let (issues, source) = svc.quick_lookup("ARCH", 2).await.expect("lookup");
+        assert_eq!(source, DataSource::LocalCache);
+        let keys = |it: &mut dyn Iterator<Item = &Issue>| -> Vec<String> {
+            it.map(|i| i.key.as_str().to_owned()).collect()
+        };
+        assert_eq!(
+            keys(&mut issues.iter()),
+            keys(&mut hits.iter().map(|h| &h.issue))
+        );
     }
 
     #[tokio::test]

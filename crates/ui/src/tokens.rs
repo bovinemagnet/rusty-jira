@@ -1,7 +1,7 @@
 //! Workspace UI design tokens, semantic maps, and data-derived copy formatters
 //! (docs/design/2026-12-04-workspace-ui-design.md §1 & §3).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, Offset, TimeZone, Utc};
 use gpui::{Hsla, Rgba, rgb, rgba};
 use rusty_jira_domain::*;
 
@@ -349,9 +349,35 @@ pub fn user_initials(name: &str) -> String {
     }
 }
 
+/// The system's offset from UTC at `at`. It is taken for that instant, so a time on the other
+/// side of a daylight saving change is shown with the offset in force then.
+pub fn local_offset(at: DateTime<Utc>) -> FixedOffset {
+    Local.offset_from_utc_datetime(&at.naive_utc()).fix()
+}
+
+/// The time of day of `ts` at `offset`, as `HH:MM`.
+pub fn format_clock_time(ts: DateTime<Utc>, offset: FixedOffset) -> String {
+    ts.with_timezone(&offset).format("%H:%M").to_string()
+}
+
+/// The calendar date of `ts` at `offset`.
+pub fn local_date(ts: DateTime<Utc>, offset: FixedOffset) -> NaiveDate {
+    ts.with_timezone(&offset).date_naive()
+}
+
 /// §3 Relative age copy:
 /// under 1m `now`; under 1h `{m}m`; under 1d `{h}h`; under 7d `{d}d`; under 8w `{w}w`; else `{d} {Mon}`.
+/// An older date is the one in the system's time zone.
 pub fn format_relative_age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    format_relative_age_at(ts, now, local_offset(ts))
+}
+
+/// [`format_relative_age`], with an older date taken at `offset`.
+pub fn format_relative_age_at(
+    ts: DateTime<Utc>,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> String {
     let secs = (now - ts).num_seconds().max(0);
     if secs < 60 {
         "now".to_owned()
@@ -364,7 +390,7 @@ pub fn format_relative_age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     } else if secs < 56 * 86_400 {
         format!("{}w", secs / (7 * 86_400))
     } else {
-        ts.format("%-d %b").to_string()
+        ts.with_timezone(&offset).format("%-d %b").to_string()
     }
 }
 
@@ -380,14 +406,31 @@ pub fn format_loaded_summary(loaded: usize, total_approx: Option<u32>, has_more:
 }
 
 /// §3 Freshness copy for Inspector & overlays.
+/// The fetch time is shown in the system's time zone.
 pub fn format_freshness(
     source: DataSource,
     fetched_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> String {
+    format_freshness_at(source, fetched_at, now, local_offset(fetched_at))
+}
+
+/// [`format_freshness`], with the fetch time shown at `offset`.
+pub fn format_freshness_at(
+    source: DataSource,
+    fetched_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> String {
     match source {
-        DataSource::LiveServer => format!("Fresh from server · {}", fetched_at.format("%H:%M")),
-        DataSource::LocalCache => format!("Cached · {} old", format_relative_age(fetched_at, now)),
+        DataSource::LiveServer => format!(
+            "Fresh from server · {}",
+            format_clock_time(fetched_at, offset)
+        ),
+        DataSource::LocalCache => format!(
+            "Cached · {} old",
+            format_relative_age_at(fetched_at, now, offset)
+        ),
         DataSource::DemoSeed => "Demo data".to_owned(),
     }
 }
@@ -435,6 +478,52 @@ pub(crate) mod tests {
         assert_eq!(format_relative_age(now - Duration::hours(3), now), "3h");
         assert_eq!(format_relative_age(now - Duration::days(4), now), "4d");
         assert_eq!(format_relative_age(now - Duration::days(21), now), "3w");
+    }
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn hours(h: i32) -> FixedOffset {
+        FixedOffset::east_opt(h * 3600).unwrap()
+    }
+
+    #[test]
+    fn a_utc_time_is_shown_at_the_local_offset() {
+        let midnight = at("2026-12-07T00:00:00Z");
+        assert_eq!(format_clock_time(midnight, hours(10)), "10:00");
+        assert_eq!(format_clock_time(midnight, hours(-5)), "19:00");
+        assert_eq!(
+            format_freshness_at(DataSource::LiveServer, midnight, midnight, hours(10)),
+            "Fresh from server · 10:00"
+        );
+    }
+
+    #[test]
+    fn an_older_age_names_the_local_date() {
+        let evening = at("2026-10-01T20:00:00Z");
+        let now = at("2026-12-07T00:00:00Z");
+        assert_eq!(format_relative_age_at(evening, now, hours(10)), "2 Oct");
+        assert_eq!(format_relative_age_at(evening, now, hours(0)), "1 Oct");
+        assert_eq!(
+            format_freshness_at(DataSource::LocalCache, evening, now, hours(10)),
+            "Cached · 2 Oct old"
+        );
+    }
+
+    #[test]
+    fn the_local_date_of_an_instant_follows_the_offset() {
+        let evening = at("2026-12-06T20:00:00Z");
+        assert_eq!(
+            local_date(evening, hours(10)),
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+        );
+        assert_eq!(
+            local_date(evening, hours(0)),
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap()
+        );
     }
 
     #[test]

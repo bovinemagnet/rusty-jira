@@ -31,6 +31,13 @@ const MENU_TOP: Pixels = px(48.0);
 /// The room a menu leaves below it.
 const MENU_MARGIN: Pixels = px(8.0);
 
+/// The tallest a menu's popup may be in a window `viewport_height` tall: at most the height
+/// below the title bar, scrolling past it, since a taller menu would be moved up to fit the
+/// window, over the menu names, and hide them. Never negative, in a window shorter than that.
+fn menu_max_height(viewport_height: Pixels) -> Pixels {
+    (viewport_height - MENU_TOP - MENU_MARGIN).max(px(0.0))
+}
+
 /// Quit as each platform names it: macOS names the app, Windows says Exit.
 pub(crate) const fn quit_title() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -238,9 +245,7 @@ impl AppMenu {
             self.action_context = Some(window.focused(cx).unwrap_or(self.fallback.clone()));
         }
         let context = self.action_context.clone().unwrap_or(self.fallback.clone());
-        // At most the height below the title bar, scrolling past it: a taller menu would be
-        // moved up to fit the window, over the menu names, and hide them.
-        let height = window.viewport_size().height - MENU_TOP - MENU_MARGIN;
+        let height = menu_max_height(window.viewport_size().height);
         let popup = PopupMenu::build(window, cx, move |popup, _, _| {
             let popup = popup.scrollable(true).max_h(height).action_context(context);
             menu.items
@@ -388,6 +393,17 @@ impl Render for AppMenu {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn a_menu_is_the_height_below_the_title_bar() {
+        assert_eq!(menu_max_height(px(600.0)), px(544.0));
+    }
+
+    #[test]
+    fn a_window_shorter_than_the_title_bar_gives_a_menu_no_height() {
+        assert_eq!(menu_max_height(px(20.0)), px(0.0));
+        assert_eq!(menu_max_height(px(56.0)), px(0.0));
+    }
 
     fn labels(menu: &Menu) -> Vec<String> {
         menu.items

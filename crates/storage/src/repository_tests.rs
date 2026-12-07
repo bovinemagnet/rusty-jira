@@ -3009,6 +3009,25 @@ fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
 }
 
 #[test]
+fn dropping_a_stale_key_holder_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
+    upsert(
+        &storage,
+        &t,
+        &[issue("2", "ARCH-1", "ARCH", "New holder", None)],
+    );
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+}
+
+#[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, t, files) = file_db_with_sentinel(dir.path());
@@ -3060,6 +3079,345 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
         "{result:?}"
     );
     assert!(storage.list_projects(&t).expect("projects").is_empty());
+}
+
+// -----------------------------------------------------------------------------
+// Moved issues, reused keys, schema upgrades and corrupt timestamps (#75)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn moved_issue_comment_documents_are_found_under_the_new_key_only() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[comment(
+                "c-1",
+                "1",
+                "Flaky turbine reading",
+                "Alice",
+                "2026-02-01T11:00:00Z",
+            )],
+        )
+        .expect("comments");
+
+    i.key = IssueKey::new("OPS-7");
+    i.project_key = ProjectKey::new("OPS");
+    upsert(&storage, &t, std::slice::from_ref(&i));
+
+    let found = hits(&storage, &t, "\"turbine\"");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].source_type, SearchFieldKind::Comment);
+    assert_eq!(found[0].issue_key.as_str(), "OPS-7");
+    assert_eq!(found[0].project_key.as_str(), "OPS");
+    let in_project = |key: &str| {
+        storage
+            .search_fts(
+                &t,
+                "\"turbine\"",
+                &SearchFilter {
+                    project_key: Some(ProjectKey::new(key)),
+                    ..SearchFilter::default()
+                },
+                100,
+            )
+            .expect("filtered search")
+            .len()
+    };
+    assert_eq!(in_project("OPS"), 1);
+    assert_eq!(
+        in_project("ARCH"),
+        0,
+        "no document is left under the old key"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM search_documents
+             WHERE account_id = ?1 AND site_id = ?2 AND issue_key = 'ARCH-1'",
+            &t,
+        ),
+        0
+    );
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn recent_issue_follows_a_moved_issue_to_its_new_project() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
+    storage.record_recent_issue(&t, FULL, &i).expect("recent");
+
+    i.key = IssueKey::new("OPS-7");
+    i.project_key = ProjectKey::new("OPS");
+    storage
+        .record_recent_issue(&t, FULL, &i)
+        .expect("recent again");
+
+    let recents = storage.list_recent_issues(&t, 10).expect("list");
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].issue_key.as_str(), "OPS-7");
+    assert_eq!(recents[0].project_key.as_str(), "OPS");
+}
+
+#[test]
+fn a_batch_with_a_reused_key_stores_the_other_issues() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    // Cached before the issue holding ARCH-1 moved away and the key went to another issue.
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Stale holder", Some("orchid"))],
+    );
+
+    storage
+        .upsert_issues(
+            &t,
+            FULL,
+            &[
+                issue("2", "ARCH-2", "ARCH", "Before", None),
+                issue("3", "ARCH-1", "ARCH", "New holder", None),
+                issue("4", "ARCH-4", "ARCH", "After", None),
+            ],
+        )
+        .expect("a reused key must not abort the batch");
+
+    assert_eq!(
+        all_cached_keys(&storage, &t),
+        vec!["ARCH-1", "ARCH-2", "ARCH-4"]
+    );
+    let holder = storage
+        .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        .expect("read")
+        .expect("present");
+    assert_eq!(holder.id.as_str(), "3");
+    assert!(
+        storage
+            .get_issue_by_id(&t, &IssueId::new("1"))
+            .expect("read")
+            .is_none(),
+        "the stale row is dropped; its next sync fetches it under its new key"
+    );
+    assert!(hits(&storage, &t, "\"orchid\"").is_empty());
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn issues_swapping_keys_in_one_batch_are_both_stored() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "First", None),
+            issue("2", "ARCH-2", "ARCH", "Second", None),
+        ],
+    );
+
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-2", "ARCH", "First", None),
+            issue("2", "ARCH-1", "ARCH", "Second", None),
+        ],
+    );
+
+    let id_of = |key: &str| {
+        storage
+            .get_issue_by_key(&t, &IssueKey::new(key))
+            .expect("read")
+            .map(|i| i.id.as_str().to_owned())
+    };
+    assert_eq!(id_of("ARCH-1").as_deref(), Some("2"));
+    assert_eq!(id_of("ARCH-2").as_deref(), Some("1"));
+    assert_fts_consistent(&storage);
+}
+
+#[test]
+fn a_guarded_alter_ignores_only_a_duplicate_column() {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE t (a TEXT)")
+        .expect("table");
+
+    add_column_if_missing(&conn, "ALTER TABLE t ADD COLUMN b TEXT").expect("added");
+    add_column_if_missing(&conn, "ALTER TABLE t ADD COLUMN b TEXT")
+        .expect("a column that already exists is not an error");
+
+    let err = add_column_if_missing(&conn, "ALTER TABLE missing ADD COLUMN b TEXT")
+        .expect_err("any other failure is reported");
+    assert!(matches!(err, JiraError::Storage(_)), "{err:?}");
+}
+
+/// Overwrites stored timestamps with a value that is not RFC 3339.
+fn corrupt(storage: &SqliteStorage, sql: &str) {
+    storage
+        .lock_conn()
+        .expect("lock")
+        .execute(sql, [])
+        .expect("corrupt a stored timestamp");
+}
+
+const CORRUPT: &str = "not-a-time";
+
+fn assert_corrupt_timestamp_error<T: std::fmt::Debug>(result: Result<T, JiraError>) {
+    let err = result.expect_err("a corrupt timestamp is an error, not the current time");
+    let JiraError::Storage(message) = &err else {
+        panic!("expected a storage error: {err:?}");
+    };
+    assert!(
+        !message.contains(CORRUPT),
+        "the stored value is not echoed: {message}"
+    );
+}
+
+#[test]
+fn a_corrupt_issue_timestamp_is_not_read_as_now() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Ticket", None)],
+    );
+    corrupt(
+        &storage,
+        &format!("UPDATE issues SET updated_at = '{CORRUPT}' WHERE issue_id = '1'"),
+    );
+
+    assert_corrupt_timestamp_error(storage.get_issue_by_key(&t, &IssueKey::new("ARCH-1")));
+    assert_corrupt_timestamp_error(storage.list_issues(&t, None, None, 10, 0));
+}
+
+#[test]
+fn a_corrupt_checkpoint_is_not_read_as_now() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    storage
+        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .expect("checkpoint");
+    storage
+        .record_reconciled_at(&t, "project:ARCH", ts("2026-03-01T00:00:00Z"))
+        .expect("reconciled");
+    corrupt(
+        &storage,
+        &format!("UPDATE sync_state SET watermark = '{CORRUPT}', last_reconciled_at = '{CORRUPT}'"),
+    );
+
+    assert_corrupt_timestamp_error(storage.get_sync_state(&t, "project:ARCH"));
+    assert_corrupt_timestamp_error(storage.last_reconciled_at(&t, "project:ARCH"));
+}
+
+#[test]
+fn a_corrupt_recent_issue_time_is_not_read_as_now() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    storage
+        .record_recent_issue(&t, FULL, &issue("1", "ARCH-1", "ARCH", "Ticket", None))
+        .expect("recent");
+    corrupt(
+        &storage,
+        &format!("UPDATE recent_issues SET viewed_at = '{CORRUPT}'"),
+    );
+
+    assert_corrupt_timestamp_error(storage.list_recent_issues(&t, 10));
+}
+
+/// Stores sites `healthy` (created 30 days ago, used 2 hours ago) and `damaged` (created a
+/// day ago, used an hour ago, so it would sort first), then corrupts `column` of `damaged`.
+fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, TenantKey) {
+    let now = Utc::now();
+    let healthy = AccountSite {
+        created_at: now - chrono::Duration::days(30),
+        ..site("healthy", "site")
+    };
+    let damaged = AccountSite {
+        created_at: now - chrono::Duration::days(1),
+        ..site("damaged", "site")
+    };
+    for (s, used) in [(&healthy, 2), (&damaged, 1)] {
+        storage.upsert_account_site(s).expect("site");
+        storage
+            .mark_site_used(&s.tenant_key(), now - chrono::Duration::hours(used))
+            .expect("mark used");
+    }
+    corrupt(
+        storage,
+        &format!("UPDATE accounts_sites SET {column} = '{CORRUPT}' WHERE account_id = 'damaged'"),
+    );
+    (healthy.tenant_key(), damaged.tenant_key())
+}
+
+#[test]
+fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
+    for column in ["last_used_at", "created_at"] {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        let (healthy, damaged) = sites_with_one_damaged(&storage, column);
+
+        let by_use: Vec<TenantKey> = storage
+            .sites_by_last_use()
+            .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"))
+            .iter()
+            .map(AccountSite::tenant_key)
+            .collect();
+        assert_eq!(by_use, vec![healthy.clone(), damaged.clone()], "{column}");
+
+        let listed = storage
+            .list_account_sites()
+            .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"));
+        assert_eq!(listed.len(), 2, "{column}");
+        let damaged_site = listed
+            .iter()
+            .find(|s| s.tenant_key() == damaged)
+            .expect("damaged site still listed");
+        if column == "created_at" {
+            assert_eq!(
+                damaged_site.created_at, UNKNOWN_TIME,
+                "an unreadable time is marked unknown, never read as now"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_saved_view_with_a_corrupt_time_is_still_listed() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    storage
+        .save_view(
+            &t,
+            &SavedView {
+                id: SavedViewId::new("v-1"),
+                name: "Open work".into(),
+                jql: "statusCategory != Done".into(),
+                project_key: None,
+                columns: Vec::new(),
+                group_by: None,
+                created_at: ts("2026-02-01T00:00:00Z"),
+            },
+        )
+        .expect("save view");
+    corrupt(
+        &storage,
+        &format!("UPDATE saved_views SET created_at = '{CORRUPT}'"),
+    );
+
+    let views = storage
+        .list_saved_views(&t)
+        .expect("one damaged time does not fail the listing");
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, "Open work");
+    assert_eq!(views[0].created_at, UNKNOWN_TIME);
 }
 
 #[cfg(unix)]
