@@ -196,6 +196,8 @@ enum VerifyState {
 /// metadata.
 #[derive(Clone)]
 struct PendingTransitionPrompt {
+    /// The site the issue was loaded from, so the transition is only ever sent there.
+    site_id: SiteId,
     issue_key: IssueKey,
     transition: Transition,
     /// Required fields the prompt asks for.
@@ -269,6 +271,9 @@ pub struct WorkspaceView {
     list_generation: Generation,
     detail_generation: Generation,
     search_generation: Generation,
+    /// Bumped whenever the workspace leaves a site (sign-out, connecting, switching to the
+    /// demo), so results of reads and writes started for the old site are dropped.
+    session_generation: Generation,
     /// In-flight read for each generation above, aborted when a newer request supersedes it.
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
@@ -354,6 +359,9 @@ pub struct WorkspaceView {
     /// How many writes have been handed to the service.
     #[cfg(test)]
     writes_sent: usize,
+    /// How many write results arrived after the site changed and were dropped.
+    #[cfg(test)]
+    stale_writes_dropped: usize,
 }
 
 impl WorkspaceView {
@@ -576,6 +584,7 @@ impl WorkspaceView {
             list_generation: Generation::default(),
             detail_generation: Generation::default(),
             search_generation: Generation::default(),
+            session_generation: Generation::default(),
             list_task: None,
             detail_task: None,
             search_task: None,
@@ -639,9 +648,11 @@ impl WorkspaceView {
             write_gate: None,
             #[cfg(test)]
             writes_sent: 0,
+            #[cfg(test)]
+            stale_writes_dropped: 0,
         };
 
-        view.bootstrap_load(window, cx);
+        view.bootstrap_load(None, window, cx);
         // The `Workspace` key context only receives shortcuts while focus is inside it, so take
         // focus at start-up unless something else already holds it.
         if window.focused(cx).is_none() {
@@ -884,7 +895,96 @@ impl WorkspaceView {
         }
     }
 
-    fn bootstrap_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Forgets everything shown for the site the workspace has just left, and supersedes the
+    /// reads and writes still in flight for it, whose results are then dropped on arrival.
+    /// Called once the service has signed out or switched site, before the new site loads.
+    fn leave_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_generation.bump();
+        self.list_generation.bump();
+        self.detail_generation.bump();
+        self.search_generation.bump();
+        for task in [
+            self.list_task.take(),
+            self.detail_task.take(),
+            self.search_task.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            task.abort();
+        }
+        // Writes are left to finish; their results are dropped by the session check.
+        self.writes_in_flight.clear();
+        self.busy_label = None;
+
+        self.open_tabs.clear();
+        self.active_tab_key = None;
+        self.active_detail = None;
+        self.inputs_issue = None;
+        self.close_tab_warning = None;
+        self.conflict_state = None;
+        self.pending_transition = None;
+        self.open_dropdown = ActiveDropdown::None;
+        self.editing_summary = false;
+        self.editing_labels = false;
+        self.editing_description = false;
+        for input in [&self.summary_input, &self.labels_input] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        for input in [&self.description_input, &self.comment_input] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+
+        self.set_issues(Vec::new());
+        self.listed_request = None;
+        self.list_error = None;
+        self.next_page_token = None;
+        self.total_approx = None;
+        self.selected_index = None;
+        self.row_menu = None;
+        self.releases_state = ReleasesState::default();
+        self.hierarchy_state = HierarchyState::default();
+        self.last_project_key = None;
+
+        self.quick_lookup_hits.clear();
+        self.quick_lookup_selected = 0;
+        self.content_search_response = None;
+        self.content_search_status = None;
+        self.selected_excerpt_id = None;
+        self.live_search_issues.clear();
+        self.live_search_error = None;
+
+        self.projects.clear();
+        self.saved_views.clear();
+        self.recent_issues.clear();
+        self.favourite_keys.clear();
+        self.coverage = None;
+    }
+
+    /// Whether a result started under `session` belongs to a site the workspace has left.
+    fn left_site_since(&self, session: Generation) -> bool {
+        self.session_generation != session
+    }
+
+    /// Drops the result of a write sent for a site the workspace has since left. Its issue and
+    /// tab are gone, so nothing is shown; the in-flight mark went with the old site.
+    fn drop_stale_write(&mut self) {
+        #[cfg(test)]
+        {
+            self.stale_writes_dropped += 1;
+        }
+    }
+
+    /// Loads the active site's projects, views and preferences, then its first project.
+    /// `report` is recorded as an error once that load has started, since starting it clears
+    /// the error banner.
+    fn bootstrap_load(
+        &mut self,
+        report: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session_generation;
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
             let conn = svc.connection_snapshot().await;
@@ -900,6 +1000,9 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    return;
+                }
                 let Some((conn, projects, saved_views, recents, favs, coverage, prefs)) =
                     this.task_output(joined)
                 else {
@@ -934,6 +1037,9 @@ impl WorkspaceView {
                     this.select_project(first_proj.key, ProjectPreset::All, window, cx);
                 } else {
                     this.select_my_work(window, cx);
+                }
+                if let Some(message) = report {
+                    this.record_error(message);
                 }
                 cx.notify();
             });
@@ -1004,6 +1110,7 @@ impl WorkspaceView {
         self.error_banner = None;
         cx.notify();
 
+        let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_versions(&pk).await });
@@ -1011,6 +1118,9 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {
+                if this.left_site_since(session) {
+                    return;
+                }
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
@@ -1057,6 +1167,7 @@ impl WorkspaceView {
         self.error_banner = None;
         cx.notify();
 
+        let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_hierarchy_issues(&pk).await });
@@ -1065,6 +1176,9 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    return;
+                }
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
@@ -1681,6 +1795,7 @@ impl WorkspaceView {
         self.open_dropdown = ActiveDropdown::None;
         cx.notify();
 
+        let session = self.session_generation;
         let svc = self.service.clone();
         let patch_clone = patch.clone();
         let baseline_clone = baseline.clone();
@@ -1692,6 +1807,10 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    this.drop_stale_write();
+                    return;
+                }
                 this.finish_write(&key, &busy);
                 let Some(res) = this.task_output(joined) else {
                     cx.notify();
@@ -1802,6 +1921,7 @@ impl WorkspaceView {
         let Some(bundle) = self.active_detail.as_ref() else {
             return;
         };
+        let site_id = bundle.issue.site_id.clone();
         let issue_key = bundle.issue.key.clone();
         let (fields, blocked) = match plan_transition(&transition) {
             TransitionPlan::Direct => {
@@ -1810,7 +1930,7 @@ impl WorkspaceView {
                     fields: BTreeMap::new(),
                     comment_adf: None,
                 };
-                self.execute_transition_request(issue_key, req, window, cx);
+                self.execute_transition_request(site_id, issue_key, req, window, cx);
                 return;
             }
             TransitionPlan::Prompt(fields) => (fields, Vec::new()),
@@ -1822,6 +1942,7 @@ impl WorkspaceView {
             .map(|f| (f.key.clone(), cx.new(|cx| InputState::new(window, cx))))
             .collect();
         self.pending_transition = Some(PendingTransitionPrompt {
+            site_id,
             issue_key,
             transition,
             fields,
@@ -1848,13 +1969,14 @@ impl WorkspaceView {
         }
         match transition_fields(&prompt.fields, &values) {
             Ok(fields) => {
+                let site_id = prompt.site_id.clone();
                 let issue_key = prompt.issue_key.clone();
                 let req = TransitionRequest {
                     transition_id: prompt.transition.id.clone(),
                     fields,
                     comment_adf: None,
                 };
-                self.execute_transition_request(issue_key, req, window, cx);
+                self.execute_transition_request(site_id, issue_key, req, window, cx);
             }
             Err(message) => {
                 prompt.error = Some(message);
@@ -1865,6 +1987,7 @@ impl WorkspaceView {
 
     fn execute_transition_request(
         &mut self,
+        site_id: SiteId,
         issue_key: IssueKey,
         request: TransitionRequest,
         window: &mut Window,
@@ -1879,14 +2002,19 @@ impl WorkspaceView {
         self.pending_transition = None;
         cx.notify();
 
+        let session = self.session_generation;
         let svc = self.service.clone();
         let key_clone = issue_key.clone();
-        let handle =
-            self.run_write(async move { svc.execute_transition(&key_clone, request).await });
+        let handle = self
+            .run_write(async move { svc.execute_transition(&site_id, &key_clone, request).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    this.drop_stale_write();
+                    return;
+                }
                 this.finish_write(&issue_key, &busy);
                 let Some(res) = this.task_output(joined) else {
                     cx.notify();
@@ -1931,12 +2059,17 @@ impl WorkspaceView {
         self.error_banner = None;
         cx.notify();
 
+        let session = self.session_generation;
         let svc = self.service.clone();
         let handle = self.run_write(async move { svc.add_comment(&issue, &text).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    this.drop_stale_write();
+                    return;
+                }
                 this.finish_write(&key, &busy);
                 let Some(res) = this.task_output(joined) else {
                     cx.notify();
@@ -2122,6 +2255,7 @@ impl WorkspaceView {
         self.error_banner = None;
         cx.notify();
 
+        let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move {
@@ -2133,6 +2267,9 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    return;
+                }
                 let Some((res, cov)) = this.task_output(joined) else {
                     return;
                 };
@@ -2191,10 +2328,8 @@ impl WorkspaceView {
                             snap.site.display_name, snap.identity.display_name
                         ));
                         this.close_overlay(window, cx);
-                        this.open_tabs.clear();
-                        this.active_tab_key = None;
-                        this.active_detail = None;
-                        this.bootstrap_load(window, cx);
+                        this.leave_site(window, cx);
+                        this.bootstrap_load(None, window, cx);
                     }
                     Err(e) => this.record_error(e.actionable_message()),
                 }
@@ -2259,20 +2394,22 @@ impl WorkspaceView {
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                match res {
+                // The service leaves the site even when a step of the purge fails, so its
+                // state goes from the screen either way.
+                this.leave_site(window, cx);
+                for input in [&this.settings_url_input, &this.settings_email_input] {
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                this.close_overlay(window, cx);
+                let failure = match res {
                     Ok(()) => {
-                        this.open_tabs.clear();
-                        this.active_tab_key = None;
-                        this.active_detail = None;
-                        this.set_issues(Vec::new());
-                        this.listed_request = None;
-                        this.close_overlay(window, cx);
                         this.toast_banner =
                             Some("Cleared local cache, FTS5 index, and OS credentials.".into());
-                        this.bootstrap_load(window, cx);
+                        None
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
-                }
+                    Err(e) => Some(e.actionable_message()),
+                };
+                this.bootstrap_load(failure, window, cx);
                 cx.notify();
             });
         })
@@ -2841,17 +2978,15 @@ impl WorkspaceView {
                     return;
                 };
                 this.close_overlay(window, cx);
-                this.open_tabs.clear();
-                this.active_tab_key = None;
-                this.active_detail = None;
-                this.bootstrap_load(window, cx);
+                this.leave_site(window, cx);
+                this.bootstrap_load(None, window, cx);
             });
         })
         .detach();
     }
 
-    /// Asks before deleting the site's token and local data, as the Settings button does
-    /// without asking.
+    /// Asks before deleting the site's token and local data. The menu's Sign out and the
+    /// Settings **Sign Out & Purge Local Data** button both come here.
     fn on_sign_out(&mut self, _: &SignOut, window: &mut Window, cx: &mut Context<Self>) {
         let is_demo = self.connection.as_ref().is_none_or(|c| c.is_demo);
         let (message, detail) = if is_demo {
@@ -6947,11 +7082,12 @@ impl WorkspaceView {
                             )
                             .child(
                                 Button::new("purge-signout")
+                                    .debug_selector(|| "purge-signout".to_owned())
                                     .danger()
                                     .small()
                                     .label("Sign Out & Purge Local Data")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.purge_and_sign_out(window, cx);
+                                        this.on_sign_out(&SignOut, window, cx);
                                     })),
                             ),
                     ),
@@ -7917,6 +8053,8 @@ mod tests {
         cx: &'static mut VisualTestContext,
         /// Runtime the view's service calls run on; tests may also spawn their own tasks on it.
         runtime: tokio::runtime::Runtime,
+        /// The local cache the service writes to, for checking what a purge left behind.
+        storage: SqliteStorage,
     }
 
     impl DemoWorkspace {
@@ -7944,6 +8082,22 @@ mod tests {
             cx: &mut TestAppContext,
             edit: impl FnOnce(&mut WorkspacePreferences),
         ) -> Self {
+            Self::open_with(cx, Arc::new(InMemoryCredentialStore::new()), edit)
+        }
+
+        /// Like [`DemoWorkspace::open`], but with `credentials` as the OS credential store.
+        fn open_with_credentials(
+            cx: &mut TestAppContext,
+            credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+        ) -> Self {
+            Self::open_with(cx, credentials, |_| {})
+        }
+
+        fn open_with(
+            cx: &mut TestAppContext,
+            credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+            edit: impl FnOnce(&mut WorkspacePreferences),
+        ) -> Self {
             // Workspace requests finish on Tokio worker threads and wake GPUI tasks from there.
             cx.executor().allow_parking();
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -7952,10 +8106,9 @@ mod tests {
                 .build()
                 .expect("tokio runtime");
             let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
-            let credentials = Arc::new(InMemoryCredentialStore::new());
             let service = Arc::new(
                 runtime
-                    .block_on(WorkspaceService::bootstrap(storage, credentials))
+                    .block_on(WorkspaceService::bootstrap(storage.clone(), credentials))
                     .expect("bootstrap demo workspace"),
             );
             runtime
@@ -7983,7 +8136,12 @@ mod tests {
             let view = view.expect("workspace view created");
             let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
             cx.run_until_parked();
-            Self { view, cx, runtime }
+            Self {
+                view,
+                cx,
+                runtime,
+                storage,
+            }
         }
 
         /// Sends space-separated keystrokes (e.g. `"secondary-k"`, `"down enter"`) to the
@@ -11154,7 +11312,7 @@ mod tests {
                 fields: BTreeMap::new(),
                 comment_adf: None,
             };
-            view.execute_transition_request(key, request, window, cx);
+            view.execute_transition_request(demo_site(), key, request, window, cx);
         });
         demo.run_until("the transitioned issue to reload", move |view| {
             view.busy_label.is_none()
@@ -11362,6 +11520,11 @@ mod tests {
         })
     }
 
+    /// The site of the demo workspace's issues.
+    fn demo_site() -> SiteId {
+        SiteId::new("demo-site")
+    }
+
     fn transition_request(transition: &Transition) -> TransitionRequest {
         TransitionRequest {
             transition_id: transition.id.clone(),
@@ -11516,7 +11679,13 @@ mod tests {
         let gate = hold_writes(&mut demo);
         let key = a.clone();
         demo.update_in(|view, window, cx| {
-            view.execute_transition_request(key, transition_request(&transition), window, cx)
+            view.execute_transition_request(
+                demo_site(),
+                key,
+                transition_request(&transition),
+                window,
+                cx,
+            )
         });
 
         open_tab_and_wait(&mut demo, &b);
@@ -11821,7 +11990,13 @@ mod tests {
         let gate = hold_writes(&mut demo);
         let key = a.clone();
         demo.update_in(|view, window, cx| {
-            view.execute_transition_request(key, transition_request(&transition), window, cx)
+            view.execute_transition_request(
+                demo_site(),
+                key,
+                transition_request(&transition),
+                window,
+                cx,
+            )
         });
         open_tab_and_wait(&mut demo, &b);
         let key = a.clone();
@@ -12026,5 +12201,729 @@ mod tests {
             1,
             "the filled-in transition is sent"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Sign-out and site switches (issue #15)
+    // -------------------------------------------------------------------------
+
+    const LIVE_ISSUE: &str = "ARCH-501";
+    const LIVE_OTHER_ISSUE: &str = "ARCH-502";
+
+    fn live_issue_json(key: &str, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "key": key,
+            "fields": {
+                "summary": format!("Live ticket {key}"),
+                "project": { "id": "10001", "key": "ARCH" },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": "Task", "subtask": false },
+                "labels": []
+            }
+        })
+    }
+
+    /// How a mock live site answers.
+    #[derive(Default)]
+    struct LiveSite {
+        /// Issues its searches list; none when empty.
+        listed: Vec<&'static str>,
+        /// How long it takes to answer a read of `LIVE_OTHER_ISSUE`.
+        other_issue_delay: Duration,
+        /// How long it takes to accept a comment.
+        comment_delay: Duration,
+    }
+
+    /// A local Jira site to connect to. It answers connecting, listing and reading the issues
+    /// in `site.listed`, and accepts a comment, edit or transition for any issue, so a write
+    /// sent to the wrong site would go through rather than fail by chance.
+    fn mock_live_site(demo: &DemoWorkspace, site: LiveSite) -> wiremock::MockServer {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        demo.runtime.block_on(async move {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/myself"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "accountId": "acc-live",
+                    "displayName": "Live Developer"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "values": [{ "id": "10001", "key": "ARCH", "name": "Architecture" }],
+                    "isLast": true
+                })))
+                .mount(&server)
+                .await;
+            let issues: Vec<_> = site
+                .listed
+                .iter()
+                .enumerate()
+                .map(|(n, key)| live_issue_json(key, &format!("{}", 50001 + n)))
+                .collect();
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "issues": issues,
+                    "isLast": true
+                })))
+                .mount(&server)
+                .await;
+            for (n, key) in site.listed.iter().enumerate() {
+                let delay = if *key == LIVE_OTHER_ISSUE {
+                    site.other_issue_delay
+                } else {
+                    Duration::ZERO
+                };
+                Mock::given(method("GET"))
+                    .and(path(format!("/rest/api/3/issue/{key}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(live_issue_json(key, &format!("{}", 50001 + n)))
+                            .set_delay(delay),
+                    )
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/rest/api/3/issue/[^/]+/comment$"))
+                .respond_with(
+                    ResponseTemplate::new(201)
+                        .set_body_json(json!({
+                            "id": "90001",
+                            "author": { "accountId": "acc-live", "displayName": "Live Developer" },
+                            "body": { "type": "doc", "version": 1, "content": [] },
+                            "created": "2026-01-01T00:00:00.000+0000",
+                            "updated": "2026-01-01T00:00:00.000+0000"
+                        }))
+                        .set_delay(site.comment_delay),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r"^/rest/api/3/issue/[^/]+$"))
+                .respond_with(ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/rest/api/3/issue/[^/]+/transitions$"))
+                .respond_with(ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+            server
+        })
+    }
+
+    /// Requests `server` received whose path names `key`.
+    fn requests_naming(demo: &DemoWorkspace, server: &wiremock::MockServer, key: &str) -> usize {
+        demo.runtime
+            .block_on(server.received_requests())
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().contains(key))
+            .count()
+    }
+
+    fn wait_for_request_naming(demo: &DemoWorkspace, server: &wiremock::MockServer, key: &str) {
+        let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+        while requests_naming(demo, server, key) == 0 {
+            assert!(Instant::now() < deadline, "no request for {key} was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Connects to `server` through the Settings form and waits until its issues are listed.
+    fn connect_from_settings(demo: &mut DemoWorkspace, server: &wiremock::MockServer) {
+        let uri = server.uri();
+        fill_connection_form(demo, &uri, "dev@example.com", MOCK_TOKEN);
+        demo.update_in(|view, window, cx| view.connect_jira_from_settings(window, cx));
+        demo.run_until("the live site to load", move |view| {
+            view.connection
+                .as_ref()
+                .is_some_and(|c| !c.is_demo && c.site.base_url == uri)
+                && view.busy_label.is_none()
+                && view.listed_request.is_some()
+        });
+    }
+
+    /// Waits until the demo workspace is active again and has opened its first issue.
+    fn wait_for_demo_loaded(demo: &mut DemoWorkspace) {
+        demo.run_until("the demo workspace to load", |view| {
+            view.connection.as_ref().is_some_and(|c| c.is_demo)
+                && view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.site_id == demo_site())
+        });
+    }
+
+    fn sign_out(demo: &mut DemoWorkspace) {
+        demo.update_in(|view, window, cx| view.purge_and_sign_out(window, cx));
+    }
+
+    /// Everything on screen that came from a site other than the demo, by issue key.
+    fn non_demo_state(demo: &mut DemoWorkspace) -> Vec<String> {
+        let mut found = Vec::new();
+        demo.read(|view| {
+            let foreign = |issue: &Issue| issue.site_id != demo_site();
+            for tab in &view.open_tabs {
+                if tab.key.as_str() == LIVE_ISSUE || tab.key.as_str() == LIVE_OTHER_ISSUE {
+                    found.push(format!("tab {}", tab.key));
+                }
+            }
+            if let Some(d) = view.active_detail.as_ref().filter(|d| foreign(&d.issue)) {
+                found.push(format!("detail {}", d.issue.key));
+            }
+            for issue in view.issues.iter().filter(|i| foreign(i)) {
+                found.push(format!("row {}", issue.key));
+            }
+            for issue in view
+                .quick_lookup_hits
+                .iter()
+                .chain(&view.live_search_issues)
+                .chain(&view.releases_state.project_issues)
+                .chain(&view.hierarchy_state.issues)
+                .filter(|i| foreign(i))
+            {
+                found.push(format!("search or project screen {}", issue.key));
+            }
+            if let Some(c) = view
+                .conflict_state
+                .as_ref()
+                .filter(|c| foreign(&c.baseline))
+            {
+                found.push(format!("conflict {}", c.baseline.key));
+            }
+            if let Some(p) = view.pending_transition.as_ref() {
+                found.push(format!("transition prompt {}", p.issue_key));
+            }
+            if view
+                .writes_in_flight
+                .iter()
+                .any(|k| k.as_str() == LIVE_ISSUE)
+            {
+                found.push("write in flight".into());
+            }
+        });
+        found
+    }
+
+    #[gpui::test]
+    fn signing_out_leaves_nothing_of_the_site_on_screen_or_on_disk(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let live_tenant = demo.read(|view| {
+            view.connection
+                .as_ref()
+                .map(|c| c.site.tenant_key())
+                .expect("connected")
+        });
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+        type_comment(&mut demo, "Typed on the live site");
+        // Screens and prompts that hold the site's issues.
+        demo.update(|view| {
+            let issue = view
+                .active_detail
+                .as_ref()
+                .map(|d| d.issue.clone())
+                .expect("loaded");
+            view.releases_state.project_key = Some(ProjectKey::new("ARCH"));
+            view.releases_state.project_issues = vec![issue.clone()];
+            view.hierarchy_state.project_key = Some(ProjectKey::new("ARCH"));
+            view.hierarchy_state.issues = vec![issue.clone()];
+            view.quick_lookup_hits = vec![issue.clone()];
+            view.live_search_issues = vec![issue.clone()];
+            view.conflict_state = Some(ConflictState {
+                baseline: issue.clone(),
+                patch: IssuePatch::default(),
+                fields: vec!["summary".into()],
+                message: "Another user updated these fields on Jira".into(),
+            });
+            view.pending_transition = Some(PendingTransitionPrompt {
+                site_id: issue.site_id.clone(),
+                issue_key: issue.key.clone(),
+                transition: Transition {
+                    id: TransitionId::new("21"),
+                    name: "Start".into(),
+                    to_status: issue.status.clone(),
+                    has_screen: false,
+                    fields: BTreeMap::new(),
+                },
+                fields: Vec::new(),
+                blocked: Vec::new(),
+                choices: BTreeMap::new(),
+                text_inputs: BTreeMap::new(),
+                error: None,
+            });
+        });
+
+        sign_out(&mut demo);
+        wait_for_demo_loaded(&mut demo);
+
+        assert_eq!(non_demo_state(&mut demo), Vec::<String>::new());
+        assert!(!comment_text(&mut demo).contains("Typed on the live site"));
+        assert!(
+            demo.read(|view| view.open_tabs.iter().all(|t| t.draft.is_none())),
+            "no tab keeps a draft of the signed-out site"
+        );
+        assert_eq!(
+            demo.read(|view| view.releases_state.project_key.clone()),
+            None
+        );
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.project_key.clone()),
+            None
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.settings_url_input.clone()),
+            ""
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.settings_email_input.clone()),
+            ""
+        );
+        assert!(
+            demo.storage
+                .get_issue_by_key(&live_tenant, &IssueKey::new(LIVE_ISSUE))
+                .expect("lookup")
+                .is_none(),
+            "the site's cached issues are purged"
+        );
+        assert!(
+            demo.storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty()
+        );
+    }
+
+    /// Credential store that cannot delete tokens, as when the OS keyring is locked.
+    struct DeleteFailingCredentialStore(InMemoryCredentialStore);
+
+    impl rusty_jira_credentials::CredentialStore for DeleteFailingCredentialStore {
+        fn store(
+            &self,
+            tenant: &TenantKey,
+            purpose: rusty_jira_credentials::CredentialPurpose,
+            secret: &SecretToken,
+        ) -> Result<(), JiraError> {
+            self.0.store(tenant, purpose, secret)
+        }
+        fn load(
+            &self,
+            tenant: &TenantKey,
+            purpose: rusty_jira_credentials::CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            self.0.load(tenant, purpose)
+        }
+        fn delete(
+            &self,
+            _: &TenantKey,
+            _: rusty_jira_credentials::CredentialPurpose,
+        ) -> Result<(), JiraError> {
+            Err(JiraError::Credential("secret service locked".into()))
+        }
+    }
+
+    #[gpui::test]
+    fn the_settings_purge_button_asks_before_signing_out(cx: &mut TestAppContext) {
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let mut demo = DemoWorkspace::open_with_credentials(cx, credentials.clone());
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let live_tenant = demo.read(|view| {
+            view.connection
+                .as_ref()
+                .map(|c| c.site.tenant_key())
+                .expect("connected")
+        });
+        let token_kept = |credentials: &InMemoryCredentialStore| {
+            rusty_jira_credentials::CredentialStore::load(
+                credentials,
+                &live_tenant,
+                rusty_jira_credentials::CredentialPurpose::JiraApiToken,
+            )
+            .expect("load token")
+            .is_some()
+        };
+        assert!(token_kept(&credentials), "connecting stores the token");
+        assert!(
+            !demo
+                .storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty(),
+            "connecting caches the site's projects"
+        );
+
+        demo.press("secondary-,");
+        click(&mut demo, "purge-signout".to_owned());
+        assert!(demo.cx.has_pending_prompt(), "the button asks first");
+        demo.cx.simulate_prompt_answer("Cancel");
+        demo.cx.run_until_parked();
+
+        assert!(token_kept(&credentials), "Cancel keeps the token");
+        assert!(
+            !demo
+                .storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty(),
+            "Cancel keeps the cache"
+        );
+        assert!(
+            demo.read(|view| view.connection.as_ref().is_some_and(|c| !c.is_demo)),
+            "Cancel stays on the site"
+        );
+
+        demo.press("secondary-,");
+        click(&mut demo, "purge-signout".to_owned());
+        demo.cx.simulate_prompt_answer("Sign Out & Purge");
+        wait_for_demo_loaded(&mut demo);
+
+        assert!(!token_kept(&credentials), "confirming deletes the token");
+        assert!(
+            demo.storage
+                .list_projects(&live_tenant)
+                .expect("projects")
+                .is_empty(),
+            "confirming purges the cache"
+        );
+    }
+
+    #[gpui::test]
+    fn signing_out_with_a_locked_keyring_still_leaves_the_site(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_credentials(
+            cx,
+            Arc::new(DeleteFailingCredentialStore(InMemoryCredentialStore::new())),
+        );
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+
+        sign_out(&mut demo);
+        wait_for_demo_loaded(&mut demo);
+
+        assert_eq!(non_demo_state(&mut demo), Vec::<String>::new());
+        let error = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(error.contains("may remain"), "{error}");
+    }
+
+    #[gpui::test]
+    fn a_detail_load_started_before_a_site_switch_is_discarded(cx: &mut TestAppContext) {
+        const DELAY: Duration = Duration::from_millis(600);
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let first = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                other_issue_delay: DELAY,
+                ..Default::default()
+            },
+        );
+        // The second site lists nothing, so no issue of its own opens over the late one.
+        let second = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &first);
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(IssueKey::new(LIVE_OTHER_ISSUE), None, window, cx)
+        });
+        wait_for_request_naming(&demo, &first, LIVE_OTHER_ISSUE);
+
+        connect_from_settings(&mut demo, &second);
+        // Long enough for the first site's late answer to have been delivered.
+        let deadline = Instant::now() + DELAY * 3;
+        while Instant::now() < deadline {
+            demo.cx.run_until_parked();
+            let shown = demo.read(|view| {
+                view.active_detail
+                    .as_ref()
+                    .map(|d| d.issue.key.as_str().to_owned())
+            });
+            assert_eq!(
+                shown, None,
+                "the first site's issue was shown after switching"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(demo.read(|view| view.open_tabs.is_empty()));
+        assert_eq!(demo.read(|view| view.busy_label.clone()), None);
+    }
+
+    /// Waits until the write held back by `gate` has finished, however it ended.
+    fn release_and_settle(demo: &mut DemoWorkspace, gate: &tokio::sync::Semaphore) {
+        let before = demo.read(|view| view.stale_writes_dropped);
+        gate.add_permits(1);
+        demo.run_until("the held write to finish", move |view| {
+            view.stale_writes_dropped > before
+                || view.toast_banner.is_some()
+                || view.error_banner.is_some()
+        });
+    }
+
+    /// A write to a demo issue, held until after connecting to a live site, is neither sent
+    /// there nor reported on the live workspace.
+    fn held_demo_write_across_connecting(
+        cx: &mut TestAppContext,
+        submit: impl FnOnce(&mut DemoWorkspace, &IssueKey),
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        let gate = hold_writes(&mut demo);
+        submit(&mut demo, &a);
+        assert_eq!(writes_sent(&mut demo), 1);
+
+        connect_from_settings(&mut demo, &server);
+        demo.update(|view| {
+            view.toast_banner = None;
+            view.error_banner = None;
+        });
+        release_and_settle(&mut demo, &gate);
+
+        assert_eq!(
+            requests_naming(&demo, &server, a.as_str()),
+            0,
+            "nothing about {a} reaches the live site"
+        );
+        assert_eq!(demo.read(|view| view.toast_banner.clone()), None);
+        assert_eq!(demo.read(|view| view.error_banner.clone()), None);
+        assert_eq!(demo.read(|view| view.stale_writes_dropped), 1);
+        assert!(demo.read(|view| view.open_tabs.iter().all(|t| t.key != a)));
+    }
+
+    #[gpui::test]
+    fn a_comment_held_across_connecting_is_not_sent_or_shown(cx: &mut TestAppContext) {
+        held_demo_write_across_connecting(cx, |demo, _| {
+            type_comment(demo, "Meant for the demo");
+            demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_save_held_across_connecting_is_not_sent_or_shown(cx: &mut TestAppContext) {
+        held_demo_write_across_connecting(cx, |demo, _| {
+            let baseline = demo.read(|view| {
+                view.active_detail
+                    .as_ref()
+                    .map(|d| d.issue.clone())
+                    .expect("loaded")
+            });
+            let patch = IssuePatch {
+                summary: Some("Meant for the demo".into()),
+                ..Default::default()
+            };
+            demo.update_in(|view, window, cx| {
+                view.submit_issue_patch(baseline, patch, false, window, cx)
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_transition_held_across_connecting_is_not_sent_or_shown(cx: &mut TestAppContext) {
+        held_demo_write_across_connecting(cx, |demo, a| {
+            let transition = simple_transition(demo);
+            let key = a.clone();
+            demo.update_in(|view, window, cx| {
+                view.execute_transition_request(
+                    demo_site(),
+                    key,
+                    transition_request(&transition),
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_comment_answered_after_signing_out_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                comment_delay: Duration::from_millis(600),
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+        type_comment(&mut demo, "Posted just before signing out");
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+        while demo
+            .runtime
+            .block_on(server.received_requests())
+            .unwrap_or_default()
+            .iter()
+            .all(|r| r.method.as_str() != "POST" || !r.url.path().ends_with("/comment"))
+        {
+            assert!(Instant::now() < deadline, "the comment was not sent");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        sign_out(&mut demo);
+        wait_for_demo_loaded(&mut demo);
+        demo.update(|view| {
+            view.toast_banner = None;
+            view.error_banner = None;
+        });
+        demo.run_until("the late comment result", |view| {
+            view.stale_writes_dropped > 0
+                || view.toast_banner.is_some()
+                || view.error_banner.is_some()
+        });
+
+        assert_eq!(demo.read(|view| view.toast_banner.clone()), None);
+        assert_eq!(demo.read(|view| view.error_banner.clone()), None);
+        assert_eq!(non_demo_state(&mut demo), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn a_releases_load_started_before_a_site_switch_is_discarded(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        const DELAY: Duration = Duration::from_millis(600);
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/ARCH/versions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([{ "id": "1", "name": "Live 1.0" }]))
+                        .set_delay(DELAY),
+                )
+                .mount(&server),
+        );
+        connect_from_settings(&mut demo, &server);
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("ARCH"), window, cx));
+        wait_for_request_naming(&demo, &server, "versions");
+
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        wait_for_demo_loaded(&mut demo);
+        let deadline = Instant::now() + DELAY * 3;
+        while Instant::now() < deadline {
+            demo.cx.run_until_parked();
+            let versions = demo.read(|view| view.releases_state.versions.len());
+            assert_eq!(
+                versions, 0,
+                "the live site's releases were shown in the demo"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            demo.read(|view| view.releases_state.project_key.clone()),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn connecting_to_another_site_drops_the_previous_sites_prompts_and_screens(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let first = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        // The second site lists nothing, so opening one of its issues cannot reset the
+        // inspector instead.
+        let second = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &first);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+        demo.update(|view| {
+            let issue = view
+                .active_detail
+                .as_ref()
+                .map(|d| d.issue.clone())
+                .expect("loaded");
+            view.releases_state.project_key = Some(ProjectKey::new("ARCH"));
+            view.hierarchy_state.project_key = Some(ProjectKey::new("ARCH"));
+            view.conflict_state = Some(ConflictState {
+                baseline: issue.clone(),
+                patch: IssuePatch::default(),
+                fields: vec!["summary".into()],
+                message: "Another user updated these fields on Jira".into(),
+            });
+            view.pending_transition = Some(PendingTransitionPrompt {
+                site_id: issue.site_id.clone(),
+                issue_key: issue.key.clone(),
+                transition: Transition {
+                    id: TransitionId::new("21"),
+                    name: "Start".into(),
+                    to_status: issue.status.clone(),
+                    has_screen: false,
+                    fields: BTreeMap::new(),
+                },
+                fields: Vec::new(),
+                blocked: Vec::new(),
+                choices: BTreeMap::new(),
+                text_inputs: BTreeMap::new(),
+                error: None,
+            });
+        });
+
+        connect_from_settings(&mut demo, &second);
+
+        demo.read(|view| {
+            assert!(view.conflict_state.is_none(), "conflict kept");
+            assert!(view.pending_transition.is_none(), "transition prompt kept");
+            assert!(view.open_tabs.is_empty(), "tabs kept");
+            assert!(view.active_detail.is_none(), "issue kept");
+            assert!(view.issues.is_empty(), "rows kept");
+            assert_eq!(view.releases_state.project_key, None, "Releases kept");
+            assert_eq!(view.hierarchy_state.project_key, None, "Hierarchy kept");
+        });
     }
 }
