@@ -303,6 +303,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A later page that repeats an issue already listed no longer adds it twice.
   - Sync or Full resync while a sync is running is not started; the status bar says a sync is
     already running.
+- Issue list, Recent, Favourites and Hierarchy fixes
+  ([#84](https://github.com/bovinemagnet/rusty-jira/issues/84)):
+  - The list density (Compact or Comfortable) is saved with the other workspace preferences,
+    so it survives a restart.
 
 ### Security
 

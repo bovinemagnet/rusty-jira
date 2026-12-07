@@ -3808,6 +3808,35 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Switches the issue list between compact and comfortable rows and stores the choice in
+    /// the tenant's preferences, keeping the rest of them. The save is a write, so it is left
+    /// to finish rather than superseded.
+    fn toggle_density(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.density = match self.density {
+            ListDensity::Compact => ListDensity::Comfortable,
+            ListDensity::Comfortable => ListDensity::Compact,
+        };
+        let density = self.density;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            let mut prefs = svc.load_preferences().await?;
+            prefs.density = density;
+            svc.save_preferences(&prefs).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "density preference was not saved");
+                    this.record_error("The list density preference could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn on_refresh(&mut self, _: &RefreshWorkspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open() {
             return;
@@ -5222,6 +5251,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("density-toggle")
+                                    .debug_selector(|| "density-toggle".to_owned())
                                     .h(px(26.0))
                                     .px_2()
                                     .rounded(px(6.0))
@@ -5235,12 +5265,8 @@ impl WorkspaceView {
                                     } else {
                                         "Comfortable"
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.density = match this.density {
-                                            ListDensity::Compact => ListDensity::Comfortable,
-                                            ListDensity::Comfortable => ListDensity::Compact,
-                                        };
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_density(window, cx);
                                     })),
                             ),
                     )
@@ -12532,6 +12558,31 @@ mod tests {
         assert!(demo.read(|view| view.sidebar_collapsed));
         assert!(!rendered(&mut demo, "workspace-sidebar"));
         rail_bounds(&mut demo, "start-up with a closed panel");
+    }
+
+    #[gpui::test]
+    fn a_density_change_survives_a_restart(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(demo.read(|view| view.density), ListDensity::Compact);
+
+        click(&mut demo, "density-toggle".to_owned());
+        assert_eq!(demo.read(|view| view.density), ListDensity::Comfortable);
+        stored_preferences_when(&mut demo, "the comfortable density to be stored", |prefs| {
+            prefs.density == ListDensity::Comfortable
+        });
+
+        // A restart boots a new service on the same cache.
+        let storage = demo.storage.clone();
+        drop(demo);
+        let runtime = DemoWorkspace::runtime(cx);
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let mut restarted = DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {});
+        wait_for_workspace_loaded(&mut restarted);
+        assert_eq!(
+            restarted.read(|view| view.density),
+            ListDensity::Comfortable
+        );
     }
 
     #[test]
