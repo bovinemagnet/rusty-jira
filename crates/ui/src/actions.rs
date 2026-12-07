@@ -371,6 +371,46 @@ mod tests {
         });
     }
 
+    /// Shortcut text shown in the UI names Cmd/Ctrl through [`shortcut_label`], never as a
+    /// literal. A rendered check cannot catch a literal on Linux or Windows, where
+    /// `shortcut_label` also says Ctrl, so the crate's production source is scanned instead:
+    /// every file under `src`, without comments or its test module, and without the one arm of
+    /// `shortcut_label` that names the key.
+    #[test]
+    fn no_ui_text_names_the_secondary_key_except_shortcut_label() {
+        // Built at run time so this test's own source does not hold the word it looks for.
+        let needle = ["C", "trl"].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<_> = std::fs::read_dir(&src)
+            .map(|dir| dir.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.retain(|p| p.extension().is_some_and(|ext| ext == "rs"));
+        assert!(files.len() > 5, "the scan found the source files");
+        let mut found = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            let production = production
+                .split("#[cfg(test)]\npub(crate) mod tests")
+                .next()
+                .unwrap_or("");
+            for (n, line) in production.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with("\"secondary\" =>") {
+                    continue;
+                }
+                if line.contains(&needle) {
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, code));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "hard-coded key names:\n{}",
+            found.join("\n")
+        );
+    }
+
     #[test]
     fn full_resync_is_bound_to_secondary_shift_r_in_the_workspace() {
         let bound: Vec<(&str, &str)> = default_bindings()

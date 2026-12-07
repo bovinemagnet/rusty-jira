@@ -9,7 +9,7 @@
 use crate::actions::*;
 use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
-use crate::help::{HELP_SECTIONS, HelpLine};
+use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
@@ -4095,8 +4095,7 @@ impl WorkspaceView {
                                 .text_color(pal.text_muted)
                                 .child("Search issues, keys, commands…"),
                         )
-                        .child(kbd_cap("Ctrl", pal, &mono))
-                        .child(kbd_cap("K", pal, &mono)),
+                        .children(kbd_caps("secondary-k", pal, &mono)),
                 ),
             )
             // Right: Content Search, Sync, Settings, Offline, Theme, User Initials
@@ -5521,7 +5520,10 @@ impl WorkspaceView {
                         .justify_center()
                         .text_size(px(13.0))
                         .text_color(pal.text_muted)
-                        .child("Select a ticket or press Ctrl+K to jump by key."),
+                        .child(format!(
+                            "Select a ticket or press {} to jump by key.",
+                            shortcut_label("secondary-k")
+                        )),
                 )
                 .into_any_element();
         };
@@ -6042,8 +6044,7 @@ impl WorkspaceView {
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(kbd_cap("Ctrl", pal, &mono))
-                                        .child(kbd_cap("Enter", pal, &mono))
+                                        .children(kbd_caps("secondary-enter", pal, &mono))
                                         .child(
                                             div()
                                                 .id("submit-comment-btn")
@@ -6667,7 +6668,10 @@ impl WorkspaceView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child("Save (Ctrl+S)")
+                                            .child(format!(
+                                                "Save ({})",
+                                                shortcut_label("secondary-s")
+                                            ))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_active_edits(false, window, cx);
                                             })),
@@ -7138,9 +7142,7 @@ impl WorkspaceView {
                                 format!("Search content for “{trimmed_q}”")
                             }),
                     )
-                    .child(kbd_cap("Ctrl", pal, &mono))
-                    .child(kbd_cap("Shift", pal, &mono))
-                    .child(kbd_cap("F", pal, &mono)),
+                    .children(kbd_caps("secondary-shift-f", pal, &mono)),
             );
 
         let ql = trimmed_q.to_lowercase();
@@ -8364,7 +8366,7 @@ impl WorkspaceView {
                     HelpLine::Text(text) => div()
                         .text_size(px(12.5))
                         .text_color(pal.text_secondary)
-                        .child(text)
+                        .child(help_text(text))
                         .into_any_element(),
                     HelpLine::Link { label, url } => div()
                         .id("help-link-api-token")
@@ -9049,6 +9051,15 @@ fn caption_label(text: &str, pal: &Palette) -> AnyElement {
         .text_color(pal.text_caption)
         .child(text.to_owned())
         .into_any_element()
+}
+
+/// One key cap for each key of the shortcut `keys` (as in the binding table), named as the
+/// platform names them: `Ctrl` `K`, or `Cmd` `K` on macOS.
+fn kbd_caps(keys: &str, pal: &Palette, mono: &SharedString) -> Vec<AnyElement> {
+    shortcut_label(keys)
+        .split('+')
+        .map(|key| kbd_cap(key, pal, mono))
+        .collect()
 }
 
 fn kbd_cap(text: &str, pal: &Palette, mono: &SharedString) -> AnyElement {
