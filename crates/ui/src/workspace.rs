@@ -412,6 +412,10 @@ pub struct WorkspaceView {
     /// service has switched, as when its cache cannot be written.
     #[cfg(test)]
     demo_seed_fails: bool,
+    /// When set, saving a view or a cache policy fails with a storage error before the service
+    /// is called, as when the cache database cannot be written.
+    #[cfg(test)]
+    local_saves_fail: bool,
 }
 
 impl WorkspaceView {
@@ -729,6 +733,8 @@ impl WorkspaceView {
             stale_restores_dropped: 0,
             #[cfg(test)]
             demo_seed_fails: false,
+            #[cfg(test)]
+            local_saves_fail: false,
         };
 
         view.bootstrap_load(None, window, cx);
@@ -8139,6 +8145,9 @@ impl WorkspaceView {
     }
 
     /// Saves the JQL typed in the query bar as a view named in the view-name field.
+    ///
+    /// The sidebar lists the view, and the name field is cleared, only once the service has
+    /// stored it. A failed save is reported and leaves what was typed, so it can be retried.
     fn save_view_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.save_view_name_input.read(cx).value().trim().to_owned();
         let jql = self.jql_input.read(cx).value().trim().to_owned();
@@ -8147,9 +8156,17 @@ impl WorkspaceView {
         }
         let session = self.session_generation;
         let svc = self.service.clone();
+        #[cfg(test)]
+        let save_fails = self.local_saves_fail;
         let h = self.run_tokio(async move {
-            let _ = svc.save_view(&name, &jql, None).await;
-            svc.list_saved_views().await.unwrap_or_default()
+            #[cfg(test)]
+            if save_fails {
+                return Err(JiraError::Storage(
+                    "the cache database could not be written".into(),
+                ));
+            }
+            svc.save_view(&name, &jql, None).await?;
+            svc.list_saved_views().await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = h.await;
@@ -8158,13 +8175,21 @@ impl WorkspaceView {
                     this.drop_stale_write();
                     return;
                 }
-                let Some(views) = this.task_output(joined) else {
+                let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                this.saved_views = views;
-                this.save_view_name_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                this.toast_banner = Some("Saved search view.".into());
+                match res {
+                    Ok(views) => {
+                        this.saved_views = views;
+                        this.save_view_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.toast_banner = Some("Saved search view.".into());
+                    }
+                    Err(e) => this.record_error(format!(
+                        "The view could not be saved. {}",
+                        e.actionable_message()
+                    )),
+                }
                 cx.notify();
             });
         })
@@ -8172,14 +8197,15 @@ impl WorkspaceView {
     }
 
     /// Applies the cache policy picked in Settings to the active site.
+    ///
+    /// Settings shows the policy, and the next connection uses it, only once the service has
+    /// stored it. A failed save is reported and the control keeps the policy it showed before.
     fn choose_cache_policy(
         &mut self,
         target: CachePolicy,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_cache_policy = target;
-        self.picked_cache_policy = Some(target);
         let cfg = CacheConfig {
             policy: target,
             allow_offline_reads: self.settings_allow_offline,
@@ -8187,9 +8213,17 @@ impl WorkspaceView {
         };
         let session = self.session_generation;
         let svc = self.service.clone();
+        #[cfg(test)]
+        let save_fails = self.local_saves_fail;
         let h = self.run_tokio(async move {
-            let _ = svc.update_cache_config(cfg).await;
-            svc.index_coverage().await.ok()
+            #[cfg(test)]
+            if save_fails {
+                return Err(JiraError::Storage(
+                    "the cache database could not be written".into(),
+                ));
+            }
+            svc.update_cache_config(cfg).await?;
+            Ok::<_, JiraError>(svc.index_coverage().await.ok())
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = h.await;
@@ -8198,11 +8232,21 @@ impl WorkspaceView {
                     this.drop_stale_write();
                     return;
                 }
-                let Some(cov) = this.task_output(joined) else {
+                let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                this.coverage = cov;
-                this.toast_banner = Some(format!("Cache policy: {target:?}"));
+                match res {
+                    Ok(cov) => {
+                        this.settings_cache_policy = target;
+                        this.picked_cache_policy = Some(target);
+                        this.coverage = cov;
+                        this.toast_banner = Some(format!("Cache policy: {target:?}"));
+                    }
+                    Err(e) => this.record_error(format!(
+                        "The cache policy could not be saved. {}",
+                        e.actionable_message()
+                    )),
+                }
                 cx.notify();
             });
         })
@@ -15700,6 +15744,98 @@ mod tests {
             .read(|view| view.error_banner.clone())
             .unwrap_or_default();
         assert!(error.contains("demo workspace"), "{error}");
+    }
+
+    // -------------------------------------------------------------------------
+    // Saves shown only once the service confirms them (issue #28)
+    // -------------------------------------------------------------------------
+
+    /// Runs GPUI tasks until a save started by `start` has reported back, by error or by toast.
+    fn start_failing_save(
+        demo: &mut DemoWorkspace,
+        start: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+    ) {
+        demo.update(|view| {
+            view.local_saves_fail = true;
+            view.error_banner = None;
+            view.toast_banner = None;
+        });
+        demo.update_in(start);
+        demo.run_until("the save to report back", |view| {
+            view.error_banner.is_some() || view.toast_banner.is_some()
+        });
+    }
+
+    #[gpui::test]
+    fn a_cache_policy_that_cannot_be_saved_is_reported_and_the_control_reverts(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let (shown, picked) =
+            demo.read(|view| (view.settings_cache_policy, view.picked_cache_policy));
+        let tenant = demo
+            .read(|view| view.connection.as_ref().map(|c| c.site.tenant_key()))
+            .expect("the demo is connected");
+        assert_ne!(shown, CachePolicy::FullSelectedProjects);
+
+        start_failing_save(&mut demo, |view, window, cx| {
+            view.choose_cache_policy(CachePolicy::FullSelectedProjects, window, cx)
+        });
+
+        demo.read(|view| {
+            let error = view.error_banner.as_deref().unwrap_or_default();
+            assert!(error.contains("cache policy"), "{error:?}");
+            assert_eq!(
+                view.toast_banner, None,
+                "the failed save was shown as saved"
+            );
+            assert_eq!(
+                view.settings_cache_policy, shown,
+                "the control kept the failed pick"
+            );
+            assert_eq!(
+                view.picked_cache_policy, picked,
+                "the failed pick would be used for the next connection"
+            );
+        });
+        assert_eq!(stored_policy(&demo, &tenant), Some(shown));
+    }
+
+    #[gpui::test]
+    fn a_view_that_cannot_be_saved_is_not_listed_and_keeps_what_was_typed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.save_view_name_input
+                .update(cx, |s, cx| s.set_value("Not saved", window, cx));
+            view.jql_input
+                .update(cx, |s, cx| s.set_value("project = ARCH", window, cx));
+        });
+        let listed = demo.read(|view| view.saved_views.clone());
+
+        start_failing_save(&mut demo, |view, window, cx| {
+            view.save_view_from_inputs(window, cx)
+        });
+
+        let typed = demo.cx.update(|_, cx| {
+            demo.view
+                .read(cx)
+                .save_view_name_input
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        demo.read(|view| {
+            let error = view.error_banner.as_deref().unwrap_or_default();
+            assert!(error.contains("view could not be saved"), "{error:?}");
+            assert_eq!(
+                view.toast_banner, None,
+                "the failed save was shown as saved"
+            );
+            assert_eq!(view.saved_views, listed, "the sidebar changed");
+        });
+        assert_eq!(typed, "Not saved", "the name typed was cleared");
     }
 
     // -------------------------------------------------------------------------

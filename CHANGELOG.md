@@ -215,6 +215,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   resync removes the project on screen, the workspace moves to the first project left, or My
   Work, and says why
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
+- A cache policy or saved view that could not be stored is no longer shown as saved
+  ([#28](https://github.com/bovinemagnet/rusty-jira/issues/28)). Settings shows a picked policy,
+  and the next connection uses it, only once it has been stored; if storing fails, the error is
+  shown and Settings keeps the previous policy. A view is listed in the sidebar only once it has
+  been stored; if storing fails, the error is shown and the name typed is kept for a retry.
 
 ### Security
 
