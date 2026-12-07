@@ -52,6 +52,8 @@ zeroize = { version = "1", features = ["derive"] }
 
 # HTTP & Auth & Storage
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+# Only to recognise TLS failures inside reqwest errors; reqwest selects the provider.
+rustls = { version = "0.23", default-features = false }
 rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 secrecy = { version = "0.10", features = ["serde"] }

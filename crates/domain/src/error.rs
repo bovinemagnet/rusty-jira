@@ -39,6 +39,11 @@ pub enum JiraError {
     #[error("Jira refused the request (HTTP {status}): {message}")]
     ClientError { status: u16, message: String },
 
+    /// The secure (TLS) connection to Jira could not be set up, for example because the site's
+    /// certificate was not accepted. Nothing was sent, and repeating the request will not help.
+    #[error("Secure connection to Jira failed: {0}")]
+    Tls(String),
+
     #[error(
         "Jira may have applied the change, but the outcome is unknown; refresh before retrying: {0}"
     )]
@@ -111,6 +116,9 @@ impl JiraError {
             Self::ClientError { status, message } => format!(
                 "Jira refused the request (HTTP {status}): {message}. Repeating it will not help; refresh and check what was asked."
             ),
+            Self::Tls(msg) => format!(
+                "Could not set up a secure connection to Jira ({msg}). Nothing was sent. Check the site address; a proxy, firewall or sign-in page on this network may be intercepting HTTPS."
+            ),
             Self::AmbiguousMutation(msg) => format!(
                 "Jira may have applied the change, but the outcome is unknown ({msg}). Refresh the ticket to check whether it was applied before retrying."
             ),
@@ -164,6 +172,7 @@ mod tests {
                 status: 409,
                 message: "x".into(),
             },
+            JiraError::Tls("x".into()),
             JiraError::Conflict {
                 message: "x".into(),
                 fields: Vec::new(),

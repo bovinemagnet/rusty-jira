@@ -287,6 +287,14 @@ impl JiraCloudClient {
             // A failure to build the request or to connect means nothing reached Jira.
             // Any later failure (timeout, reset, closed connection) may follow delivery.
             let never_sent = e.is_builder() || e.is_connect();
+            // A handshake that fails while connecting (an untrusted certificate, or something
+            // other than Jira answering) is not a network outage and repeating it will not help.
+            // A TLS error after connecting is left to the rules below, as delivery is unknown.
+            if e.is_connect()
+                && let Some(reason) = tls_failure(&e)
+            {
+                return JiraError::Tls(reason);
+            }
             if is_mutation && !never_sent {
                 let cause = if e.is_timeout() {
                     "timed out"
@@ -800,6 +808,46 @@ impl JiraGateway for JiraCloudClient {
 /// is left out because connection errors can name the host too.
 fn transport_failure(e: reqwest::Error) -> String {
     e.without_url().to_string()
+}
+
+/// Describes a TLS failure found anywhere in `err`'s cause chain, or `None` if there is none.
+///
+/// The transport wraps the rustls error in `io::Error`s, whose `source()` skips the wrapped
+/// error, so those are opened with `get_ref()`. Only fixed phrases are returned: rustls's own
+/// text can name the host the certificate was presented for.
+fn tls_failure(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(describe_tls_error(tls));
+        }
+        current = match e.downcast_ref::<std::io::Error>() {
+            Some(io) => match io.get_ref() {
+                Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+                None => std::error::Error::source(io),
+            },
+            None => e.source(),
+        };
+    }
+    None
+}
+
+fn describe_tls_error(err: &rustls::Error) -> String {
+    use rustls::CertificateError as C;
+    let rustls::Error::InvalidCertificate(cert) = err else {
+        return "the TLS handshake failed".to_owned();
+    };
+    let reason = match cert {
+        C::Expired | C::ExpiredContext { .. } => "it has expired",
+        C::NotValidYet | C::NotValidYetContext { .. } => "it is not valid yet",
+        C::UnknownIssuer => "it is not signed by a trusted authority",
+        C::NotValidForName | C::NotValidForNameContext { .. } => {
+            "it does not match the site address"
+        }
+        C::Revoked => "it has been revoked",
+        _ => "it is not valid",
+    };
+    format!("the site's certificate was not accepted: {reason}")
 }
 
 fn map_http_error(
@@ -2059,6 +2107,87 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         for leaked in ["127.0.0.1", &port.to_string(), "http", "SECRETKEY-77"] {
             assert!(!message.contains(leaked), "{leaked} in {message:?}");
         }
+    }
+
+    /// Starts a plain TCP listener that answers every connection at once with a plaintext
+    /// HTTP response, so a TLS client fails its handshake. Returns an `https://` origin for it
+    /// and a count of the connections it accepted.
+    fn start_plaintext_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+            }
+        });
+        (format!("https://{addr}"), accepted)
+    }
+
+    #[tokio::test]
+    async fn tls_failure_on_a_read_is_not_retried_and_is_reported_distinctly() {
+        use std::sync::atomic::Ordering;
+
+        let (origin, accepted) = start_plaintext_listener();
+        let err = test_client(&origin)
+            .issue("ARCH-1")
+            .await
+            .expect_err("the handshake fails");
+        let JiraError::Tls(message) = &err else {
+            panic!("expected a TLS failure, got {err:?}");
+        };
+        assert!(!err.is_retryable_read());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "sent once");
+        let port = origin.rsplit(':').next().unwrap_or_default();
+        for leaked in ["127.0.0.1", port, "ARCH-1"] {
+            assert!(!message.contains(leaked), "{leaked} in {message:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_failure_on_a_mutation_is_not_ambiguous() {
+        use std::sync::atomic::Ordering;
+
+        // The handshake fails before any request bytes are written, so nothing reached Jira.
+        let (origin, accepted) = start_plaintext_listener();
+        let comment = test_client(&origin)
+            .add_comment("ARCH-1", json!({"type": "doc"}))
+            .await;
+        assert!(matches!(comment, Err(JiraError::Tls(_))), "{comment:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn certificate_errors_are_recognised_inside_wrapped_io_errors() {
+        use rustls::CertificateError;
+        use std::io::{Error, ErrorKind};
+
+        // The shape hyper-util and tokio-rustls give a handshake failure: io errors wrapping
+        // the rustls error, whose `source()` skips the inner error.
+        let wrapped = |e: rustls::Error| Error::other(Error::new(ErrorKind::InvalidData, e));
+        let cases = [
+            (CertificateError::UnknownIssuer, "trusted authority"),
+            (CertificateError::Expired, "expired"),
+            (CertificateError::NotValidForName, "site address"),
+            (CertificateError::Revoked, "revoked"),
+        ];
+        for (cert, expected) in cases {
+            let err = wrapped(rustls::Error::InvalidCertificate(cert));
+            let message = tls_failure(&err).unwrap_or_default();
+            assert!(message.contains("certificate"), "{message:?}");
+            assert!(message.contains(expected), "{message:?}");
+        }
+        let handshake = wrapped(rustls::Error::HandshakeNotComplete);
+        assert!(tls_failure(&handshake).is_some_and(|m| !m.contains("certificate")));
+
+        let refused = Error::new(ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(tls_failure(&refused), None);
     }
 
     #[tokio::test]

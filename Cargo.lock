@@ -6209,6 +6209,7 @@ dependencies = [
  "chrono",
  "rand 0.9.5",
  "reqwest",
+ "rustls",
  "rusty-jira-credentials",
  "rusty-jira-domain",
  "serde",

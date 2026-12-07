@@ -10,6 +10,7 @@ base64.workspace = true
 chrono.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 rusty-jira-credentials.workspace = true
 rusty-jira-domain.workspace = true
 serde.workspace = true

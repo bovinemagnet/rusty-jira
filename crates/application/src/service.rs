@@ -2565,8 +2565,9 @@ mod tests {
             status: 409,
             message: "conflict".into(),
         };
+        let untrusted = JiraError::Tls("certificate".into());
 
-        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 14] = [
+        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 15] = [
             (Ok(()), &offline_ok, Live),
             (Ok(()), &disabled, Live),
             (Err(&refused), &offline_ok, OfflineOnCachedSite),
@@ -2581,6 +2582,7 @@ mod tests {
             (Err(&keyring), &offline_ok, Demo),
             (Err(&not_found), &offline_ok, Demo),
             (Err(&refused_request), &offline_ok, Demo),
+            (Err(&untrusted), &offline_ok, Demo),
         ];
         for (verified, config, expected) in cases {
             assert_eq!(
@@ -2674,6 +2676,53 @@ mod tests {
             .expect("cached projects");
         assert_eq!(source, DataSource::LocalCache);
         assert!(projects.iter().any(|p| p.key.as_str() == "ARCH"));
+    }
+
+    /// An `https://` origin whose listener answers in plaintext, so the TLS handshake fails.
+    fn plaintext_tls_origin() -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+            }
+        });
+        format!("https://{addr}")
+    }
+
+    #[tokio::test]
+    async fn tls_failure_is_reported_not_replaced_by_the_cache() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, creds, _) = connect_live(&server).await;
+        let connected = svc.connection_snapshot().await.site;
+        drop(svc);
+        // The site now presents something that is not a trusted TLS server, as behind an
+        // intercepting proxy: this is not an outage, so the cache must not stand in for Jira.
+        storage
+            .upsert_account_site(&AccountSite {
+                base_url: plaintext_tls_origin(),
+                ..connected
+            })
+            .expect("move the site");
+
+        let restarted = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("restart");
+        let outcome = restarted.restore_saved_site().await;
+        assert!(
+            matches!(
+                outcome,
+                StartupOutcome::Unavailable {
+                    error: JiraError::Tls(_),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(restarted.connection_snapshot().await.is_demo);
     }
 
     #[tokio::test]
