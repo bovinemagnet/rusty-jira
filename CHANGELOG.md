@@ -224,6 +224,31 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   versions' bars sit in consecutive rows inside the timeline. Dates at the very limits of the
   calendar no longer crash the view
   ([#30](https://github.com/bovinemagnet/rusty-jira/issues/30)).
+- A 4xx answer from Jira other than 400, 401, 403, 404, 408, 425 or 429 (for example 405, 409,
+  410 or 422) is no longer treated as a temporary failure and sent three times: it is reported
+  once as a refused request with Jira's message. A TLS failure, such as a certificate that is
+  not accepted, is no longer retried or reported as a network error: it is reported as a secure
+  connection failure, and at startup the saved site is not opened offline in its place. A
+  comment, history or assignable-user page with a deleted or anonymised user no longer fails
+  as a whole: a user without a name shows as "Former user", and an assignable user without an
+  account id is left out. A `null` where Jira may leave a field out, such as `allowedValues`,
+  now reads as empty, and an issue link whose outward side is `null` keeps its inward issue
+  ([#24](https://github.com/bovinemagnet/rusty-jira/issues/24)).
+- Jira's answers are no longer read without limit. A response over 32 MiB, counted after
+  decompression, is abandoned as soon as it passes the limit and reported once as too large,
+  not retried; a small compressed answer that expands past the limit is stopped too. Error
+  answers are read only far enough to find Jira's message. No more than the configured number
+  of answers (6 by default) are downloaded at once, as each request now keeps its place until
+  its answer has been read. An edit that changes the assignee and other fields is sent to Jira
+  as one request, so it is applied whole or not at all; changing only the assignee still uses
+  Jira's assign request, which needs only the Assign Issues permission. A `Retry-After` from
+  Jira is now waited for with up to a second of random delay added, so clients do not all
+  retry at once, and one over 30 seconds is not waited for at all: the read reports the rate
+  limit at once instead of retrying before the time Jira gave, and says when to try again
+  rather than claiming to be retrying. A comment now records its
+  issue's id from Jira's answer, not the issue key, and issues read from Jira no longer claim
+  that every action is permitted
+  ([#67](https://github.com/bovinemagnet/rusty-jira/issues/67)).
 - Local search is bounded, splits words as the index does, and ranks before it limits
   ([#72](https://github.com/bovinemagnet/rusty-jira/issues/72)):
   - Only the first 256 characters and 16 terms of a query are searched, so a pasted wall of
