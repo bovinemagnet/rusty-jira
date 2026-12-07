@@ -209,21 +209,19 @@ impl SqliteStorage {
         // Run embedded migration idempotently and verify FTS5 support.
         conn.execute_batch(MIGRATION_0001)
             .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
-        // Safe idempotent upgrade for pre-existing local databases adding fix_versions_json
-        let _ = conn.execute(
+        // Columns added after the first release, for databases created before them.
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
-        // Same for last_reconciled_at; it fails harmlessly once the column exists.
-        let _ = conn.execute(
+        )?;
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
-            [],
-        );
-        // And for last_used_at.
-        let _ = conn.execute(
+        )?;
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
-            [],
-        );
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
             params![Utc::now().to_rfc3339()],
@@ -351,8 +349,8 @@ impl SqliteStorage {
                 serde_json::from_str(&auth_json).map_err(|e| JiraError::Storage(e.to_string()))?;
             let cache_config: CacheConfig =
                 serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
-            let created_at = parse_rfc3339(&created_str);
-            let last_used_at = used_str.as_deref().map(parse_rfc3339);
+            let created_at = parse_rfc3339(&created_str)?;
+            let last_used_at = used_str.as_deref().map(parse_rfc3339).transpose()?;
             out.push((
                 AccountSite {
                     account_id: AccountId::new(acc),
@@ -871,7 +869,7 @@ impl SqliteStorage {
             )
             .optional()
             .map_err(|e| JiraError::Storage(format!("read reconcile time: {e}")))?;
-        Ok(raw.flatten().map(|s| parse_rfc3339(&s)))
+        raw.flatten().map(|s| parse_rfc3339(&s)).transpose()
     }
 
     // -------------------------------------------------------------------------
@@ -1023,9 +1021,9 @@ impl SqliteStorage {
                 issue_id: IssueId::new(iid),
                 author,
                 body_adf,
-                created_at: parse_rfc3339(&created),
-                updated_at: parse_rfc3339(&updated),
-                fetched_at: parse_rfc3339(&fetched),
+                created_at: parse_rfc3339(&created)?,
+                updated_at: parse_rfc3339(&updated)?,
+                fetched_at: parse_rfc3339(&fetched)?,
             });
         }
         Ok(out)
@@ -1363,8 +1361,8 @@ impl SqliteStorage {
             |row| {
                 Ok(SyncState {
                     scope: row.get(0)?,
-                    watermark: row.get::<_, Option<String>>(1)?.map(|s| parse_rfc3339(&s)),
-                    last_completed_at: row.get::<_, Option<String>>(2)?.map(|s| parse_rfc3339(&s)),
+                    watermark: opt_time_at(row, 1)?,
+                    last_completed_at: opt_time_at(row, 2)?,
                     indexed_issues: row.get::<_, i64>(3)?.max(0) as u64,
                     indexed_comments: row.get::<_, i64>(4)?.max(0) as u64,
                     comments_complete: row.get::<_, i32>(5)? != 0,
@@ -1493,7 +1491,7 @@ impl SqliteStorage {
                     let scope: String = r.get(0)?;
                     let comments_complete: i32 = r.get(1)?;
                     let last_error: Option<String> = r.get(2)?;
-                    let completed_at: Option<String> = r.get(3)?;
+                    let completed_at = opt_time_at(r, 3)?;
                     let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
                     // A row from a sync under `FullSelectedProjects` stays complete after a
                     // move to a lower policy purges the comments, so only that policy counts it.
@@ -1508,7 +1506,7 @@ impl SqliteStorage {
                     Ok((
                         ProjectKey::new(key),
                         st,
-                        completed_at.map(|s| parse_rfc3339(&s)),
+                        completed_at,
                     ))
                 },
             )
@@ -1617,7 +1615,7 @@ impl SqliteStorage {
                 project_key: pk.map(ProjectKey::new),
                 columns,
                 group_by,
-                created_at: parse_rfc3339(&created),
+                created_at: parse_rfc3339(&created)?,
             });
         }
         Ok(out)
@@ -1705,7 +1703,7 @@ impl SqliteStorage {
                         issue_key: IssueKey::new(row.get::<_, String>(2)?),
                         kind,
                         payload_json: row.get(4)?,
-                        updated_at: parse_rfc3339(&row.get::<_, String>(5)?),
+                        updated_at: time_at(row, 5)?,
                     })
                 },
             )
@@ -1784,6 +1782,7 @@ impl SqliteStorage {
              ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
                issue_key = excluded.issue_key,
                summary = excluded.summary,
+               project_key = excluded.project_key,
                viewed_at = excluded.viewed_at",
             params![
                 tenant.account_id.as_str(),
@@ -1825,7 +1824,7 @@ impl SqliteStorage {
                         issue_key: IssueKey::new(row.get::<_, String>(1)?),
                         summary: row.get(2)?,
                         project_key: ProjectKey::new(row.get::<_, String>(3)?),
-                        viewed_at: parse_rfc3339(&row.get::<_, String>(4)?),
+                        viewed_at: time_at(row, 4)?,
                     })
                 },
             )
@@ -2063,6 +2062,21 @@ impl SqliteStorage {
 }
 
 /// Copies every WAL frame into the database and truncates the WAL to zero bytes.
+/// Runs an `ALTER TABLE ... ADD COLUMN` for a database that may already have the column.
+/// Only the "duplicate column name" error, which means the column is already there, is
+/// ignored; any other failure is reported.
+fn add_column_if_missing(conn: &Connection, alter_sql: &str) -> Result<(), JiraError> {
+    match conn.execute(alter_sql, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.starts_with("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(JiraError::Storage(format!("upgrade schema: {e}"))),
+    }
+}
+
 fn checkpoint_and_truncate_wal(conn: &Connection) -> Result<(), JiraError> {
     let busy: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
@@ -2188,6 +2202,7 @@ fn upsert_issue_tx(
     let capabilities_json = serde_json::to_string(&issue.capabilities)
         .map_err(|e| JiraError::Storage(e.to_string()))?;
 
+    drop_stale_key_holder_tx(tx, tenant, issue)?;
     tx.execute(
         "INSERT INTO issues (
             account_id, site_id, issue_id, issue_key, project_id, project_key,
@@ -2258,6 +2273,22 @@ fn upsert_issue_tx(
     )
     .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
 
+    // A moved issue's documents, comments included, follow it to its new key and project.
+    // Only `extracted_text` is indexed by FTS5, so the index itself is unchanged.
+    tx.execute(
+        "UPDATE search_documents SET issue_key = ?4, project_key = ?5
+         WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3
+           AND (issue_key <> ?4 OR project_key <> ?5)",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue.id.as_str(),
+            issue.key.as_str(),
+            issue.project_key.as_str(),
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("re-key search documents: {e}")))?;
+
     // Update FTS5 documents for key, summary, and (if policy allows) description.
     let updated_str = issue.updated_at.to_rfc3339();
     upsert_search_doc_tx(
@@ -2320,6 +2351,53 @@ fn upsert_issue_tx(
         )?;
     }
 
+    Ok(())
+}
+
+/// Drops a cached issue that holds `issue`'s key under a different issue id. Jira has given
+/// the key to `issue`, so the cached holder is stale: it has moved or been deleted since it
+/// was fetched. Issues are resolved by their immutable id, so the stale row goes with its
+/// search entries and recents (its comments by cascade), rather than the unique key index
+/// failing the whole batch; its next sync fetches it under its new key. Favourites name a
+/// key, which now belongs to `issue`, and drafts are the user's unsent text, so both stay.
+fn drop_stale_key_holder_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue: &Issue,
+) -> Result<(), JiraError> {
+    let stale_id: Option<String> = tx
+        .query_row(
+            "SELECT issue_id FROM issues
+             WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3 AND issue_id <> ?4",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue.key.as_str(),
+                issue.id.as_str(),
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("find stale key holder: {e}")))?;
+    let Some(stale_id) = stale_id else {
+        return Ok(());
+    };
+    delete_search_docs_for_issue_tx(tx, tenant, &stale_id)?;
+    let by_id = params![
+        tenant.account_id.as_str(),
+        tenant.site_id.as_str(),
+        stale_id
+    ];
+    tx.execute(
+        "DELETE FROM recent_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        by_id,
+    )
+    .map_err(|e| JiraError::Storage(format!("drop stale recent issue: {e}")))?;
+    tx.execute(
+        "DELETE FROM issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        by_id,
+    )
+    .map_err(|e| JiraError::Storage(format!("drop stale key holder: {e}")))?;
     Ok(())
 }
 
@@ -2745,9 +2823,9 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
         fix_versions: serde_json::from_str(&fix_versions_json).unwrap_or_default(),
         parent_key: row.get::<_, Option<String>>(15)?.map(IssueKey::new),
         due_date: row.get(16)?,
-        created_at: parse_rfc3339(&row.get::<_, String>(17)?),
-        updated_at: parse_rfc3339(&row.get::<_, String>(18)?),
-        fetched_at: parse_rfc3339(&row.get::<_, String>(19)?),
+        created_at: time_at(row, 17)?,
+        updated_at: time_at(row, 18)?,
+        fetched_at: time_at(row, 19)?,
         custom_fields: serde_json::from_str::<BTreeMap<String, serde_json::Value>>(
             &custom_fields_json,
         )
@@ -2768,11 +2846,11 @@ fn row_to_raw_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSearchMatch>
         summary: row.get(3)?,
         status_name: row.get(4)?,
         status_category: StatusCategory::from_jira_key(&status_cat_str),
-        issue_updated_at: parse_rfc3339(&row.get::<_, String>(6)?),
+        issue_updated_at: time_at(row, 6)?,
         source_type: SearchFieldKind::parse(&source_type_str),
         source_id: row.get(8)?,
         author: row.get(9)?,
-        doc_updated_at: parse_rfc3339(&row.get::<_, String>(10)?),
+        doc_updated_at: time_at(row, 10)?,
         snippet: row.get(11)?,
         raw_rank: row.get(12)?,
         score: 0.0,
@@ -2791,10 +2869,33 @@ fn status_category_to_str(cat: StatusCategory) -> &'static str {
 /// A stored site with when it was last used, if that was recorded.
 type SiteWithLastUse = (AccountSite, Option<DateTime<Utc>>);
 
-fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
+/// Parses a stored RFC 3339 time. Every write stores one, so a value that does not parse
+/// means the database is damaged: it is an error, never passed off as the current time,
+/// and the message names no stored value.
+fn parse_rfc3339(raw: &str) -> Result<DateTime<Utc>, JiraError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .map_err(|e| JiraError::Storage(format!("stored time is not RFC 3339: {e}")))
+}
+
+/// Reads the RFC 3339 time in column `idx` of a row; see [`parse_rfc3339`].
+fn time_at(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<DateTime<Utc>> {
+    let raw: String = row.get(idx)?;
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(e),
+        ))
+}
+
+/// Reads the optional RFC 3339 time in column `idx` of a row; see [`parse_rfc3339`].
+fn opt_time_at(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        _ => time_at(row, idx).map(Some),
+    }
 }
 
 fn build_literal_excerpt(text: &str, needle: &str, max_len: usize) -> String {

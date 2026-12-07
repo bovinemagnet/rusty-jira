@@ -238,6 +238,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     excerpts, so one issue with many matching comments no longer crowds out the page.
   - Quick lookup never returns more than its limit, and each hit says whether it came from
     the cache or from Jira.
+- Sync and the local cache handle moved issues, clock steps, cancelled backfills and
+  damaged data correctly ([#75](https://github.com/bovinemagnet/rusty-jira/issues/75)):
+  - A moved issue's comments are found under its new key and project, not the old ones, and
+    recently viewed issues show the new project.
+  - A key that Jira has given to a different issue no longer fails the whole batch. The
+    cached issue that held it is dropped and fetched again under its new key.
+  - After the system clock steps back, an incremental sync still looks back at least five
+    minutes instead of skipping every change since the last run.
+  - Cancelling a sync during the comment backfill leaves its checkpoint where it was.
+  - Upgrading an older cache reports any schema error other than a column that is already
+    there, instead of ignoring it.
+  - A damaged stored time is reported as a cache error instead of being read as the current
+    time.
+  - Numbered lists that start at a very large number no longer crash in debug builds or
+    show wrong numbers.
 
 ### Security
 
