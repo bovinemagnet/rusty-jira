@@ -258,6 +258,10 @@ pub struct WorkspaceView {
 
     // Navigation & views
     projects: Vec<Project>,
+    /// Where the listed projects came from, once a listing has succeeded.
+    projects_source: Option<DataSource>,
+    /// Why the project list could not be loaded, shown in the sidebar in its place.
+    projects_error: Option<String>,
     saved_views: Vec<SavedView>,
     recent_issues: Vec<RecentIssue>,
     favourite_keys: Vec<IssueKey>,
@@ -323,6 +327,8 @@ pub struct WorkspaceView {
     row_menu: Option<RowMenu>,
     quick_lookup_hits: Vec<Issue>,
     quick_lookup_selected: usize,
+    /// Why the last quick lookup failed, shown in the dialog in place of its hits.
+    quick_lookup_error: Option<String>,
     content_search_mode: ContentSearchMode,
     content_search_project: Option<ProjectKey>,
     content_search_field: Option<SearchFieldKind>,
@@ -583,6 +589,8 @@ impl WorkspaceView {
             close_tab_warning: None,
             leave_prompt_open: false,
             projects: Vec::new(),
+            projects_source: None,
+            projects_error: None,
             saved_views: Vec::new(),
             recent_issues: Vec::new(),
             favourite_keys: Vec::new(),
@@ -632,6 +640,7 @@ impl WorkspaceView {
             row_menu: None,
             quick_lookup_hits: Vec::new(),
             quick_lookup_selected: 0,
+            quick_lookup_error: None,
             content_search_mode: ContentSearchMode::LocalFts5,
             content_search_project: None,
             content_search_field: None,
@@ -978,6 +987,7 @@ impl WorkspaceView {
 
         self.quick_lookup_hits.clear();
         self.quick_lookup_selected = 0;
+        self.quick_lookup_error = None;
         self.content_search_response = None;
         self.content_search_status = None;
         self.selected_excerpt_id = None;
@@ -985,6 +995,8 @@ impl WorkspaceView {
         self.live_search_error = None;
 
         self.projects.clear();
+        self.projects_source = None;
+        self.projects_error = None;
         self.saved_views.clear();
         self.recent_issues.clear();
         self.favourite_keys.clear();
@@ -1018,7 +1030,7 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
             let conn = svc.connection_snapshot().await;
-            let projects = svc.list_projects().await.unwrap_or_default();
+            let projects = svc.list_projects_with_source().await;
             let saved_views = svc.list_saved_views().await.unwrap_or_default();
             let recents = svc.list_recent_issues(15).await.unwrap_or_default();
             let favs = svc.list_favourite_issues().await.unwrap_or_default();
@@ -1052,7 +1064,20 @@ impl WorkspaceView {
                     }
                 }
                 this.connection = Some(conn);
-                this.projects = projects;
+                // A refused or failed listing is said in the sidebar, not left as an empty one.
+                let projects_error = match projects {
+                    Ok((projects, source)) => {
+                        this.projects = projects;
+                        this.projects_source = Some(source);
+                        None
+                    }
+                    Err(e) => {
+                        this.projects.clear();
+                        this.projects_source = None;
+                        Some(e.actionable_message())
+                    }
+                };
+                this.projects_error = projects_error.clone();
                 this.saved_views = saved_views;
                 this.recent_issues = recents;
                 this.favourite_keys = favs;
@@ -1068,6 +1093,9 @@ impl WorkspaceView {
                     this.select_project(first_proj.key, ProjectPreset::All, window, cx);
                 } else {
                     this.select_my_work(window, cx);
+                }
+                if let Some(message) = projects_error {
+                    this.record_error(format!("Projects could not be loaded. {message}"));
                 }
                 if let Some(message) = report.or_else(|| this.startup_report.take()) {
                     this.record_error(message);
@@ -2284,11 +2312,19 @@ impl WorkspaceView {
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                if let Ok((hits, _source)) = res {
-                    this.quick_lookup_hits = hits;
-                    this.quick_lookup_selected = 0;
-                    cx.notify();
+                match res {
+                    Ok((hits, _source)) => {
+                        this.quick_lookup_hits = hits;
+                        this.quick_lookup_error = None;
+                    }
+                    // Hits from an earlier lookup do not answer this one, so they go too.
+                    Err(e) => {
+                        this.quick_lookup_hits.clear();
+                        this.quick_lookup_error = Some(e.actionable_message());
+                    }
                 }
+                this.quick_lookup_selected = 0;
+                cx.notify();
             });
         })
         .detach();
@@ -2782,6 +2818,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.overlay = ActiveOverlay::QuickLookup;
+        // Hits from the last time it was open may no longer hold, so they are not shown again.
+        self.quick_lookup_hits.clear();
+        self.quick_lookup_error = None;
         self.quick_lookup_selected = 0;
         self.quick_lookup_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -3791,6 +3830,19 @@ impl WorkspaceView {
             .flex_col()
             .gap(px(1.0))
             .child(caption_label("PROJECTS", pal));
+        if let Some(error) = &self.projects_error {
+            proj_col = proj_col.child(sidebar_note(
+                "sidebar-projects-error",
+                format!("Projects could not be loaded. {error}"),
+                pal.danger,
+            ));
+        } else if self.projects_source == Some(DataSource::LocalCache) {
+            proj_col = proj_col.child(sidebar_note(
+                "sidebar-projects-cached",
+                "Cached list: from this device, not Jira, and may be out of date.".to_owned(),
+                pal.text_muted,
+            ));
+        }
 
         for proj in &self.projects {
             let expanded = self.expanded_projects.contains(&proj.key);
@@ -5098,6 +5150,9 @@ impl WorkspaceView {
             ActivityTab::Comments => {
                 let sending = self.writes_in_flight.contains(&issue.key);
                 let mut col = div().flex().flex_col().gap_3();
+                for (selector, text, warn) in comment_notes(bundle) {
+                    col = col.child(activity_note(selector, text, warn, pal));
+                }
                 for c in &bundle.comments {
                     col = col.child(
                         div()
@@ -6129,6 +6184,17 @@ impl WorkspaceView {
 
         // Group 1: ISSUES · CACHED
         list = list.child(caption_label("ISSUES · CACHED", pal));
+        if let Some(error) = &self.quick_lookup_error {
+            list = list.child(
+                div()
+                    .debug_selector(|| "quick-lookup-error".to_owned())
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.5))
+                    .text_color(pal.danger)
+                    .child(format!("Lookup failed. {error}")),
+            );
+        }
         for (idx, issue) in self.quick_lookup_hits.iter().enumerate() {
             let is_sel = idx == self.quick_lookup_selected;
             let sc = status_pill_colors(issue.status.category, dark);
@@ -7979,6 +8045,56 @@ fn inspector_patch(
         &parse_labels(labels),
         description,
     ))
+}
+
+/// What the comments tab says about where its comments came from and whether they are all
+/// there: a selector for tests, the text, and whether it reports a failure.
+fn comment_notes(bundle: &IssueDetailBundle) -> Vec<(&'static str, String, bool)> {
+    let mut notes = Vec::new();
+    if let Some(error) = &bundle.comments_error {
+        notes.push((
+            "comments-error",
+            format!(
+                "Comments could not be loaded. {}",
+                error.actionable_message()
+            ),
+            true,
+        ));
+    } else if bundle.comments_source == DataSource::LocalCache {
+        notes.push((
+            "comments-cached",
+            "Cached comments: from this device, not Jira, and may be out of date.".to_owned(),
+            false,
+        ));
+    }
+    notes
+}
+
+/// A line of text above the comments or history saying what they lack. The words carry the
+/// meaning; the colour only adds to it.
+fn activity_note(selector: &'static str, text: String, warn: bool, pal: &Palette) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_owned())
+        .px_3()
+        .py_2()
+        .rounded(px(6.0))
+        .bg(pal.bg_raised)
+        .text_size(px(12.0))
+        .text_color(if warn { pal.danger } else { pal.text_muted })
+        .child(text)
+        .into_any_element()
+}
+
+/// A line under a sidebar heading saying where its list came from or why it is empty.
+fn sidebar_note(selector: &'static str, text: String, color: gpui::Rgba) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_owned())
+        .px_2()
+        .py_1()
+        .text_size(px(11.5))
+        .text_color(color)
+        .child(text)
+        .into_any_element()
 }
 
 fn caption_label(text: &str, pal: &Palette) -> AnyElement {
@@ -14413,5 +14529,150 @@ mod tests {
             !demo.read(synced),
             "secondary-r with Help open should not sync behind it"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Cached, refused and failed reads (issue #18)
+    // -------------------------------------------------------------------------
+
+    /// Sets whether the active site may be read from the cache without Jira.
+    fn allow_offline_reads(demo: &mut DemoWorkspace, allow: bool) {
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(async {
+                let mut config = service.connection_snapshot().await.site.cache_config;
+                config.allow_offline_reads = allow;
+                service.update_cache_config(config).await
+            })
+            .expect("store the cache settings");
+    }
+
+    #[gpui::test]
+    fn a_refused_project_list_is_shown_in_the_sidebar_not_left_empty(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .mount(&server),
+        );
+
+        connect_from_settings(&mut demo, &server);
+
+        demo.read(|view| {
+            assert!(view.projects.is_empty());
+            let error = view.projects_error.clone().unwrap_or_default();
+            assert!(
+                error.contains("permission") || error.contains("403"),
+                "the sidebar says why there are no projects: {error:?}"
+            );
+        });
+        assert!(rendered(&mut demo, "sidebar-projects-error"));
+    }
+
+    #[gpui::test]
+    fn projects_listed_from_the_cache_say_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(!rendered(&mut demo, "sidebar-projects-cached"));
+        go_offline(&mut demo);
+
+        demo.update_in(|view, window, cx| view.bootstrap_load(None, window, cx));
+        demo.run_until("the cached project list", |view| {
+            view.projects_source == Some(DataSource::LocalCache) && view.busy_label.is_none()
+        });
+
+        demo.read(|view| assert!(!view.projects.is_empty() && view.projects_error.is_none()));
+        assert!(rendered(&mut demo, "sidebar-projects-cached"));
+    }
+
+    #[gpui::test]
+    fn cached_comments_say_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(!rendered(&mut demo, "comments-cached"));
+        let key = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("an issue is open");
+        go_offline(&mut demo);
+
+        let generation = demo.read(|view| view.detail_generation);
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(key, None, window, cx));
+        demo.run_until("the cached detail", |view| {
+            view.detail_generation != generation
+                && view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.comments_source == DataSource::LocalCache)
+        });
+
+        assert!(rendered(&mut demo, "comments-cached"));
+    }
+
+    #[gpui::test]
+    fn an_issue_whose_comments_fail_is_shown_with_the_comments_error(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // The site lists the issue but has no comment endpoint, so its comments fail.
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        allow_offline_reads(&mut demo, false);
+        let errors = demo.read(|view| view.error_count);
+
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(IssueKey::new(LIVE_ISSUE), None, window, cx)
+        });
+        demo.run_until("the live issue to load", |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.issue.key.as_str() == LIVE_ISSUE)
+        });
+
+        demo.read(|view| {
+            let detail = view.active_detail.as_ref().expect("detail shown");
+            assert!(detail.comments_error.is_some());
+            assert_eq!(
+                view.error_count, errors,
+                "the issue loaded, so no load error is recorded"
+            );
+        });
+        assert!(rendered(&mut demo, "comments-error"));
+    }
+
+    #[gpui::test]
+    fn a_quick_lookup_refused_offline_clears_old_hits_and_says_why(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_quick_lookup_with_hits(&mut demo);
+        demo.press("escape");
+        go_offline(&mut demo);
+        allow_offline_reads(&mut demo, false);
+
+        demo.press("secondary-k");
+        demo.read(|view| {
+            assert!(
+                view.quick_lookup_hits.is_empty(),
+                "hits from an earlier lookup must not show while the new one runs"
+            )
+        });
+        demo.run_until("the refused lookup", |view| {
+            view.quick_lookup_error.is_some()
+        });
+
+        demo.read(|view| assert!(view.quick_lookup_hits.is_empty()));
+        assert!(rendered(&mut demo, "quick-lookup-error"));
     }
 }

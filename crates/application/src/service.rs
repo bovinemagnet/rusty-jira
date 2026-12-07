@@ -33,6 +33,10 @@ pub struct IssueDetailBundle {
     pub comments_source: DataSource,
     /// False when `comments` holds only part of the issue's comments.
     pub comments_complete: bool,
+    /// Why the comments could not be read, when Jira's comment read failed and the cache could
+    /// not stand in for it. The issue is still shown; `comments` is then empty and
+    /// `comments_complete` false.
+    pub comments_error: Option<JiraError>,
     /// False when `history` lacks entries: the newest ones when the changelog was cut off at
     /// its page bound (Jira lists the oldest first), or all of them when it could not be read
     /// or the issue came from the cache.
@@ -1135,6 +1139,7 @@ impl WorkspaceService {
                 source: DataSource::LocalCache,
                 comments_source: DataSource::LocalCache,
                 comments_complete: true,
+                comments_error: None,
                 history_complete: false,
             });
         }
@@ -1154,6 +1159,7 @@ impl WorkspaceService {
 
         let source = self.live_source().await;
         let mut comments_complete = true;
+        let mut comments_error = None;
         let (comments, comments_source) = match comments_res {
             Ok((mut fetched, complete)) => {
                 comments_complete = complete;
@@ -1183,7 +1189,14 @@ impl WorkspaceService {
                     DataSource::LocalCache,
                 )
             }
-            Err(e) => return Err(e),
+            // The issue itself was read, so it is shown with the comments' error rather than
+            // failing as a whole; rejected access is surfaced, never masked by the cache.
+            Err(e) => {
+                warn!(error = %e, "comments unavailable");
+                comments_complete = false;
+                comments_error = Some(e);
+                (Vec::new(), source)
+            }
         };
 
         let transitions = transitions_res.unwrap_or_default();
@@ -1204,6 +1217,7 @@ impl WorkspaceService {
             source,
             comments_source,
             comments_complete,
+            comments_error,
             history_complete,
         })
     }
@@ -3832,10 +3846,21 @@ mod tests {
         assert_eq!(detail.comments_source, DataSource::LocalCache);
         assert_eq!(detail.comments, vec![cached]);
 
+        // Without cached reads the issue is still shown, with the comments' own error (#18).
         disallow_offline_reads(&svc, CachePolicy::FullSelectedProjects).await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("the issue loads when only its comments fail");
+        assert_eq!(detail.issue.key.as_str(), LIVE_KEY);
+        assert!(
+            detail.comments.is_empty(),
+            "the cache must not stand in when cached reads are not allowed"
+        );
+        assert!(!detail.comments_complete);
         assert!(matches!(
-            svc.load_issue_detail(&IssueKey::new(LIVE_KEY)).await,
-            Err(JiraError::NotFound(_))
+            detail.comments_error,
+            Some(JiraError::NotFound(_))
         ));
     }
 
@@ -3854,9 +3879,20 @@ mod tests {
                 ResponseTemplate::new(status),
             )
             .await;
-            match svc.load_issue_detail(&IssueKey::new(LIVE_KEY)).await {
-                Err(JiraError::Unauthorized(_)) if unauthorised => {}
-                Err(JiraError::Forbidden(_)) if !unauthorised => {}
+            // The issue is shown, with the rejection as the comments' error and no cached
+            // comments in their place (#18).
+            let detail = svc
+                .load_issue_detail(&IssueKey::new(LIVE_KEY))
+                .await
+                .unwrap_or_else(|e| panic!("HTTP {status} on comments failed the issue: {e:?}"));
+            assert!(
+                detail.comments.is_empty(),
+                "HTTP {status} masked by the cache"
+            );
+            assert!(!detail.comments_complete);
+            match detail.comments_error {
+                Some(JiraError::Unauthorized(_)) if unauthorised => {}
+                Some(JiraError::Forbidden(_)) if !unauthorised => {}
                 other => panic!("HTTP {status} must be surfaced: {other:?}"),
             }
         }

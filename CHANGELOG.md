@@ -174,6 +174,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   opened, or if there is no display server to show it on (Linux), rather than running with no
   window. A connection being typed in Settings is left alone when the saved site opens
   ([#23](https://github.com/bovinemagnet/rusty-jira/issues/23)).
+- The workspace now says where its data came from and why it is missing
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)):
+  - When Jira refuses or fails to list projects (including a 401 or 403), the sidebar says so
+    and the error is reported, instead of showing an empty project list.
+  - A project list or comments read from the cache are marked as cached in the sidebar and the
+    comments tab.
+  - Quick lookup no longer shows hits left from the last time it was open, and a lookup refused
+    offline clears its hits and shows the reason in the dialog.
+  - When only an issue's comments fail and the cache may not stand in, the issue is shown with
+    the comments' error in the comments tab, instead of failing to open. A rejected comment
+    read (401 or 403) is reported there and never replaced by cached comments.
 
 ### Security
 
