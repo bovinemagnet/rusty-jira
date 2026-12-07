@@ -154,8 +154,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     New service methods say when the bound cut the project short.
   - Offline issue lists page through the cache 200 at a time and say truthfully whether more
     cached issues match, instead of returning the first 200 as the whole list.
-  - Opening an issue makes one request for assignable users instead of up to 20 in a row, and a
-    new service method searches assignable users with the typed text.
+  - Opening an issue no longer makes up to 20 requests in a row for assignable users, and a new
+    service method searches assignable users with the typed text.
   - The issue detail says when the changelog was cut off at its page bound, which drops the
     newest entries.
   - A project sync that stops at the page cap reports itself as truncated, fetches comments only
@@ -203,9 +203,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     "load more" no longer sends a Jira token to the cache or a cache token to Jira.
 - A project or issue removed from this device by a sync no longer stays on screen as if it
   were still there. A tab whose issue was removed is closed with a notice, unless it holds
-  unsaved edits or a typed comment: it then stays open, marked Unavailable, keeps the text and
-  refuses to send it. When a full resync removes the active project, the workspace moves to
-  the first project left, or My Work, and says why
+  unsaved edits or a typed comment: it then stays open, marked Unavailable, is not read from
+  Jira again, shows the kept text with a Copy text button, and refuses to send it. When a full
+  resync removes the project on screen, the workspace moves to the first project left, or My
+  Work, and says why
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 
 ### Security

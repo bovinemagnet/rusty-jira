@@ -1674,6 +1674,20 @@ impl WorkspaceView {
         self.pending_transition = None;
         self.close_tab_warning = None;
 
+        // Jira no longer has this tab's issue, so it is not read again: the inspector shows the
+        // unsaved text kept for it instead, and nothing can be sent for it.
+        if self.open_tabs.iter().any(|t| t.key == key && t.unavailable) {
+            self.detail_generation.bump();
+            if let Some(task) = self.detail_task.take() {
+                task.abort();
+            }
+            self.active_detail = None;
+            self.inputs_issue = None;
+            self.busy_label = None;
+            cx.notify();
+            return;
+        }
+
         let req_gen = self.detail_generation.bump();
         self.busy_label = Some(format!("Loading {key}…"));
         cx.notify();
@@ -2590,6 +2604,9 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
+        // Away from a project's screens the key synced is a stand-in, and may not be a project
+        // at all; only one listed before can have been removed.
+        let listed_before = self.projects.iter().any(|p| p.key == project_key);
         let handle = self.run_tokio(async move {
             // A complete listing removes from this device the projects Jira no longer lists,
             // the active one included; only the stored projects are returned.
@@ -2598,10 +2615,11 @@ impl WorkspaceView {
             } else {
                 None
             };
-            let project_gone = matches!(
-                &listing,
-                Some(Ok((projects, _))) if !projects.iter().any(|p| p.key == pk)
-            );
+            let project_gone = listed_before
+                && matches!(
+                    &listing,
+                    Some(Ok((projects, _))) if !projects.iter().any(|p| p.key == pk)
+                );
             let report = if project_gone {
                 None
             } else {
@@ -2706,6 +2724,22 @@ impl WorkspaceView {
         notice
     }
 
+    /// Copies the unsaved text kept for the active tab, whose issue Jira no longer has.
+    fn copy_unavailable_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .open_tabs
+            .iter()
+            .find(|t| Some(&t.key) == self.active_tab_key.as_ref())
+            .and_then(|t| t.draft.as_ref())
+            .map(draft_text)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast_banner = Some("Copied the unsaved text".into());
+        cx.notify();
+    }
+
     /// Moves the workspace off `project_key` once a project listing has removed it from this
     /// device: to the first project left, or My Work when there is none.
     fn leave_removed_project(
@@ -2722,6 +2756,16 @@ impl WorkspaceView {
         self.expanded_projects.remove(project_key);
         if self.last_project_key.as_ref() == Some(project_key) {
             self.last_project_key = None;
+        }
+        let on_its_screens = match &self.active_view {
+            ActiveView::Project { key, .. }
+            | ActiveView::Releases(key)
+            | ActiveView::Hierarchy(key) => key == project_key,
+            _ => false,
+        };
+        if !on_its_screens {
+            self.load_active_view(None, window, cx);
+            return;
         }
         match self.projects.first().map(|p| p.key.clone()) {
             Some(next) => self.select_project(next, ProjectPreset::All, window, cx),
@@ -5076,7 +5120,55 @@ impl WorkspaceView {
             .open_tabs
             .iter()
             .any(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable);
+        let kept_draft = self
+            .open_tabs
+            .iter()
+            .find(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable)
+            .and_then(|t| t.draft.as_ref())
+            .map(draft_text);
         let Some(bundle) = self.active_detail.as_ref() else {
+            if active_unavailable {
+                return div()
+                    .w(px(560.0))
+                    .min_w(px(560.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(pal.bg_inspector)
+                    .child(tab_strip)
+                    .child(unavailable_banner(pal))
+                    .child(
+                        div()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .debug_selector(|| "unavailable-draft".to_owned())
+                                    .p_3()
+                                    .rounded(px(8.0))
+                                    .bg(pal.bg_raised)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(12.5))
+                                    .text_color(pal.text_primary)
+                                    .whitespace_normal()
+                                    .child(kept_draft.unwrap_or_else(|| {
+                                        "No unsaved text is kept for this tab.".to_owned()
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-unavailable-draft")
+                                    .label("Copy text")
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_unavailable_draft(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element();
+            }
             return div()
                 .w(px(560.0))
                 .min_w(px(560.0))
@@ -5281,6 +5373,10 @@ impl WorkspaceView {
                     row = row.child(
                         div()
                             .id(SharedString::from(format!("assign-drop-{}", u.account_id)))
+                            .debug_selector({
+                                let selector = format!("assign-drop-{}", u.account_id);
+                                move || selector
+                            })
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -5681,24 +5777,7 @@ impl WorkspaceView {
             .flex_col()
             .bg(pal.bg_inspector)
             .child(tab_strip)
-            .when(active_unavailable, |el| {
-                el.child(
-                    div()
-                        .debug_selector(|| "issue-unavailable".to_owned())
-                        .px_4()
-                        .py_2()
-                        .bg(pal.warning_bg)
-                        .border_b_1()
-                        .border_color(pal.warning_border)
-                        .text_size(px(12.5))
-                        .text_color(pal.warning_text)
-                        .child(
-                            "No longer available: Jira no longer has this issue, or no longer \
-                             shows it to you. Your unsaved text is kept here but cannot be sent; \
-                             copy it, then close the tab.",
-                        ),
-                )
-            })
+            .when(active_unavailable, |el| el.child(unavailable_banner(pal)))
             // Unsaved tab close warning
             .when_some(self.close_tab_warning.clone(), |el, warn_key| {
                 el.child(
@@ -8465,6 +8544,44 @@ fn activity_note(selector: &'static str, text: String, warn: bool, pal: &Palette
         .text_color(if warn { pal.danger } else { pal.text_muted })
         .child(text)
         .into_any_element()
+}
+
+/// The notice over a tab whose issue Jira no longer has. The words carry the meaning.
+fn unavailable_banner(pal: &Palette) -> AnyElement {
+    div()
+        .debug_selector(|| "issue-unavailable".to_owned())
+        .px_4()
+        .py_2()
+        .bg(pal.warning_bg)
+        .border_b_1()
+        .border_color(pal.warning_border)
+        .text_size(px(12.5))
+        .text_color(pal.warning_text)
+        .child(
+            "No longer available: Jira no longer has this issue, or no longer shows it to you. \
+             Your unsaved text is kept here but cannot be sent; copy it, then close the tab.",
+        )
+        .into_any_element()
+}
+
+/// The unsaved text of a tab's draft, labelled by field, for copying.
+fn draft_text(draft: &TabDraft) -> String {
+    let mut parts = Vec::new();
+    if let Some(summary) = &draft.summary {
+        parts.push(format!("Summary: {summary}"));
+    }
+    if let Some(labels) = &draft.labels {
+        parts.push(format!("Labels: {labels}"));
+    }
+    if draft.editing_description
+        && let Some(description) = &draft.description
+    {
+        parts.push(format!("Description:\n{description}"));
+    }
+    if !draft.comment.trim().is_empty() {
+        parts.push(format!("Comment:\n{}", draft.comment));
+    }
+    parts.join("\n\n")
 }
 
 /// A line under a sidebar heading saying where its list came from or why it is empty.
@@ -15426,5 +15543,152 @@ mod tests {
                     .as_deref()
                     .is_some_and(|t| t.starts_with("Synced ARCH"))
         });
+    }
+
+    #[gpui::test]
+    fn full_resync_away_from_a_project_view_does_not_report_a_project_removed(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        // The site lists no projects at all.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "values": [], "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(&server),
+        );
+        connect_from_settings(&mut demo, &server);
+        assert_eq!(
+            demo.read(|view| view.active_view.clone()),
+            ActiveView::MyWork
+        );
+
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the resync to finish", |view| view.busy_label.is_none());
+
+        demo.read(|view| {
+            assert_eq!(view.active_view, ActiveView::MyWork);
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(!toast.contains("no longer available"), "{toast}");
+        });
+    }
+
+    #[gpui::test]
+    fn returning_to_an_unavailable_tab_shows_its_kept_text_without_reading_jira(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        let (gone, other) = (IssueKey::new(LIVE_ISSUE), IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &other);
+        open_tab_and_wait(&mut demo, &gone);
+        type_comment(&mut demo, "Unsent note");
+        // Jira no longer has LIVE_ISSUE: searches leave it out and reading it fails.
+        demo.runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [live_issue_json(LIVE_OTHER_ISSUE, "50002")],
+                    "isLast": true
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{LIVE_ISSUE}")))
+                .respond_with(ResponseTemplate::new(404))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        demo.run_until("the resync to mark the tab", |view| {
+            view.busy_label.is_none()
+                && view
+                    .open_tabs
+                    .iter()
+                    .any(|t| t.key == IssueKey::new(LIVE_ISSUE) && t.unavailable)
+        });
+
+        open_tab_and_wait(&mut demo, &other);
+        let reads = requests_naming(&demo, &server, LIVE_ISSUE);
+        let target = gone.clone();
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(target, None, window, cx));
+        demo.cx.run_until_parked();
+
+        demo.read(|view| {
+            assert_eq!(view.active_tab_key.as_ref(), Some(&gone));
+            assert!(
+                view.active_detail
+                    .as_ref()
+                    .is_none_or(|d| d.issue.key == gone),
+                "the inspector must not show (and send for) another issue under this tab"
+            );
+        });
+        assert_eq!(
+            requests_naming(&demo, &server, LIVE_ISSUE),
+            reads,
+            "an issue Jira no longer has is not read again"
+        );
+        assert!(rendered(&mut demo, "issue-unavailable"));
+        assert!(rendered(&mut demo, "unavailable-draft"));
+        demo.update_in(|view, _, cx| view.copy_unavailable_draft(cx));
+        let copied = demo
+            .cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(copied.contains("Unsent note"), "{copied}");
+
+        let writes = demo.read(|view| view.writes_sent);
+        demo.update_in(|view, window, cx| view.submit_comment(window, cx));
+        assert_eq!(demo.read(|view| view.writes_sent), writes);
+    }
+
+    #[gpui::test]
+    fn the_full_resync_shortcut_is_ignored_while_help_is_open(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("f1");
+        let release = hold_tokio_worker(&demo);
+
+        demo.press("secondary-shift-r");
+        let busy = demo.read(|view| view.busy_label.clone());
+        let _ = release.send(());
+
+        assert_eq!(busy, None, "no resync runs behind Help");
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_after_the_assignee_picker_closes(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        open_assignee_picker(&mut demo);
+        demo.press("escape");
+        assert_shortcuts_work(&mut demo, "closing the assignee picker with Escape");
+
+        open_assignee_picker(&mut demo);
+        let person = demo.read(|view| view.assignee_results[0].account_id.clone());
+        click(&mut demo, format!("assign-drop-{person}"));
+        assert_shortcuts_work(&mut demo, "assigning from the picker");
     }
 }
