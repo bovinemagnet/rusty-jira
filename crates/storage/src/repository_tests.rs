@@ -3224,7 +3224,11 @@ fn assert_corrupt_timestamp_error<T: std::fmt::Debug>(result: Result<T, JiraErro
 fn a_corrupt_issue_timestamp_is_not_read_as_now() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
-    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "Ticket", None)]);
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Ticket", None)],
+    );
     corrupt(
         &storage,
         &format!("UPDATE issues SET updated_at = '{CORRUPT}' WHERE issue_id = '1'"),
@@ -3246,9 +3250,7 @@ fn a_corrupt_checkpoint_is_not_read_as_now() {
         .expect("reconciled");
     corrupt(
         &storage,
-        &format!(
-            "UPDATE sync_state SET watermark = '{CORRUPT}', last_reconciled_at = '{CORRUPT}'"
-        ),
+        &format!("UPDATE sync_state SET watermark = '{CORRUPT}', last_reconciled_at = '{CORRUPT}'"),
     );
 
     assert_corrupt_timestamp_error(storage.get_sync_state(&t, "project:ARCH"));

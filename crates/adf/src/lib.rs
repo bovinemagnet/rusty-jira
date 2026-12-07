@@ -1259,7 +1259,13 @@ mod fixture_and_robustness_tests {
         ]));
         let blocks = doc.to_render_blocks();
         assert!(
-            matches!(&blocks[0], RenderBlock::OrderedList { start: u32::MAX, .. }),
+            matches!(
+                &blocks[0],
+                RenderBlock::OrderedList {
+                    start: u32::MAX,
+                    ..
+                }
+            ),
             "{:?}",
             blocks[0]
         );

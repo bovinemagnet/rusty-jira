@@ -1503,11 +1503,7 @@ impl SqliteStorage {
                     } else {
                         ProjectIndexState::Complete
                     };
-                    Ok((
-                        ProjectKey::new(key),
-                        st,
-                        completed_at,
-                    ))
+                    Ok((ProjectKey::new(key), st, completed_at))
                 },
             )
             .map_err(|e| JiraError::Storage(e.to_string()))?
@@ -2883,11 +2879,9 @@ fn time_at(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<DateTime<Utc
     let raw: String = row.get(idx)?;
     DateTime::parse_from_rfc3339(&raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
-            idx,
-            rusqlite::types::Type::Text,
-            Box::new(e),
-        ))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+        })
 }
 
 /// Reads the optional RFC 3339 time in column `idx` of a row; see [`parse_rfc3339`].

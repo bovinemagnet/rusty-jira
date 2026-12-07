@@ -312,7 +312,7 @@ impl JiraGateway for FakeJira {
         {
             token.cancel();
         }
-        let all =self.comments.get(id_or_key).cloned().unwrap_or_default();
+        let all = self.comments.get(id_or_key).cloned().unwrap_or_default();
         let start = page.start_at as usize;
         if self.fail_comment_page.get(id_or_key) == Some(&(start / self.comment_page_size)) {
             return Err(transient());
@@ -1789,7 +1789,11 @@ async fn assert_cancelled_backfill_keeps_the_checkpoint(arch1_comments: usize) {
         matches!(result, Err(JiraError::Cancelled)),
         "a cancelled backfill is reported as cancelled: {result:?}"
     );
-    assert_eq!(h.state(), Some(prior), "the checkpoint is left where it was");
+    assert_eq!(
+        h.state(),
+        Some(prior),
+        "the checkpoint is left where it was"
+    );
 }
 
 #[tokio::test]
