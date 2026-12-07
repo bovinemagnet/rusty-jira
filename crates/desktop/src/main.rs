@@ -40,6 +40,24 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
+/// The exit code for a window that failed to open, after logging why; `None` once it is open.
+///
+/// gpui drops a window that fails to open without its quit-when-the-last-window-closes check,
+/// so without this the process would keep running with nothing on screen. `main` exits at once
+/// rather than calling `cx.quit()`: on macOS quitting terminates with status 0, and on Linux the
+/// event loop has not started yet.
+fn exit_code_if_window_failed<T, E: std::fmt::Display>(opened: Result<T, E>) -> Option<i32> {
+    match opened {
+        Ok(_) => None,
+        Err(e) => {
+            // gpui's error names the platform failure (for example no display server); it
+            // carries no issue data or account details.
+            error!(error = %e, "failed to open the Rusty Jira window; quitting");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -80,6 +98,8 @@ fn main() {
 
     let credentials: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::new());
 
+    // Local work only (the demo and the cache); the saved Jira site is restored once the
+    // window is showing.
     let service = match tokio_rt.block_on(WorkspaceService::bootstrap(storage, credentials)) {
         Ok(svc) => Arc::new(svc),
         Err(e) => {
@@ -114,11 +134,14 @@ fn main() {
 
         let svc = service.clone();
         let handle = tokio_handle.clone();
-        if let Err(e) = cx.open_window(options, move |window, cx| {
+        // The workspace opens on the demo and restores the saved site in the background, so
+        // the window never waits on Jira (#23).
+        let opened = cx.open_window(options, move |window, cx| {
             let workspace = cx.new(|cx| WorkspaceView::new(svc, handle, window, cx));
             cx.new(|cx| Root::new(workspace, window, cx))
-        }) {
-            error!(error = %e, "failed to open Rusty Jira desktop window");
+        });
+        if let Some(code) = exit_code_if_window_failed(opened) {
+            std::process::exit(code);
         }
         cx.activate(true);
     });
@@ -144,6 +167,21 @@ mod tests {
             options().app_id.as_deref(),
             Some("io.github.bovinemagnet.RustyJira")
         );
+    }
+
+    /// Without its window the app cannot be used, so a failure to open it ends the process
+    /// with a failure code rather than leaving it running with nothing on screen.
+    #[test]
+    fn a_window_that_fails_to_open_ends_the_process_with_a_failure_code() {
+        assert_eq!(
+            exit_code_if_window_failed::<(), _>(Err("no display server")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn an_open_window_keeps_the_process_running() {
+        assert_eq!(exit_code_if_window_failed::<_, &str>(Ok(())), None);
     }
 
     /// The cache lives in the app's folder in the local data directory.

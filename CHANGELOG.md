@@ -146,6 +146,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   changes site. If the cache settings fail to load, Settings starts at the default rather than
   `FullSelectedProjects`
   ([#41](https://github.com/bovinemagnet/rusty-jira/issues/41)).
+- The window opens straight away instead of waiting, up to about 80 seconds with no network,
+  for the saved Jira site to answer. The demo workspace is shown while the site is restored in
+  the background, with "Connecting to" and the site's name in the status bar; the attempt gives
+  up after 30 seconds, and choosing another site or the demo meanwhile wins. If Jira cannot be
+  reached, the site opens offline from its cache when its policy allows offline reads, rather
+  than falling back to the demo. If Jira rejects the saved sign-in, the demo stays and an error
+  asks you to sign in again instead of falling back silently. Startup restores the most recently
+  used site rather than the oldest, and the app quits with an error if its window cannot be
+  opened rather than running with no window
+  ([#23](https://github.com/bovinemagnet/rusty-jira/issues/23)).
 
 ### Security
 
