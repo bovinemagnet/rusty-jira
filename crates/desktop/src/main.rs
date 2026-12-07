@@ -7,12 +7,14 @@ use gpui_component::Root;
 use gpui_kit_assets::Assets;
 use rusty_jira_application::WorkspaceService;
 use rusty_jira_credentials::{CredentialStore, OsKeyringStore};
+use rusty_jira_domain::{JiraError, ThemePreference};
 use rusty_jira_storage::SqliteStorage;
+use rusty_jira_ui::already_running::AlreadyRunningNotice;
 use rusty_jira_ui::appearance::{apply_theme_preference, install_themes};
 use rusty_jira_ui::{WorkspaceView, register_keybindings, set_app_menus};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// The cache database's path inside the platform's local data directory, or `None` when
 /// that directory is unknown. The current directory is never used instead: it may be shared
@@ -38,6 +40,65 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         app_id: Some(APP_ID.to_owned()),
         ..Default::default()
     }
+}
+
+/// The exit status of a second copy that found its data directory held by another running
+/// copy (ADR-010). Status 1 still means start-up failed.
+const SECOND_COPY_EXIT_CODE: i32 = 2;
+
+/// The exit status when the cache database cannot be opened: [`SECOND_COPY_EXIT_CODE`] when
+/// another running copy holds the data directory, otherwise 1.
+fn exit_code_for_storage_error(err: &JiraError) -> i32 {
+    match err {
+        JiraError::AlreadyRunning { .. } => SECOND_COPY_EXIT_CODE,
+        _ => 1,
+    }
+}
+
+/// The options of the second copy's notice: a small, fixed-size window with the app's title
+/// and app id, so desktops group it with Rusty Jira.
+fn notice_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        is_resizable: false,
+        ..window_options(bounds)
+    }
+}
+
+/// Shows the notice that Rusty Jira is already running with `data_dir`, then ends the process
+/// with `exit_code` once the notice is closed. Without a display, or if the notice cannot
+/// open, it ends the process with `exit_code` at once. The cache, keyring and Jira are never
+/// touched.
+fn show_already_running_notice(data_dir: String, exit_code: i32) -> ! {
+    let app = gpui_platform::application()
+        .with_assets(Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        install_themes(cx);
+        // There is no stored theme without the cache, so the notice follows the system's.
+        apply_theme_preference(ThemePreference::System, None, cx);
+        if !on_display(cx) {
+            std::process::exit(exit_code);
+        }
+        // gpui's own quit ends with status 0 on macOS, so closing the notice, or quitting from
+        // the Dock, ends the process here with the second copy's status instead.
+        cx.on_window_closed(move |_, _| std::process::exit(exit_code))
+            .detach();
+        cx.on_app_quit(move |_| -> std::future::Ready<()> { std::process::exit(exit_code) })
+            .detach();
+
+        let bounds = Bounds::centered(None, size(px(480.0), px(200.0)), cx);
+        let opened = cx.open_window(notice_window_options(bounds), move |window, cx| {
+            let notice = cx.new(|cx| AlreadyRunningNotice::new(&data_dir, window, cx));
+            cx.new(|cx| Root::new(notice, window, cx))
+        });
+        if let Err(e) = opened {
+            error!(error = %e, "failed to open the already-running notice");
+            std::process::exit(exit_code);
+        }
+        cx.activate(true);
+    });
+    std::process::exit(exit_code)
 }
 
 /// The exit code for a window that failed to open, or opened with no display server to show it
@@ -104,11 +165,26 @@ fn main() {
         std::process::exit(1);
     };
     info!(path = %db_path.display(), "opening SQLite FTS5 cache database");
+    // Locks the data directory before the database is opened, so a second copy stops here
+    // (ADR-010).
     let storage = match SqliteStorage::open_file(&db_path) {
         Ok(s) => s,
         Err(e) => {
-            error!(error = %e, "failed to initialize SQLite storage");
-            std::process::exit(1);
+            let code = exit_code_for_storage_error(&e);
+            match e {
+                JiraError::AlreadyRunning { data_dir } => {
+                    warn!(
+                        data_dir = %data_dir,
+                        "Rusty Jira is already running with this data directory; \
+                         this copy will not open the cache"
+                    );
+                    show_already_running_notice(data_dir, code);
+                }
+                e => {
+                    error!(error = %e, "failed to initialize SQLite storage");
+                    std::process::exit(code);
+                }
+            }
         }
     };
 
@@ -203,6 +279,45 @@ mod tests {
             exit_code_if_window_failed::<_, &str>(Ok(()), false),
             Some(1)
         );
+    }
+
+    /// A second copy started while another holds the data directory exits with its own
+    /// status, 2, so scripts can tell it from a failed start-up (ADR-010).
+    #[test]
+    fn a_data_directory_held_by_another_copy_exits_with_status_2() {
+        let held = JiraError::AlreadyRunning {
+            data_dir: "/data/rusty-jira".into(),
+        };
+        assert_eq!(exit_code_for_storage_error(&held), SECOND_COPY_EXIT_CODE);
+        assert_eq!(SECOND_COPY_EXIT_CODE, 2);
+    }
+
+    /// Any other failure to open the cache, including a lock the file system refuses, is a
+    /// failed start-up.
+    #[test]
+    fn any_other_storage_failure_exits_with_status_1() {
+        for err in [
+            JiraError::Storage("lock the data directory /data/rusty-jira: denied".into()),
+            JiraError::Storage("open sqlite db: unable to open".into()),
+        ] {
+            assert_eq!(exit_code_for_storage_error(&err), 1, "{err:?}");
+        }
+    }
+
+    /// The second copy's notice is a small window with the app's title and app id, so
+    /// desktops group it with Rusty Jira.
+    #[test]
+    fn the_notice_window_is_small_and_names_the_app() {
+        let options = notice_window_options(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(480.0), px(200.0)),
+        ));
+        assert_eq!(options.app_id.as_deref(), Some(APP_ID));
+        assert_eq!(
+            options.titlebar.and_then(|t| t.title).as_deref(),
+            Some("Rusty Jira")
+        );
+        assert!(!options.is_resizable);
     }
 
     #[test]

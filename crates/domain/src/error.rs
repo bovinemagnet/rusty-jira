@@ -66,6 +66,11 @@ pub enum JiraError {
     #[error("Storage error: {0}")]
     Storage(String),
 
+    /// Another running copy of Rusty Jira holds the lock on this data directory, so the cache
+    /// database was not opened (ADR-010).
+    #[error("Rusty Jira is already running with the data directory {data_dir}")]
+    AlreadyRunning { data_dir: String },
+
     #[error("Operation cancelled")]
     Cancelled,
 
@@ -141,6 +146,9 @@ impl JiraError {
                 "OS credential store unavailable ({msg}). Check your system keyring/keychain."
             ),
             Self::Storage(msg) => format!("Local cache error: {msg}"),
+            Self::AlreadyRunning { data_dir } => format!(
+                "Rusty Jira is already running with the data directory {data_dir}. Switch to its window instead of starting another copy."
+            ),
             Self::Cancelled => "Request cancelled.".to_owned(),
             Self::WrongSite { issue_key } => format!(
                 "{issue_key} was loaded from a Jira site you are no longer signed in to, so nothing was sent. Open it again from the current site."
@@ -251,6 +259,19 @@ mod tests {
             .actionable_message()
             .starts_with("Network error")
         );
+    }
+
+    /// Another running copy holds the data directory: the message says so and names the
+    /// directory, and the error is not a retryable read.
+    #[test]
+    fn already_running_names_the_data_directory() {
+        let err = JiraError::AlreadyRunning {
+            data_dir: "/home/user/.local/share/rusty-jira".into(),
+        };
+        let msg = err.actionable_message();
+        assert!(msg.contains("already running"), "{msg}");
+        assert!(msg.contains("/home/user/.local/share/rusty-jira"), "{msg}");
+        assert!(!err.is_retryable_read());
     }
 
     #[test]
