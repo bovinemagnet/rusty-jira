@@ -16,7 +16,7 @@ Modular Cargo workspace implementing [docs/prd/rusty-jira-prd.md](docs/prd/rusty
 - `crates/adf`: Lossless Atlassian Document Format parser, safe rendering model, URL sanitizer, and plain-text extractor.
 - `crates/credentials`: OS keyring credential storage abstraction (`keyring` + `secrecy`/`zeroize`), failing closed if unavailable.
 - `crates/mcp-client`: Optional feature-gated (`--features mcp`) Atlassian Rovo MCP trust boundary (read-only default, tool allowlist, prompt-injection framing, explicit write confirmation gate).
-- `docs/adr/`: ADR-001 through ADR-008.
+- `docs/adr/`: ADR-001 through ADR-009 and ADR-011.
 
 ## Running & Testing
 

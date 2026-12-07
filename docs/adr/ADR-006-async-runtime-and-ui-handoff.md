@@ -13,6 +13,7 @@ Run a multi-threaded Tokio runtime in `crates/desktop`. Isolate SQLite work behi
 
 - Keep network and SQLite calls off the GPUI UI thread. Measure scrolling and interaction latency during background work.
 - Verify that a late success or failure from an earlier request leaves the current selection or search intact.
+- The writer, read pool and keyring calls are described in [proposed ADR-011](ADR-011-storage-writer-read-pool-and-blocking-calls.md).
 
 ## AdocFoundry reference
 
