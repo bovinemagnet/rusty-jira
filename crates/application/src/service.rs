@@ -2,6 +2,7 @@
 
 use crate::connection_check::{ConnectionCheck, PermissionReport, RequiredPermission};
 use crate::demo::DemoJiraGateway;
+use crate::keyring_calls::KeyringCalls;
 use chrono::Utc;
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_credentials::{CredentialPurpose, CredentialStore, SecretToken};
@@ -157,7 +158,7 @@ struct ActiveSession {
 #[derive(Clone)]
 pub struct WorkspaceService {
     storage: SqliteStorage,
-    credentials: Arc<dyn CredentialStore>,
+    credentials: KeyringCalls,
     search: SearchService,
     sync: SyncCoordinator,
     session: Arc<RwLock<ActiveSession>>,
@@ -207,7 +208,7 @@ impl WorkspaceService {
 
         let service = Self {
             storage,
-            credentials,
+            credentials: KeyringCalls::new(credentials),
             search,
             sync,
             session: Arc::new(RwLock::new(ActiveSession {
@@ -355,7 +356,8 @@ impl WorkspaceService {
         let Some(site) = self.site_to_restore.clone() else {
             return StartupOutcome::NothingToRestore;
         };
-        let client = match self.restored_client(&site) {
+        // Reading the keyring is not part of `limit`, which covers only Jira's answer.
+        let client = match self.restored_client(&site).await {
             Ok(Some(client)) => client,
             Ok(None) => return StartupOutcome::NothingToRestore,
             Err(error) => {
@@ -449,7 +451,7 @@ impl WorkspaceService {
     }
 
     /// A Jira client for `site` with its stored sign-in, or `None` when none is stored.
-    fn restored_client(
+    async fn restored_client(
         &self,
         site: &AccountSite,
     ) -> Result<Option<Arc<dyn JiraGateway>>, JiraError> {
@@ -458,7 +460,8 @@ impl WorkspaceService {
             AuthMode::PersonalApiToken { email } => {
                 let Some(token) = self
                     .credentials
-                    .load(&tenant, CredentialPurpose::JiraApiToken)?
+                    .load(tenant, CredentialPurpose::JiraApiToken)
+                    .await?
                 else {
                     return Ok(None);
                 };
@@ -470,7 +473,8 @@ impl WorkspaceService {
             AuthMode::OAuth3lo { .. } => {
                 let Some(token) = self
                     .credentials
-                    .load(&tenant, CredentialPurpose::JiraOAuthAccess)?
+                    .load(tenant, CredentialPurpose::JiraOAuthAccess)
+                    .await?
                 else {
                     return Ok(None);
                 };
@@ -528,7 +532,8 @@ impl WorkspaceService {
 
         // Store secret exclusively in OS keyring (fails closed if keyring unavailable)
         self.credentials
-            .store(&tenant, CredentialPurpose::JiraApiToken, &api_token)?;
+            .store(tenant.clone(), CredentialPurpose::JiraApiToken, api_token)
+            .await?;
 
         let stored_config = self
             .storage
@@ -733,7 +738,7 @@ impl WorkspaceService {
             self.switch_to_demo().await.map(|_| ())
         };
         let purged = self.storage.purge_tenant(&tenant, !is_demo);
-        let forgotten = self.credentials.purge_tenant(&tenant).map_err(|e| {
+        let forgotten = self.credentials.purge_tenant(tenant).await.map_err(|e| {
             JiraError::Credential(format!(
                 "local data was deleted, but the stored API token may remain in the OS \
                  keyring: {e}"
@@ -8083,5 +8088,206 @@ mod tests {
                 .is_empty(),
             "nothing is cached under Disabled, so nothing counts as removed"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Keyring calls off the async workers (ADR-011, #90)
+    // ---------------------------------------------------------------------
+
+    /// How long a held keyring call waits before giving up on the test. Only reached when
+    /// the call blocked the thread the test needed to open the gate.
+    const KEYRING_GATE_PATIENCE: Duration = Duration::from_secs(2);
+
+    /// Holds credential-store calls, once armed, until the test opens it, as the OS keyring
+    /// does while it waits to be unlocked.
+    #[derive(Default)]
+    struct KeyringGate {
+        armed: std::sync::atomic::AtomicBool,
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+        entered: tokio::sync::Notify,
+        gave_up: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeyringGate {
+        fn arm(&self) {
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Waits, if armed, until the gate opens or [`KEYRING_GATE_PATIENCE`] runs out.
+        fn pass(&self) {
+            if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            self.entered.notify_one();
+            let open = self.open.lock().expect("gate lock");
+            let (_open, waited) = self
+                .opened
+                .wait_timeout_while(open, KEYRING_GATE_PATIENCE, |open| !*open)
+                .expect("gate lock");
+            if waited.timed_out() {
+                self.gave_up
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn release(&self) {
+            *self.open.lock().expect("gate lock") = true;
+            self.opened.notify_all();
+        }
+
+        fn gave_up(&self) -> bool {
+            self.gave_up.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// In-memory credential store whose calls wait at a [`KeyringGate`].
+    struct GatedCredentialStore {
+        inner: InMemoryCredentialStore,
+        gate: Arc<KeyringGate>,
+    }
+
+    impl CredentialStore for GatedCredentialStore {
+        fn store(
+            &self,
+            tenant: &TenantKey,
+            purpose: CredentialPurpose,
+            secret: &SecretToken,
+        ) -> Result<(), JiraError> {
+            self.gate.pass();
+            self.inner.store(tenant, purpose, secret)
+        }
+        fn load(
+            &self,
+            tenant: &TenantKey,
+            purpose: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            self.gate.pass();
+            self.inner.load(tenant, purpose)
+        }
+        fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
+            self.gate.pass();
+            self.inner.delete(tenant, purpose)
+        }
+    }
+
+    /// A demo service on a gated credential store, with the gate not yet armed.
+    async fn gated_keyring_service(
+        storage: SqliteStorage,
+    ) -> (
+        WorkspaceService,
+        Arc<GatedCredentialStore>,
+        Arc<KeyringGate>,
+    ) {
+        let gate = Arc::new(KeyringGate::default());
+        let creds = Arc::new(GatedCredentialStore {
+            inner: InMemoryCredentialStore::new(),
+            gate: gate.clone(),
+        });
+        let svc = WorkspaceService::bootstrap(storage, creds.clone())
+            .await
+            .expect("bootstrap");
+        (svc, creds, gate)
+    }
+
+    /// Runs `call` with the keyring held, on the test's current-thread runtime, and checks
+    /// that this task still ran while the keyring call waited: a keyring call made on the
+    /// runtime's only thread would block it until the gate gave up.
+    async fn run_with_keyring_held<T: Send + 'static>(
+        gate: &KeyringGate,
+        call: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        gate.arm();
+        let task = tokio::spawn(call);
+        gate.entered.notified().await;
+        let ran_while_held = !gate.gave_up();
+        gate.release();
+        let output = task.await.expect("service call");
+        assert!(
+            ran_while_held,
+            "other async work waited for the keyring call to finish"
+        );
+        output
+    }
+
+    #[tokio::test]
+    async fn restoring_the_saved_site_reads_the_keyring_off_the_async_workers() {
+        let server = MockServer::start().await;
+        mount_myself(&server, LIVE_ACCOUNT, "Live Developer", Duration::ZERO).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let site = live_site_record(&server.uri());
+        storage.upsert_account_site(&site).expect("seed site");
+        let (svc, creds, gate) = gated_keyring_service(storage).await;
+        creds
+            .inner
+            .store(
+                &site.tenant_key(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("saved-token"),
+            )
+            .expect("seed credential");
+
+        let outcome = run_with_keyring_held(&gate, async move {
+            svc.restore_saved_site_within(Duration::from_secs(5)).await
+        })
+        .await;
+
+        assert!(
+            matches!(outcome, StartupOutcome::Restored(_)),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connecting_stores_the_token_off_the_async_workers() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let (svc, creds, gate) = gated_keyring_service(storage).await;
+        let url = server.uri();
+
+        let snap = run_with_keyring_held(&gate, async move {
+            svc.connect_personal_token(
+                &url,
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                None,
+            )
+            .await
+        })
+        .await
+        .expect("connect");
+
+        let stored = creds
+            .inner
+            .load(&snap.site.tenant_key(), CredentialPurpose::JiraApiToken)
+            .expect("load")
+            .expect("token stored");
+        assert_eq!(stored.expose(), "test-token");
+    }
+
+    #[tokio::test]
+    async fn signing_out_forgets_the_token_off_the_async_workers() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        let (svc, creds, gate) = gated_keyring_service(storage).await;
+        connect_to(&svc, &server).await;
+        let tenant = svc.connection_snapshot().await.site.tenant_key();
+
+        let signing_out = svc.clone();
+        run_with_keyring_held(&gate, async move { signing_out.sign_out_and_purge().await })
+            .await
+            .expect("sign out");
+
+        assert!(
+            creds
+                .inner
+                .load(&tenant, CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .is_none(),
+            "the token is forgotten"
+        );
+        assert!(svc.connection_snapshot().await.is_demo);
     }
 }
