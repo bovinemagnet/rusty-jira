@@ -243,15 +243,16 @@ fn fts_sanitiser_neutralises_operators_and_unbalanced_syntax() {
     );
     assert_eq!(
         sanitize_fts_query("NOT NEAR(x"),
-        Some("\"NOT\"* AND \"NEARx\"*".to_owned())
+        Some("\"NOT\"* AND \"NEAR\"* AND \"x\"".to_owned())
     );
     assert_eq!(
         sanitize_fts_query("\"unterminated phrase"),
         Some("\"unterminated\"* AND \"phrase\"*".to_owned())
     );
+    // Punctuation the tokenizer separates on splits terms rather than joining them.
     assert_eq!(
         sanitize_fts_query("-excluded ^start col:val*"),
-        Some("\"-excluded\"* AND \"start\"* AND \"colval\"*".to_owned())
+        Some("\"-excluded\"* AND \"start\"* AND \"col\"* AND \"val\"*".to_owned())
     );
 }
 
@@ -757,12 +758,12 @@ async fn blank_quick_lookup_lists_cached_issues_without_remote_call() {
     let fx = fixture(&[issue("1", "ARCH-1", "Cached", None)]);
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-9", "Remote", None)));
     let port = as_port(&gw);
-    let (found, source) = fx
+    let found = fx
         .service
         .quick_lookup(&fx.tenant, "  ", Some(&port), 10)
         .await
         .expect("lookup");
-    assert_eq!(source, DataSource::LocalCache);
+    assert!(all_cached(&found));
     assert_eq!(found.len(), 1);
     assert!(gw.issue_calls().is_empty());
 }
@@ -772,13 +773,13 @@ async fn exact_cached_key_is_served_locally() {
     let fx = fixture(&[issue("1", "ARCH-1", "Cached", None)]);
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-1", "Remote copy", None)));
     let port = as_port(&gw);
-    let (found, source) = fx
+    let found = fx
         .service
         .quick_lookup(&fx.tenant, "arch-1", Some(&port), 10)
         .await
         .expect("lookup");
-    assert_eq!(source, DataSource::LocalCache);
-    assert_eq!(found[0].summary, "Cached");
+    assert!(all_cached(&found));
+    assert_eq!(found[0].issue.summary, "Cached");
     assert!(gw.issue_calls().is_empty());
 }
 
@@ -787,16 +788,21 @@ async fn uncached_valid_key_falls_back_to_authoritative_server_lookup() {
     let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]);
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-1", "Remote only", None)));
     let port = as_port(&gw);
-    let (found, source) = fx
+    let found = fx
         .service
         .quick_lookup(&fx.tenant, " ARCH-1 ", Some(&port), 10)
         .await
         .expect("lookup");
-    assert_eq!(source, DataSource::LiveServer);
     assert_eq!(gw.issue_calls(), vec!["ARCH-1"]);
-    assert_eq!(found[0].key.as_str(), "ARCH-1");
-    assert_eq!(found[0].summary, "Remote only");
-    assert!(found.iter().any(|i| i.key.as_str() == "ARCH-12"));
+    assert_eq!(found[0].issue.key.as_str(), "ARCH-1");
+    assert_eq!(found[0].issue.summary, "Remote only");
+    assert_eq!(found[0].source, DataSource::LiveServer);
+    // The cached neighbour stays labelled as cached beside the live hit.
+    let neighbour = found
+        .iter()
+        .find(|h| h.issue.key.as_str() == "ARCH-12")
+        .expect("cached neighbour");
+    assert_eq!(neighbour.source, DataSource::LocalCache);
 }
 
 #[tokio::test]
@@ -804,15 +810,15 @@ async fn failed_server_lookup_degrades_to_cached_results() {
     let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]);
     let gw = RecordingGateway::new(Err(JiraError::NotFound("ARCH-1".into())));
     let port = as_port(&gw);
-    let (found, source) = fx
+    let found = fx
         .service
         .quick_lookup(&fx.tenant, "ARCH-1", Some(&port), 10)
         .await
         .expect("lookup must not fail");
-    assert_eq!(source, DataSource::LocalCache);
+    assert!(all_cached(&found));
     assert_eq!(gw.issue_calls().len(), 1);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].key.as_str(), "ARCH-12");
+    assert_eq!(found[0].issue.key.as_str(), "ARCH-12");
 }
 
 #[tokio::test]
@@ -842,22 +848,25 @@ async fn free_text_and_offline_lookups_never_call_the_server() {
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-9", "Remote", None)));
     let port = as_port(&gw);
     for query in ["relay", "ARCH", "ARCH-", "project = ARCH", "%_%"] {
-        let (_, source) = fx
+        let found = fx
             .service
             .quick_lookup(&fx.tenant, query, Some(&port), 10)
             .await
             .expect("lookup");
-        assert_eq!(source, DataSource::LocalCache, "{query}");
+        assert!(all_cached(&found), "{query}");
     }
     assert!(gw.issue_calls().is_empty());
 
-    let (found, source) = fx
+    let found = fx
         .service
         .quick_lookup(&fx.tenant, "ARCH-404", None, 10)
         .await
         .expect("offline lookup");
-    assert_eq!(source, DataSource::LocalCache);
     assert!(found.is_empty());
+}
+
+fn all_cached(found: &[QuickLookupHit]) -> bool {
+    found.iter().all(|h| h.source == DataSource::LocalCache)
 }
 
 #[tokio::test]
@@ -876,4 +885,248 @@ async fn live_jql_search_forwards_query_token_and_page_size() {
     assert_eq!(sent[0].jql, "project = \"ARCH\"");
     assert_eq!(sent[0].next_page_token.as_deref(), Some("tok-2"));
     assert_eq!(sent[0].max_results, 25);
+}
+
+// -----------------------------------------------------------------------------
+// Query bounds, tokenisation, ranking and quick lookup limits (#72)
+// -----------------------------------------------------------------------------
+
+fn comment(id: &str, issue_id: &IssueId, text: &str) -> Comment {
+    Comment {
+        id: CommentId::new(id),
+        issue_id: issue_id.clone(),
+        author: UserRef {
+            account_id: UserAccountId::new("u-1"),
+            display_name: "Alice".into(),
+            email_address: None,
+            avatar_url: None,
+        },
+        body_adf: AdfDocument::from_plain_text(text).into_value(),
+        created_at: ts("2026-02-02T00:00:00Z"),
+        updated_at: ts("2026-02-02T00:00:00Z"),
+        fetched_at: ts("2026-02-02T00:00:00Z"),
+    }
+}
+
+fn add_comments(fx: &Fixture, issue_id: &str, key: &str, comments: &[Comment]) {
+    let i = issue(issue_id, key, "", None);
+    fx.storage
+        .replace_issue_comments(
+            &fx.tenant,
+            CachePolicy::FullSelectedProjects,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            comments,
+        )
+        .expect("comments");
+}
+
+#[test]
+fn a_thousand_term_query_is_capped_before_the_fts_query_is_built() {
+    // Every kept term must match, so the issue holds the first MAX_FTS_TERMS of them.
+    let kept: Vec<String> = (1..=MAX_FTS_TERMS).map(|n| format!("term{n}")).collect();
+    let fx = fixture(&[issue("1", "ARCH-1", &kept.join(" "), None)]);
+    let raw: String = (1..=1000).map(|n| format!("term{n} ")).collect();
+
+    let fts = build_fts_query(&raw).expect("expression");
+    let terms = fts.expr.split(" AND ").count();
+    assert_eq!(terms, MAX_FTS_TERMS, "{terms} terms reached the FTS query");
+    assert!(fts.shortened);
+
+    let resp = search(&fx, &raw, &SearchFilter::default());
+    assert_eq!(keys(&resp), vec!["ARCH-1"]);
+    assert!(
+        resp.shortened,
+        "the response must say the query was shortened"
+    );
+    assert!(resp.query.chars().count() <= MAX_QUERY_CHARS);
+
+    let whole = search(&fx, "term1 term2", &SearchFilter::default());
+    assert!(!whole.shortened);
+    assert_eq!(whole.query, "term1 term2");
+}
+
+#[test]
+fn an_overlong_single_token_is_cut_to_the_query_length_cap() {
+    let raw = "é".repeat(MAX_QUERY_CHARS * 10);
+    let fts = build_fts_query(&raw).expect("expression");
+    // The quoted term plus its quotes and prefix marker.
+    assert_eq!(fts.expr.chars().count(), MAX_QUERY_CHARS + 3);
+    assert!(fts.shortened);
+}
+
+#[test]
+fn punctuation_outside_the_tokenizer_token_characters_separates_terms() {
+    assert_eq!(
+        sanitize_fts_query("user@company"),
+        Some("\"user\"* AND \"company\"*".to_owned())
+    );
+    // `.`, `_` and `-` are token characters in the migration's tokenizer.
+    assert_eq!(
+        sanitize_fts_query("ARCH-124 snake_case"),
+        Some("\"ARCH-124\"* AND \"snake_case\"*".to_owned())
+    );
+
+    let fx = fixture(&[issue("1", "ARCH-1", "Mail relay", None)]);
+    let id = IssueId::new("1");
+    add_comments(
+        &fx,
+        "1",
+        "ARCH-1",
+        &[comment(
+            "c-1",
+            &id,
+            "Contact user@company.example for access",
+        )],
+    );
+    let resp = search(&fx, "user@company", &SearchFilter::default());
+    assert_eq!(keys(&resp), vec!["ARCH-1"]);
+    assert_eq!(resp.hits[0].excerpts[0].field, SearchFieldKind::Comment);
+}
+
+#[test]
+fn literal_search_folds_non_ascii_case() {
+    let fx = fixture(&[issue(
+        "1",
+        "ARCH-1",
+        "Pastry",
+        Some("Bake the éclair at dawn"),
+    )]);
+    // Literal mode, so the FTS tokenizer's own case folding cannot answer for it.
+    let literal = SearchFilter {
+        literal_substring: true,
+        ..SearchFilter::default()
+    };
+    let resp = search(&fx, "ÉCLAIR", &literal);
+    assert_eq!(keys(&resp), vec!["ARCH-1"]);
+    assert!(resp.hits[0].excerpts[0].snippet.contains("éclair"));
+}
+
+#[test]
+fn an_exact_key_match_is_always_in_the_results_and_the_total_is_complete() {
+    // 150 issues whose summaries and descriptions repeat the key outrank its own
+    // key document, and together exceed the raw fetch floor of 100 documents.
+    let mut issues: Vec<Issue> = (1..=150)
+        .map(|n| {
+            issue(
+                &(1000 + n).to_string(),
+                &format!("OPS-{n}"),
+                "ARCH-7 ARCH-7 ARCH-7",
+                Some("ARCH-7 ARCH-7 ARCH-7 ARCH-7"),
+            )
+        })
+        .collect();
+    issues.push(issue(
+        "7",
+        "ARCH-7",
+        "Unrelated headline with several more words in it",
+        None,
+    ));
+    let fx = fixture(&issues);
+
+    for literal in [false, true] {
+        let all = search(
+            &fx,
+            "arch-7",
+            &SearchFilter {
+                limit: 20,
+                literal_substring: literal,
+                ..SearchFilter::default()
+            },
+        );
+        assert!(
+            keys(&all).contains(&"ARCH-7"),
+            "the exact key was pushed out (literal: {literal})"
+        );
+
+        let resp = search(
+            &fx,
+            "arch-7",
+            &SearchFilter {
+                limit: 10,
+                literal_substring: literal,
+                ..SearchFilter::default()
+            },
+        );
+        assert_eq!(
+            resp.total_matched, 151,
+            "every matching issue is counted (literal: {literal})"
+        );
+        assert_eq!(resp.hits.len(), 10);
+        assert_eq!(
+            resp.hits[0].issue_key.as_str(),
+            "ARCH-7",
+            "literal: {literal}"
+        );
+    }
+}
+
+#[test]
+fn a_full_page_is_returned_when_one_issue_has_many_matching_comments() {
+    let mut issues: Vec<Issue> = (1..=5)
+        .map(|n| issue(&n.to_string(), &format!("ARCH-{n}"), "flood topic", None))
+        .collect();
+    issues.push(issue("99", "ARCH-99", "other", None));
+    let fx = fixture(&issues);
+    let id = IssueId::new("99");
+    let comments: Vec<Comment> = (0..300)
+        .map(|n| comment(&format!("c-{n}"), &id, "flood flood flood"))
+        .collect();
+    add_comments(&fx, "99", "ARCH-99", &comments);
+
+    let resp = search(
+        &fx,
+        "flood",
+        &SearchFilter {
+            limit: 6,
+            ..SearchFilter::default()
+        },
+    );
+    assert_eq!(resp.total_matched, 6);
+    assert_eq!(resp.hits.len(), 6, "{:?}", keys(&resp));
+    // Excerpts are bounded per issue, so one busy issue cannot flood the page.
+    let flooded = resp
+        .hits
+        .iter()
+        .find(|h| h.issue_key.as_str() == "ARCH-99")
+        .expect("flooded issue");
+    assert_eq!(
+        flooded.excerpts.len(),
+        rusty_jira_storage::MAX_EXCERPTS_PER_ISSUE
+    );
+    assert!(
+        flooded
+            .excerpts
+            .windows(2)
+            .all(|w| w[0].score >= w[1].score)
+    );
+}
+
+#[tokio::test]
+async fn quick_lookup_never_exceeds_its_limit() {
+    let fx = fixture(&[
+        issue("1", "ARCH-10", "Neighbour", None),
+        issue("2", "ARCH-11", "Neighbour", None),
+        issue("3", "ARCH-12", "Neighbour", None),
+    ]);
+    let gw = RecordingGateway::new(Ok(issue("9", "ARCH-1", "Remote only", None)));
+    let port = as_port(&gw);
+    for limit in [0, 1, 3] {
+        let found = fx
+            .service
+            .quick_lookup(&fx.tenant, "ARCH-1", Some(&port), limit)
+            .await
+            .expect("lookup");
+        assert!(
+            found.len() <= limit,
+            "{} hits for limit {limit}",
+            found.len()
+        );
+        if limit > 0 {
+            assert_eq!(found[0].issue.key.as_str(), "ARCH-1");
+            assert_eq!(found[0].source, DataSource::LiveServer);
+            assert!(all_cached(&found[1..]));
+        }
+    }
 }
