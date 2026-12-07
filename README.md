@@ -132,7 +132,7 @@ Settings › Layout changes how the panes behave:
 
 The bell in the rail counts the unread notifications: what others changed on issues you are assigned to, reported or watch. It, Go › Notifications and `Ctrl/Cmd+Shift+N` open a panel listing them newest first, with the unread marked *New*, or *Updated* when there has been more activity since you read them. Chips filter it by kind (assigned, unassigned, mentioned, commented, status changed, updated), and Mark all as read clears the badge.
 
-Rusty Jira checks Jira in the background, every minute by default; Settings › Notifications offers 30 seconds to 5 minutes. A quiet site costs one search a minute, plus two requests for each issue that changed. The first check on a site only marks where checking starts, so no old activity appears, and activity more than 24 hours before the last complete check is not reported. After a failure or a rate limit, checks back off, and the panel says so. There are no checks offline, and the demo workspace has a few synthetic notifications instead. See [ADR-012](docs/adr/ADR-012-notifications-by-polling.md).
+Rusty Jira checks Jira in the background, every minute by default; Settings › Notifications offers 30 seconds to 5 minutes. A quiet site costs one search a minute, plus two or three requests for each issue that changed. The first check on a site only marks where checking starts, so no old activity appears, and after 24 hours without a complete check (the device asleep, say), older activity is not reported. After a failure or a rate limit, checks back off, and the panel says so. There are no checks offline, and the demo workspace has a few synthetic notifications instead. See [ADR-012](docs/adr/ADR-012-notifications-by-polling.md).
 
 ### Releases
 

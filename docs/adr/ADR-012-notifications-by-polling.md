@@ -32,7 +32,7 @@ The first pull request covers issues the user is assigned to, reported or watche
 
 ## Rate-limit cost
 
-At the default interval a quiet site costs one search request a minute. Each issue that changed costs two more requests in that check. A check is bounded at 1 + 200 × 2 = 401 requests, and only after a long gap, such as the device sleeping for a day, does a check come close to it. Longer intervals in Settings cut the cost in proportion.
+At the default interval a quiet site costs one search request a minute. Each issue that changed costs two more requests in that check (its changelog and its comments), or three when its changelog has more than 100 entries and the newest page has to be read separately. A check is bounded at 4 search pages plus 200 × 3 = 604 requests, before `send_read`'s bounded retries of a 429, and only after a long gap, such as the device sleeping for a day, does a check come close to it. Longer intervals in Settings cut the cost in proportion.
 
 ## Sources and caveats
 

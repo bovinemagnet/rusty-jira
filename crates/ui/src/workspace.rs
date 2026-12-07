@@ -507,6 +507,9 @@ pub struct WorkspaceView {
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
+    /// How many notification check loops have started.
+    #[cfg(test)]
+    notification_loops_started: usize,
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
@@ -862,6 +865,8 @@ impl WorkspaceView {
             #[cfg(test)]
             stale_writes_dropped: 0,
             #[cfg(test)]
+            notification_loops_started: 0,
+            #[cfg(test)]
             stale_restores_dropped: 0,
             #[cfg(test)]
             project_screen_gate: None,
@@ -985,6 +990,15 @@ impl WorkspaceView {
     /// Starts checking for notifications in the background: at once, then every interval,
     /// backing off after failures. Replaces any loop already running, so there is only one.
     fn start_notification_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Loading the same site again keeps the loop, and with it any back-off; leaving a
+        // site ends it, so the next site starts its own.
+        if self.notification_loop.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.notification_loops_started += 1;
+        }
         let service = self.service.clone();
         self.notification_loop = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -1018,10 +1032,23 @@ impl WorkspaceView {
         joined: Result<CheckedNotifications, tokio::task::JoinError>,
     ) -> Duration {
         let interval = self.notification_settings.check_interval();
-        let Some((checked, listed)) = self.task_output(joined) else {
-            return self
-                .notification_schedule
-                .next_delay(CheckOutcome::Failed, interval);
+        let (checked, listed) = match joined {
+            Ok(output) => output,
+            Err(error) => {
+                // Not `task_output`: that would raise a banner on every failing check and
+                // clear the busy state of whatever else is running.
+                if !error.is_cancelled() {
+                    tracing::error!("notification check task failed before returning a result");
+                }
+                let delay = self
+                    .notification_schedule
+                    .next_delay(CheckOutcome::Failed, interval);
+                self.notification_status = Some(format!(
+                    "Checks are delayed. The last check failed unexpectedly. Next check in {}.",
+                    format_wait(delay)
+                ));
+                return delay;
+            }
         };
         if let Ok(listed) = listed {
             self.notifications = listed;
@@ -18305,6 +18332,90 @@ mod tests {
         click(&mut demo, "notifications-mark-all".to_owned());
         assert!(unread_keys(&mut demo).is_empty());
         assert_eq!(badge_text(&mut demo), None);
+    }
+
+    /// A rate-limited check waits at least as long as Jira asks, says so in the panel rather
+    /// than as an error banner, and the next good check clears it and returns to the interval.
+    #[gpui::test]
+    fn a_rate_limited_check_waits_and_says_so_in_the_panel(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
+        let limited: CheckedNotifications = (
+            Err(JiraError::RateLimited {
+                retry_after_secs: Some(600),
+            }),
+            Ok(Vec::new()),
+        );
+        let delay = demo.update(|view| view.apply_notification_check(Ok(limited)));
+        assert!(delay >= Duration::from_secs(600), "{delay:?}");
+        demo.read(|view| {
+            assert!(view.notification_status.is_some());
+            assert_eq!(view.error_banner, None);
+            assert!(
+                view.busy_label.is_some(),
+                "another task's busy state is left alone"
+            );
+        });
+        demo.press("secondary-shift-n");
+        assert!(demo.cx.debug_bounds("notifications-status").is_some());
+
+        let done: CheckedNotifications = (Ok(NotificationCheck::Skipped), Ok(Vec::new()));
+        let delay = demo.update(|view| view.apply_notification_check(Ok(done)));
+        assert_eq!(delay, Duration::from_secs(60));
+        assert_eq!(demo.read(|view| view.notification_status.clone()), None);
+    }
+
+    /// A check whose task fails is treated as a failed check: said in the panel, never as an
+    /// error banner, and the busy state of whatever else is running is left alone.
+    #[gpui::test]
+    fn a_failed_check_task_backs_off_without_a_banner(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
+        let joined = demo.runtime.block_on(demo.runtime.spawn(async {
+            panic!("a check task failed");
+            #[allow(unreachable_code)]
+            (Ok(NotificationCheck::Skipped), Ok(Vec::new()))
+        }));
+        let delay = demo.update(|view| view.apply_notification_check(joined));
+        assert_eq!(delay, Duration::from_secs(120));
+        demo.read(|view| {
+            assert!(view.notification_status.is_some());
+            assert_eq!(view.error_banner, None);
+            assert!(view.busy_label.is_some());
+        });
+    }
+
+    /// Loading the same site again does not restart the checks, so it cannot cut short a
+    /// back-off; a site change starts them afresh.
+    #[gpui::test]
+    fn reloading_the_site_keeps_the_check_back_off(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let limited: CheckedNotifications = (
+            Err(JiraError::RateLimited {
+                retry_after_secs: Some(600),
+            }),
+            Ok(Vec::new()),
+        );
+        demo.update(|view| view.apply_notification_check(Ok(limited)));
+        let started = demo.read(|view| view.notification_loops_started);
+        assert_eq!(started, 1);
+        // The report is recorded once the reload's result has been applied.
+        demo.update_in(|view, window, cx| view.bootstrap_load(Some("reloaded".into()), window, cx));
+        demo.run_until("the site to load again", |view| {
+            view.error_banner.as_deref() == Some("reloaded")
+        });
+        demo.cx.run_until_parked();
+        assert_eq!(demo.read(|view| view.notification_loops_started), started);
+        assert!(demo.read(|view| view.notification_status.is_some()));
+
+        click(&mut demo, "rail-issues".to_owned());
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        demo.run_until("the checks to start afresh", |view| {
+            view.notification_loops_started == started + 1
+        });
     }
 
     /// Checks repeat every interval, picking up changes made since; the interval is a
