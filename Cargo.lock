@@ -6221,6 +6221,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -6309,7 +6310,6 @@ dependencies = [
  "chrono",
  "gpui-component",
  "gpui-pre",
- "open",
  "rusty-jira-adf",
  "rusty-jira-application",
  "rusty-jira-credentials",

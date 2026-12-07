@@ -1,3 +1,4 @@
+use crate::error::JiraError;
 use crate::ids::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -222,11 +223,40 @@ pub struct Issue {
 }
 
 impl Issue {
-    /// Constructs a canonical Jira browser URL for this issue.
-    pub fn browser_url(&self, site_base_url: &str) -> String {
-        let base = site_base_url.trim_end_matches('/');
-        format!("{base}/browse/{}", self.key)
+    /// The issue's page on the Jira site at `site_base_url`. See [`site_link`].
+    pub fn browser_url(&self, site_base_url: &str) -> Result<String, JiraError> {
+        site_link(site_base_url, &["browse", self.key.as_str()])
     }
+}
+
+/// A link to a page of the Jira site at `site_base_url`, for opening in a browser or copying.
+///
+/// The site address must be an `http` or `https` URL. Any user name, password, query or
+/// fragment in it is dropped, so they are never handed to the browser or the clipboard. Each of
+/// `segments` is added to the site's path as one percent-encoded segment, so a `/`, `?` or `#`
+/// in an issue key cannot change which page is opened. An empty, `.` or `..` segment is refused.
+pub fn site_link(site_base_url: &str, segments: &[&str]) -> Result<String, JiraError> {
+    let invalid = |reason: &str| JiraError::InvalidConfiguration(format!("Jira link: {reason}"));
+    let mut url = url::Url::parse(site_base_url.trim())
+        .map_err(|_| invalid("the site address is not a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(invalid("the site address is not a web address"));
+    }
+    if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
+        return Err(invalid("a path segment is empty, `.` or `..`"));
+    }
+    // Neither can fail for an http(s) URL with a host, checked above.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    let base_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&base_path);
+    url.path_segments_mut()
+        .map_err(|_| invalid("the site address cannot have a path"))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url.into())
 }
 
 /// Patch containing only changed fields (PRD Section 7.2).
@@ -570,6 +600,9 @@ pub enum DataSource {
     LiveServer,
     LocalCache,
     DemoSeed,
+    /// Partly from the local cache and partly just read from Jira (or the demo data), as a
+    /// list of issues read by key is when only some of them were cached.
+    Mixed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,9 +679,12 @@ impl ProjectVersion {
         }
     }
 
-    pub fn browser_url(&self, site_base_url: &str) -> String {
-        let base = site_base_url.trim_end_matches('/');
-        format!("{base}/projects/{}/versions/{}", self.project_key, self.id)
+    /// The version's page on the Jira site at `site_base_url`. See [`site_link`].
+    pub fn browser_url(&self, site_base_url: &str) -> Result<String, JiraError> {
+        site_link(
+            site_base_url,
+            &["projects", self.project_key.as_str(), "versions", &self.id],
+        )
     }
 }
 
@@ -1010,13 +1046,95 @@ mod tests {
     fn issue_browser_url_tolerates_trailing_slashes() {
         let issue = sample_issue();
         assert_eq!(
-            issue.browser_url("https://example.atlassian.net/"),
-            "https://example.atlassian.net/browse/ARCH-124"
+            issue
+                .browser_url("https://example.atlassian.net/")
+                .ok()
+                .as_deref(),
+            Some("https://example.atlassian.net/browse/ARCH-124")
         );
         assert_eq!(
-            issue.browser_url("https://example.atlassian.net"),
-            "https://example.atlassian.net/browse/ARCH-124"
+            issue
+                .browser_url("https://example.atlassian.net")
+                .ok()
+                .as_deref(),
+            Some("https://example.atlassian.net/browse/ARCH-124")
         );
+    }
+
+    /// The path segments of `link`, decoded, after checking it carries no user info, query or
+    /// fragment.
+    fn bare_link_segments(link: &str) -> Vec<String> {
+        let parsed = url::Url::parse(link).expect("a valid URL");
+        assert_eq!(parsed.username(), "", "{link}");
+        assert_eq!(parsed.password(), None, "{link}");
+        assert_eq!(parsed.query(), None, "{link}");
+        assert_eq!(parsed.fragment(), None, "{link}");
+        assert!(!link.contains('@'), "{link}");
+        parsed
+            .path_segments()
+            .expect("a hierarchical URL")
+            .map(percent_decoded)
+            .collect()
+    }
+
+    /// `segment` with its `%XX` escapes decoded.
+    fn percent_decoded(segment: &str) -> String {
+        let bytes = segment.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).expect("two hex digits");
+                out.push(u8::from_str_radix(hex, 16).expect("a hex escape"));
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    #[test]
+    fn an_issue_link_encodes_its_key_and_drops_user_info_query_and_fragment() {
+        let mut issue = sample_issue();
+        issue.key = IssueKey::new("AR CH/1?x=1#top%");
+        let link = issue
+            .browser_url("https://dev:secret@example.atlassian.net/?next=/evil#frag")
+            .expect("a link");
+
+        assert!(link.starts_with("https://example.atlassian.net/"), "{link}");
+        assert_eq!(
+            bare_link_segments(&link),
+            vec!["browse", "AR CH/1?x=1#top%"]
+        );
+    }
+
+    #[test]
+    fn an_issue_link_keeps_the_site_path() {
+        let issue = sample_issue();
+        let link = issue
+            .browser_url("https://example.com/jira/")
+            .expect("a link");
+        assert_eq!(
+            bare_link_segments(&link),
+            vec!["jira", "browse", "ARCH-124"]
+        );
+    }
+
+    #[test]
+    fn a_link_is_refused_for_a_non_web_site_address_or_a_dot_segment_key() {
+        let mut issue = sample_issue();
+        for base in ["javascript:alert(1)", "file:///etc", "not a url", ""] {
+            assert!(issue.browser_url(base).is_err(), "{base}");
+        }
+        for key in ["", ".", ".."] {
+            issue.key = IssueKey::new(key);
+            assert!(
+                issue.browser_url("https://example.atlassian.net").is_err(),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]
@@ -1247,8 +1365,24 @@ mod tests {
     fn version_browser_url_tolerates_trailing_slashes() {
         let v = version(false, false, false, None);
         assert_eq!(
-            v.browser_url("https://example.atlassian.net//"),
-            "https://example.atlassian.net/projects/ARCH/versions/10100"
+            v.browser_url("https://example.atlassian.net//")
+                .ok()
+                .as_deref(),
+            Some("https://example.atlassian.net/projects/ARCH/versions/10100")
+        );
+    }
+
+    #[test]
+    fn a_version_link_encodes_its_segments_and_drops_user_info() {
+        let mut v = version(false, false, false, None);
+        v.project_key = ProjectKey::new("AR/CH");
+        v.id = "10 100?".into();
+        let link = v
+            .browser_url("https://dev:secret@example.atlassian.net")
+            .expect("a link");
+        assert_eq!(
+            bare_link_segments(&link),
+            vec!["projects", "AR/CH", "versions", "10 100?"]
         );
     }
 
