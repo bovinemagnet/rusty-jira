@@ -4,7 +4,9 @@
 
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, issue_type_icon, stroke_icon};
-use crate::tokens::{Palette, status_pill_colors, user_avatar_bg, user_initials};
+use crate::tokens::{
+    Palette, incomplete_snapshot_note, status_pill_colors, user_avatar_bg, user_initials,
+};
 use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -24,6 +26,9 @@ pub struct HierarchyState {
     pub project_name: String,
     pub issues: Vec<Issue>,
     pub fetched_at: Option<DateTime<Utc>>,
+    /// Whether `issues` holds only the first part of the project's issues, cut off at the
+    /// read's bound.
+    pub incomplete: bool,
     pub expanded_epics: HashSet<IssueKey>,
     pub expanded_children: HashSet<IssueKey>,
     pub expand_no_epic: bool,
@@ -727,6 +732,15 @@ pub fn render_hierarchy_panes<V: 'static>(
                             format!("{} epics · {} issues", epics.len(), state.issues.len()),
                         )),
                 )
+                .when(state.incomplete, |header| {
+                    header.child(
+                        div()
+                            .debug_selector(|| "hierarchy-incomplete".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(pal.warning_text)
+                            .child(incomplete_snapshot_note(state.issues.len())),
+                    )
+                })
                 .child(
                     div()
                         .flex()

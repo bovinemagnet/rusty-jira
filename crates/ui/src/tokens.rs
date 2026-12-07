@@ -392,6 +392,11 @@ pub fn format_freshness(
     }
 }
 
+/// What Releases or Hierarchy says when it holds only the first `count` of a project's issues.
+pub fn incomplete_snapshot_note(count: usize) -> String {
+    format!("Showing the first {count} issues only: the project has more than were read.")
+}
+
 /// §3 Per-project index state copy.
 pub fn format_project_index_state(key: &ProjectKey, state: ProjectIndexState) -> String {
     match state {

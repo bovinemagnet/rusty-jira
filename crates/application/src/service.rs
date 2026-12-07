@@ -23,10 +23,6 @@ pub struct IssueDetailBundle {
     pub comments: Vec<Comment>,
     pub transitions: Vec<Transition>,
     pub history: Vec<HistoryEntry>,
-    /// The first window of assignable users only (one request, no query), so it may not
-    /// list everyone. Kept until the assignee picker searches with
-    /// [`WorkspaceService::search_assignable_users`] as the user types; empty offline.
-    pub assignable_users: Vec<UserRef>,
     pub drafts: Vec<Draft>,
     pub source: DataSource,
     /// Where `comments` came from: the cache when Jira's comment read failed.
@@ -1134,7 +1130,6 @@ impl WorkspaceService {
                 comments,
                 transitions: Vec::new(),
                 history: Vec::new(),
-                assignable_users: Vec::new(),
                 drafts,
                 source: DataSource::LocalCache,
                 comments_source: DataSource::LocalCache,
@@ -1149,12 +1144,13 @@ impl WorkspaceService {
             .upsert_issues(&tenant, policy, std::slice::from_ref(&issue))?;
         self.storage.record_recent_issue(&tenant, policy, &issue)?;
 
-        // Fetch comments, transitions, history and the first window of assignees concurrently
-        let (comments_res, transitions_res, history_res, users_res) = tokio::join!(
+        // Fetch comments, transitions and history concurrently. Assignees are not read here:
+        // the assignee picker searches for them with what is typed
+        // ([`Self::search_assignable_users`]).
+        let (comments_res, transitions_res, history_res) = tokio::join!(
             fetch_issue_comments(gateway.as_ref(), key.as_str()),
             gateway.transitions(key.as_str()),
             gateway.changelog(key.as_str()),
-            gateway.search_assignable_users(&issue.project_key, None),
         );
 
         let source = self.live_source().await;
@@ -1204,7 +1200,6 @@ impl WorkspaceService {
             Ok(history) => (history.entries, history.complete),
             Err(_) => (Vec::new(), false),
         };
-        let assignable_users = users_res.unwrap_or_default();
         let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
 
         Ok(IssueDetailBundle {
@@ -1212,7 +1207,6 @@ impl WorkspaceService {
             comments,
             transitions,
             history,
-            assignable_users,
             drafts,
             source,
             comments_source,
@@ -3983,19 +3977,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_an_issue_reads_at_most_one_window_of_assignees() {
+    async fn opening_an_issue_reads_no_assignees() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
         mount_full_assignee_windows(&server).await;
 
-        let detail = svc
-            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+        svc.load_issue_detail(&IssueKey::new(LIVE_KEY))
             .await
             .expect("detail");
 
-        assert_eq!(detail.assignable_users.len(), 50);
-        assert_eq!(assignee_requests(&server).await.len(), 1);
+        // The assignee picker searches with what is typed when it opens (#20).
+        assert_eq!(assignee_requests(&server).await.len(), 0);
     }
 
     #[tokio::test]

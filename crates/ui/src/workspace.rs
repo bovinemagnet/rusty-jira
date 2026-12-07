@@ -46,6 +46,10 @@ use std::time::Instant;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
+/// How long the assignee picker waits after a keystroke before searching, so typing a name
+/// sends one search rather than one per letter.
+const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
 
@@ -312,6 +316,15 @@ pub struct WorkspaceView {
     /// The save conflict shown on the active tab; other tabs keep theirs on `OpenIssueTab`.
     conflict_state: Option<ConflictState>,
     pending_transition: Option<PendingTransitionPrompt>,
+    /// The assignee picker's search box, and the people its last search found.
+    assignee_query_input: Entity<InputState>,
+    assignee_results: Vec<UserRef>,
+    /// Why the last assignee search failed, shown in the picker in place of its results.
+    assignee_error: Option<String>,
+    /// Bumped by every assignee search, and when the picker closes, so a superseded search's
+    /// result is dropped.
+    assignee_generation: Generation,
+    assignee_task: Option<AbortHandle>,
     /// Issues with a save, comment or transition still in flight. Another write to the same
     /// issue is refused until it finishes.
     writes_in_flight: HashSet<IssueKey>,
@@ -423,6 +436,8 @@ impl WorkspaceView {
         });
         let save_view_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Save current JQL…"));
+        let assignee_query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search people…"));
         let settings_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://your-org.atlassian.net"));
         let settings_email_input =
@@ -480,6 +495,17 @@ impl WorkspaceView {
                     this.confirm_quick_lookup_selection(window, cx);
                 }
                 _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &assignee_query_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    this.search_assignees(q, true, window, cx);
+                }
             },
         ));
 
@@ -630,6 +656,11 @@ impl WorkspaceView {
             conflict_state: None,
             pending_transition: None,
             writes_in_flight: HashSet::new(),
+            assignee_query_input,
+            assignee_results: Vec::new(),
+            assignee_error: None,
+            assignee_generation: Generation::default(),
+            assignee_task: None,
             app_menu,
             brand_icon: Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
@@ -964,6 +995,9 @@ impl WorkspaceView {
         self.conflict_state = None;
         self.pending_transition = None;
         self.open_dropdown = ActiveDropdown::None;
+        self.cancel_assignee_search();
+        self.assignee_results.clear();
+        self.assignee_error = None;
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
@@ -1285,7 +1319,7 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
-        let handle = self.run_tokio(async move { svc.load_project_versions(&pk).await });
+        let handle = self.run_tokio(async move { svc.load_project_releases(&pk).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -1298,10 +1332,11 @@ impl WorkspaceView {
                 };
                 this.busy_label = None;
                 match res {
-                    Ok((versions, issues, fetched_at)) => {
+                    Ok((versions, snapshot)) => {
                         this.releases_state.versions = versions;
-                        this.releases_state.project_issues = issues;
-                        this.releases_state.fetched_at = Some(fetched_at);
+                        this.releases_state.project_issues = snapshot.issues;
+                        this.releases_state.fetched_at = Some(snapshot.fetched_at);
+                        this.releases_state.incomplete = !snapshot.complete;
                         if this.releases_state.selected_version_id.is_none() {
                             // Prefer first unreleased or overdue version
                             let pick = this
@@ -1348,7 +1383,7 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
-        let handle = self.run_tokio(async move { svc.load_project_hierarchy_issues(&pk).await });
+        let handle = self.run_tokio(async move { svc.load_project_hierarchy(&pk).await });
         let pk = project_key;
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1362,9 +1397,10 @@ impl WorkspaceView {
                 };
                 this.busy_label = None;
                 match res {
-                    Ok((issues, fetched_at)) => {
-                        this.hierarchy_state.issues = issues;
-                        this.hierarchy_state.fetched_at = Some(fetched_at);
+                    Ok(snapshot) => {
+                        this.hierarchy_state.issues = snapshot.issues;
+                        this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
+                        this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
                         // Only while this project's hierarchy is still the one shown.
                         if let Some(key) = reveal
@@ -1625,6 +1661,7 @@ impl WorkspaceView {
         }
         self.active_tab_key = Some(key.clone());
         self.open_dropdown = ActiveDropdown::None;
+        self.cancel_assignee_search();
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
@@ -2297,6 +2334,80 @@ impl WorkspaceView {
         self.refresh_tab_dirty(key, cx);
     }
 
+    /// Opens the assignee picker for the issue shown and lists the first people Jira offers.
+    fn open_assignee_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dropdown = ActiveDropdown::Assignee;
+        self.assignee_results.clear();
+        self.assignee_error = None;
+        self.assignee_query_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let fh = self.assignee_query_input.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.search_assignees(String::new(), false, window, cx);
+        cx.notify();
+    }
+
+    /// Drops the assignee search in flight, so its result is not shown.
+    fn cancel_assignee_search(&mut self) {
+        self.assignee_generation.bump();
+        if let Some(task) = self.assignee_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Searches the people assignable to the shown issue's project for `query`, after
+    /// [`ASSIGNEE_SEARCH_DELAY`] when `debounce` is set, so typing sends one search. A newer
+    /// search supersedes this one: it is aborted and a late result is dropped.
+    fn search_assignees(
+        &mut self,
+        query: String,
+        debounce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self
+            .active_detail
+            .as_ref()
+            .map(|d| d.issue.project_key.clone())
+        else {
+            return;
+        };
+        let generation = self.assignee_generation.bump();
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            if debounce {
+                tokio::time::sleep(ASSIGNEE_SEARCH_DELAY).await;
+            }
+            svc.search_assignable_users(&project, query.trim()).await
+        });
+        Self::supersede_read(&mut self.assignee_task, handle.abort_handle());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.assignee_generation != generation {
+                    return;
+                }
+                this.assignee_task = None;
+                let Some(res) = this.task_output(joined) else {
+                    return;
+                };
+                match res {
+                    Ok(users) => {
+                        this.assignee_results = users;
+                        this.assignee_error = None;
+                    }
+                    Err(e) => {
+                        this.assignee_results.clear();
+                        this.assignee_error = Some(e.actionable_message());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn run_quick_lookup(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let req_gen = self.search_generation.bump();
         let svc = self.service.clone();
@@ -2463,14 +2574,39 @@ impl WorkspaceView {
                 this.coverage = cov;
                 match res {
                     Ok(report) => {
-                        this.toast_banner = Some(format!(
-                            "Synced {}: {} issues, {} comments",
-                            project_key, report.issues_synced, report.comments_synced
-                        ));
+                        this.toast_banner = Some(sync_toast(&project_key, &report));
                         this.load_active_view(None, window, cx);
                     }
                     Err(e) => this.record_error(e.actionable_message()),
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Takes the workspace offline, or back online, as the Settings Network switch does.
+    /// The listed rows are reloaded from where the workspace now reads, and the page token is
+    /// dropped at once: a Jira token means nothing to the cache, nor a cache token to Jira.
+    fn set_network_offline(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_page_token = None;
+        let session = self.session_generation;
+        let svc = self.service.clone();
+        let h = self.run_tokio(async move {
+            svc.set_offline(offline).await;
+            svc.connection_snapshot().await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = h.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.left_site_since(session) {
+                    return;
+                }
+                let Some(snap) = this.task_output(joined) else {
+                    return;
+                };
+                this.connection = Some(snap);
+                this.load_active_view(None, window, cx);
                 cx.notify();
             });
         })
@@ -3001,6 +3137,7 @@ impl WorkspaceView {
             &self.save_view_name_input,
             &self.summary_input,
             &self.labels_input,
+            &self.assignee_query_input,
         ]
         .into_iter()
         .any(|input| input.focus_handle(cx).is_focused(window))
@@ -4953,8 +5090,22 @@ impl WorkspaceView {
                             .text_color(pal.text_muted)
                             .mr_1()
                             .child("Assign to:"),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .child(Input::new(&self.assignee_query_input).small()),
                     );
-                for u in &bundle.assignable_users {
+                if let Some(error) = &self.assignee_error {
+                    row = row.child(
+                        div()
+                            .debug_selector(|| "assignee-error".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(pal.danger)
+                            .child(format!("People could not be searched. {error}")),
+                    );
+                }
+                for u in &self.assignee_results {
                     let uid = u.account_id.clone();
                     let baseline = issue.clone();
                     row = row.child(
@@ -5296,6 +5447,9 @@ impl WorkspaceView {
             }
             ActivityTab::History => {
                 let mut col = div().flex().flex_col().gap_2();
+                if let Some(note) = history_note(bundle) {
+                    col = col.child(activity_note("history-incomplete", note, true, pal));
+                }
                 if bundle.history.is_empty() {
                     col = col.child(
                         div()
@@ -5740,15 +5894,16 @@ impl WorkspaceView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_offline {
-                                            this.open_dropdown =
-                                                if this.open_dropdown == ActiveDropdown::Assignee {
-                                                    ActiveDropdown::None
-                                                } else {
-                                                    ActiveDropdown::Assignee
-                                                };
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_offline {
+                                            return;
+                                        }
+                                        if this.open_dropdown == ActiveDropdown::Assignee {
+                                            this.open_dropdown = ActiveDropdown::None;
+                                            this.cancel_assignee_search();
                                             cx.notify();
+                                        } else {
+                                            this.open_assignee_picker(window, cx);
                                         }
                                     }))
                                     .child(
@@ -7333,23 +7488,7 @@ impl WorkspaceView {
                                         is_offline,
                                         pal,
                                         cx.listener(move |this, _, window, cx| {
-                                            let target = !is_offline;
-                                            let svc = this.service.clone();
-                                            let h = this.run_tokio(async move {
-                                                svc.set_offline(target).await;
-                                                svc.connection_snapshot().await
-                                            });
-                                            cx.spawn_in(window, async move |this, cx| {
-                                                let joined = h.await;
-                                                let _ = this.update_in(cx, |this, _, cx| {
-                                                    let Some(snap) = this.task_output(joined) else {
-                                                        return;
-                                                    };
-                                                    this.connection = Some(snap);
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
+                                            this.set_network_offline(!is_offline, window, cx);
                                         }),
                                     ),
                                 ),
@@ -7780,6 +7919,17 @@ impl Render for WorkspaceView {
                 window.focus(&this.focus_handle, cx);
             });
         }
+        // Likewise focus left in the assignee picker's search box once the picker has closed.
+        if self.open_dropdown != ActiveDropdown::Assignee
+            && self
+                .assignee_query_input
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
         // Likewise an overlay opened while the app menu is still open replaces the menu.
         if self.overlay != ActiveOverlay::None && self.app_menu.read(cx).open_menu().is_some() {
             let app_menu = self.app_menu.clone();
@@ -8047,6 +8197,23 @@ fn inspector_patch(
     ))
 }
 
+/// The status bar message for a finished sync of `project_key`.
+fn sync_toast(project_key: &ProjectKey, report: &rusty_jira_application::SyncReport) -> String {
+    if report.truncated {
+        // The page cap stopped the sync before the end of the project.
+        format!(
+            "Sync of {} was partial: {} issues, {} comments so far. The project has more; the \
+             next sync will resume where this one stopped.",
+            project_key, report.issues_synced, report.comments_synced
+        )
+    } else {
+        format!(
+            "Synced {}: {} issues, {} comments",
+            project_key, report.issues_synced, report.comments_synced
+        )
+    }
+}
+
 /// What the comments tab says about where its comments came from and whether they are all
 /// there: a selector for tests, the text, and whether it reports a failure.
 fn comment_notes(bundle: &IssueDetailBundle) -> Vec<(&'static str, String, bool)> {
@@ -8067,7 +8234,33 @@ fn comment_notes(bundle: &IssueDetailBundle) -> Vec<(&'static str, String, bool)
             false,
         ));
     }
+    if !bundle.comments_complete && bundle.comments_error.is_none() {
+        notes.push((
+            "comments-incomplete",
+            format!(
+                "Showing the first {} comments only: the issue has more than were read.",
+                bundle.comments.len()
+            ),
+            true,
+        ));
+    }
     notes
+}
+
+/// What the history tab says when the change history is not all there, or `None` when it is.
+fn history_note(bundle: &IssueDetailBundle) -> Option<String> {
+    if bundle.history_complete {
+        None
+    } else if bundle.source == DataSource::LocalCache {
+        Some("The change history is not kept on this device, so none is shown offline.".into())
+    } else if bundle.history.is_empty() {
+        Some("The change history could not be read from Jira.".into())
+    } else {
+        Some(format!(
+            "Showing the oldest {} changes only: newer ones were not read.",
+            bundle.history.len()
+        ))
+    }
 }
 
 /// A line of text above the comments or history saying what they lack. The words carry the
@@ -14674,5 +14867,228 @@ mod tests {
 
         demo.read(|view| assert!(view.quick_lookup_hits.is_empty()));
         assert!(rendered(&mut demo, "quick-lookup-error"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Partial reads and lists (issue #20)
+    // -------------------------------------------------------------------------
+
+    fn sync_report(truncated: bool) -> rusty_jira_application::SyncReport {
+        rusty_jira_application::SyncReport {
+            scope: "project:ARCH".into(),
+            projects_synced: 0,
+            issues_synced: 500,
+            comments_synced: 12,
+            issues_evicted: 0,
+            completed_at: Utc::now(),
+            truncated,
+        }
+    }
+
+    #[test]
+    fn a_truncated_sync_says_it_was_partial_and_will_resume() {
+        let arch = ProjectKey::new("ARCH");
+        let partial = sync_toast(&arch, &sync_report(true));
+        assert!(partial.contains("partial"), "{partial}");
+        assert!(partial.contains("resume"), "{partial}");
+        assert!(!partial.starts_with("Synced"), "{partial}");
+
+        let whole = sync_toast(&arch, &sync_report(false));
+        assert!(whole.starts_with("Synced ARCH"), "{whole}");
+        assert!(!whole.contains("partial"), "{whole}");
+    }
+
+    /// Answers every issue search with one new issue and a token for more, so a reader that
+    /// follows tokens stops only at its own bound.
+    struct EndlessSearch(std::sync::atomic::AtomicUsize);
+
+    impl wiremock::Respond for EndlessSearch {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [live_issue_json(&format!("ARCH-{}", 1000 + n), &format!("{}", 70000 + n))],
+                "nextPageToken": format!("page-{}", n + 1),
+                "isLast": false
+            }))
+        }
+    }
+
+    /// Connects to a live site whose project searches never end.
+    fn connect_to_an_endless_project(demo: &mut DemoWorkspace) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = mock_live_site(demo, LiveSite::default());
+        connect_from_settings(demo, &server);
+        demo.runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .respond_with(EndlessSearch(Default::default()))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/ARCH/versions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+        });
+        server
+    }
+
+    #[gpui::test]
+    fn a_hierarchy_cut_off_at_its_bound_says_it_shows_the_first_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _server = connect_to_an_endless_project(&mut demo);
+        assert!(!rendered(&mut demo, "hierarchy-incomplete"));
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        demo.run_until("the hierarchy to load", |view| {
+            view.busy_label.is_none() && !view.hierarchy_state.issues.is_empty()
+        });
+
+        demo.read(|view| assert!(view.hierarchy_state.incomplete));
+        assert!(rendered(&mut demo, "hierarchy-incomplete"));
+    }
+
+    #[gpui::test]
+    fn releases_cut_off_at_their_bound_say_they_show_the_first_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _server = connect_to_an_endless_project(&mut demo);
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("ARCH"), window, cx));
+        demo.run_until("the releases to load", |view| {
+            view.busy_label.is_none() && !view.releases_state.project_issues.is_empty()
+        });
+
+        demo.read(|view| assert!(view.releases_state.incomplete));
+        assert!(rendered(&mut demo, "releases-incomplete"));
+    }
+
+    #[gpui::test]
+    fn a_complete_demo_hierarchy_does_not_say_it_is_cut_off(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.read(|view| assert!(!view.hierarchy_state.incomplete));
+        assert!(!rendered(&mut demo, "hierarchy-incomplete"));
+    }
+
+    #[gpui::test]
+    fn the_issue_detail_says_when_comments_or_history_are_incomplete(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(!rendered(&mut demo, "comments-incomplete"));
+        update_and_redraw(&mut demo, |view| view.activity_tab = ActivityTab::History);
+        assert!(
+            !rendered(&mut demo, "history-incomplete"),
+            "the demo's history is complete"
+        );
+
+        update_and_redraw(&mut demo, |view| {
+            if let Some(detail) = view.active_detail.as_mut() {
+                detail.history_complete = false;
+                detail.comments_complete = false;
+            }
+        });
+        assert!(rendered(&mut demo, "history-incomplete"));
+        update_and_redraw(&mut demo, |view| view.activity_tab = ActivityTab::Comments);
+        assert!(rendered(&mut demo, "comments-incomplete"));
+    }
+
+    /// Opens the assignee picker on the issue shown and waits for its first results.
+    fn open_assignee_picker(demo: &mut DemoWorkspace) {
+        demo.update_in(|view, window, cx| view.open_assignee_picker(window, cx));
+        demo.run_until("the first assignees", |view| {
+            !view.assignee_results.is_empty()
+        });
+    }
+
+    #[gpui::test]
+    fn the_assignee_picker_searches_with_the_typed_text(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_assignee_picker(&mut demo);
+        let everyone = demo.read(|view| view.assignee_results.len());
+        assert!(everyone > 1);
+
+        focus_input(&mut demo, |view| view.assignee_query_input.clone());
+        demo.cx.simulate_input("mei");
+        demo.cx.run_until_parked();
+
+        demo.run_until("the narrowed assignees", |view| {
+            view.assignee_results.len() < everyone
+        });
+        demo.read(|view| {
+            assert!(
+                view.assignee_results
+                    .iter()
+                    .all(|u| u.display_name.to_lowercase().contains("mei")),
+                "{:?}",
+                view.assignee_results
+            );
+            assert!(view.assignee_error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_superseded_assignee_search_is_dropped(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_assignee_picker(&mut demo);
+
+        // A slow (debounced) search for everyone, then an immediate one for Mei: the first
+        // would land last and list everyone again unless it is dropped.
+        demo.update_in(|view, window, cx| {
+            view.search_assignees(String::new(), true, window, cx);
+            view.search_assignees("mei".into(), false, window, cx);
+        });
+        let started = Instant::now();
+        while started.elapsed() < ASSIGNEE_SEARCH_DELAY * 3 {
+            demo.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        demo.read(|view| {
+            assert_eq!(
+                view.assignee_results
+                    .iter()
+                    .map(|u| u.display_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Mei Lin"]
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn going_offline_reloads_the_list_without_the_online_page_token(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.next_page_token = Some("jira-token".into()));
+        let generation = demo.read(|view| view.list_generation);
+
+        demo.update_in(|view, window, cx| view.set_network_offline(true, window, cx));
+        demo.read(|view| {
+            assert!(
+                view.next_page_token.is_none(),
+                "a Jira token must not be sent to the cache"
+            )
+        });
+        demo.run_until("the list to reload offline", |view| {
+            view.connection.as_ref().is_some_and(|c| c.offline)
+                && view.list_generation != generation
+                && view.busy_label.is_none()
+        });
+
+        demo.read(|view| {
+            assert_eq!(view.issues_source, DataSource::LocalCache);
+            assert!(!view.issues.is_empty());
+        });
     }
 }

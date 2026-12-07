@@ -185,6 +185,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - When only an issue's comments fail and the cache may not stand in, the issue is shown with
     the comments' error in the comments tab, instead of failing to open. A rejected comment
     read (401 or 403) is reported there and never replaced by cached comments.
+- The workspace no longer presents partial lists as complete
+  ([#20](https://github.com/bovinemagnet/rusty-jira/issues/20)):
+  - A sync stopped by its page cap says it was partial and will resume, instead of "Synced".
+  - Releases and Hierarchy say "Showing the first N issues only" when the project has more
+    issues than were read.
+  - The issue detail says when its comments were cut short, and when its change history was
+    cut short, could not be read, or is not available offline.
+  - The assignee picker searches Jira with the typed text, waiting for a pause in typing and
+    dropping superseded searches, instead of offering only the first people Jira returned.
+    Opening an issue no longer reads assignable users at all.
+  - Turning the Network switch off or on reloads the issue list and drops the page token, so
+    "load more" no longer sends a Jira token to the cache or a cache token to Jira.
 
 ### Security
 
