@@ -241,6 +241,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). A type at level 1 is an epic
   whatever it is called. Issues cached before this change have no level stored, and are taken
   as epics by the name "Epic" until they are next read from Jira.
+- The priority picker offers the priorities the issue's edit screen allows, read from Jira when
+  the picker opens, rather than a fixed list of five
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). A site's own priorities can
+  now be chosen. If the edit screen has no priority, or the priorities cannot be read, the
+  picker says so instead of offering any. The check against the edit screen before saving is
+  unchanged.
 
 ### Security
 

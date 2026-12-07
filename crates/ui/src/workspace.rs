@@ -110,6 +110,18 @@ enum ActiveDropdown {
     Assignee,
 }
 
+/// What the priority picker offers, read from the issue's edit screen when it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PriorityChoices {
+    Loading,
+    /// The allowed values, in Jira's order.
+    Loaded(Vec<String>),
+    /// The edit screen has no priority, so it cannot be changed.
+    NotEditable,
+    /// Why the allowed values could not be read.
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveOverlay {
     None,
@@ -340,6 +352,11 @@ pub struct WorkspaceView {
     /// result is dropped.
     assignee_generation: Generation,
     assignee_task: Option<AbortHandle>,
+    /// The priorities the priority picker offers: those the issue's edit screen allows.
+    priority_choices: PriorityChoices,
+    /// Bumped each time the priority picker opens, so a superseded read's result is dropped.
+    priority_generation: Generation,
+    priority_task: Option<AbortHandle>,
     /// Issues with a save, comment or transition still in flight. Another write to the same
     /// issue is refused until it finishes.
     writes_in_flight: HashSet<IssueKey>,
@@ -700,6 +717,9 @@ impl WorkspaceView {
             assignee_error: None,
             assignee_generation: Generation::default(),
             assignee_task: None,
+            priority_choices: PriorityChoices::Loading,
+            priority_generation: Generation::default(),
+            priority_task: None,
             app_menu,
             brand_icon: Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
@@ -1051,6 +1071,11 @@ impl WorkspaceView {
         self.cancel_assignee_search();
         self.assignee_results.clear();
         self.assignee_error = None;
+        self.priority_generation.bump();
+        if let Some(task) = self.priority_task.take() {
+            task.abort();
+        }
+        self.priority_choices = PriorityChoices::Loading;
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
@@ -2495,6 +2520,60 @@ impl WorkspaceView {
         window.focus(&fh, cx);
         self.search_assignees(String::new(), false, window, cx);
         cx.notify();
+    }
+
+    /// Opens the priority picker for the issue shown and reads the priorities its edit screen
+    /// allows. A newer opening supersedes this read: it is aborted and a late result dropped.
+    fn open_priority_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active_detail.as_ref().map(|d| d.issue.key.clone()) else {
+            return;
+        };
+        self.open_dropdown = ActiveDropdown::Priority;
+        self.priority_choices = PriorityChoices::Loading;
+        let generation = self.priority_generation.bump();
+        let svc = self.service.clone();
+        let read_key = key.clone();
+        let handle = self.run_tokio(async move { svc.priority_choices(&read_key).await });
+        Self::supersede_read(&mut self.priority_task, handle.abort_handle());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.priority_generation != generation {
+                    return;
+                }
+                this.priority_task = None;
+                let Some(result) = this.task_output(joined) else {
+                    return;
+                };
+                this.apply_priority_choices(generation, &key, result);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows `result` in the priority picker if it answers the picker opened as `generation`
+    /// for `key`, still open on that issue.
+    fn apply_priority_choices(
+        &mut self,
+        generation: Generation,
+        key: &IssueKey,
+        result: Result<Option<Vec<String>>, JiraError>,
+    ) {
+        let shown = self.active_detail.as_ref().map(|d| &d.issue.key);
+        if self.priority_generation != generation
+            || self.open_dropdown != ActiveDropdown::Priority
+            || shown != Some(key)
+        {
+            return;
+        }
+        self.priority_choices = match result {
+            Ok(Some(names)) => PriorityChoices::Loaded(names),
+            Ok(None) => PriorityChoices::NotEditable,
+            Err(e) => PriorityChoices::Failed(e.actionable_message()),
+        };
     }
 
     /// Drops the assignee search in flight, so its result is not shown.
@@ -5407,12 +5486,43 @@ impl WorkspaceView {
                             .mr_1()
                             .child("Set priority:"),
                     );
-                for p in ["Highest", "High", "Medium", "Low", "Lowest"] {
-                    let p_owned = p.to_owned();
-                    let baseline = issue.clone();
+                let note = match &self.priority_choices {
+                    PriorityChoices::Loading => Some(("Reading priorities…".to_owned(), false)),
+                    PriorityChoices::Loaded(names) if names.is_empty() => Some((
+                        "Jira offers no priorities for this issue.".to_owned(),
+                        false,
+                    )),
+                    PriorityChoices::Loaded(_) => None,
+                    PriorityChoices::NotEditable => Some((
+                        "Priority is not on this issue's edit screen, so it cannot be changed."
+                            .to_owned(),
+                        false,
+                    )),
+                    PriorityChoices::Failed(error) => {
+                        Some((format!("Priorities could not be read. {error}"), true))
+                    }
+                };
+                if let Some((text, failed)) = note {
                     row = row.child(
                         div()
-                            .id(SharedString::from(format!("prio-drop-{p}")))
+                            .debug_selector(|| "prio-drop-unavailable".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(if failed { pal.danger } else { pal.text_muted })
+                            .child(text),
+                    );
+                }
+                let names: &[String] = match &self.priority_choices {
+                    PriorityChoices::Loaded(names) => names,
+                    _ => &[],
+                };
+                for p in names {
+                    let p_owned = p.clone();
+                    let baseline = issue.clone();
+                    let selector = format!("prio-drop-{p}");
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -5439,7 +5549,7 @@ impl WorkspaceView {
                                 );
                             }))
                             .child(priority_icon(p, 13.0, pal.dark))
-                            .child(p),
+                            .child(p.clone()),
                     );
                 }
                 Some(row.into_any_element())
@@ -6204,6 +6314,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("card-priority")
+                                    .debug_selector(|| "card-priority".to_owned())
                                     .flex_1()
                                     .px(px(10.0))
                                     .py(px(8.0))
@@ -6221,15 +6332,15 @@ impl WorkspaceView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_offline {
-                                            this.open_dropdown =
-                                                if this.open_dropdown == ActiveDropdown::Priority {
-                                                    ActiveDropdown::None
-                                                } else {
-                                                    ActiveDropdown::Priority
-                                                };
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_offline {
+                                            return;
+                                        }
+                                        if this.open_dropdown == ActiveDropdown::Priority {
+                                            this.open_dropdown = ActiveDropdown::None;
                                             cx.notify();
+                                        } else {
+                                            this.open_priority_picker(window, cx);
                                         }
                                     }))
                                     .child(
@@ -16577,5 +16688,143 @@ mod tests {
             assert!(view.coverage.is_none(), "the old site's coverage is shown");
             assert_eq!(view.toast_banner, None);
         });
+    }
+
+    /// Makes `server` answer `editmeta` for `key`: a priority field allowing `priorities`,
+    /// or no priority field at all when `priorities` is `None`.
+    fn mount_priority_editmeta(
+        demo: &DemoWorkspace,
+        server: &wiremock::MockServer,
+        key: &str,
+        priorities: Option<&[&str]>,
+    ) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let fields = match priorities {
+            Some(names) => {
+                let allowed: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| json!({ "id": format!("{}", 10 + n), "name": name }))
+                    .collect();
+                json!({ "priority": { "name": "Priority", "allowedValues": allowed } })
+            }
+            None => json!({ "summary": { "name": "Summary", "required": true } }),
+        };
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{key}/editmeta")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "fields": fields })))
+                .mount(server),
+        );
+    }
+
+    /// Clicks the priority card of the issue shown and waits until its picker has read the
+    /// issue's edit screen.
+    fn open_priority_picker_and_wait(demo: &mut DemoWorkspace) {
+        click(demo, "card-priority".to_owned());
+        assert_eq!(
+            demo.read(|view| view.open_dropdown),
+            ActiveDropdown::Priority
+        );
+        demo.run_until("the priority picker to read the edit screen", |view| {
+            view.priority_choices != PriorityChoices::Loading
+        });
+    }
+
+    #[gpui::test]
+    fn the_priority_picker_offers_the_priorities_editmeta_allows(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        mount_priority_editmeta(
+            &demo,
+            &server,
+            LIVE_ISSUE,
+            Some(&["P0 - Drop everything", "P1", "Whenever"]),
+        );
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+
+        open_priority_picker_and_wait(&mut demo);
+
+        assert_eq!(
+            demo.read(|view| view.priority_choices.clone()),
+            PriorityChoices::Loaded(vec![
+                "P0 - Drop everything".into(),
+                "P1".into(),
+                "Whenever".into()
+            ])
+        );
+        assert!(rendered(&mut demo, "prio-drop-P0 - Drop everything"));
+        assert!(rendered(&mut demo, "prio-drop-Whenever"));
+        assert!(
+            !rendered(&mut demo, "prio-drop-Highest"),
+            "a priority the site does not allow is offered"
+        );
+    }
+
+    #[gpui::test]
+    fn the_priority_picker_says_so_when_priority_cannot_be_edited(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        mount_priority_editmeta(&demo, &server, LIVE_ISSUE, None);
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+
+        open_priority_picker_and_wait(&mut demo);
+
+        assert_eq!(
+            demo.read(|view| view.priority_choices.clone()),
+            PriorityChoices::NotEditable
+        );
+        assert!(rendered(&mut demo, "prio-drop-unavailable"));
+        assert!(!rendered(&mut demo, "prio-drop-Highest"));
+    }
+
+    #[gpui::test]
+    fn a_late_priority_answer_for_another_issue_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        mount_priority_editmeta(&demo, &server, LIVE_ISSUE, Some(&["Alpha"]));
+        mount_priority_editmeta(&demo, &server, LIVE_OTHER_ISSUE, Some(&["Beta"]));
+        connect_from_settings(&mut demo, &server);
+        let (first, other) = (IssueKey::new(LIVE_ISSUE), IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &first);
+        open_priority_picker_and_wait(&mut demo);
+        let first_generation = demo.read(|view| view.priority_generation);
+
+        open_tab_and_wait(&mut demo, &other);
+        open_priority_picker_and_wait(&mut demo);
+        // The first issue's answer arrives only now.
+        demo.update(|view| {
+            view.apply_priority_choices(first_generation, &first, Ok(Some(vec!["Alpha".into()])))
+        });
+
+        assert_eq!(
+            demo.read(|view| view.priority_choices.clone()),
+            PriorityChoices::Loaded(vec!["Beta".into()])
+        );
     }
 }
