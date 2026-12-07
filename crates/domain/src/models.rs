@@ -361,6 +361,14 @@ pub struct HistoryEntry {
     pub items: Vec<HistoryItem>,
 }
 
+/// An issue's changelog, oldest entry first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueHistory {
+    pub entries: Vec<HistoryEntry>,
+    /// False when reading stopped before Jira's last page, so the newest entries are missing.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateIssueRequest {
     pub project_key: ProjectKey,

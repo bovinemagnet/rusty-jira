@@ -140,6 +140,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Ctrl/Cmd+Enter in the comment box submits the comment instead of adding a new line; Enter
   still adds a new line, and an empty comment is not sent
   ([#44](https://github.com/bovinemagnet/rusty-jira/issues/44)).
+- Lists no longer stop early and look complete
+  ([#20](https://github.com/bovinemagnet/rusty-jira/issues/20)):
+  - An issue's comments are read page by page, up to 50 pages, instead of the first 100. The
+    issue detail says when that bound cut them short, and only a complete list replaces the
+    cached comments.
+  - Releases and Hierarchy follow every page of a project's issues, up to 50 pages of 100,
+    instead of one page. Offline they read up to the same bound from the cache instead of 500.
+    New service methods say when the bound cut the project short.
+  - Offline issue lists page through the cache 200 at a time and say truthfully whether more
+    cached issues match, instead of returning the first 200 as the whole list.
+  - Opening an issue makes one request for assignable users instead of up to 20 in a row, and a
+    new service method searches assignable users with the typed text.
+  - The issue detail says when the changelog was cut off at its page bound, which drops the
+    newest entries.
+  - A project sync that stops at the page cap reports itself as truncated, fetches comments only
+    for the issues it reached, and the next sync resumes after the last issue it committed
+    instead of fetching the same issues again. Project syncs now read issues oldest first.
 - Connecting a new site no longer gives it the active site's cache policy. A new site starts
   from the default, `MetadataOnly`, and reconnecting a site keeps the policy stored for it,
   unless a policy is picked in Settings before connecting. A pick lasts until the workspace

@@ -30,8 +30,16 @@ pub trait JiraGateway: Send + Sync {
         id_or_key: &str,
         body_adf: serde_json::Value,
     ) -> Result<Comment, JiraError>;
-    async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError>;
+    async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError>;
     async fn assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError>;
+    /// One request for the first window of users assignable in `project_key` whose name or
+    /// email matches `query`. Jira filters each window after reading it, so the result may hold
+    /// fewer users than exist; a narrower query finds the rest.
+    async fn search_assignable_users(
         &self,
         project_key: &ProjectKey,
         query: Option<&str>,
