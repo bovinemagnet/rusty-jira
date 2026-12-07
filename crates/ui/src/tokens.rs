@@ -389,6 +389,20 @@ pub fn format_freshness(
         DataSource::LiveServer => format!("Fresh from server · {}", fetched_at.format("%H:%M")),
         DataSource::LocalCache => format!("Cached · {} old", format_relative_age(fetched_at, now)),
         DataSource::DemoSeed => "Demo data".to_owned(),
+        DataSource::Mixed => format!(
+            "Partly cached · oldest {} old",
+            format_relative_age(fetched_at, now)
+        ),
+    }
+}
+
+/// What an issue list says about where its rows came from, when not all of them were just
+/// read from Jira (or the demo data); `None` when they were.
+pub fn list_source_note(source: DataSource) -> Option<&'static str> {
+    match source {
+        DataSource::LiveServer | DataSource::DemoSeed => None,
+        DataSource::LocalCache => Some("From this device's cache; may be out of date"),
+        DataSource::Mixed => Some("Partly from this device's cache; may be out of date"),
     }
 }
 
@@ -435,6 +449,19 @@ pub(crate) mod tests {
         assert_eq!(format_relative_age(now - Duration::hours(3), now), "3h");
         assert_eq!(format_relative_age(now - Duration::days(4), now), "4d");
         assert_eq!(format_relative_age(now - Duration::days(21), now), "3w");
+    }
+
+    #[test]
+    fn a_list_says_when_its_rows_came_from_the_cache() {
+        assert_eq!(list_source_note(DataSource::LiveServer), None);
+        assert_eq!(list_source_note(DataSource::DemoSeed), None);
+        let cached = list_source_note(DataSource::LocalCache).unwrap_or_default();
+        assert!(cached.contains("cache"), "{cached}");
+        let mixed = list_source_note(DataSource::Mixed).unwrap_or_default();
+        assert!(
+            mixed.contains("Partly") && mixed.contains("cache"),
+            "{mixed}"
+        );
     }
 
     #[test]

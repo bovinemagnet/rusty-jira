@@ -1665,40 +1665,17 @@ impl WorkspaceView {
                 ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => {
                     svc.load_issues_by_jql(&jql, next_page_token).await
                 }
+                // Read from the cache in one query, with one search for the rest.
                 ActiveView::Recent => match svc.list_recent_issues(50).await {
                     Ok(recents) => {
-                        let mut issues = Vec::new();
-                        for r in recents {
-                            if let Ok(bundle) = svc.load_issue_detail(&r.issue_key).await {
-                                issues.push(bundle.issue);
-                            }
-                        }
-                        Ok(IssuePage {
-                            issues,
-                            next_page_token: None,
-                            is_last: true,
-                            total_approx: None,
-                            source: DataSource::LocalCache,
-                        })
+                        let keys: Vec<IssueKey> =
+                            recents.into_iter().map(|r| r.issue_key).collect();
+                        svc.load_issues_by_keys(&keys).await
                     }
                     Err(e) => Err(e),
                 },
                 ActiveView::Favourites => match svc.list_favourite_issues().await {
-                    Ok(keys) => {
-                        let mut issues = Vec::new();
-                        for k in keys {
-                            if let Ok(bundle) = svc.load_issue_detail(&k).await {
-                                issues.push(bundle.issue);
-                            }
-                        }
-                        Ok(IssuePage {
-                            issues,
-                            next_page_token: None,
-                            is_last: true,
-                            total_approx: None,
-                            source: DataSource::LocalCache,
-                        })
-                    }
+                    Ok(keys) => svc.load_issues_by_keys(&keys).await,
                     Err(e) => Err(e),
                 },
                 // Not reached: both views return early above, before `view` is cloned. An empty
@@ -4891,6 +4868,8 @@ impl WorkspaceView {
 
         let loaded_summary =
             format_loaded_summary(row_count, self.total_approx, self.next_page_token.is_some());
+        // Where the listed rows came from, when not all were just read from Jira.
+        let source_note = list_source_note(self.issues_source).filter(|_| !self.issues.is_empty());
         let sort_label = match self.sort {
             (SortField::Updated, SortDirection::Desc) => "Sort: Updated ↓",
             (SortField::Priority, SortDirection::Desc) => "Sort: Priority ↓",
@@ -5127,9 +5106,19 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
                                     .text_size(px(12.0))
                                     .text_color(pal.text_muted)
-                                    .child(loaded_summary.clone()),
+                                    .child(loaded_summary.clone())
+                                    .when_some(source_note, |el, note| {
+                                        el.child(
+                                            div()
+                                                .debug_selector(|| "list-source-note".to_owned())
+                                                .child(note),
+                                        )
+                                    }),
                             ),
                     )
                     // Filter chips + Sort + Density
@@ -16697,6 +16686,30 @@ mod tests {
             assert_eq!(view.issues_source, DataSource::LocalCache);
             assert!(!view.issues.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn recent_lists_the_cached_issues_and_says_they_are_cached(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            !rendered(&mut demo, "list-source-note"),
+            "the project list was just read"
+        );
+        let viewed = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("start-up opens an issue, which is recorded as viewed");
+        let generation = demo.read(|view| view.list_generation);
+
+        click(&mut demo, "nav-recent".to_owned());
+        demo.run_until("Recent to list the viewed issues", |view| {
+            view.list_generation != generation
+                && view.busy_label.is_none()
+                && view.issues.iter().any(|i| i.key == viewed)
+        });
+
+        assert_eq!(demo.read(|view| view.issues_source), DataSource::LocalCache);
+        assert!(rendered(&mut demo, "list-source-note"));
     }
 
     /// Takes the workspace offline with the Settings switch's method and waits for it to show.

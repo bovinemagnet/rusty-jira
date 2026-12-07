@@ -307,6 +307,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#84](https://github.com/bovinemagnet/rusty-jira/issues/84)):
   - The list density (Compact or Comfortable) is saved with the other workspace preferences,
     so it survives a restart.
+  - Recent and Favourites read their issues from the cache in one query, and fetch only the
+    ones not cached, in one search for at most 100 issues, instead of loading each issue's full
+    details one after another (five or more requests per issue). Opening Recent no longer marks
+    every listed issue as just viewed. The list says when its rows came from this device's
+    cache ("From this device's cache" or "Partly from this device's cache"), rather than
+    labelling issues just read from Jira as cached. If Jira cannot answer, the cached issues are
+    still listed and labelled cached; a rejected sign-in is reported instead.
   - Hierarchy builds its parent and child lookups once when the issues load, instead of
     searching every issue for each epic and child on every frame, so a large project no longer
     slows the window. The graph's dot grid is drawn only where the graph is visible.

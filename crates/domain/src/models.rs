@@ -565,6 +565,9 @@ pub enum DataSource {
     LiveServer,
     LocalCache,
     DemoSeed,
+    /// Partly from the local cache and partly just read from Jira (or the demo data), as a
+    /// list of issues read by key is when only some of them were cached.
+    Mixed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
