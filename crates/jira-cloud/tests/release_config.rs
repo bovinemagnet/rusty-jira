@@ -1,10 +1,12 @@
 //! The configuration a shipped build gets: the library compiled without `cfg(test)` and
 //! without the `test-loopback-http` feature, as `cargo build -p rusty-jira-desktop` builds it.
 //!
-//! When another crate's tests enable that feature in the same build, Cargo turns it on for
-//! this package too, and these tests are left out: they only run when this package is tested
-//! on its own (`cargo test -p rusty-jira-jira-cloud`).
-#![cfg(not(feature = "test-loopback-http"))]
+//! The feature only takes effect in debug builds, so these tests also run in a release build
+//! that has it on (`cargo test -p rusty-jira-jira-cloud --release --features
+//! test-loopback-http`). When another crate's tests enable the feature in the same debug build,
+//! Cargo turns it on for this package too, and these tests are left out: they run when this
+//! package is tested on its own (`cargo test -p rusty-jira-jira-cloud`).
+#![cfg(any(not(feature = "test-loopback-http"), not(debug_assertions)))]
 
 use rusty_jira_domain::{JiraError, SiteId};
 use rusty_jira_jira_cloud::JiraCloudConfig;
