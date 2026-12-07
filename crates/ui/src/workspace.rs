@@ -10702,7 +10702,7 @@ mod tests {
                 .enumerate()
                 .filter(|(_, issue)| local_filter_matches(issue, FILTER_QUERY))
                 .map(|(pos, issue)| (issue.key.clone(), pos))
-                .last()
+                .next_back()
                 .expect("a matching issue")
         });
         select_unfiltered_row(&mut demo, pos);

@@ -262,6 +262,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). The title bar names the saved
   site being connected to, or the app, with no avatar, and the status bar says "Loading…" until
   the first workspace is shown.
+- Keyboard and state fixes ([#77](https://github.com/bovinemagnet/rusty-jira/issues/77)):
+  - The issue list keeps the selected issue selected when the local filter, a reload or a new
+    page changes the list. When it is no longer listed, a row that is listed is selected, so
+    Enter and Shift+F10 work without pressing Down first.
+  - Offline, the summary, labels and description editors, the Save buttons, Comment, the
+    Status, Priority and Assignee cards, transition choices, Confirm Transition and Overwrite
+    Server are disabled. A note in the inspector, and each control's tooltip and accessible
+    description, say why. Text you type is kept, and the comment box can still be typed in.
+  - Starting an inline edit puts focus in its field. Esc cancels a summary or labels edit, and
+    leaves the description editor for its preview with the text kept; that Esc does nothing
+    else, and focus stays in the inspector.
+  - Shortcut text in the title bar, inspector, comment box, content search and Help names the
+    keys as the platform does (Cmd on macOS) instead of always saying Ctrl.
+  - A later page that repeats an issue already listed no longer adds it twice.
+  - Sync or Full resync while a sync is running is not started; the status bar says a sync is
+    already running.
 
 ### Security
 
