@@ -284,7 +284,7 @@ mod tests {
             ) -> Result<Comment, JiraError> {
                 unimplemented!()
             }
-            async fn changelog(&self, _: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+            async fn changelog(&self, _: &str) -> Result<IssueHistory, JiraError> {
                 unimplemented!()
             }
             async fn assignable_users(

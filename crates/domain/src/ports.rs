@@ -30,7 +30,7 @@ pub trait JiraGateway: Send + Sync {
         id_or_key: &str,
         body_adf: serde_json::Value,
     ) -> Result<Comment, JiraError>;
-    async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError>;
+    async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError>;
     async fn assignable_users(
         &self,
         project_key: &ProjectKey,

@@ -607,11 +607,13 @@ impl JiraGateway for JiraCloudClient {
         Ok(map_comment_dto(&IssueId::new(id_or_key), dto))
     }
 
-    async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+    async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError> {
         let path = format!("issue/{}/changelog", path_segment(id_or_key)?);
-        // Offset pagination (`startAt`/`maxResults`/`isLast`), bounded by page count.
+        // Offset pagination (`startAt`/`maxResults`/`isLast`), bounded by page count. Only a
+        // page Jira marks last makes the history complete.
         let mut entries = Vec::new();
         let mut start_at: usize = 0;
+        let mut complete = false;
         for _ in 0..MAX_COLLECTION_PAGES {
             let query = [
                 ("startAt", start_at.to_string()),
@@ -622,13 +624,16 @@ impl JiraGateway for JiraCloudClient {
                 .await?;
             let received = page.values.len();
             entries.extend(page.values);
-            // A missing `isLast` is treated as final rather than guessed at.
-            if received == 0 || page.is_last.unwrap_or(true) {
+            // A missing `isLast` is treated as final rather than guessed at. An empty page
+            // not marked last ends the read too, but proves nothing.
+            let is_last = page.is_last.unwrap_or(true);
+            if received == 0 || is_last {
+                complete = is_last;
                 break;
             }
             start_at += received;
         }
-        Ok(entries
+        let entries = entries
             .into_iter()
             .map(|e| HistoryEntry {
                 id: e.id,
@@ -648,7 +653,8 @@ impl JiraGateway for JiraCloudClient {
                     })
                     .collect(),
             })
-            .collect())
+            .collect();
+        Ok(IssueHistory { entries, complete })
     }
 
     async fn assignable_users(
@@ -2402,7 +2408,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .changelog("ARCH-1")
             .await
             .expect("changelog");
-        let ids: Vec<&str> = history.iter().map(|h| h.id.as_str()).collect();
+        let ids: Vec<&str> = history.entries.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "2", "3"]);
         server.verify().await;
     }
@@ -2430,9 +2436,55 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
 
         let client = test_client(&server.uri());
         let looping = client.changelog("LOOP-1").await.expect("bounded");
-        assert_eq!(looping.len(), MAX_COLLECTION_PAGES);
-        assert!(client.changelog("EMPTY-1").await.expect("empty").is_empty());
+        assert_eq!(looping.entries.len(), MAX_COLLECTION_PAGES);
+        assert!(
+            client
+                .changelog("EMPTY-1")
+                .await
+                .expect("empty")
+                .entries
+                .is_empty()
+        );
         assert_eq!(request_count(&server).await, MAX_COLLECTION_PAGES + 1);
+    }
+
+    #[tokio::test]
+    async fn changelog_says_whether_it_reached_the_last_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/DONE-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("1")],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/LOOP-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("x")],
+                "isLast": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/EMPTY-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [],
+                "isLast": false
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        assert!(client.changelog("DONE-1").await.expect("done").complete);
+        let looping = client.changelog("LOOP-1").await.expect("bounded");
+        assert!(!looping.complete, "the page bound cut it short");
+        let empty = client.changelog("EMPTY-1").await.expect("empty");
+        assert!(
+            !empty.complete,
+            "an empty page not marked last is no proof of the end"
+        );
     }
 
     #[tokio::test]

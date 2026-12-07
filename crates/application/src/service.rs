@@ -32,6 +32,10 @@ pub struct IssueDetailBundle {
     pub comments_source: DataSource,
     /// False when `comments` holds only part of the issue's comments.
     pub comments_complete: bool,
+    /// False when `history` lacks entries: the newest ones when the changelog was cut off at
+    /// its page bound (Jira lists the oldest first), or all of them when it could not be read
+    /// or the issue came from the cache.
+    pub history_complete: bool,
 }
 
 /// Marks a `next_page_token` that continues a list read from the cache: the rest is the
@@ -932,6 +936,7 @@ impl WorkspaceService {
                 source: DataSource::LocalCache,
                 comments_source: DataSource::LocalCache,
                 comments_complete: true,
+                history_complete: false,
             });
         }
 
@@ -983,7 +988,10 @@ impl WorkspaceService {
         };
 
         let transitions = transitions_res.unwrap_or_default();
-        let history = history_res.unwrap_or_default();
+        let (history, history_complete) = match history_res {
+            Ok(history) => (history.entries, history.complete),
+            Err(_) => (Vec::new(), false),
+        };
         let assignable_users = users_res.unwrap_or_default();
         let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
 
@@ -997,6 +1005,7 @@ impl WorkspaceService {
             source,
             comments_source,
             comments_complete,
+            history_complete,
         })
     }
 
@@ -2915,6 +2924,47 @@ mod tests {
                 .await,
             Err(JiraError::Offline { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn issue_detail_says_whether_the_changelog_is_complete() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let entry = json!({
+            "id": "h-1",
+            "created": "2026-01-02T03:04:05.000+0000",
+            "items": [{ "field": "status", "fromString": "To Do", "toString": "Done" }]
+        });
+        let changelog = Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/changelog")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [entry.clone()], "total": 1, "isLast": true
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail");
+        assert_eq!(detail.history.len(), 1);
+        assert!(detail.history_complete);
+        drop(changelog);
+
+        // A changelog that never reaches its last page is cut off, and says so.
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/changelog")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [entry], "total": 1_000_000, "isLast": false
+            })))
+            .mount(&server)
+            .await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail");
+        assert!(!detail.history.is_empty());
+        assert!(!detail.history_complete);
     }
 
     #[tokio::test]

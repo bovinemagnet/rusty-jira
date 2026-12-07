@@ -266,7 +266,7 @@ impl JiraGateway for FakeJira {
     async fn add_comment(&self, _id: &str, _body: serde_json::Value) -> Result<Comment, JiraError> {
         unused()
     }
-    async fn changelog(&self, _id: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+    async fn changelog(&self, _id: &str) -> Result<IssueHistory, JiraError> {
         unused()
     }
     async fn assignable_users(
