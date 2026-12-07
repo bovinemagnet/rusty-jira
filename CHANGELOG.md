@@ -174,6 +174,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   opened, or if there is no display server to show it on (Linux), rather than running with no
   window. A connection being typed in Settings is left alone when the saved site opens
   ([#23](https://github.com/bovinemagnet/rusty-jira/issues/23)).
+- A version dated far in the future or past, such as 9999-12-31 for "someday", no longer makes
+  the Releases timeline draw one tick for every month in between (about 95,000 for 9999). The
+  timeline covers today and the dates within ten years of it. A version outside that range is
+  drawn at the edge, with its real start or release date written next to its name. The timeline
+  draws at most 36 ticks: every month up to three years, then every few months, labelled with the
+  year, or every few years. Versions without a release date no longer take a lane, so the dated
+  versions' bars sit in consecutive rows inside the timeline. Dates at the very limits of the
+  calendar no longer crash the view
+  ([#30](https://github.com/bovinemagnet/rusty-jira/issues/30)).
 
 ### Security
 

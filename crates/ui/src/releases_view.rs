@@ -4,7 +4,7 @@
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
 use crate::tokens::{Palette, status_pill_colors, version_state_colors};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -141,7 +141,15 @@ pub struct TimelinePlacement {
     pub left_frac: f32,
     pub width_frac: f32,
     pub lane: usize,
+    /// The real start or release date, as text, of a version that falls outside the drawn range
+    /// and is shown at its edge instead.
+    pub edge_note: Option<String>,
+    /// Whether the label goes to the left of the bar, because the bar is pinned to the right edge.
+    pub label_left: bool,
 }
+
+/// The most month ticks the timeline draws; longer ranges tick every few months or years.
+pub const MAX_TIMELINE_TICKS: usize = 36;
 
 #[derive(Debug, Clone)]
 pub struct TimelineGeometry {
@@ -151,56 +159,74 @@ pub struct TimelineGeometry {
     pub bars: Vec<TimelinePlacement>,
 }
 
+/// How far either side of today a date may lie and still set the timeline's range. Release plans
+/// rarely reach more than a few years ahead, and ten years either side keeps the history of a
+/// long-lived project; dates beyond that (such as 9999-12-31 for "someday") are shown at the edge.
+pub const TIMELINE_WINDOW_YEARS: u32 = 10;
+
+/// The narrowest bar, as a fraction of the timeline.
+const MIN_BAR_FRAC: f32 = 0.02;
+
+/// Places the dated versions on a timeline. The range covers today and every start and release
+/// date within [`TIMELINE_WINDOW_YEARS`] of it; a version with a date outside that range is drawn
+/// at the edge, with the real date in its `edge_note`. Only versions with a release date get a
+/// bar, in lanes `0..n` in the order given.
 pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> TimelineGeometry {
+    let window = Months::new(TIMELINE_WINDOW_YEARS * 12);
+    let window_start = today.checked_sub_months(window).unwrap_or(NaiveDate::MIN);
+    let window_end = today.checked_add_months(window).unwrap_or(NaiveDate::MAX);
     let mut dates: Vec<NaiveDate> = vec![today];
-    for v in versions {
-        if let Some(s) = v.start_date {
-            dates.push(s);
-        }
-        if let Some(r) = v.release_date {
-            dates.push(r);
-        }
-    }
+    dates.extend(
+        versions
+            .iter()
+            .flat_map(|v| [v.start_date, v.release_date])
+            .flatten()
+            .filter(|d| (window_start..=window_end).contains(d)),
+    );
     let min_raw = dates.iter().copied().min().unwrap_or(today);
     let max_raw = dates.iter().copied().max().unwrap_or(today);
-    let start_bound = NaiveDate::from_ymd_opt(min_raw.year(), min_raw.month(), 1)
-        .unwrap_or(min_raw - Duration::days(15));
-    let end_bound = max_raw + Duration::days(20);
+    let start_bound = min_raw.with_day(1).unwrap_or(min_raw);
+    let end_bound = max_raw
+        .checked_add_signed(Duration::days(20))
+        .unwrap_or(max_raw);
     let span_days = (end_bound - start_bound).num_days().max(30) as f32;
 
     let frac = |d: NaiveDate| ((d - start_bound).num_days() as f32 / span_days).clamp(0.0, 1.0);
+    let out_of_range = |d: NaiveDate| d < start_bound || d > end_bound;
 
-    // Month ticks across [start_bound..end_bound]
-    let mut months = Vec::new();
-    let mut cursor = start_bound;
-    while cursor <= end_bound {
-        months.push((cursor.format("%b").to_string(), frac(cursor)));
-        let (ny, nm) = if cursor.month() == 12 {
-            (cursor.year() + 1, 1)
-        } else {
-            (cursor.year(), cursor.month() + 1)
-        };
-        let Some(next) = NaiveDate::from_ymd_opt(ny, nm, 1) else {
-            break;
-        };
-        cursor = next;
-    }
+    let months = month_ticks(start_bound, end_bound)
+        .into_iter()
+        .map(|(label, d)| (label, frac(d)))
+        .collect();
 
     let mut bars = Vec::new();
-    for (idx, v) in versions.iter().enumerate() {
+    for v in versions {
         let Some(rd) = v.release_date else {
             continue;
         };
-        let sd = v.start_date.unwrap_or(rd - Duration::days(14));
-        let left_frac = frac(sd);
-        let right_frac = frac(rd).max(left_frac + 0.02);
+        let sd = v
+            .start_date
+            .unwrap_or_else(|| rd.checked_sub_signed(Duration::days(14)).unwrap_or(rd));
+        let left_frac = frac(sd).min(1.0 - MIN_BAR_FRAC);
+        let right_frac = frac(rd).max(left_frac + MIN_BAR_FRAC).min(1.0);
+
+        let mut notes = Vec::new();
+        if let Some(start) = v.start_date.filter(|d| out_of_range(*d)) {
+            notes.push(format!("start {}", start.format("%-d %b %Y")));
+        }
+        if out_of_range(rd) {
+            notes.push(format!("release {}", rd.format("%-d %b %Y")));
+        }
+
         bars.push(TimelinePlacement {
             version_id: v.id.clone(),
             name: v.name.clone(),
             state: v.state(today),
             left_frac,
-            width_frac: (right_frac - left_frac).min(1.0 - left_frac),
-            lane: idx,
+            width_frac: right_frac - left_frac,
+            lane: bars.len(),
+            edge_note: (!notes.is_empty()).then(|| notes.join(" · ")),
+            label_left: rd > end_bound,
         });
     }
 
@@ -210,6 +236,44 @@ pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> Timeli
         today_label: format!("Today · {}", today.format("%-d %b")),
         bars,
     }
+}
+
+/// Labelled ticks on the first of a month from `start` to `end`, at most [`MAX_TIMELINE_TICKS`]
+/// of them. Every month is ticked (labelled `Jan`) when that fits; otherwise every 2, 3 or 6
+/// months (`Jan 2027`), or every whole number of years (`2027`), aligned to the calendar.
+pub fn month_ticks(start: NaiveDate, end: NaiveDate) -> Vec<(String, NaiveDate)> {
+    let month_index = |d: NaiveDate| i64::from(d.year()) * 12 + i64::from(d.month0());
+    let first = month_index(start) + i64::from(start.day() > 1);
+    let last = month_index(end);
+    if last < first {
+        return Vec::new();
+    }
+    let cap = MAX_TIMELINE_TICKS as i64;
+    // Both are positive and far from overflow: a date spans fewer than 7 million months.
+    let needed = (last - first + cap) / cap;
+    let stride = [1, 2, 3, 6, 12]
+        .into_iter()
+        .find(|s| *s >= needed)
+        .unwrap_or((needed + 11) / 12 * 12);
+    let format = match stride {
+        1 => "%b",
+        2..=11 => "%b %Y",
+        _ => "%Y",
+    };
+
+    let mut ticks = Vec::new();
+    let mut m = first + (stride - first.rem_euclid(stride)) % stride;
+    while m <= last && ticks.len() < MAX_TIMELINE_TICKS {
+        let tick = i32::try_from(m.div_euclid(12))
+            .ok()
+            .and_then(|year| NaiveDate::from_ymd_opt(year, (m.rem_euclid(12) + 1) as u32, 1));
+        let Some(tick) = tick else {
+            break;
+        };
+        ticks.push((tick.format(format).to_string(), tick));
+        m += stride;
+    }
+    ticks
 }
 
 /// Renders Screen 4: (middle Releases Timeline + List pane, right Release Detail pane).
@@ -309,6 +373,16 @@ pub fn render_releases_panes<V: 'static>(
         let by = bar.lane as f32 * lane_h + 2.0;
         let vid = bar.version_id.clone();
         let select_cb = on_select_version.clone();
+        let label = match &bar.edge_note {
+            Some(note) => format!("{} · {note}", bar.name),
+            None => bar.name.clone(),
+        };
+        let label_el = div().absolute().top(px(by));
+        let label_el = if bar.label_left {
+            label_el.right(px(timeline_width_px - bx + 6.0))
+        } else {
+            label_el.left(px(bx + bw + 6.0))
+        };
 
         timeline_canvas = timeline_canvas
             .child(
@@ -329,10 +403,7 @@ pub fn render_releases_panes<V: 'static>(
                     })),
             )
             .child(
-                div()
-                    .absolute()
-                    .left(px(bx + bw + 6.0))
-                    .top(px(by))
+                label_el
                     .text_size(px(11.0))
                     .font_family(mono.clone())
                     .text_color(if is_sel {
@@ -340,7 +411,7 @@ pub fn render_releases_panes<V: 'static>(
                     } else {
                         pal.text_secondary
                     })
-                    .child(bar.name.clone()),
+                    .child(label),
             );
     }
 
@@ -1226,6 +1297,207 @@ mod tests {
             Some("2"),
             "the only archived release stays selected"
         );
+    }
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    fn dated(id: &str, start: Option<NaiveDate>, release: Option<NaiveDate>) -> ProjectVersion {
+        ProjectVersion {
+            start_date: start,
+            release_date: release,
+            ..version(id, false)
+        }
+    }
+
+    fn assert_close(actual: f32, expected: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "{what}: expected {expected}, got {actual}"
+        );
+    }
+
+    /// A project whose dates span October 2026 to February 2027, seen on 7 December 2026.
+    fn normal_versions() -> Vec<ProjectVersion> {
+        vec![
+            dated("A", Some(date(2026, 10, 1)), Some(date(2026, 11, 15))),
+            dated("B", None, Some(date(2027, 2, 1))),
+        ]
+    }
+
+    fn assert_normal_range(timeline: &TimelineGeometry) {
+        // 1 Oct 2026 to 21 Feb 2027 (20 days after the last date) is 143 days.
+        let labels: Vec<&str> = timeline.months.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["Oct", "Nov", "Dec", "Jan", "Feb"]);
+        for ((_, f), days) in timeline.months.iter().zip([0.0, 31.0, 61.0, 92.0, 123.0]) {
+            assert_close(*f, days / 143.0, "month tick");
+        }
+        assert_close(timeline.today_frac, 67.0 / 143.0, "today");
+        let a = &timeline.bars[0];
+        assert_eq!((a.version_id.as_str(), a.lane), ("A", 0));
+        assert_close(a.left_frac, 0.0, "A left");
+        assert_close(a.width_frac, 45.0 / 143.0, "A width");
+        let b = &timeline.bars[1];
+        assert_eq!((b.version_id.as_str(), b.lane), ("B", 1));
+        assert_close(
+            b.left_frac,
+            109.0 / 143.0,
+            "B left (14 days before release)",
+        );
+        assert_close(b.width_frac, 14.0 / 143.0, "B width");
+    }
+
+    #[test]
+    fn a_normal_timeline_range_is_unchanged() {
+        let timeline = compute_timeline(&normal_versions(), date(2026, 12, 7));
+        assert_eq!(timeline.bars.len(), 2);
+        assert_normal_range(&timeline);
+    }
+
+    fn bar<'t>(timeline: &'t TimelineGeometry, id: &str) -> &'t TimelinePlacement {
+        timeline.bars.iter().find(|b| b.version_id == id).unwrap()
+    }
+
+    fn assert_within_canvas(placement: &TimelinePlacement) {
+        assert!(placement.left_frac >= 0.0, "{placement:?}");
+        assert!(placement.width_frac > 0.0, "{placement:?}");
+        assert!(
+            placement.left_frac + placement.width_frac <= 1.0 + 1e-6,
+            "{placement:?}"
+        );
+    }
+
+    #[test]
+    fn a_someday_release_date_is_shown_at_the_right_edge_with_bounded_ticks() {
+        let mut versions = normal_versions();
+        versions.push(dated("Someday", None, Some(date(9999, 12, 31))));
+        let timeline = compute_timeline(&versions, date(2026, 12, 7));
+
+        assert!(
+            timeline.months.len() <= MAX_TIMELINE_TICKS,
+            "{} ticks",
+            timeline.months.len()
+        );
+        // The far-future date does not stretch the range of the dated versions.
+        assert_normal_range(&timeline);
+
+        let someday = bar(&timeline, "Someday");
+        assert_eq!(someday.lane, 2);
+        assert_within_canvas(someday);
+        assert_close(
+            someday.left_frac + someday.width_frac,
+            1.0,
+            "pinned to the right edge",
+        );
+        assert!(someday.label_left, "its label stays inside the timeline");
+        let note = someday.edge_note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("31 Dec 9999"),
+            "real date shown as text: {note:?}"
+        );
+        assert!(bar(&timeline, "A").edge_note.is_none());
+        assert!(bar(&timeline, "B").edge_note.is_none());
+    }
+
+    #[test]
+    fn far_past_dates_are_shown_at_the_left_edge_with_bounded_ticks() {
+        let mut versions = normal_versions();
+        versions.push(dated("Ancient", None, Some(date(1900, 6, 1))));
+        versions.push(dated(
+            "Long",
+            Some(date(1900, 1, 1)),
+            Some(date(2026, 11, 15)),
+        ));
+        let timeline = compute_timeline(&versions, date(2026, 12, 7));
+
+        assert!(
+            timeline.months.len() <= MAX_TIMELINE_TICKS,
+            "{} ticks",
+            timeline.months.len()
+        );
+        assert_normal_range(&timeline);
+
+        let ancient = bar(&timeline, "Ancient");
+        assert_within_canvas(ancient);
+        assert_close(ancient.left_frac, 0.0, "pinned to the left edge");
+        assert!(!ancient.label_left);
+        let note = ancient.edge_note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("1 Jun 1900"),
+            "real date shown as text: {note:?}"
+        );
+
+        let long = bar(&timeline, "Long");
+        assert_close(long.left_frac, 0.0, "starts at the left edge");
+        assert_close(long.width_frac, 45.0 / 143.0, "ends at its release date");
+        let note = long.edge_note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("1 Jan 1900"),
+            "real start shown as text: {note:?}"
+        );
+    }
+
+    #[test]
+    fn the_extreme_dates_a_date_can_hold_do_not_panic() {
+        let versions = vec![
+            dated("Min", None, Some(NaiveDate::MIN)),
+            dated("Max", Some(NaiveDate::MAX), Some(NaiveDate::MAX)),
+        ];
+        let timeline = compute_timeline(&versions, date(2026, 12, 7));
+        assert!(timeline.months.len() <= MAX_TIMELINE_TICKS);
+        for placement in &timeline.bars {
+            assert_within_canvas(placement);
+            assert!(placement.edge_note.is_some(), "{placement:?}");
+        }
+    }
+
+    #[test]
+    fn month_ticks_are_capped_but_still_span_a_long_range() {
+        let start = date(1900, 1, 1);
+        let end = date(2100, 1, 1);
+        let ticks = month_ticks(start, end);
+        assert!(ticks.len() <= MAX_TIMELINE_TICKS, "{} ticks", ticks.len());
+        assert!(
+            ticks.len() >= MAX_TIMELINE_TICKS / 2,
+            "{} ticks",
+            ticks.len()
+        );
+        let (_, first) = ticks[0];
+        let (_, last) = ticks[ticks.len() - 1];
+        assert!(first >= start && first < date(1910, 1, 1), "{first}");
+        assert!(last <= end && last > date(2090, 1, 1), "{last}");
+        assert!(
+            ticks.iter().all(|(label, _)| label.len() == 4),
+            "a tick every few years is labelled with its year: {ticks:?}"
+        );
+
+        let extreme = month_ticks(NaiveDate::MIN, NaiveDate::MAX);
+        assert!(
+            extreme.len() <= MAX_TIMELINE_TICKS,
+            "{} ticks",
+            extreme.len()
+        );
+
+        let three_years = month_ticks(date(2026, 1, 1), date(2028, 12, 31));
+        assert_eq!(three_years.len(), 36, "every month up to the cap");
+    }
+
+    #[test]
+    fn only_dated_versions_take_a_lane() {
+        let versions = vec![
+            dated("undated-1", None, None),
+            dated("one", None, Some(date(2026, 12, 20))),
+            dated("start-only", Some(date(2026, 12, 1)), None),
+            dated("two", Some(date(2026, 12, 1)), Some(date(2027, 1, 10))),
+        ];
+        let timeline = compute_timeline(&versions, date(2026, 12, 7));
+        let lanes: Vec<(&str, usize)> = timeline
+            .bars
+            .iter()
+            .map(|b| (b.version_id.as_str(), b.lane))
+            .collect();
+        assert_eq!(lanes, [("one", 0), ("two", 1)]);
     }
 
     #[test]
