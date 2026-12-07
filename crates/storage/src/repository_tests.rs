@@ -4033,6 +4033,36 @@ fn a_pooled_read_cannot_write() {
     assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
 }
 
+/// A read that runs several statements, such as `index_coverage` or `search_page`, sees the
+/// database as it was at its first statement, even when a write commits part-way through.
+#[test]
+fn a_read_of_several_statements_sees_one_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "First", None)]);
+    let count_issues = |conn: &Connection| -> Result<i64, JiraError> {
+        conn.query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    };
+
+    let (before, after) = storage
+        .with_reader(|conn| {
+            let before = count_issues(conn)?;
+            upsert(
+                &storage,
+                &t,
+                &[issue("2", "ARCH-2", "ARCH", "Second", None)],
+            );
+            Ok((before, count_issues(conn)?))
+        })
+        .expect("read");
+    assert_eq!((before, after), (1, 1), "the read kept its first snapshot");
+
+    let next = storage.with_reader(count_issues).expect("next read");
+    assert_eq!(next, 2, "the next read sees the committed write");
+}
+
 #[test]
 fn pooled_readers_get_the_connection_settings_and_are_query_only() {
     let dir = tempfile::tempdir().expect("tempdir");

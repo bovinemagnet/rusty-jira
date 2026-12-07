@@ -388,13 +388,24 @@ impl SqliteStorage {
     }
 
     /// Runs `read` on a pooled read-only connection (ADR-011), waiting on this thread while
-    /// every reader is in use.
+    /// every reader is in use. It runs in one read transaction, so a read of several
+    /// statements sees the database as it was at its first, whatever commits meanwhile. The
+    /// transaction always ends before the connection goes back: an open one would keep a
+    /// snapshot, and in a memory database it would hold up every later commit.
     fn with_reader<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T, JiraError>,
     ) -> Result<T, JiraError> {
+        let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("read: {e}"));
         let mut reader = self.readers.checkout();
-        read(reader.connection()?)
+        let tx = reader
+            .connection()?
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(storage_err)?;
+        // On an error the transaction is dropped, which rolls it back.
+        let out = read(&tx)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------
