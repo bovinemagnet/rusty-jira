@@ -539,6 +539,45 @@ fn freshness_is_stale_until_a_sync_completes_within_max_age() {
 }
 
 #[test]
+fn freshness_follows_the_searched_project_or_the_stalest_one() {
+    let fx = fixture(&[
+        issue("1", "ARCH-1", "Freshness", None),
+        issue("2", "OPS-1", "Freshness", None),
+    ]);
+    let max_age = i64::from(CacheConfig::default().max_age_hours);
+    let synced_at = |scope: &str, at: DateTime<Utc>| {
+        fx.storage
+            .upsert_sync_state(
+                &fx.tenant,
+                &SyncState {
+                    scope: scope.into(),
+                    watermark: Some(at),
+                    last_completed_at: Some(at),
+                    indexed_issues: 0,
+                    indexed_comments: 0,
+                    comments_complete: true,
+                    last_error: None,
+                },
+            )
+            .expect("sync state");
+    };
+    synced_at("project:ARCH", Utc::now() - Duration::minutes(5));
+    synced_at("project:OPS", Utc::now() - Duration::hours(max_age + 1));
+    let in_project = |key: &str| SearchFilter {
+        project_key: Some(ProjectKey::new(key)),
+        ..SearchFilter::default()
+    };
+
+    assert!(search(&fx, "Freshness", &SearchFilter::default()).stale);
+    assert!(!search(&fx, "Freshness", &in_project("ARCH")).stale);
+    assert!(search(&fx, "Freshness", &in_project("OPS")).stale);
+    assert!(
+        search(&fx, "Freshness", &in_project("WEB")).stale,
+        "a project never synced is stale"
+    );
+}
+
+#[test]
 fn hits_group_excerpts_per_issue_with_comment_provenance() {
     let fx = fixture(&[issue(
         "1",
@@ -766,6 +805,27 @@ async fn failed_server_lookup_degrades_to_cached_results() {
     assert_eq!(gw.issue_calls().len(), 1);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].key.as_str(), "ARCH-12");
+}
+
+#[tokio::test]
+async fn rejected_credentials_on_server_lookup_are_surfaced_not_masked_by_the_cache() {
+    for rejection in [
+        JiraError::Unauthorized("token revoked".into()),
+        JiraError::Forbidden("no browse permission".into()),
+    ] {
+        let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]);
+        let gw = RecordingGateway::new(Err(rejection.clone()));
+        let port = as_port(&gw);
+        let result = fx
+            .service
+            .quick_lookup(&fx.tenant, "ARCH-1", Some(&port), 10)
+            .await;
+        match (result, &rejection) {
+            (Err(JiraError::Unauthorized(_)), JiraError::Unauthorized(_))
+            | (Err(JiraError::Forbidden(_)), JiraError::Forbidden(_)) => {}
+            (other, _) => panic!("expected {rejection:?}, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

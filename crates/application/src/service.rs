@@ -25,6 +25,8 @@ pub struct IssueDetailBundle {
     pub assignable_users: Vec<UserRef>,
     pub drafts: Vec<Draft>,
     pub source: DataSource,
+    /// Where `comments` came from: the cache when Jira's comment read failed.
+    pub comments_source: DataSource,
 }
 
 #[derive(Debug, Clone)]
@@ -323,8 +325,11 @@ impl WorkspaceService {
             .map(|s| s.cache_config.policy);
         self.storage.upsert_account_site(&site)?;
         // Reconnecting a cached site with another policy must not keep what it disallows.
-        if previous_policy.is_some_and(|p| p != site.cache_config.policy) {
+        if let Some(previous) = previous_policy
+            && previous != site.cache_config.policy
+        {
             self.purge_content_disallowed_by(&tenant, site.cache_config.policy)?;
+            self.reset_checkpoints_if_raised(&tenant, previous, site.cache_config.policy)?;
         }
 
         let gateway: Arc<dyn JiraGateway> = Arc::new(client);
@@ -431,13 +436,30 @@ impl WorkspaceService {
     }
 
     pub async fn update_cache_config(&self, config: CacheConfig) -> Result<(), JiraError> {
-        let tenant = {
+        let (tenant, previous_policy) = {
             let mut s = self.session.write().await;
+            let previous_policy = s.site.cache_config.policy;
             s.site.cache_config = config.clone();
             self.storage.upsert_account_site(&s.site)?;
-            s.site.tenant_key()
+            (s.site.tenant_key(), previous_policy)
         };
-        self.purge_content_disallowed_by(&tenant, config.policy)
+        self.purge_content_disallowed_by(&tenant, config.policy)?;
+        self.reset_checkpoints_if_raised(&tenant, previous_policy, config.policy)
+    }
+
+    /// After a raise of the cache policy, makes the next sync of every project a full scan,
+    /// so issues unchanged since the last (lower-policy) sync are fetched with what the new
+    /// policy keeps rather than skipped by an incremental scan.
+    fn reset_checkpoints_if_raised(
+        &self,
+        tenant: &TenantKey,
+        from: CachePolicy,
+        to: CachePolicy,
+    ) -> Result<(), JiraError> {
+        if raises_policy(from, to) {
+            self.storage.reset_sync_checkpoints(tenant)?;
+        }
+        Ok(())
     }
 
     /// Purges the cached content that `policy` does not allow (ADR-004): everything for
@@ -493,15 +515,25 @@ impl WorkspaceService {
     // Projects & Ticket Lists (FR-02, FR-03, FR-09)
     // -------------------------------------------------------------------------
 
+    /// Lists the projects, as [`Self::list_projects_with_source`] does, without the source.
     pub async fn list_projects(&self) -> Result<Vec<Project>, JiraError> {
+        self.list_projects_with_source()
+            .await
+            .map(|(projects, _)| projects)
+    }
+
+    /// Lists the projects from Jira, and says where the list came from. The cached list
+    /// stands in when offline, or when Jira fails for a reason other than rejected access,
+    /// but only where [`cached_reads_allowed`] permits it.
+    pub async fn list_projects_with_source(&self) -> Result<(Vec<Project>, DataSource), JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
-            if !allow_offline {
+            if !cached_reads_allowed(policy, allow_offline, true) {
                 return Err(JiraError::Offline {
                     operation: "list projects (offline reads disabled by policy)".into(),
                 });
             }
-            return self.storage.list_projects(&tenant);
+            return Ok((self.storage.list_projects(&tenant)?, DataSource::LocalCache));
         }
 
         let cancel = CancellationToken::new();
@@ -510,12 +542,20 @@ impl WorkspaceService {
             .sync_projects(&tenant, policy, &gateway, &cancel)
             .await
         {
-            Ok(_) => self.storage.list_projects(&tenant),
+            // `Disabled` stores nothing, so the live list is the only one there is.
+            Ok(live) if policy == CachePolicy::Disabled => Ok((live, self.live_source().await)),
+            // Stored projects carry the user's favourites and their order.
+            Ok(_) => Ok((
+                self.storage.list_projects(&tenant)?,
+                self.live_source().await,
+            )),
+            Err(e) if is_rejected_access(&e) => Err(e),
             Err(e) => {
-                if allow_offline {
+                if cached_reads_allowed(policy, allow_offline, true) {
                     let cached = self.storage.list_projects(&tenant)?;
                     if !cached.is_empty() {
-                        return Ok(cached);
+                        warn!(error = %e, "project list unavailable; showing the cached list");
+                        return Ok((cached, DataSource::LocalCache));
                     }
                 }
                 Err(e)
@@ -593,15 +633,10 @@ impl WorkspaceService {
     ) -> Result<(Vec<ProjectVersion>, Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
-            if !allow_offline {
-                return Err(JiraError::Offline {
-                    operation: format!("load versions for {project_key}"),
-                });
-            }
-            let cached = self
-                .storage
-                .list_issues(&tenant, Some(project_key), None, 500, 0)?;
-            return Ok((Vec::new(), cached, Utc::now()));
+            let operation = format!("load versions for {project_key}");
+            let (cached, as_of) =
+                self.cached_project_issues(&tenant, project_key, policy, allow_offline, operation)?;
+            return Ok((Vec::new(), cached, as_of));
         }
 
         let versions = gateway.versions(project_key).await?;
@@ -623,15 +658,14 @@ impl WorkspaceService {
     ) -> Result<(Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
-            if !allow_offline {
-                return Err(JiraError::Offline {
-                    operation: format!("load hierarchy for {project_key}"),
-                });
-            }
-            let cached = self
-                .storage
-                .list_issues(&tenant, Some(project_key), None, 500, 0)?;
-            return Ok((cached, Utc::now()));
+            let operation = format!("load hierarchy for {project_key}");
+            return self.cached_project_issues(
+                &tenant,
+                project_key,
+                policy,
+                allow_offline,
+                operation,
+            );
         }
         let jql = JqlBuilder::new()
             .project(project_key)
@@ -642,6 +676,31 @@ impl WorkspaceService {
         let page = gateway.search(query).await?;
         let _ = self.storage.upsert_issues(&tenant, policy, &page.issues);
         Ok((page.issues, Utc::now()))
+    }
+
+    /// Offline, the cached issues of a project (bounded) with the time they were fetched.
+    /// Refused as `operation` when the policy disallows cached reads or nothing is cached,
+    /// as there is then no stored time to report.
+    fn cached_project_issues(
+        &self,
+        tenant: &TenantKey,
+        project_key: &ProjectKey,
+        policy: CachePolicy,
+        allow_offline: bool,
+        operation: String,
+    ) -> Result<(Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
+        if !cached_reads_allowed(policy, allow_offline, true) {
+            return Err(JiraError::Offline { operation });
+        }
+        let cached = self
+            .storage
+            .list_issues(tenant, Some(project_key), None, 500, 0)?;
+        match cached_as_of(&cached) {
+            Some(as_of) => Ok((cached, as_of)),
+            None => Err(JiraError::Offline {
+                operation: format!("{operation} (nothing cached)"),
+            }),
+        }
     }
 
     /// Lists the signed-in user's unresolved issues, most recently updated first.
@@ -704,7 +763,7 @@ impl WorkspaceService {
         let ((tenant, policy, offline, allow_offline, gateway), me) =
             self.session_parts_with_user().await;
         if offline {
-            if !allow_offline || policy == CachePolicy::Disabled {
+            if !cached_reads_allowed(policy, allow_offline, true) {
                 return Err(JiraError::Offline {
                     operation: "load tickets".into(),
                 });
@@ -745,7 +804,7 @@ impl WorkspaceService {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
 
         if offline {
-            if !allow_offline {
+            if !cached_reads_allowed(policy, allow_offline, true) {
                 return Err(JiraError::Offline {
                     operation: format!("read {}", key),
                 });
@@ -764,6 +823,7 @@ impl WorkspaceService {
                 assignable_users: Vec::new(),
                 drafts,
                 source: DataSource::LocalCache,
+                comments_source: DataSource::LocalCache,
             });
         }
 
@@ -786,7 +846,8 @@ impl WorkspaceService {
             gateway.assignable_users(&issue.project_key, None),
         );
 
-        let comments = match comments_res {
+        let source = self.live_source().await;
+        let (comments, comments_source) = match comments_res {
             Ok(mut page) => {
                 for c in &mut page.comments {
                     c.issue_id = issue.id.clone();
@@ -801,21 +862,25 @@ impl WorkspaceService {
                         &page.comments,
                     );
                 }
-                page.comments
+                (page.comments, source)
             }
-            Err(_) => self.storage.list_comments(&tenant, &issue.id)?,
+            // Jira could not answer, so the cache may stand in for it, and says so.
+            Err(e)
+                if !is_rejected_access(&e) && cached_reads_allowed(policy, allow_offline, true) =>
+            {
+                warn!(error = %e, "comments unavailable; showing cached comments");
+                (
+                    self.storage.list_comments(&tenant, &issue.id)?,
+                    DataSource::LocalCache,
+                )
+            }
+            Err(e) => return Err(e),
         };
 
         let transitions = transitions_res.unwrap_or_default();
         let history = history_res.unwrap_or_default();
         let assignable_users = users_res.unwrap_or_default();
         let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
-
-        let source = if self.session.read().await.is_demo {
-            DataSource::DemoSeed
-        } else {
-            DataSource::LiveServer
-        };
 
         Ok(IssueDetailBundle {
             issue,
@@ -825,6 +890,7 @@ impl WorkspaceService {
             assignable_users,
             drafts,
             source,
+            comments_source,
         })
     }
 
@@ -1062,7 +1128,12 @@ impl WorkspaceService {
         query: &str,
         limit: usize,
     ) -> Result<(Vec<Issue>, DataSource), JiraError> {
-        let (tenant, _, offline, _, gateway) = self.session_parts().await;
+        let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
+        if offline && !cached_reads_allowed(policy, allow_offline, true) {
+            return Err(JiraError::Offline {
+                operation: "look up cached issues (offline reads disabled by policy)".into(),
+            });
+        }
         let gw_opt = if offline { None } else { Some(&gateway) };
         self.search
             .quick_lookup(&tenant, query, gw_opt, limit)
@@ -1074,10 +1145,17 @@ impl WorkspaceService {
         query: &str,
         filter: &SearchFilter,
     ) -> Result<SearchResponse, JiraError> {
-        let (tenant, cache_config) = {
+        let (tenant, cache_config, offline) = {
             let s = self.session.read().await;
-            (s.site.tenant_key(), s.site.cache_config.clone())
+            (s.site.tenant_key(), s.site.cache_config.clone(), s.offline)
         };
+        if offline
+            && !cached_reads_allowed(cache_config.policy, cache_config.allow_offline_reads, true)
+        {
+            return Err(JiraError::Offline {
+                operation: "search cached content (offline reads disabled by policy)".into(),
+            });
+        }
         self.search
             .local_content_search(&tenant, query, filter, &cache_config)
     }
@@ -1156,7 +1234,13 @@ impl WorkspaceService {
     }
 
     pub async fn list_recent_issues(&self, limit: usize) -> Result<Vec<RecentIssue>, JiraError> {
-        let tenant = self.active_tenant().await;
+        let (tenant, policy, offline, allow_offline, _) = self.session_parts().await;
+        // Recents hold cached issue keys and summaries, so they follow the cache-read rule.
+        if offline && !cached_reads_allowed(policy, allow_offline, true) {
+            return Err(JiraError::Offline {
+                operation: "list recent issues (offline reads disabled by policy)".into(),
+            });
+        }
         self.storage.list_recent_issues(&tenant, limit)
     }
 
@@ -1221,6 +1305,15 @@ impl WorkspaceService {
         self.storage.save_draft(tenant, policy, &draft)
     }
 
+    /// The source of data just read from the active gateway.
+    async fn live_source(&self) -> DataSource {
+        if self.session.read().await.is_demo {
+            DataSource::DemoSeed
+        } else {
+            DataSource::LiveServer
+        }
+    }
+
     async fn active_tenant(&self) -> TenantKey {
         self.session.read().await.site.tenant_key()
     }
@@ -1278,6 +1371,40 @@ impl WorkspaceService {
             s.identity.account_id.clone(),
         )
     }
+}
+
+/// The one rule for answering a read from the local cache (ADR-004). `Disabled` keeps no
+/// cache. When Jira cannot answer (the session is offline, or a live read failed) the cache
+/// stands in for it only if `allow_offline_reads` is set.
+fn cached_reads_allowed(
+    policy: CachePolicy,
+    allow_offline_reads: bool,
+    without_jira: bool,
+) -> bool {
+    policy != CachePolicy::Disabled && (!without_jira || allow_offline_reads)
+}
+
+/// Jira rejected the credentials or the user's access. The cache must not hide this.
+fn is_rejected_access(err: &JiraError) -> bool {
+    matches!(err, JiraError::Unauthorized(_) | JiraError::Forbidden(_))
+}
+
+/// Whether `to` keeps content that `from` did not store.
+fn raises_policy(from: CachePolicy, to: CachePolicy) -> bool {
+    fn rank(policy: CachePolicy) -> u8 {
+        match policy {
+            CachePolicy::Disabled => 0,
+            CachePolicy::MetadataOnly => 1,
+            CachePolicy::FullSelectedProjects => 2,
+        }
+    }
+    rank(to) > rank(from)
+}
+
+/// When the cached issues were fetched: the oldest stored fetch time, so a set of cached
+/// issues is never presented as fresher than its stalest member.
+fn cached_as_of(issues: &[Issue]) -> Option<chrono::DateTime<Utc>> {
+    issues.iter().map(|i| i.fetched_at).min()
 }
 
 /// A Jira Cloud client for a personal API token, with the inputs it was built from.
@@ -2633,6 +2760,453 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
+    // One cache-read rule for every read path (issue #18)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn cached_reads_need_a_cache_and_offline_permission_when_jira_cannot_answer() {
+        use CachePolicy::*;
+        for policy in [MetadataOnly, FullSelectedProjects] {
+            assert!(cached_reads_allowed(policy, false, false));
+            assert!(cached_reads_allowed(policy, true, false));
+            assert!(cached_reads_allowed(policy, true, true));
+            assert!(!cached_reads_allowed(policy, false, true));
+        }
+        for (allow_offline, offline) in [(false, false), (true, false), (true, true)] {
+            assert!(!cached_reads_allowed(Disabled, allow_offline, offline));
+        }
+    }
+
+    async fn disallow_offline_reads(svc: &WorkspaceService, policy: CachePolicy) {
+        svc.update_cache_config(CacheConfig {
+            policy,
+            allow_offline_reads: false,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("config");
+    }
+
+    #[tokio::test]
+    async fn offline_lookup_and_content_search_are_refused_when_offline_reads_are_disallowed() {
+        let (svc, _, _) = full_content_demo_service().await;
+        disallow_offline_reads(&svc, CachePolicy::FullSelectedProjects).await;
+        svc.set_offline(true).await;
+
+        for query in ["", "ARCH-124", "event"] {
+            match svc.quick_lookup(query, 8).await {
+                Err(JiraError::Offline { .. }) => {}
+                other => panic!("quick lookup {query:?} must be refused offline: {other:?}"),
+            }
+        }
+        match svc
+            .local_content_search("event", &SearchFilter::default())
+            .await
+        {
+            Err(JiraError::Offline { .. }) => {}
+            other => panic!("content search must be refused offline: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_project_reports_complete_comments_after_lowering_to_metadata_only() {
+        let (svc, _, _) = full_content_demo_service().await;
+        let before = svc.index_coverage().await.expect("coverage");
+        assert!(
+            before
+                .project_states
+                .iter()
+                .any(|(_, st)| *st == ProjectIndexState::Complete),
+            "the seeded Full demo starts with complete comment coverage"
+        );
+
+        svc.update_cache_config(CacheConfig::default())
+            .await
+            .expect("lower to MetadataOnly");
+        let after = svc.index_coverage().await.expect("coverage");
+        assert!(!after.comments_complete);
+        assert!(
+            after
+                .project_states
+                .iter()
+                .all(|(_, st)| *st != ProjectIndexState::Complete),
+            "MetadataOnly purged the comments: {:?}",
+            after.project_states
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_recent_issues_are_refused_when_offline_reads_are_disallowed() {
+        let (svc, _, _) = demo_service().await;
+        svc.load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("view an issue");
+        assert!(
+            !svc.list_recent_issues(10)
+                .await
+                .expect("recents")
+                .is_empty()
+        );
+        disallow_offline_reads(&svc, CachePolicy::MetadataOnly).await;
+        svc.set_offline(true).await;
+        assert!(matches!(
+            svc.list_recent_issues(10).await,
+            Err(JiraError::Offline { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn offline_reads_of_a_disabled_cache_are_refused() {
+        let (svc, _, _) = demo_service().await;
+        svc.update_cache_config(CacheConfig {
+            policy: CachePolicy::Disabled,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("disable cache");
+        svc.set_offline(true).await;
+
+        assert!(matches!(
+            svc.list_projects().await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.quick_lookup("", 8).await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.local_content_search("event", &SearchFilter::default())
+                .await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.load_issue_detail(&IssueKey::new("ARCH-124")).await,
+            Err(JiraError::Offline { .. })
+        ));
+    }
+
+    /// Caches the live issue with one comment, then makes Jira's comment endpoint answer
+    /// `response`.
+    async fn live_issue_with_cached_comment(
+        server: &MockServer,
+        svc: &WorkspaceService,
+        storage: &SqliteStorage,
+        tenant: &TenantKey,
+        response: ResponseTemplate,
+    ) -> Comment {
+        let issue = live_baseline(svc).await;
+        let comment = Comment {
+            id: CommentId::new("c-cached"),
+            issue_id: issue.id.clone(),
+            author: UserRef {
+                account_id: UserAccountId::new("u-1"),
+                display_name: "Alice".into(),
+                email_address: None,
+                avatar_url: None,
+            },
+            body_adf: AdfDocument::from_plain_text("cached note").into_value(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            fetched_at: Utc::now(),
+        };
+        storage
+            .replace_issue_comments(
+                tenant,
+                CachePolicy::FullSelectedProjects,
+                &issue.id,
+                &issue.key,
+                &issue.project_key,
+                std::slice::from_ref(&comment),
+            )
+            .expect("cache comment");
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
+            .respond_with(response)
+            .mount(server)
+            .await;
+        comment
+    }
+
+    #[tokio::test]
+    async fn failed_comment_fetch_falls_back_to_the_cache_only_when_allowed_and_says_so() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let cached = live_issue_with_cached_comment(
+            &server,
+            &svc,
+            &storage,
+            &tenant,
+            ResponseTemplate::new(404),
+        )
+        .await;
+
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail with cached comments");
+        assert_eq!(detail.source, DataSource::LiveServer);
+        assert_eq!(detail.comments_source, DataSource::LocalCache);
+        assert_eq!(detail.comments, vec![cached]);
+
+        disallow_offline_reads(&svc, CachePolicy::FullSelectedProjects).await;
+        assert!(matches!(
+            svc.load_issue_detail(&IssueKey::new(LIVE_KEY)).await,
+            Err(JiraError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejected_comment_fetch_is_surfaced_not_masked_by_the_cache() {
+        for (status, unauthorised) in [(401, true), (403, false)] {
+            let server = MockServer::start().await;
+            mount_live_handshake(&server).await;
+            let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+            live_issue_with_cached_comment(
+                &server,
+                &svc,
+                &storage,
+                &tenant,
+                ResponseTemplate::new(status),
+            )
+            .await;
+            match svc.load_issue_detail(&IssueKey::new(LIVE_KEY)).await {
+                Err(JiraError::Unauthorized(_)) if unauthorised => {}
+                Err(JiraError::Forbidden(_)) if !unauthorised => {}
+                other => panic!("HTTP {status} must be surfaced: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_comments_are_labelled_live() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [], "startAt": 0, "maxResults": 100, "total": 0
+            })))
+            .mount(&server)
+            .await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail");
+        assert_eq!(detail.comments_source, DataSource::LiveServer);
+    }
+
+    /// Makes every later project listing answer `response`, overriding the handshake mock.
+    async fn override_project_listing(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn rejected_project_listing_is_surfaced_not_replaced_by_the_cache() {
+        for (status, unauthorised) in [(401, true), (403, false)] {
+            let server = MockServer::start().await;
+            mount_live_handshake(&server).await;
+            let (svc, storage, _, tenant) = connect_live(&server).await;
+            assert!(
+                !storage.list_projects(&tenant).expect("projects").is_empty(),
+                "connecting cached the project list"
+            );
+            override_project_listing(&server, ResponseTemplate::new(status)).await;
+            match svc.list_projects().await {
+                Err(JiraError::Unauthorized(_)) if unauthorised => {}
+                Err(JiraError::Forbidden(_)) if !unauthorised => {}
+                other => panic!("HTTP {status} must be surfaced: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_project_listing_serves_the_cache_marked_as_cached_only_when_allowed() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let (live, source) = svc.list_projects_with_source().await.expect("live");
+        assert_eq!(source, DataSource::LiveServer);
+
+        override_project_listing(&server, ResponseTemplate::new(404)).await;
+        let (cached, source) = svc.list_projects_with_source().await.expect("cached");
+        assert_eq!(source, DataSource::LocalCache);
+        assert_eq!(cached, live);
+
+        disallow_offline_reads(&svc, CachePolicy::MetadataOnly).await;
+        assert!(matches!(
+            svc.list_projects().await,
+            Err(JiraError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn disabled_cache_lists_the_live_projects() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(
+            &server,
+            CacheConfig {
+                policy: CachePolicy::Disabled,
+                ..CacheConfig::default()
+            },
+        )
+        .await;
+
+        let (projects, source) = svc.list_projects_with_source().await.expect("projects");
+        assert_eq!(source, DataSource::LiveServer);
+        assert_eq!(
+            projects.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
+            vec!["ARCH"]
+        );
+        assert!(
+            storage.list_projects(&tenant).expect("stored").is_empty(),
+            "Disabled stores nothing"
+        );
+    }
+
+    /// The JQL of every issue search Jira received, in order.
+    async fn searched_jqls(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/rest/api/3/search/jql")
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .filter_map(|body| body["jql"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    async fn last_sync_was_full(server: &MockServer) -> bool {
+        searched_jqls(server)
+            .await
+            .last()
+            .is_some_and(|jql| !jql.contains("updated >="))
+    }
+
+    #[tokio::test]
+    async fn raising_the_cache_policy_makes_the_next_sync_a_full_scan() {
+        let arch = ProjectKey::new("ARCH");
+        for lower in [CachePolicy::Disabled, CachePolicy::MetadataOnly] {
+            let server = MockServer::start().await;
+            mount_live_handshake(&server).await;
+            let (svc, _, _, _) = connect_live_with(
+                &server,
+                CacheConfig {
+                    policy: lower,
+                    ..CacheConfig::default()
+                },
+            )
+            .await;
+            svc.sync_project_now(&arch, false)
+                .await
+                .expect("first sync");
+            svc.sync_project_now(&arch, false)
+                .await
+                .expect("second sync");
+            if lower == CachePolicy::MetadataOnly {
+                assert!(
+                    !last_sync_was_full(&server).await,
+                    "a repeat sync under one policy is incremental"
+                );
+            }
+
+            svc.update_cache_config(full_content_config())
+                .await
+                .expect("raise policy");
+            svc.sync_project_now(&arch, false)
+                .await
+                .expect("sync after raise");
+            assert!(
+                last_sync_was_full(&server).await,
+                "after raising {lower:?} to Full the sync must fetch every issue"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnecting_with_a_higher_cache_policy_makes_the_next_sync_a_full_scan() {
+        let arch = ProjectKey::new("ARCH");
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.sync_project_now(&arch, false)
+            .await
+            .expect("metadata sync");
+
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            full_content_config(),
+        )
+        .await
+        .expect("reconnect with Full");
+        svc.sync_project_now(&arch, false)
+            .await
+            .expect("sync after raise");
+        assert!(last_sync_was_full(&server).await);
+    }
+
+    #[tokio::test]
+    async fn offline_versions_and_hierarchy_carry_the_stored_fetch_time() {
+        let (svc, storage, _) = demo_service().await;
+        let tenant = svc.active_tenant().await;
+        let older = chrono::DateTime::parse_from_rfc3339("2026-01-01T08:00:00Z")
+            .expect("time")
+            .with_timezone(&Utc);
+        let newer = chrono::DateTime::parse_from_rfc3339("2026-01-02T08:00:00Z")
+            .expect("time")
+            .with_timezone(&Utc);
+        let template = DemoJiraGateway::seeded()
+            .issue("ARCH-124")
+            .await
+            .expect("demo issue");
+        let cached = [("OLD-1", "9001", newer), ("OLD-2", "9002", older)].map(|(key, id, at)| {
+            let mut issue = template.clone();
+            issue.key = IssueKey::new(key);
+            issue.id = IssueId::new(id);
+            issue.project_key = ProjectKey::new("OLD");
+            issue.fetched_at = at;
+            issue
+        });
+        storage
+            .upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .expect("cache");
+        svc.set_offline(true).await;
+
+        let old = ProjectKey::new("OLD");
+        let (_, issues, fetched_at) = svc
+            .load_project_versions(&old)
+            .await
+            .expect("offline versions");
+        assert_eq!(issues.len(), 2);
+        assert_eq!(fetched_at, older, "the oldest stored fetch time, not now");
+        let (_, fetched_at) = svc
+            .load_project_hierarchy_issues(&old)
+            .await
+            .expect("offline hierarchy");
+        assert_eq!(fetched_at, older);
+
+        let uncached = ProjectKey::new("NONE");
+        assert!(matches!(
+            svc.load_project_versions(&uncached).await,
+            Err(JiraError::Offline { .. })
+        ));
+        assert!(matches!(
+            svc.load_project_hierarchy_issues(&uncached).await,
+            Err(JiraError::Offline { .. })
+        ));
+    }
+
+    // ---------------------------------------------------------------------
     // Lowering the cache policy purges what it no longer allows (issue #17)
     // ---------------------------------------------------------------------
 
@@ -2983,6 +3557,123 @@ mod tests {
             demo_before,
             "a FullSelectedProjects tenant keeps its content"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Projects and issues gone from Jira are evicted (issue #22)
+    // ---------------------------------------------------------------------
+
+    async fn mount_project_listing(server: &MockServer, start_at: u32, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param(
+                "startAt",
+                start_at.to_string(),
+            ))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn listing(projects: &[(&str, &str)], total: u32, is_last: bool) -> ResponseTemplate {
+        let values: Vec<Value> = projects
+            .iter()
+            .map(|(id, key)| json!({ "id": id, "key": key, "name": format!("{key} project") }))
+            .collect();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "values": values,
+            "startAt": 0,
+            "total": total,
+            "isLast": is_last
+        }))
+    }
+
+    fn cached_project_keys(storage: &SqliteStorage, tenant: &TenantKey) -> Vec<String> {
+        let mut keys: Vec<String> = storage
+            .list_projects(tenant)
+            .expect("projects")
+            .into_iter()
+            .map(|p| p.key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn project_missing_from_a_complete_listing_is_evicted_and_a_failed_one_evicts_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": LIVE_ACCOUNT,
+                "displayName": "Live Developer"
+            })))
+            .mount(&server)
+            .await;
+        mount_project_listing(
+            &server,
+            0,
+            listing(&[("10001", "ARCH"), ("10002", "OPS")], 2, true),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [{
+                    "id": "60001",
+                    "key": "OPS-1",
+                    "fields": {
+                        "summary": "Rotate the quarantined certificates",
+                        "project": { "id": "10002", "key": "OPS" },
+                        "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                        "issuetype": { "id": "10", "name": "Task", "subtask": false },
+                        "labels": []
+                    }
+                }],
+                "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        svc.sync_project_now(&ProjectKey::new("OPS"), false)
+            .await
+            .expect("sync OPS");
+        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
+        let ops_issue = IssueKey::new("OPS-1");
+        let quarantined = |storage: &SqliteStorage| {
+            storage
+                .search_fts(&tenant, "\"quarantined\"", &SearchFilter::default(), 10)
+                .expect("fts")
+                .len()
+        };
+        assert_eq!(quarantined(&storage), 1);
+
+        // The second page of the listing fails: OPS's absence proves nothing.
+        server.reset().await;
+        mount_project_listing(&server, 0, listing(&[("10001", "ARCH")], 2, false)).await;
+        mount_project_listing(&server, 1, ResponseTemplate::new(404)).await;
+        let _ = svc.list_projects().await;
+        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &ops_issue)
+                .expect("read")
+                .is_some()
+        );
+
+        // A complete listing without OPS evicts it with its issues and search entries.
+        server.reset().await;
+        mount_project_listing(&server, 0, listing(&[("10001", "ARCH")], 1, true)).await;
+        let listed = svc.list_projects().await.expect("projects");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH"]);
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &ops_issue)
+                .expect("read")
+                .is_none()
+        );
+        assert_eq!(quarantined(&storage), 0);
     }
 
     // ---------------------------------------------------------------------

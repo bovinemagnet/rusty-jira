@@ -98,6 +98,36 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transition for an issue loaded from a site other than the active one is refused before
   anything is sent, so it can no longer reach the issue with the same key on another site
   ([#15](https://github.com/bovinemagnet/rusty-jira/issues/15)).
+- The cache policy and the offline-reads setting now apply to every read. Offline, quick lookup
+  (including the recent issues it shows for an empty query), content search and the recent issues
+  list are refused when offline reads are off, and nothing is read from a `Disabled` cache. When Jira cannot list
+  projects or load comments, the cached ones are shown only if offline reads are allowed, and are
+  marked as cached. A rejected sign-in or missing permission (401 or 403) is reported instead of
+  being hidden behind the cache. Under `Disabled` the project list comes straight from Jira
+  instead of being empty
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
+- Raising the cache policy no longer leaves older issues or their descriptions unfetched. A sync
+  under `Disabled` keeps no sync checkpoint, and raising the policy, in Settings or by
+  reconnecting, makes the next sync of each project a full scan
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
+- Index coverage no longer overstates freshness or completeness. Staleness follows the least
+  recently synced project, or the searched project when a search is limited to one. Comments
+  count as complete only under `FullSelectedProjects` when every cached project has had a
+  successful sync that fetched all its comments, so no project shows complete comments after a
+  move to a lower policy. Each project's sync records that project's
+  issue and comment counts. Offline releases and hierarchy views show when their issues were
+  fetched instead of the current time, and report that nothing is cached when that is the case
+  ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
+- Projects and issues removed from Jira, or that the user can no longer see, no longer stay in
+  the cache. A complete project listing evicts the cached projects it lacks, with their issues,
+  comments, search entries, sync records, recent issues and favourites. A listing counts as
+  complete only when Jira marks its last page and it holds as many projects as the total Jira
+  reported. An incremental project sync now also runs a key-only scan of the whole project when
+  the last complete scan is 7 days old or was never recorded, and evicts issues it does not
+  list, with their recents and favourites. A failed, cancelled or capped scan evicts nothing and
+  is tried again on the next sync. Drafts of evicted issues are kept, and evicted content is
+  scrubbed from the database files
+  ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 - Keyboard focus no longer gets stuck. Ctrl/Cmd+F on Hierarchy focuses the tree filter, and on
   Releases does nothing, instead of leaving every shortcut dead until a click. Up and Down move
   through the Hierarchy tree and the Releases list rather than the hidden issue list, and Enter

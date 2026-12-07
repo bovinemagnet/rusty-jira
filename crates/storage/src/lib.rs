@@ -93,6 +93,11 @@ impl SqliteStorage {
             "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        // Same for last_reconciled_at; it fails harmlessly once the column exists.
+        let _ = conn.execute(
+            "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
+            [],
+        );
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
             params![Utc::now().to_rfc3339()],
@@ -534,8 +539,12 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(e.to_string()))
     }
 
-    /// Evicts issues in a project that are no longer present in a COMPLETE server membership scan.
-    /// Updates `search_documents` and `search_fts` atomically in the same transaction.
+    /// Evicts issues in a project that are no longer present in a COMPLETE server membership
+    /// scan, with their comments, search entries, recents and favourites, in one transaction
+    /// that keeps `search_documents` and `search_fts` in step. Drafts are kept: they hold the
+    /// user's unsent text, and reappear if the issue returns. When anything was evicted, the
+    /// removed content is then scrubbed from the database files (see
+    /// [`Self::scrub_purged_content`]).
     pub fn reconcile_project_membership(
         &self,
         tenant: &TenantKey,
@@ -547,41 +556,152 @@ impl SqliteStorage {
             .transaction()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
 
-        let existing: Vec<String> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT issue_id FROM issues WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        tenant.account_id.as_str(),
-                        tenant.site_id.as_str(),
-                        project_key.as_str()
-                    ],
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))?
-        };
-
         let mut evicted = 0usize;
-        for id in existing {
+        for (id, key) in project_issues_tx(&tx, tenant, project_key.as_str())? {
             if !live_issue_ids.contains(&IssueId::new(id.clone())) {
-                delete_search_docs_for_issue_tx(&tx, tenant, &id)?;
-                tx.execute(
-                    "DELETE FROM issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str(), &id],
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
+                evict_issue_tx(&tx, tenant, &id, &key)?;
                 evicted += 1;
             }
         }
 
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        if evicted > 0 {
+            self.scrub_purged_content(&conn)?;
+        }
         Ok(evicted)
+    }
+
+    /// Evicts the cached projects of `tenant` that are absent from `listed`, which must be a
+    /// COMPLETE project listing: a failed or partial listing proves nothing about the
+    /// projects it lacks. Projects are matched by their stable ID. Each evicted project's
+    /// issues, comments, search entries, sync record, recents and favourites go with it in
+    /// one transaction, unless a listed project now holds its key, in which case they belong
+    /// to that project and stay. Drafts are kept (see
+    /// [`Self::reconcile_project_membership`]). Returns the number of projects evicted; when
+    /// any were, the removed content is then scrubbed from the database files.
+    pub fn evict_projects_missing_from(
+        &self,
+        tenant: &TenantKey,
+        listed: &[Project],
+    ) -> Result<usize, JiraError> {
+        let listed_ids: HashSet<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        let listed_keys: HashSet<&str> = listed.iter().map(|p| p.key.as_str()).collect();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let cached: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT project_id, project_key FROM projects
+                     WHERE account_id = ?1 AND site_id = ?2",
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            stmt.query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+        };
+
+        let mut evicted = 0usize;
+        for (project_id, project_key) in cached {
+            if listed_ids.contains(project_id.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM projects WHERE account_id = ?1 AND site_id = ?2 AND project_id = ?3",
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    &project_id
+                ],
+            )
+            .map_err(|e| JiraError::Storage(format!("evict project: {e}")))?;
+            evicted += 1;
+            if listed_keys.contains(project_key.as_str()) {
+                continue;
+            }
+            for (id, key) in project_issues_tx(&tx, tenant, &project_key)? {
+                evict_issue_tx(&tx, tenant, &id, &key)?;
+            }
+            let tenant_project = params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                &project_key
+            ];
+            tx.execute(
+                "DELETE FROM sync_state
+                 WHERE account_id = ?1 AND site_id = ?2 AND scope = 'project:' || ?3",
+                tenant_project,
+            )
+            .map_err(|e| JiraError::Storage(format!("evict sync record: {e}")))?;
+            tx.execute(
+                "DELETE FROM recent_issues
+                 WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
+                tenant_project,
+            )
+            .map_err(|e| JiraError::Storage(format!("evict recents: {e}")))?;
+            // Favourites hold only a key; those of issues never cached share its prefix.
+            tx.execute(
+                "DELETE FROM favourite_issues
+                 WHERE account_id = ?1 AND site_id = ?2
+                   AND substr(issue_key, 1, length(?3) + 1) = ?3 || '-'",
+                tenant_project,
+            )
+            .map_err(|e| JiraError::Storage(format!("evict favourites: {e}")))?;
+        }
+
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        if evicted > 0 {
+            self.scrub_purged_content(&conn)?;
+        }
+        Ok(evicted)
+    }
+
+    /// Records when a complete membership scan of `scope` last reconciled the cache. Only
+    /// an existing sync record is updated: this never creates one.
+    pub fn record_reconciled_at(
+        &self,
+        tenant: &TenantKey,
+        scope: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE sync_state SET last_reconciled_at = ?4
+             WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                scope,
+                at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("record reconcile time: {e}")))?;
+        Ok(())
+    }
+
+    /// When a complete membership scan of `scope` last reconciled the cache, if ever.
+    pub fn last_reconciled_at(
+        &self,
+        tenant: &TenantKey,
+        scope: &str,
+    ) -> Result<Option<DateTime<Utc>>, JiraError> {
+        let conn = self.lock_conn()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT last_reconciled_at FROM sync_state
+                 WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str(), scope],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| JiraError::Storage(format!("read reconcile time: {e}")))?;
+        Ok(raw.flatten().map(|s| parse_rfc3339(&s)))
     }
 
     // -------------------------------------------------------------------------
@@ -955,6 +1075,57 @@ impl SqliteStorage {
         .map_err(|e| JiraError::Storage(e.to_string()))
     }
 
+    /// Clears every sync checkpoint and comment-coverage claim of `tenant`, so the next sync
+    /// of each project is a full scan. Used when the cache policy is raised: a scan under a
+    /// lower policy did not store what the higher one keeps, and an incremental scan from its
+    /// watermark would never fetch it for issues that have not changed since.
+    pub fn reset_sync_checkpoints(&self, tenant: &TenantKey) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE sync_state
+             SET watermark = NULL, last_completed_at = NULL,
+                 comments_complete = 0, indexed_comments = 0
+             WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        )
+        .map_err(|e| JiraError::Storage(format!("reset sync checkpoints: {e}")))?;
+        Ok(())
+    }
+
+    /// Counts the cached issues and comments of one project, as `(issues, comments)`.
+    pub fn project_index_counts(
+        &self,
+        tenant: &TenantKey,
+        project_key: &ProjectKey,
+    ) -> Result<(u64, u64), JiraError> {
+        let conn = self.lock_conn()?;
+        let tenant_project = params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            project_key.as_str()
+        ];
+        let issues: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM issues
+                 WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
+                tenant_project,
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        // Comments carry no project key; it is the key of the issue they belong to.
+        let comments: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM comments c
+                 JOIN issues i ON i.account_id = c.account_id AND i.site_id = c.site_id
+                                AND i.issue_id = c.issue_id
+                 WHERE c.account_id = ?1 AND c.site_id = ?2 AND i.project_key = ?3",
+                tenant_project,
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok((issues.max(0) as u64, comments.max(0) as u64))
+    }
+
     pub fn index_coverage(
         &self,
         tenant: &TenantKey,
@@ -991,17 +1162,17 @@ impl SqliteStorage {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
 
-        let last_sync_str: Option<String> = conn
+        // Cached projects without an error-free sync that fetched every comment. Issues cached
+        // by browsing, or by a scan that failed, leave their project's comments uncovered.
+        let uncovered_projects: i64 = conn
             .query_row(
-                "SELECT MAX(last_completed_at) FROM sync_state WHERE account_id = ?1 AND site_id = ?2",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        let incomplete_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sync_state WHERE account_id = ?1 AND site_id = ?2 AND comments_complete = 0",
+                "SELECT COUNT(DISTINCT i.project_key) FROM issues i
+                 WHERE i.account_id = ?1 AND i.site_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM sync_state s
+                     WHERE s.account_id = i.account_id AND s.site_id = i.site_id
+                       AND s.scope = 'project:' || i.project_key
+                       AND s.comments_complete = 1 AND s.last_error IS NULL)",
                 params![tenant.account_id.as_str(), tenant.site_id.as_str()],
                 |r| r.get(0),
             )
@@ -1009,40 +1180,67 @@ impl SqliteStorage {
 
         let mut state_stmt = conn
             .prepare(
-                "SELECT scope, comments_complete, last_error FROM sync_state
+                "SELECT scope, comments_complete, last_error, last_completed_at FROM sync_state
                  WHERE account_id = ?1 AND site_id = ?2 AND scope LIKE 'project:%'
                  ORDER BY scope ASC",
             )
             .map_err(|e| JiraError::Storage(e.to_string()))?;
-        let project_states: Vec<(ProjectKey, ProjectIndexState)> = state_stmt
+        let rows: Vec<(ProjectKey, ProjectIndexState, Option<DateTime<Utc>>)> = state_stmt
             .query_map(
                 params![tenant.account_id.as_str(), tenant.site_id.as_str()],
                 |r| {
                     let scope: String = r.get(0)?;
                     let comments_complete: i32 = r.get(1)?;
                     let last_error: Option<String> = r.get(2)?;
+                    let completed_at: Option<String> = r.get(3)?;
                     let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
+                    // A row from a sync under `FullSelectedProjects` stays complete after a
+                    // move to a lower policy purges the comments, so only that policy counts it.
                     let st = if last_error.is_some() {
                         ProjectIndexState::SyncFailed
-                    } else if comments_complete == 0 {
+                    } else if comments_complete == 0 || policy != CachePolicy::FullSelectedProjects
+                    {
                         ProjectIndexState::CommentsPartial
                     } else {
                         ProjectIndexState::Complete
                     };
-                    Ok((ProjectKey::new(key), st))
+                    Ok((
+                        ProjectKey::new(key),
+                        st,
+                        completed_at.map(|s| parse_rfc3339(&s)),
+                    ))
                 },
             )
             .map_err(|e| JiraError::Storage(e.to_string()))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let project_states = rows
+            .iter()
+            .map(|(key, state, _)| (key.clone(), *state))
+            .collect();
+        let project_sync_times: Vec<(ProjectKey, Option<DateTime<Utc>>)> = rows
+            .into_iter()
+            .map(|(key, _, completed_at)| (key, completed_at))
+            .collect();
+        // The cache is as fresh as its stalest synced project, and has no freshness at all
+        // while one of them has never completed a sync.
+        let last_sync_at = project_sync_times
+            .iter()
+            .map(|(_, at)| *at)
+            .collect::<Option<Vec<_>>>()
+            .and_then(|times| times.into_iter().min());
 
         Ok(IndexCoverage {
             indexed_issues: indexed_issues.max(0) as u64,
             indexed_comments: indexed_comments.max(0) as u64,
             projects_indexed,
             project_states,
-            last_sync_at: last_sync_str.map(|s| parse_rfc3339(&s)),
-            comments_complete: indexed_issues > 0 && incomplete_count == 0,
+            project_sync_times,
+            last_sync_at,
+            // Only `FullSelectedProjects` stores comments, so no other policy covers them.
+            comments_complete: policy == CachePolicy::FullSelectedProjects
+                && indexed_issues > 0
+                && uncovered_projects == 0,
             policy,
         })
     }
@@ -1547,8 +1745,9 @@ impl SqliteStorage {
     ///
     /// `VACUUM` rewrites the whole database, every tenant's rows included (unchanged), so it
     /// costs time in proportion to the cache's size. Purges are explicit user actions
-    /// (sign-out, lowering the cache policy) or remove content left by an earlier version,
-    /// and run this only when they removed something.
+    /// (sign-out, lowering the cache policy) or remove content left by an earlier version.
+    /// Evictions follow complete reconciliation passes, which run at most every few days per
+    /// project once its first scan is done. Each runs this only when it removed something.
     fn scrub_purged_content(&self, conn: &Connection) -> Result<(), JiraError> {
         conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
             .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
@@ -2007,6 +2206,67 @@ fn upsert_search_doc_tx(
         )
         .map_err(|e| JiraError::Storage(format!("fts insert: {e}")))?;
     }
+    Ok(())
+}
+
+/// Lists the `(issue_id, issue_key)` of every cached issue in a project.
+fn project_issues_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    project_key: &str,
+) -> Result<Vec<(String, String)>, JiraError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT issue_id, issue_key FROM issues
+             WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    stmt.query_map(
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            project_key
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Removes a cached issue with its search entries, recents and favourites. Its comments
+/// go by the foreign key's cascade. Drafts are kept: they are the user's unsent text.
+fn evict_issue_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue_id: &str,
+    issue_key: &str,
+) -> Result<(), JiraError> {
+    delete_search_docs_for_issue_tx(tx, tenant, issue_id)?;
+    let by_id = params![
+        tenant.account_id.as_str(),
+        tenant.site_id.as_str(),
+        issue_id
+    ];
+    tx.execute(
+        "DELETE FROM recent_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        by_id,
+    )
+    .map_err(|e| JiraError::Storage(format!("evict recent issue: {e}")))?;
+    tx.execute(
+        "DELETE FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue_key
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("evict favourite issue: {e}")))?;
+    tx.execute(
+        "DELETE FROM issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        by_id,
+    )
+    .map_err(|e| JiraError::Storage(format!("evict issue: {e}")))?;
     Ok(())
 }
 
