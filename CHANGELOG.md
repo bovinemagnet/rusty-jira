@@ -305,6 +305,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages. A keyring that matches more than one stored token now reports how many, not the items
   themselves, whose attributes name the site and account ID
   ([#19](https://github.com/bovinemagnet/rusty-jira/issues/19)).
+- `serde_json` is upgraded from 1.0.154 to 1.0.157 for
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650), where crafted input using
+  `RawValue` could get past the nesting-depth limit and overflow the stack. Rusty Jira does not
+  use `RawValue`, but it parses untrusted Jira responses
+  ([#88](https://github.com/bovinemagnet/rusty-jira/issues/88)).
 
 ## [0.0.1] - 2026-12-07
 
