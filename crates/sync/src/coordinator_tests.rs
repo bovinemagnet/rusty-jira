@@ -874,6 +874,27 @@ async fn truncated_sync_fetches_comments_only_for_issues_it_visited() {
 }
 
 #[tokio::test]
+async fn truncated_sync_never_moves_the_watermark_to_the_clock() {
+    let h = harness();
+    let mut pages = one_issue_pages(201);
+    // The mapping falls back to the current time when Jira's `updated` cannot be read.
+    pages[0][0].updated_at = Utc::now() + Duration::minutes(1);
+    let fake = Arc::new(FakeJira::with_pages(pages));
+
+    let report = h
+        .sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    assert!(report.truncated);
+    assert_eq!(
+        h.state().expect("state").watermark,
+        Some(ts("2026-02-01T10:00:00Z")),
+        "a time at or after the sync started proves nothing about what was reached"
+    );
+}
+
+#[tokio::test]
 async fn truncated_sync_resumes_where_it_stopped_on_the_next_run() {
     let h = harness();
     let timeline = hourly_timeline(201);

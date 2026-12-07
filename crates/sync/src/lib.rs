@@ -324,7 +324,13 @@ impl SyncCoordinator {
             // never back, so the next run resumes there; the run is not recorded as completed
             // and the gap shows in coverage.
             let prev_watermark = prev_state.as_ref().and_then(|s| s.watermark);
-            let newest_committed = synced_issues.iter().map(|i| i.updated_at).max();
+            // A time at or after the start may be a fallback for an unreadable `updated`, not
+            // a position reached, so it is ignored: a lower watermark only costs a re-read.
+            let newest_committed = synced_issues
+                .iter()
+                .map(|i| i.updated_at)
+                .filter(|at| *at < sync_started_at)
+                .max();
             warn!(
                 scope = %scope,
                 pages = pages_fetched,
