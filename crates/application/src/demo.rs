@@ -1352,8 +1352,25 @@ impl JiraGateway for DemoJiraGateway {
                     name: "In Review".into(),
                     category: StatusCategory::InProgress,
                 },
-                has_screen: false,
-                fields: BTreeMap::new(),
+                has_screen: true,
+                fields: BTreeMap::from([(
+                    "customfield_10060".to_owned(),
+                    FieldMeta {
+                        schema_type: Some("option".into()),
+                        schema_custom: Some(
+                            "com.atlassian.jira.plugin.system.customfieldtypes:select".into(),
+                        ),
+                        ..required_choice(
+                            "customfield_10060",
+                            "Review team",
+                            &[
+                                ("10600", "Platform"),
+                                ("10601", "Security"),
+                                ("10602", "Design"),
+                            ],
+                        )
+                    },
+                )]),
             },
             Transition {
                 id: TransitionId::new("31"),
@@ -1367,14 +1384,17 @@ impl JiraGateway for DemoJiraGateway {
                 fields: BTreeMap::from([(
                     "resolution".to_owned(),
                     FieldMeta {
-                        key: "resolution".into(),
-                        name: "Resolution".into(),
-                        required: true,
                         schema_type: Some("resolution".into()),
-                        allowed_values: vec!["Done".into(), "Won't Do".into(), "Duplicate".into()],
-                        allowed_options: Vec::new(),
-                        schema_system: None,
-                        schema_custom: None,
+                        schema_system: Some("resolution".into()),
+                        ..required_choice(
+                            "resolution",
+                            "Resolution",
+                            &[
+                                ("10000", "Done"),
+                                ("10001", "Won't Do"),
+                                ("10002", "Duplicate"),
+                            ],
+                        )
                     },
                 )]),
             },
@@ -1407,6 +1427,17 @@ impl JiraGateway for DemoJiraGateway {
                     field_errors: BTreeMap::from([(
                         req_field.key.clone(),
                         format!("{} is required", req_field.name),
+                    )]),
+                });
+            }
+            if let Some(value) = request.fields.get(&req_field.key)
+                && !is_allowed_choice(req_field, value)
+            {
+                return Err(JiraError::Validation {
+                    message: format!("Invalid field value for transition '{}'", target.name),
+                    field_errors: BTreeMap::from([(
+                        req_field.key.clone(),
+                        format!("Not an allowed value for {}", req_field.name),
                     )]),
                 });
             }
@@ -1630,6 +1661,46 @@ fn extract_clause_value(jql_lower: &str, prefix: &str) -> Option<String> {
     }
 }
 
+/// A required transition field whose allowed values are the `(id, name)` pairs in `options`.
+fn required_choice(key: &str, name: &str, options: &[(&str, &str)]) -> FieldMeta {
+    FieldMeta {
+        key: key.into(),
+        name: name.into(),
+        required: true,
+        schema_type: None,
+        allowed_values: options.iter().map(|(_, n)| (*n).to_owned()).collect(),
+        allowed_options: options
+            .iter()
+            .map(|(id, n)| AllowedValue {
+                id: (*id).to_owned(),
+                name: (*n).to_owned(),
+            })
+            .collect(),
+        schema_system: None,
+        schema_custom: None,
+    }
+}
+
+/// Whether `value` names one of `field`'s allowed values, as Jira accepts them: by `id`, or by
+/// `name` or `value`. Fields without allowed values accept anything.
+fn is_allowed_choice(field: &FieldMeta, value: &serde_json::Value) -> bool {
+    if field.allowed_options.is_empty() {
+        return true;
+    }
+    let matches = |v: &serde_json::Value| {
+        let by = |attr: &str| v.get(attr).and_then(serde_json::Value::as_str);
+        field.allowed_options.iter().any(|o| {
+            by("id") == Some(o.id.as_str())
+                || by("name") == Some(o.name.as_str())
+                || by("value") == Some(o.name.as_str())
+        })
+    };
+    match value.as_array() {
+        Some(items) => !items.is_empty() && items.iter().all(matches),
+        None => matches(value),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1829,6 +1900,53 @@ mod tests {
                 .iter()
                 .any(|i| i.field == "status" && i.to_string.as_deref() == Some("Done"))
         }));
+    }
+
+    #[tokio::test]
+    async fn in_review_requires_a_review_team_chosen_by_id() {
+        let gw = DemoJiraGateway::seeded();
+        let transitions = gw.transitions("ARCH-124").await.expect("transitions");
+        let in_review = transitions
+            .iter()
+            .find(|t| t.id.as_str() == "25")
+            .expect("in review transition");
+        let required = in_review.required_fields();
+        assert_eq!(required.len(), 1);
+        assert_eq!(required[0].key, "customfield_10060");
+        assert_eq!(required[0].name, "Review team");
+        assert!(!required[0].allowed_options.is_empty());
+        let team = required[0].allowed_options[0].id.clone();
+        let done = transitions
+            .iter()
+            .find(|t| t.id.as_str() == "31")
+            .expect("done transition");
+        assert!(
+            !done.required_fields()[0].allowed_options.is_empty(),
+            "resolutions carry ids too"
+        );
+
+        let request = |value: serde_json::Value| TransitionRequest {
+            transition_id: TransitionId::new("25"),
+            fields: BTreeMap::from([("customfield_10060".into(), value)]),
+            comment_adf: None,
+        };
+        match gw
+            .transition("ARCH-124", request(json!({ "id": "no-such-team" })))
+            .await
+        {
+            Err(JiraError::Validation { field_errors, .. }) => {
+                assert!(field_errors.contains_key("customfield_10060"));
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+
+        gw.transition("ARCH-124", request(json!({ "id": team })))
+            .await
+            .expect("in review");
+        assert_eq!(
+            gw.issue("ARCH-124").await.expect("issue").status.name,
+            "In Review"
+        );
     }
 
     #[tokio::test]
