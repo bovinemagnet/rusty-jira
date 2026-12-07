@@ -7,12 +7,14 @@
 //! - Full tenant purge on sign-out/cache reset.
 
 use chrono::{DateTime, Utc};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 
@@ -32,6 +34,124 @@ pub struct RawSearchMatch {
     pub doc_updated_at: DateTime<Utc>,
     pub snippet: String,
     pub raw_rank: f64,
+    /// Relevance after the field boost, higher first. Only [`SqliteStorage::search_page`]
+    /// ranks documents; the unranked `search_fts` and `search_literal` leave it at `0.0`.
+    pub score: f64,
+}
+
+/// How a local search selects documents.
+#[derive(Debug, Clone, Copy)]
+pub enum TextMatch<'a> {
+    /// An FTS5 `MATCH` expression, ranked by BM25.
+    Fts(&'a str),
+    /// A substring of the document text, matched ignoring case (see [`fold_case`]).
+    Literal(&'a str),
+}
+
+/// A page of local search documents and the number of issues that matched in all.
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub matches: Vec<RawSearchMatch>,
+    pub total_issues: usize,
+}
+
+/// Folds `text` for case-insensitive literal matching, character by character with
+/// Unicode lower-casing (so `ÉCLAIR` matches `éclair`, unlike SQLite's ASCII-only
+/// `lower()`). The same folding locates the match for excerpts.
+pub fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Most matching documents [`SqliteStorage::search_page`] returns for one issue, best
+/// first. Ten excerpts show why an issue matched; more would let one issue with hundreds
+/// of matching comments flood the page and the excerpt work done under the lock.
+pub const MAX_EXCERPTS_PER_ISSUE: usize = 10;
+
+/// Stands in for a stored site or saved-view creation time that cannot be read, so one
+/// damaged row neither stops start-up nor passes for a real time. It is never written back:
+/// updating a site or view keeps the stored creation time.
+pub const UNKNOWN_TIME: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+
+/// Columns 0 to 10 of a [`RawSearchMatch`] row.
+const MATCH_COLUMNS: &str = "d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name,
+    i.status_category, i.updated_at, d.source_type, d.source_id, d.author, d.updated_at";
+
+/// The boosted score of one document, higher first: its base relevance times the weight
+/// of the field it came from. An exact key outweighs any other key, then summaries,
+/// descriptions and comments. `?{key_param}` is the issue key the query names, if any.
+fn score_sql(relevance: &str, key_param: usize) -> String {
+    format!(
+        "({relevance}) * CASE d.source_type
+            WHEN 'key' THEN CASE WHEN upper(d.issue_key) = upper(?{key_param}) THEN 100.0 ELSE 20.0 END
+            WHEN 'summary' THEN 8.0
+            WHEN 'comment' THEN 1.5
+            ELSE 2.5
+         END"
+    )
+}
+
+/// The `FROM ... WHERE ...` of a tenant-scoped, filtered local search, with its bound
+/// values (`?1` to `?n`) and the SQL for each document's excerpt, raw rank and relevance.
+struct MatchSql {
+    from_where: String,
+    values: Vec<rusqlite::types::Value>,
+    excerpt: &'static str,
+    rank: &'static str,
+    relevance: &'static str,
+}
+
+impl MatchSql {
+    fn new(
+        text: TextMatch<'_>,
+        tenant: &TenantKey,
+        filter: &SearchFilter,
+        include_content: bool,
+    ) -> Self {
+        let join_issues = "JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id";
+        let (mut from_where, first, excerpt, rank, relevance) = match text {
+            TextMatch::Fts(expr) => (
+                format!(
+                    "FROM search_fts
+                     JOIN search_documents d ON d.doc_id = search_fts.rowid
+                     {join_issues}
+                     WHERE search_fts MATCH ?1"
+                ),
+                expr.to_owned(),
+                "snippet(search_fts, 0, '«', '»', '…', 20)",
+                "search_fts.rank",
+                // BM25 is negative, more negative being better.
+                "max(-search_fts.rank, 0.1)",
+            ),
+            TextMatch::Literal(needle) => (
+                format!(
+                    "FROM search_documents d
+                     {join_issues}
+                     WHERE instr(rj_casefold(d.extracted_text), ?1) > 0"
+                ),
+                fold_case(needle),
+                "d.extracted_text",
+                "0.0",
+                "0.1",
+            ),
+        };
+        from_where.push_str(" AND d.account_id = ?2 AND d.site_id = ?3");
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            first.into(),
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+        ];
+        append_search_filters(&mut from_where, &mut values, filter);
+        if !include_content {
+            from_where.push_str(" AND d.source_type IN ('key', 'summary')");
+        }
+        Self {
+            from_where,
+            values,
+            excerpt,
+            rank,
+            relevance,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -80,6 +200,13 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(format!("enable secure_delete: {e}")))?;
         conn.pragma_update(None, "temp_store", "MEMORY")
             .map_err(|e| JiraError::Storage(format!("set temp_store: {e}")))?;
+        conn.create_scalar_function(
+            "rj_casefold",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(fold_case(ctx.get_raw(0).as_str().unwrap_or_default())),
+        )
+        .map_err(|e| JiraError::Storage(format!("register rj_casefold: {e}")))?;
         if file_backed {
             let _ = conn.pragma_update(None, "journal_mode", "WAL");
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
@@ -88,21 +215,19 @@ impl SqliteStorage {
         // Run embedded migration idempotently and verify FTS5 support.
         conn.execute_batch(MIGRATION_0001)
             .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
-        // Safe idempotent upgrade for pre-existing local databases adding fix_versions_json
-        let _ = conn.execute(
+        // Columns added after the first release, for databases created before them.
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
-        // Same for last_reconciled_at; it fails harmlessly once the column exists.
-        let _ = conn.execute(
+        )?;
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
-            [],
-        );
-        // And for last_used_at.
-        let _ = conn.execute(
+        )?;
+        add_column_if_missing(
+            &conn,
             "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
-            [],
-        );
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
             params![Utc::now().to_rfc3339()],
@@ -173,16 +298,19 @@ impl SqliteStorage {
     }
 
     /// The stored sites, the most recently used first. A site never marked used (one stored
-    /// before last use was recorded) counts from when it was created.
+    /// before last use was recorded) counts from when it was created. A site whose stored
+    /// times cannot be read comes after every other site, since when it was used is unknown.
     pub fn sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
         let mut sites = self.read_account_sites()?;
         // Stable, so sites used at the same moment keep their creation order.
-        sites.sort_by(|(a, a_used), (b, b_used)| {
-            b_used
-                .unwrap_or(b.created_at)
-                .cmp(&a_used.unwrap_or(a.created_at))
+        sites.sort_by(|a, b| {
+            a.damaged.cmp(&b.damaged).then_with(|| {
+                b.last_used_at
+                    .unwrap_or(b.site.created_at)
+                    .cmp(&a.last_used_at.unwrap_or(a.site.created_at))
+            })
         });
-        Ok(sites.into_iter().map(|(site, _)| site).collect())
+        Ok(sites.into_iter().map(|row| row.site).collect())
     }
 
     /// The stored sites, oldest created first.
@@ -190,12 +318,17 @@ impl SqliteStorage {
         Ok(self
             .read_account_sites()?
             .into_iter()
-            .map(|(site, _)| site)
+            .map(|row| row.site)
             .collect())
     }
 
     /// The stored sites, oldest created first, each with when it was last used, if recorded.
-    fn read_account_sites(&self) -> Result<Vec<SiteWithLastUse>, JiraError> {
+    ///
+    /// A site whose stored times cannot be read is still listed, so its cache policy keeps
+    /// governing what is purged and reconnecting finds it: its creation time reads as
+    /// [`UNKNOWN_TIME`], its last use as unrecorded, and it is marked damaged. A count of
+    /// such sites is logged, without any site detail or stored value.
+    fn read_account_sites(&self) -> Result<Vec<SiteRow>, JiraError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -231,9 +364,10 @@ impl SqliteStorage {
             let cache_config: CacheConfig =
                 serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
             let created_at = parse_rfc3339(&created_str);
-            let last_used_at = used_str.as_deref().map(parse_rfc3339);
-            out.push((
-                AccountSite {
+            let last_used_at = used_str.as_deref().map(parse_rfc3339).transpose();
+            let damaged = created_at.is_err() || last_used_at.is_err();
+            out.push(SiteRow {
+                site: AccountSite {
                     account_id: AccountId::new(acc),
                     site_id: SiteId::new(site),
                     display_name: name,
@@ -241,10 +375,18 @@ impl SqliteStorage {
                     cloud_id,
                     auth_mode,
                     cache_config,
-                    created_at,
+                    created_at: created_at.unwrap_or(UNKNOWN_TIME),
                 },
-                last_used_at,
-            ));
+                last_used_at: last_used_at.ok().flatten(),
+                damaged,
+            });
+        }
+        let damaged = out.iter().filter(|row| row.damaged).count();
+        if damaged > 0 {
+            warn!(
+                damaged,
+                "saved sites with an unreadable stored time are listed last"
+            );
         }
         Ok(out)
     }
@@ -366,10 +508,15 @@ impl SqliteStorage {
         let tx = conn
             .transaction()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let mut dropped_stale = false;
         for issue in issues {
-            upsert_issue_tx(&tx, tenant, policy, issue)?;
+            dropped_stale |= upsert_issue_tx(&tx, tenant, policy, issue)?;
         }
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        // A dropped stale key holder is an eviction, so its content is scrubbed (ADR-008).
+        if dropped_stale {
+            self.scrub_purged_content(&conn)?;
+        }
         Ok(())
     }
 
@@ -791,7 +938,7 @@ impl SqliteStorage {
             )
             .optional()
             .map_err(|e| JiraError::Storage(format!("read reconcile time: {e}")))?;
-        Ok(raw.flatten().map(|s| parse_rfc3339(&s)))
+        raw.flatten().map(|s| parse_rfc3339(&s)).transpose()
     }
 
     // -------------------------------------------------------------------------
@@ -943,9 +1090,9 @@ impl SqliteStorage {
                 issue_id: IssueId::new(iid),
                 author,
                 body_adf,
-                created_at: parse_rfc3339(&created),
-                updated_at: parse_rfc3339(&updated),
-                fetched_at: parse_rfc3339(&fetched),
+                created_at: parse_rfc3339(&created)?,
+                updated_at: parse_rfc3339(&updated)?,
+                fetched_at: parse_rfc3339(&fetched)?,
             });
         }
         Ok(out)
@@ -1019,13 +1166,13 @@ impl SqliteStorage {
              JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id
              WHERE d.account_id = ?1
                AND d.site_id = ?2
-               AND instr(lower(d.extracted_text), lower(?3)) > 0",
+               AND instr(rj_casefold(d.extracted_text), ?3) > 0",
         );
 
         let mut values: Vec<rusqlite::types::Value> = vec![
             tenant.account_id.as_str().to_owned().into(),
             tenant.site_id.as_str().to_owned().into(),
-            needle.to_owned().into(),
+            fold_case(needle).into(),
         ];
 
         append_search_filters(&mut sql, &mut values, filter);
@@ -1048,6 +1195,137 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(format!("execute literal query: {e}")))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// One page of a local search, ranked by issue.
+    ///
+    /// Each matching document is scored with its field boost (see `score_sql`) before
+    /// anything is limited, and an issue ranks by its best document. An issue whose key
+    /// equals `query_key` (ignoring case) ranks first whatever its score, so an exact key
+    /// match is never pushed off the page by better text matches. `include_content: false`
+    /// restricts matching to keys and summaries, as `MetadataOnly` requires, before
+    /// counting. `total_issues` counts every matching issue, not just this page.
+    ///
+    /// The page holds up to `limit` issues from `filter.offset`. Its documents come back
+    /// grouped by issue in rank order, best first within each issue, with
+    /// [`RawSearchMatch::score`] set.
+    pub fn search_page(
+        &self,
+        tenant: &TenantKey,
+        text: TextMatch<'_>,
+        query_key: &str,
+        filter: &SearchFilter,
+        include_content: bool,
+        limit: usize,
+    ) -> Result<SearchPage, JiraError> {
+        let offset = filter.offset;
+        let conn = self.lock_conn()?;
+        let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("search page: {e}"));
+        let base = MatchSql::new(text, tenant, filter, include_content);
+
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(DISTINCT d.issue_id) {}", base.from_where),
+                rusqlite::params_from_iter(base.values.iter()),
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        let total_issues = usize::try_from(total).unwrap_or(0);
+        if limit == 0 || offset >= total_issues {
+            return Ok(SearchPage {
+                matches: Vec::new(),
+                total_issues,
+            });
+        }
+
+        // Rank issues by exact key first, then by their best boosted document.
+        let mut values = base.values.clone();
+        values.push(query_key.to_owned().into());
+        let key_param = values.len();
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
+        let ranked_sql = format!(
+            "SELECT d.issue_id,
+                    MAX(d.source_type = 'key' AND upper(d.issue_key) = upper(?{key_param})) AS exact,
+                    MAX({score}) AS best,
+                    MAX(i.updated_at) AS upd
+             {from_where}
+             GROUP BY d.issue_id
+             ORDER BY exact DESC, best DESC, upd DESC, d.issue_id ASC
+             LIMIT ?{limit_param} OFFSET ?{offset_param}",
+            score = score_sql(base.relevance, key_param),
+            from_where = base.from_where,
+            limit_param = key_param + 1,
+            offset_param = key_param + 2,
+        );
+        let page_ids: Vec<String> = {
+            let mut stmt = conn.prepare(&ranked_sql).map_err(storage_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+                .map_err(storage_err)?;
+            rows.collect::<Result<_, _>>().map_err(storage_err)?
+        };
+
+        // Fetch the best documents, with excerpts, of this page's issues only. Excerpts are
+        // built only for the documents kept, so a busy issue cannot hold the lock for long.
+        let mut values = base.values.clone();
+        values.push(query_key.to_owned().into());
+        let key_param = values.len();
+        values.push(
+            i64::try_from(MAX_EXCERPTS_PER_ISSUE)
+                .unwrap_or(i64::MAX)
+                .into(),
+        );
+        let cap_param = values.len();
+        let mut placeholders = Vec::with_capacity(page_ids.len());
+        for id in &page_ids {
+            values.push(id.clone().into());
+            placeholders.push(format!("?{}", values.len()));
+        }
+        let score = score_sql(base.relevance, key_param);
+        let docs_sql = format!(
+            "SELECT {MATCH_COLUMNS}, {excerpt}, {rank}, {score}
+             {from_where} AND d.doc_id IN (
+                SELECT doc_id FROM (
+                    SELECT d.doc_id AS doc_id,
+                           ROW_NUMBER() OVER (PARTITION BY d.issue_id ORDER BY {score} DESC, d.doc_id ASC) AS n
+                    {from_where} AND d.issue_id IN ({ids})
+                ) WHERE n <= ?{cap_param}
+             )",
+            excerpt = base.excerpt,
+            rank = base.rank,
+            from_where = base.from_where,
+            ids = placeholders.join(", "),
+        );
+        let mut matches: Vec<RawSearchMatch> = {
+            let mut stmt = conn.prepare(&docs_sql).map_err(storage_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    let mut m = row_to_raw_match(row)?;
+                    m.score = row.get(13)?;
+                    if let TextMatch::Literal(needle) = text {
+                        m.snippet = build_literal_excerpt(&m.snippet, needle, 140);
+                    }
+                    Ok(m)
+                })
+                .map_err(storage_err)?;
+            rows.collect::<Result<_, _>>().map_err(storage_err)?
+        };
+        let position = |m: &RawSearchMatch| {
+            page_ids
+                .iter()
+                .position(|id| id == m.issue_id.as_str())
+                .unwrap_or(usize::MAX)
+        };
+        matches.sort_by(|a, b| {
+            position(a)
+                .cmp(&position(b))
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+        Ok(SearchPage {
+            matches,
+            total_issues,
+        })
     }
 
     pub fn quick_lookup_issues(
@@ -1152,8 +1430,8 @@ impl SqliteStorage {
             |row| {
                 Ok(SyncState {
                     scope: row.get(0)?,
-                    watermark: row.get::<_, Option<String>>(1)?.map(|s| parse_rfc3339(&s)),
-                    last_completed_at: row.get::<_, Option<String>>(2)?.map(|s| parse_rfc3339(&s)),
+                    watermark: opt_time_at(row, 1)?,
+                    last_completed_at: opt_time_at(row, 2)?,
                     indexed_issues: row.get::<_, i64>(3)?.max(0) as u64,
                     indexed_comments: row.get::<_, i64>(4)?.max(0) as u64,
                     comments_complete: row.get::<_, i32>(5)? != 0,
@@ -1282,7 +1560,7 @@ impl SqliteStorage {
                     let scope: String = r.get(0)?;
                     let comments_complete: i32 = r.get(1)?;
                     let last_error: Option<String> = r.get(2)?;
-                    let completed_at: Option<String> = r.get(3)?;
+                    let completed_at = opt_time_at(r, 3)?;
                     let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
                     // A row from a sync under `FullSelectedProjects` stays complete after a
                     // move to a lower policy purges the comments, so only that policy counts it.
@@ -1294,11 +1572,7 @@ impl SqliteStorage {
                     } else {
                         ProjectIndexState::Complete
                     };
-                    Ok((
-                        ProjectKey::new(key),
-                        st,
-                        completed_at.map(|s| parse_rfc3339(&s)),
-                    ))
+                    Ok((ProjectKey::new(key), st, completed_at))
                 },
             )
             .map_err(|e| JiraError::Storage(e.to_string()))?
@@ -1395,9 +1669,16 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let mut out = Vec::new();
+        let mut damaged = 0usize;
         for r in rows {
             let (id, name, jql, pk, cols_json, group_by, created) =
                 r.map_err(|e| JiraError::Storage(e.to_string()))?;
+            // A view is the user's own query, so an unreadable creation time keeps it listed
+            // with [`UNKNOWN_TIME`] rather than failing every view, or start-up.
+            let created_at = parse_rfc3339(&created).unwrap_or_else(|_| {
+                damaged += 1;
+                UNKNOWN_TIME
+            });
             let columns: Vec<String> = serde_json::from_str(&cols_json).unwrap_or_default();
             out.push(SavedView {
                 id: SavedViewId::new(id),
@@ -1406,8 +1687,11 @@ impl SqliteStorage {
                 project_key: pk.map(ProjectKey::new),
                 columns,
                 group_by,
-                created_at: parse_rfc3339(&created),
+                created_at,
             });
+        }
+        if damaged > 0 {
+            warn!(damaged, "saved views with an unreadable creation time");
         }
         Ok(out)
     }
@@ -1494,7 +1778,7 @@ impl SqliteStorage {
                         issue_key: IssueKey::new(row.get::<_, String>(2)?),
                         kind,
                         payload_json: row.get(4)?,
-                        updated_at: parse_rfc3339(&row.get::<_, String>(5)?),
+                        updated_at: time_at(row, 5)?,
                     })
                 },
             )
@@ -1573,6 +1857,7 @@ impl SqliteStorage {
              ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
                issue_key = excluded.issue_key,
                summary = excluded.summary,
+               project_key = excluded.project_key,
                viewed_at = excluded.viewed_at",
             params![
                 tenant.account_id.as_str(),
@@ -1614,7 +1899,7 @@ impl SqliteStorage {
                         issue_key: IssueKey::new(row.get::<_, String>(1)?),
                         summary: row.get(2)?,
                         project_key: ProjectKey::new(row.get::<_, String>(3)?),
-                        viewed_at: parse_rfc3339(&row.get::<_, String>(4)?),
+                        viewed_at: time_at(row, 4)?,
                     })
                 },
             )
@@ -1852,6 +2137,21 @@ impl SqliteStorage {
 }
 
 /// Copies every WAL frame into the database and truncates the WAL to zero bytes.
+/// Runs an `ALTER TABLE ... ADD COLUMN` for a database that may already have the column.
+/// Only the "duplicate column name" error, which means the column is already there, is
+/// ignored; any other failure is reported.
+fn add_column_if_missing(conn: &Connection, alter_sql: &str) -> Result<(), JiraError> {
+    match conn.execute(alter_sql, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.starts_with("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(JiraError::Storage(format!("upgrade schema: {e}"))),
+    }
+}
+
 fn checkpoint_and_truncate_wal(conn: &Connection) -> Result<(), JiraError> {
     let busy: i64 = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
@@ -1921,12 +2221,14 @@ fn restrict_existing_file(path: &Path) -> Result<(), JiraError> {
 // Transactional Helpers
 // -----------------------------------------------------------------------------
 
+/// Upserts one issue with its search entries. Returns whether a stale holder of its key
+/// was dropped (see [`drop_stale_key_holder_tx`]), so the caller can scrub the files.
 fn upsert_issue_tx(
     tx: &Transaction<'_>,
     tenant: &TenantKey,
     policy: CachePolicy,
     issue: &Issue,
-) -> Result<(), JiraError> {
+) -> Result<bool, JiraError> {
     // Every full-content fetch requests `description`, so under FullSelectedProjects a
     // missing description means it was cleared on the server. Other policies never keep
     // issue content (ADR-004), so any description or custom fields cached under a fuller
@@ -1977,6 +2279,7 @@ fn upsert_issue_tx(
     let capabilities_json = serde_json::to_string(&issue.capabilities)
         .map_err(|e| JiraError::Storage(e.to_string()))?;
 
+    let dropped_stale = drop_stale_key_holder_tx(tx, tenant, issue)?;
     tx.execute(
         "INSERT INTO issues (
             account_id, site_id, issue_id, issue_key, project_id, project_key,
@@ -2047,6 +2350,22 @@ fn upsert_issue_tx(
     )
     .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
 
+    // A moved issue's documents, comments included, follow it to its new key and project.
+    // Only `extracted_text` is indexed by FTS5, so the index itself is unchanged.
+    tx.execute(
+        "UPDATE search_documents SET issue_key = ?4, project_key = ?5
+         WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3
+           AND (issue_key <> ?4 OR project_key <> ?5)",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue.id.as_str(),
+            issue.key.as_str(),
+            issue.project_key.as_str(),
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("re-key search documents: {e}")))?;
+
     // Update FTS5 documents for key, summary, and (if policy allows) description.
     let updated_str = issue.updated_at.to_rfc3339();
     upsert_search_doc_tx(
@@ -2109,7 +2428,55 @@ fn upsert_issue_tx(
         )?;
     }
 
-    Ok(())
+    Ok(dropped_stale)
+}
+
+/// Drops a cached issue that holds `issue`'s key under a different issue id. Jira has given
+/// the key to `issue`, so the cached holder is stale: it has moved or been deleted since it
+/// was fetched. Issues are resolved by their immutable id, so the stale row goes with its
+/// search entries and recents (its comments by cascade), rather than the unique key index
+/// failing the whole batch; its next sync fetches it under its new key. Favourites name a
+/// key, which now belongs to `issue`, and drafts are the user's unsent text, so both stay.
+/// Returns whether a stale holder was dropped.
+fn drop_stale_key_holder_tx(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    issue: &Issue,
+) -> Result<bool, JiraError> {
+    let stale_id: Option<String> = tx
+        .query_row(
+            "SELECT issue_id FROM issues
+             WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3 AND issue_id <> ?4",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue.key.as_str(),
+                issue.id.as_str(),
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("find stale key holder: {e}")))?;
+    let Some(stale_id) = stale_id else {
+        return Ok(false);
+    };
+    delete_search_docs_for_issue_tx(tx, tenant, &stale_id)?;
+    let by_id = params![
+        tenant.account_id.as_str(),
+        tenant.site_id.as_str(),
+        stale_id
+    ];
+    tx.execute(
+        "DELETE FROM recent_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        by_id,
+    )
+    .map_err(|e| JiraError::Storage(format!("drop stale recent issue: {e}")))?;
+    tx.execute(
+        "DELETE FROM issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        by_id,
+    )
+    .map_err(|e| JiraError::Storage(format!("drop stale key holder: {e}")))?;
+    Ok(true)
 }
 
 fn delete_search_doc_tx(
@@ -2535,9 +2902,9 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
         fix_versions: serde_json::from_str(&fix_versions_json).unwrap_or_default(),
         parent_key: row.get::<_, Option<String>>(15)?.map(IssueKey::new),
         due_date: row.get(16)?,
-        created_at: parse_rfc3339(&row.get::<_, String>(17)?),
-        updated_at: parse_rfc3339(&row.get::<_, String>(18)?),
-        fetched_at: parse_rfc3339(&row.get::<_, String>(19)?),
+        created_at: time_at(row, 17)?,
+        updated_at: time_at(row, 18)?,
+        fetched_at: time_at(row, 19)?,
         custom_fields: serde_json::from_str::<BTreeMap<String, serde_json::Value>>(
             &custom_fields_json,
         )
@@ -2558,13 +2925,14 @@ fn row_to_raw_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSearchMatch>
         summary: row.get(3)?,
         status_name: row.get(4)?,
         status_category: StatusCategory::from_jira_key(&status_cat_str),
-        issue_updated_at: parse_rfc3339(&row.get::<_, String>(6)?),
+        issue_updated_at: time_at(row, 6)?,
         source_type: SearchFieldKind::parse(&source_type_str),
         source_id: row.get(8)?,
         author: row.get(9)?,
-        doc_updated_at: parse_rfc3339(&row.get::<_, String>(10)?),
+        doc_updated_at: time_at(row, 10)?,
         snippet: row.get(11)?,
         raw_rank: row.get(12)?,
+        score: 0.0,
     })
 }
 
@@ -2577,13 +2945,39 @@ fn status_category_to_str(cat: StatusCategory) -> &'static str {
     }
 }
 
-/// A stored site with when it was last used, if that was recorded.
-type SiteWithLastUse = (AccountSite, Option<DateTime<Utc>>);
+/// A stored site with when it was last used, if that was recorded, and whether any of its
+/// stored times could not be read.
+struct SiteRow {
+    site: AccountSite,
+    last_used_at: Option<DateTime<Utc>>,
+    damaged: bool,
+}
 
-fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
+/// Parses a stored RFC 3339 time. Every write stores one, so a value that does not parse
+/// means the database is damaged: it is an error, never passed off as the current time,
+/// and the message names no stored value.
+fn parse_rfc3339(raw: &str) -> Result<DateTime<Utc>, JiraError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .map_err(|e| JiraError::Storage(format!("stored time is not RFC 3339: {e}")))
+}
+
+/// Reads the RFC 3339 time in column `idx` of a row; see [`parse_rfc3339`].
+fn time_at(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<DateTime<Utc>> {
+    let raw: String = row.get(idx)?;
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+        })
+}
+
+/// Reads the optional RFC 3339 time in column `idx` of a row; see [`parse_rfc3339`].
+fn opt_time_at(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        _ => time_at(row, idx).map(Some),
+    }
 }
 
 fn build_literal_excerpt(text: &str, needle: &str, max_len: usize) -> String {

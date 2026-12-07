@@ -3,8 +3,11 @@
 
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
-use crate::tokens::{Palette, incomplete_snapshot_note, status_pill_colors, version_state_colors};
-use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
+use crate::tokens::{
+    Palette, format_clock_time, incomplete_snapshot_note, local_date, local_offset,
+    status_pill_colors, version_state_colors,
+};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -306,6 +309,28 @@ pub fn month_ticks(start: NaiveDate, end: NaiveDate) -> Vec<(String, NaiveDate)>
     ticks
 }
 
+/// The detail pane's start date, release date and the time the issues were counted. Start and
+/// release are calendar dates and shown as they are; the count time is an instant, shown at
+/// `offset`.
+fn detail_time_labels(
+    ver: &ProjectVersion,
+    fetched_at: Option<DateTime<Utc>>,
+    offset: FixedOffset,
+) -> (String, String, String) {
+    let date_label = |d: Option<NaiveDate>| {
+        d.map(|d| d.format("%-d %b %Y").to_string())
+            .unwrap_or_else(|| "—".to_owned())
+    };
+    let fetched = fetched_at
+        .map(|t| format_clock_time(t, offset))
+        .unwrap_or_else(|| "now".to_owned());
+    (
+        date_label(ver.start_date),
+        date_label(ver.release_date),
+        fetched,
+    )
+}
+
 /// Renders Screen 4: (middle Releases Timeline + List pane, right Release Detail pane).
 #[allow(clippy::too_many_arguments)]
 pub fn render_releases_panes<V: 'static>(
@@ -324,7 +349,9 @@ pub fn render_releases_panes<V: 'static>(
     + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
-    let today = Utc::now().date_naive();
+    let now = Utc::now();
+    let now_offset = local_offset(now);
+    let today = local_date(now, now_offset);
     let archived_count = state.versions.iter().filter(|v| v.archived).count();
     let visible_versions: Vec<&ProjectVersion> = state
         .versions
@@ -782,18 +809,11 @@ pub fn render_releases_panes<V: 'static>(
                 VersionState::Released => pal.success_text,
                 _ => pal.text_primary,
             };
-            let start_str = ver
-                .start_date
-                .map(|d| d.format("%-d %b %Y").to_string())
-                .unwrap_or_else(|| "—".to_owned());
-            let rel_str = ver
-                .release_date
-                .map(|d| d.format("%-d %b %Y").to_string())
-                .unwrap_or_else(|| "—".to_owned());
-            let fetched_hhmm = state
-                .fetched_at
-                .map(|t| t.format("%H:%M").to_string())
-                .unwrap_or_else(|| "now".to_owned());
+            let (start_str, rel_str, fetched_hhmm) = detail_time_labels(
+                ver,
+                state.fetched_at,
+                state.fetched_at.map_or(now_offset, local_offset),
+            );
 
             let bar_total = 460.0_f32;
             let done_w = if total > 0 {
@@ -1350,6 +1370,21 @@ mod tests {
             start_date: start,
             release_date: release,
             ..version(id, false)
+        }
+    }
+
+    #[test]
+    fn release_dates_stay_put_while_the_count_time_follows_the_offset() {
+        let ver = dated("1", Some(date(2026, 11, 2)), Some(date(2026, 12, 7)));
+        let counted = DateTime::parse_from_rfc3339("2026-12-07T05:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for (hours, clock) in [(-12, "17:00"), (0, "05:00"), (10, "15:00"), (14, "19:00")] {
+            let offset = FixedOffset::east_opt(hours * 3600).unwrap();
+            let (start, release, fetched) = detail_time_labels(&ver, Some(counted), offset);
+            assert_eq!(start, "2 Nov 2026", "start date at UTC{hours:+}");
+            assert_eq!(release, "7 Dec 2026", "release date at UTC{hours:+}");
+            assert_eq!(fetched, clock, "count time at UTC{hours:+}");
         }
     }
 

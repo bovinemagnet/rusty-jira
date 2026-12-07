@@ -9,7 +9,7 @@
 //! 5. Periodic complete-membership reconciliation: evicts unavailable issues and updates
 //!    SQLite FTS5 atomically ONLY when a full traversal succeeds without error or cancellation.
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusty_jira_domain::*;
 use rusty_jira_search::JqlBuilder;
 use rusty_jira_storage::SqliteStorage;
@@ -33,6 +33,14 @@ const MAX_PAGES_PER_SYNC: usize = 200;
 /// when only the ID is requested, and may return fewer than asked; pagination follows its
 /// token either way.
 const MEMBERSHIP_PAGE_SIZE: u32 = 1000;
+
+/// Where an incremental scan's `updated` window starts: the overlap before the watermark.
+/// A watermark later than `now` means the clock stepped back since it was recorded; it is
+/// clamped to `now`, so the window still reaches back the whole overlap instead of
+/// collapsing to nothing.
+fn incremental_window_start(watermark: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    watermark.min(now) - Duration::minutes(WATERMARK_OVERLAP_MINS)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SyncOptions {
@@ -151,8 +159,10 @@ impl SyncCoordinator {
             !options.full_reconcile && prev_state.as_ref().and_then(|s| s.watermark).is_some();
         let mut builder = JqlBuilder::new().project(project_key);
         if use_incremental && let Some(wm) = prev_state.as_ref().and_then(|s| s.watermark) {
-            let overlap_since = wm - Duration::minutes(WATERMARK_OVERLAP_MINS);
-            builder = builder.updated_since(overlap_since, sync_started_at);
+            builder = builder.updated_since(
+                incremental_window_start(wm, sync_started_at),
+                sync_started_at,
+            );
         }
         // Oldest first, so a traversal cut off at the page cap has committed every issue up to
         // the last one it reached, and the next run can resume from there.
@@ -294,15 +304,21 @@ impl SyncCoordinator {
         let mut run_comments_ok = fetch_comments;
         if fetch_comments {
             for issue in comment_targets {
+                // A cancelled backfill, like a cancelled traversal, leaves the checkpoint as
+                // it was: the issues committed so far are simply read again next time.
                 if cancel.is_cancelled() {
-                    run_comments_ok = false;
-                    break;
+                    debug!(scope = %scope, "comment backfill cancelled; checkpoint unchanged");
+                    return Err(JiraError::Cancelled);
                 }
                 match self
                     .sync_issue_comments(tenant, policy, issue, gateway, cancel)
                     .await
                 {
                     Ok(count) => comments_synced += count,
+                    Err(JiraError::Cancelled) => {
+                        debug!(scope = %scope, "comment backfill cancelled; checkpoint unchanged");
+                        return Err(JiraError::Cancelled);
+                    }
                     Err(e) => {
                         warn!(issue = %issue.key, error = %e, "comment backfill partial failure");
                         run_comments_ok = false;
