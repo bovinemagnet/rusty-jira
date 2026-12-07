@@ -24,7 +24,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `MetadataOnly` cache policy now keeps no issue content. Switching to it from
   `FullSelectedProjects`, or reconnecting a site with it, removes cached descriptions, custom
   fields, comments and their search entries in one step, while projects and issue metadata (key,
-  summary, status, assignee and so on) stay. Later syncs no longer keep an old description or
+  summary, status, assignee and so on) stay. Content an earlier version left in a `MetadataOnly`
+  cache is removed at start-up. Later syncs no longer keep an old description or
   store custom fields or comments, and content search no longer returns description or comment
   matches under this policy. Key and summary entries stay searchable. Drafts are unchanged
   ([#17](https://github.com/bovinemagnet/rusty-jira/issues/17)).
