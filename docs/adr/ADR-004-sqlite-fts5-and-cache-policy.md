@@ -18,6 +18,7 @@ Default to the policy-approved minimum. Track freshness, index coverage and expi
 
 - FTS5 supports BM25 ranking, highlighted snippets and source provenance for summaries, descriptions and comments. The [PRD benchmark](../prd/rusty-jira-prd.md#13-non-functional-requirements-and-proposed-benchmarks) sets a proposed p95 target of under 250 ms for the first 50 local hits. Measure on the specified synthetic corpus.
 - Persistent sensitive content requires policy-approved encryption at rest, including indexes, WAL files, temporary files and backups. Use approved OS-backed protection or an evaluated encrypted SQLite build. Disable persistence if the required protection is unavailable.
+- Keeping a second running copy away from the cache is described in [proposed ADR-010](ADR-010-single-running-instance.md).
 
 AdocFoundry's cancellable file search provides a reference for bounded result batches. Benchmark Rusty Jira's SQLite FTS5 implementation and test account isolation against its own fixtures. [AdocFoundry search worker](https://github.com/bovinemagnet/AdocFoundry/blob/e1b068e200ef687fb7f5ee36c84a807d21f37f4e/crates/adoc-engine/src/search.rs#L229-L234)
 
