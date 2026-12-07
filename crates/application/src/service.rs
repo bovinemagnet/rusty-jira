@@ -3202,7 +3202,8 @@ mod tests {
     async fn issue_detail_pages_through_every_comment() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         // Jira caps the page below what was asked, so the next page starts at 100.
         for (start, ids) in [(0usize, 1..=100usize), (100, 101..=150)] {
             Mock::given(method("GET"))
@@ -3350,7 +3351,8 @@ mod tests {
     async fn issue_detail_reports_comments_cut_off_at_the_page_cap() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let issue = live_baseline(&svc).await;
         let cached = Comment {
             id: CommentId::new("c-cached"),
