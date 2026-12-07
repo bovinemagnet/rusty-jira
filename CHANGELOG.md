@@ -157,6 +157,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A project sync that stops at the page cap reports itself as truncated, fetches comments only
     for the issues it reached, and the next sync resumes after the last issue it committed
     instead of fetching the same issues again. Project syncs now read issues oldest first.
+- Connecting a new site no longer gives it the active site's cache policy. A new site starts
+  from the default, `MetadataOnly`, and reconnecting a site keeps the policy stored for it,
+  unless a policy is picked in Settings before connecting. A pick lasts until the workspace
+  changes site. If the cache settings fail to load, Settings starts at the default rather than
+  `FullSelectedProjects`
+  ([#41](https://github.com/bovinemagnet/rusty-jira/issues/41)).
 
 ### Security
 

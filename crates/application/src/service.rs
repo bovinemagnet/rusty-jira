@@ -325,12 +325,16 @@ impl WorkspaceService {
 
     /// Connects to a live Jira Cloud site with a personal API token (FR-01).
     /// Verifies identity via `GET /myself`, saves token ONLY in OS keyring, and syncs projects.
+    ///
+    /// `cache_policy` is the policy the user picked for this connection, if any. The site's
+    /// cache settings start from those stored for it, or from [`CacheConfig::default`] for a
+    /// site not connected before, so another site's policy never carries over (ADR-004).
     pub async fn connect_personal_token(
         &self,
         site_url: &str,
         email: &str,
         api_token: SecretToken,
-        cache_config: CacheConfig,
+        cache_policy: Option<CachePolicy>,
     ) -> Result<ConnectionSnapshot, JiraError> {
         let PersonalTokenClient {
             client,
@@ -349,6 +353,17 @@ impl WorkspaceService {
         self.credentials
             .store(&tenant, CredentialPurpose::JiraApiToken, &api_token)?;
 
+        let stored_config = self
+            .storage
+            .list_account_sites()?
+            .into_iter()
+            .find(|s| s.tenant_key() == tenant)
+            .map(|s| s.cache_config);
+        let previous_policy = stored_config.as_ref().map(|c| c.policy);
+        let mut cache_config = stored_config.unwrap_or_default();
+        if let Some(policy) = cache_policy {
+            cache_config.policy = policy;
+        }
         let site = AccountSite {
             account_id,
             site_id,
@@ -359,12 +374,6 @@ impl WorkspaceService {
             cache_config,
             created_at: Utc::now(),
         };
-        let previous_policy = self
-            .storage
-            .list_account_sites()?
-            .into_iter()
-            .find(|s| s.tenant_key() == tenant)
-            .map(|s| s.cache_config.policy);
         self.storage.upsert_account_site(&site)?;
         // Reconnecting a cached site with another policy must not keep what it disallows.
         if let Some(previous) = previous_policy
@@ -2043,12 +2052,13 @@ mod tests {
         Arc<InMemoryCredentialStore>,
         TenantKey,
     ) {
-        connect_live_with(server, CacheConfig::default()).await
+        connect_live_with(server, CachePolicy::default()).await
     }
 
+    /// Boots a fresh demo workspace and connects it to `server` with `policy` picked for it.
     async fn connect_live_with(
         server: &MockServer,
-        cache_config: CacheConfig,
+        policy: CachePolicy,
     ) -> (
         WorkspaceService,
         SqliteStorage,
@@ -2061,7 +2071,7 @@ mod tests {
                 &server.uri(),
                 "dev@example.com",
                 SecretToken::new("test-token"),
-                cache_config,
+                Some(policy),
             )
             .await
             .expect("connect");
@@ -2284,7 +2294,7 @@ mod tests {
             ("not a url", "dev@example.com", "tok"),
         ] {
             let err = svc
-                .connect_personal_token(url, email, SecretToken::new(token), CacheConfig::default())
+                .connect_personal_token(url, email, SecretToken::new(token), None)
                 .await
                 .expect_err("must be rejected");
             assert!(
@@ -2311,7 +2321,7 @@ mod tests {
                 &server.uri(),
                 "dev@example.com",
                 SecretToken::new("wrong-token"),
-                CacheConfig::default(),
+                None,
             )
             .await
             .expect_err("rejected");
@@ -2342,7 +2352,7 @@ mod tests {
                 &server.uri(),
                 "dev@example.com",
                 SecretToken::new("test-token"),
-                CacheConfig::default(),
+                None,
             )
             .await
             .expect_err("must fail closed");
@@ -3110,7 +3120,8 @@ mod tests {
     async fn failed_comment_fetch_falls_back_to_the_cache_only_when_allowed_and_says_so() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let cached = live_issue_with_cached_comment(
             &server,
             &svc,
@@ -3140,7 +3151,8 @@ mod tests {
         for (status, unauthorised) in [(401, true), (403, false)] {
             let server = MockServer::start().await;
             mount_live_handshake(&server).await;
-            let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+            let (svc, storage, _, tenant) =
+                connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
             live_issue_with_cached_comment(
                 &server,
                 &svc,
@@ -3190,7 +3202,8 @@ mod tests {
     async fn issue_detail_pages_through_every_comment() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         // Jira caps the page below what was asked, so the next page starts at 100.
         for (start, ids) in [(0usize, 1..=100usize), (100, 101..=150)] {
             Mock::given(method("GET"))
@@ -3338,7 +3351,8 @@ mod tests {
     async fn issue_detail_reports_comments_cut_off_at_the_page_cap() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let issue = live_baseline(&svc).await;
         let cached = Comment {
             id: CommentId::new("c-cached"),
@@ -3450,14 +3464,7 @@ mod tests {
     async fn disabled_cache_lists_the_live_projects() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(
-            &server,
-            CacheConfig {
-                policy: CachePolicy::Disabled,
-                ..CacheConfig::default()
-            },
-        )
-        .await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, CachePolicy::Disabled).await;
 
         let (projects, source) = svc.list_projects_with_source().await.expect("projects");
         assert_eq!(source, DataSource::LiveServer);
@@ -3497,14 +3504,7 @@ mod tests {
         for lower in [CachePolicy::Disabled, CachePolicy::MetadataOnly] {
             let server = MockServer::start().await;
             mount_live_handshake(&server).await;
-            let (svc, _, _, _) = connect_live_with(
-                &server,
-                CacheConfig {
-                    policy: lower,
-                    ..CacheConfig::default()
-                },
-            )
-            .await;
+            let (svc, _, _, _) = connect_live_with(&server, lower).await;
             svc.sync_project_now(&arch, false)
                 .await
                 .expect("first sync");
@@ -3545,7 +3545,7 @@ mod tests {
             &server.uri(),
             "dev@example.com",
             SecretToken::new("test-token"),
-            full_content_config(),
+            Some(CachePolicy::FullSelectedProjects),
         )
         .await
         .expect("reconnect with Full");
@@ -3924,7 +3924,8 @@ mod tests {
     async fn reconnecting_with_metadata_only_purges_content_cached_under_full() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let issue = storage
             .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
@@ -3949,10 +3950,7 @@ mod tests {
             &server.uri(),
             "dev@example.com",
             SecretToken::new("test-token"),
-            CacheConfig {
-                policy: CachePolicy::MetadataOnly,
-                ..CacheConfig::default()
-            },
+            Some(CachePolicy::MetadataOnly),
         )
         .await
         .expect("reconnect");
@@ -3979,17 +3977,13 @@ mod tests {
                 .expect("read")
                 .is_some()
         );
-        let disabled = CacheConfig {
-            policy: CachePolicy::Disabled,
-            ..CacheConfig::default()
-        };
         let uri = server.uri();
         let reconnect = || {
             svc.connect_personal_token(
                 &uri,
                 "dev@example.com",
                 SecretToken::new("test-token"),
-                disabled.clone(),
+                Some(CachePolicy::Disabled),
             )
         };
 
@@ -4018,9 +4012,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_site_starts_from_the_default_policy_unless_one_is_picked() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        // The active demo is stored as FullSelectedProjects, as an older install may have it.
+        let (svc, storage, _) = full_content_demo_service().await;
+        assert_eq!(
+            svc.connection_snapshot().await.site.cache_config.policy,
+            CachePolicy::FullSelectedProjects
+        );
+
+        let snap = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                None,
+            )
+            .await
+            .expect("connect");
+
+        assert_eq!(snap.site.cache_config, CacheConfig::default());
+        let stored = storage
+            .list_account_sites()
+            .expect("sites")
+            .into_iter()
+            .find(|s| s.tenant_key() == snap.site.tenant_key())
+            .expect("stored site");
+        assert_eq!(stored.cache_config, CacheConfig::default());
+    }
+
+    #[tokio::test]
+    async fn a_new_site_takes_the_policy_picked_for_it() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
+
+        assert_eq!(
+            svc.connection_snapshot().await.site.cache_config.policy,
+            CachePolicy::FullSelectedProjects
+        );
+        let stored = storage
+            .list_account_sites()
+            .expect("sites")
+            .into_iter()
+            .find(|s| s.tenant_key() == tenant)
+            .expect("stored site");
+        assert_eq!(
+            stored.cache_config.policy,
+            CachePolicy::FullSelectedProjects
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnecting_without_picking_a_policy_keeps_the_stored_one_and_its_content() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
+        let _ = live_baseline(&svc).await;
+        let mut with_content = storage
+            .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .expect("read")
+            .expect("cached live issue");
+        with_content.description_adf = Some(AdfDocument::from_plain_text("live body").into_value());
+        storage
+            .upsert_issues(
+                &tenant,
+                CachePolicy::FullSelectedProjects,
+                std::slice::from_ref(&with_content),
+            )
+            .expect("full content");
+        let before = cached_content(&storage, &tenant);
+        assert!(before.0 > 0, "description cached");
+        // The demo, now active, has the MetadataOnly default.
+        svc.switch_to_demo().await.expect("demo");
+
+        let snap = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                None,
+            )
+            .await
+            .expect("reconnect");
+
+        assert_eq!(
+            snap.site.cache_config.policy,
+            CachePolicy::FullSelectedProjects
+        );
+        assert_eq!(
+            cached_content(&storage, &tenant),
+            before,
+            "keeping the policy must not purge"
+        );
+    }
+
+    #[tokio::test]
     async fn a_fresh_demo_keeps_no_issue_content_and_offers_metadata_only_to_new_sites() {
-        // Settings connects a new site with the active site's policy, so a fresh demo
-        // must carry the MetadataOnly default (#16).
+        // Settings shows the active site's policy, so a fresh demo must carry the
+        // MetadataOnly default (#16).
         let (svc, storage, _) = demo_service().await;
         let snap = svc.connection_snapshot().await;
         assert!(snap.is_demo);
@@ -4171,7 +4265,8 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let (svc, storage, _, tenant) =
+            connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         svc.sync_project_now(&ProjectKey::new("OPS"), false)
             .await
             .expect("sync OPS");
@@ -5686,7 +5781,7 @@ mod tests {
                 &server.uri(),
                 "dev@example.com",
                 SecretToken::new("test-token"),
-                CacheConfig::default(),
+                None,
             )
             .await
             .expect("connect");

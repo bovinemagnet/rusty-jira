@@ -329,7 +329,12 @@ pub struct WorkspaceView {
     live_search_error: Option<String>,
 
     // Settings draft state
+    /// The policy Settings shows: the active site's, or the one picked since.
     settings_cache_policy: CachePolicy,
+    /// The policy picked in Settings since the workspace last changed site, which the next
+    /// connection uses. Without a pick, the site keeps its stored policy or, if new, gets the
+    /// default, never the active site's.
+    picked_cache_policy: Option<CachePolicy>,
     settings_allow_offline: bool,
     verify: VerifyState,
     /// Bumped by every Verify and by editing the form, so a superseded check is dropped.
@@ -625,7 +630,8 @@ impl WorkspaceView {
             live_search_issues: Vec::new(),
             live_search_jql: String::new(),
             live_search_error: None,
-            settings_cache_policy: CachePolicy::FullSelectedProjects,
+            settings_cache_policy: CachePolicy::default(),
+            picked_cache_policy: None,
             settings_allow_offline: true,
             verify: VerifyState::Idle,
             verify_generation: Generation::default(),
@@ -919,6 +925,8 @@ impl WorkspaceView {
         // Writes are left to finish; their results are dropped by the session check.
         self.writes_in_flight.clear();
         self.busy_label = None;
+        // A policy picked in Settings applied to the site just left, not to the next one.
+        self.picked_cache_policy = None;
 
         self.open_tabs.clear();
         self.active_tab_key = None;
@@ -2304,11 +2312,7 @@ impl WorkspaceView {
         let url = self.settings_url_input.read(cx).value().to_string();
         let email = self.settings_email_input.read(cx).value().to_string();
         let token = SecretToken::new(self.settings_token_input.read(cx).value().to_string());
-        let cache_cfg = CacheConfig {
-            policy: self.settings_cache_policy,
-            allow_offline_reads: self.settings_allow_offline,
-            ..Default::default()
-        };
+        let picked = self.picked_cache_policy;
 
         self.busy_label = Some("Verifying Jira credentials…".into());
         self.error_banner = None;
@@ -2316,7 +2320,7 @@ impl WorkspaceView {
 
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
-            svc.connect_personal_token(&url, &email, token, cache_cfg)
+            svc.connect_personal_token(&url, &email, token, picked)
                 .await
         });
 
@@ -7494,32 +7498,41 @@ impl WorkspaceView {
             label,
             current == target,
             pal,
-            cx.listener(move |this, _, window, cx| {
-                this.settings_cache_policy = target;
-                let cfg = CacheConfig {
-                    policy: target,
-                    allow_offline_reads: this.settings_allow_offline,
-                    ..Default::default()
-                };
-                let svc = this.service.clone();
-                let h = this.run_tokio(async move {
-                    let _ = svc.update_cache_config(cfg).await;
-                    svc.index_coverage().await.ok()
-                });
-                cx.spawn_in(window, async move |this, cx| {
-                    let joined = h.await;
-                    let _ = this.update_in(cx, |this, _, cx| {
-                        let Some(cov) = this.task_output(joined) else {
-                            return;
-                        };
-                        this.coverage = cov;
-                        this.toast_banner = Some(format!("Cache policy: {target:?}"));
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }),
+            cx.listener(move |this, _, window, cx| this.choose_cache_policy(target, window, cx)),
         )
+    }
+
+    /// Applies the cache policy picked in Settings to the active site.
+    fn choose_cache_policy(
+        &mut self,
+        target: CachePolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_cache_policy = target;
+        self.picked_cache_policy = Some(target);
+        let cfg = CacheConfig {
+            policy: target,
+            allow_offline_reads: self.settings_allow_offline,
+            ..Default::default()
+        };
+        let svc = self.service.clone();
+        let h = self.run_tokio(async move {
+            let _ = svc.update_cache_config(cfg).await;
+            svc.index_coverage().await.ok()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = h.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let Some(cov) = this.task_output(joined) else {
+                    return;
+                };
+                this.coverage = cov;
+                this.toast_banner = Some(format!("Cache policy: {target:?}"));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -8164,6 +8177,33 @@ mod tests {
         storage: SqliteStorage,
     }
 
+    /// Initialises the app as `desktop` does and opens a [`WorkspaceView`] for `service` in a
+    /// test window, running its service calls on `tokio`.
+    fn open_view(
+        cx: &mut TestAppContext,
+        service: Arc<WorkspaceService>,
+        tokio: TokioHandle,
+    ) -> (Entity<WorkspaceView>, &'static mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::appearance::install_themes(cx);
+            cx.set_reduce_motion(true);
+            register_keybindings(cx);
+            crate::menus::set_app_menus(cx);
+        });
+
+        let mut view = None;
+        let window = cx.open_window(size(px(1440.0), px(900.0)), |window, cx| {
+            let workspace = cx.new(|cx| WorkspaceView::new(service, tokio, window, cx));
+            view = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let view = view.expect("workspace view created");
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        (view, cx)
+    }
+
     impl DemoWorkspace {
         /// How long [`DemoWorkspace::run_until`] waits for Tokio-backed work before failing.
         const WAIT_LIMIT: Duration = Duration::from_secs(10);
@@ -8226,23 +8266,7 @@ mod tests {
                 })
                 .expect("store preferences");
             let handle = runtime.handle().clone();
-            cx.update(|cx| {
-                gpui_component::init(cx);
-                crate::appearance::install_themes(cx);
-                cx.set_reduce_motion(true);
-                register_keybindings(cx);
-                crate::menus::set_app_menus(cx);
-            });
-
-            let mut view = None;
-            let window = cx.open_window(size(px(1440.0), px(900.0)), |window, cx| {
-                let workspace = cx.new(|cx| WorkspaceView::new(service, handle, window, cx));
-                view = Some(workspace.clone());
-                Root::new(workspace, window, cx)
-            });
-            let view = view.expect("workspace view created");
-            let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
-            cx.run_until_parked();
+            let (view, cx) = open_view(cx, service, handle);
             Self {
                 view,
                 cx,
@@ -13031,6 +13055,181 @@ mod tests {
             assert!(view.issues.is_empty(), "rows kept");
             assert_eq!(view.releases_state.project_key, None, "Releases kept");
             assert_eq!(view.hierarchy_state.project_key, None, "Hierarchy kept");
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Cache policy of a new connection (issue #41)
+    // -------------------------------------------------------------------------
+
+    /// The tenant every mock live site connects as: its account and its host, without the port.
+    fn live_tenant() -> TenantKey {
+        TenantKey::new("acc-live", "127.0.0.1")
+    }
+
+    /// The cache policy stored for `tenant`, if the site is stored.
+    fn stored_policy(demo: &DemoWorkspace, tenant: &TenantKey) -> Option<CachePolicy> {
+        demo.storage
+            .list_account_sites()
+            .expect("stored sites")
+            .into_iter()
+            .find(|s| s.tenant_key() == *tenant)
+            .map(|s| s.cache_config.policy)
+    }
+
+    /// Sets the active site's policy through the service, as a previous session or an upgraded
+    /// install would have stored it, then reloads the workspace so Settings shows it.
+    fn store_active_site_policy(demo: &mut DemoWorkspace, policy: CachePolicy) {
+        let svc = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(svc.update_cache_config(CacheConfig {
+                policy,
+                ..CacheConfig::default()
+            }))
+            .expect("store the policy");
+        demo.update_in(|view, window, cx| view.bootstrap_load(None, window, cx));
+        demo.run_until("Settings to show the stored policy", move |view| {
+            view.settings_cache_policy == policy && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn connecting_a_new_site_uses_the_default_policy_not_the_active_sites(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // A demo stored as FullSelectedProjects before the default became MetadataOnly.
+        store_active_site_policy(&mut demo, CachePolicy::FullSelectedProjects);
+        let server = mock_live_site(&demo, LiveSite::default());
+
+        connect_from_settings(&mut demo, &server);
+
+        assert_eq!(
+            stored_policy(&demo, &live_tenant()),
+            Some(CachePolicy::default()),
+            "a new site starts from the default policy unless one is picked for it"
+        );
+    }
+
+    #[gpui::test]
+    fn reconnecting_a_site_keeps_its_stored_policy(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        connect_from_settings(&mut demo, &server);
+        store_active_site_policy(&mut demo, CachePolicy::FullSelectedProjects);
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        wait_for_demo_loaded(&mut demo);
+        assert_eq!(
+            demo.read(|view| view.settings_cache_policy),
+            CachePolicy::MetadataOnly,
+            "Settings shows the demo's policy"
+        );
+
+        connect_from_settings(&mut demo, &server);
+
+        assert_eq!(
+            stored_policy(&demo, &live_tenant()),
+            Some(CachePolicy::FullSelectedProjects),
+            "reconnecting without picking a policy keeps the site's own"
+        );
+    }
+
+    #[gpui::test]
+    fn connecting_a_new_site_uses_the_policy_picked_in_settings(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        let uri = server.uri();
+        fill_connection_form(&mut demo, &uri, "dev@example.com", MOCK_TOKEN);
+        demo.update_in(|view, window, cx| {
+            view.choose_cache_policy(CachePolicy::FullSelectedProjects, window, cx)
+        });
+        demo.run_until("the picked policy to be applied", |view| {
+            view.toast_banner
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Cache policy"))
+        });
+
+        demo.update_in(|view, window, cx| view.connect_jira_from_settings(window, cx));
+        demo.run_until("the live site to load", move |view| {
+            view.connection
+                .as_ref()
+                .is_some_and(|c| !c.is_demo && c.site.base_url == uri)
+                && view.busy_label.is_none()
+        });
+
+        assert_eq!(
+            stored_policy(&demo, &live_tenant()),
+            Some(CachePolicy::FullSelectedProjects),
+            "the policy picked in Settings is honoured"
+        );
+    }
+
+    #[gpui::test]
+    fn a_policy_picked_before_changing_site_is_not_used_for_a_new_site(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        demo.update_in(|view, window, cx| {
+            view.choose_cache_policy(CachePolicy::FullSelectedProjects, window, cx)
+        });
+        demo.run_until("the picked policy to be applied", |view| {
+            view.toast_banner
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Cache policy"))
+        });
+        // Leaving the site, here for the demo, ends what the pick applied to.
+        demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        wait_for_demo_loaded(&mut demo);
+
+        connect_from_settings(&mut demo, &server);
+
+        assert_eq!(
+            stored_policy(&demo, &live_tenant()),
+            Some(CachePolicy::default()),
+            "a pick made before leaving a site does not carry to a new one"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_load_of_the_cache_settings_leaves_the_form_at_the_default_policy(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+        let service = Arc::new(
+            runtime
+                .block_on(WorkspaceService::bootstrap(
+                    storage,
+                    Arc::new(InMemoryCredentialStore::new()),
+                ))
+                .expect("bootstrap demo workspace"),
+        );
+        // A runtime that has shut down cancels every task spawned on it, so the load never
+        // delivers the cache settings.
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime");
+        let stopped_handle = stopped.handle().clone();
+        drop(stopped);
+
+        let (view, cx) = open_view(cx, service, stopped_handle);
+
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.connection.is_none(), "the load never applied");
+            assert_eq!(view.settings_cache_policy, CachePolicy::default());
         });
     }
 

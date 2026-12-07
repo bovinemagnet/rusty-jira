@@ -102,7 +102,7 @@ async fn connecting_logs_no_display_name_or_site_host_at_info() {
         &server.uri(),
         "dev@example.com",
         SecretToken::new("synthetic-token"),
-        CacheConfig::default(),
+        None,
     )
     .await
     .expect("connect");
