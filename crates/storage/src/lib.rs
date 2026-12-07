@@ -8,11 +8,12 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -158,11 +159,76 @@ impl MatchSql {
     }
 }
 
+/// Where a storage's database lives, so that more than one connection can open it with the
+/// same settings (ADR-011).
+#[derive(Debug, Clone)]
+enum DatabaseLocation {
+    /// A database file, kept in WAL mode.
+    File(PathBuf),
+    /// An in-memory database, named by its `file:/…?vfs=memdb` URI. The memdb VFS shares it
+    /// between every connection in this process that opens the same URI and frees it when the
+    /// last one closes. It cannot use WAL, so a commit waits for active readers.
+    Memory(String),
+}
+
+impl DatabaseLocation {
+    /// A memory database no other storage in this process uses.
+    fn new_memory() -> Self {
+        static NEXT_MEMORY_DATABASE: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT_MEMORY_DATABASE.fetch_add(1, Ordering::Relaxed);
+        Self::Memory(format!(
+            "file:/rusty-jira-{}-{number}?vfs=memdb",
+            std::process::id()
+        ))
+    }
+
+    /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
+    fn is_file(&self) -> bool {
+        matches!(self, Self::File(_))
+    }
+
+    /// Opens a new connection to the database with the settings every connection to it uses:
+    /// foreign keys, a busy timeout, `secure_delete`, in-memory temporary storage and the
+    /// `rj_casefold` function, plus WAL and `synchronous = NORMAL` for a file. It does not
+    /// create the file, tighten its permissions or run the migrations: those are done once per
+    /// database, by the storage that opens it.
+    fn open_connection(&self) -> Result<Connection, JiraError> {
+        let conn = match self {
+            Self::File(path) => Connection::open(path)
+                .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?,
+            Self::Memory(uri) => Connection::open(uri)
+                .map_err(|e| JiraError::Storage(format!("open in-memory sqlite: {e}")))?,
+        };
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| JiraError::Storage(format!("enable foreign_keys: {e}")))?;
+        conn.pragma_update(None, "busy_timeout", 5000_i64)
+            .map_err(|e| JiraError::Storage(format!("set busy_timeout: {e}")))?;
+        // Deleted content is overwritten with zeros rather than left in free space, and
+        // temporary tables and indexes stay in memory rather than in temporary files.
+        conn.pragma_update(None, "secure_delete", "ON")
+            .map_err(|e| JiraError::Storage(format!("enable secure_delete: {e}")))?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|e| JiraError::Storage(format!("set temp_store: {e}")))?;
+        conn.create_scalar_function(
+            "rj_casefold",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(fold_case(ctx.get_raw(0).as_str().unwrap_or_default())),
+        )
+        .map_err(|e| JiraError::Storage(format!("register rj_casefold: {e}")))?;
+        if self.is_file() {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+        Ok(conn)
+    }
+}
+
 #[derive(Clone)]
 pub struct SqliteStorage {
     conn: Arc<Mutex<Connection>>,
-    /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
-    file_backed: bool,
+    /// Where the database lives, so another connection to it can be opened.
+    location: DatabaseLocation,
     /// The locked [`INSTANCE_LOCK_FILE`] of a file database, released when the last clone is
     /// dropped. Declared after `conn`, so the connection closes before the lock is released.
     _instance_lock: Option<Arc<std::fs::File>>,
@@ -189,9 +255,7 @@ impl SqliteStorage {
         let instance_lock = lock_data_dir(data_dir)?;
         // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
         create_private_file(path)?;
-        let conn = Connection::open(path)
-            .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?;
-        let mut storage = Self::initialize(conn, true)?;
+        let mut storage = Self::initialize(DatabaseLocation::File(path.to_path_buf()))?;
         storage._instance_lock = Some(Arc::new(instance_lock));
         for suffix in ["-wal", "-shm"] {
             let mut companion = path.as_os_str().to_owned();
@@ -201,60 +265,18 @@ impl SqliteStorage {
         Ok(storage)
     }
 
+    /// Opens a new, empty in-memory database of its own, named uniquely so that further
+    /// connections to it can be opened (ADR-011). It is freed when its last connection closes.
     pub fn open_in_memory() -> Result<Self, JiraError> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| JiraError::Storage(format!("open in-memory sqlite: {e}")))?;
-        Self::initialize(conn, false)
+        Self::initialize(DatabaseLocation::new_memory())
     }
 
-    fn initialize(conn: Connection, file_backed: bool) -> Result<Self, JiraError> {
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|e| JiraError::Storage(format!("enable foreign_keys: {e}")))?;
-        conn.pragma_update(None, "busy_timeout", 5000_i64)
-            .map_err(|e| JiraError::Storage(format!("set busy_timeout: {e}")))?;
-        // Deleted content is overwritten with zeros rather than left in free space, and
-        // temporary tables and indexes stay in memory rather than in temporary files.
-        conn.pragma_update(None, "secure_delete", "ON")
-            .map_err(|e| JiraError::Storage(format!("enable secure_delete: {e}")))?;
-        conn.pragma_update(None, "temp_store", "MEMORY")
-            .map_err(|e| JiraError::Storage(format!("set temp_store: {e}")))?;
-        conn.create_scalar_function(
-            "rj_casefold",
-            1,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| Ok(fold_case(ctx.get_raw(0).as_str().unwrap_or_default())),
-        )
-        .map_err(|e| JiraError::Storage(format!("register rj_casefold: {e}")))?;
-        if file_backed {
-            let _ = conn.pragma_update(None, "journal_mode", "WAL");
-            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        }
-
-        // Run embedded migration idempotently and verify FTS5 support.
-        conn.execute_batch(MIGRATION_0001)
-            .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
-        // Columns added after the first release, for databases created before them.
-        add_column_if_missing(
-            &conn,
-            "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
-        )?;
-        add_column_if_missing(
-            &conn,
-            "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
-        )?;
-        add_column_if_missing(
-            &conn,
-            "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![Utc::now().to_rfc3339()],
-        )
-        .map_err(|e| JiraError::Storage(format!("record migration: {e}")))?;
-
+    fn initialize(location: DatabaseLocation) -> Result<Self, JiraError> {
+        let mut conn = location.open_connection()?;
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            file_backed,
+            location,
             _instance_lock: None,
         })
     }
@@ -424,9 +446,7 @@ impl SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         for p in projects {
             tx.execute(
@@ -524,9 +544,7 @@ impl SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
         let mut dropped_stale = false;
         for issue in issues {
             dropped_stale |= upsert_issue_tx(&tx, tenant, policy, issue)?;
@@ -808,9 +826,7 @@ impl SqliteStorage {
         live_issue_ids: &HashSet<IssueId>,
     ) -> Result<usize, JiraError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let mut evicted = 0usize;
         for (id, key) in project_issues_tx(&tx, tenant, project_key.as_str())? {
@@ -843,9 +859,7 @@ impl SqliteStorage {
         let listed_ids: HashSet<&str> = listed.iter().map(|p| p.id.as_str()).collect();
         let listed_keys: HashSet<&str> = listed.iter().map(|p| p.key.as_str()).collect();
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let cached: Vec<(String, String)> = {
             let mut stmt = tx
@@ -982,9 +996,7 @@ impl SqliteStorage {
         }
         let stores_comments = policy == CachePolicy::FullSelectedProjects;
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         // Remove stale comment search docs first
         delete_comment_search_docs_for_issue_tx(&tx, tenant, issue_id.as_str())?;
@@ -1031,9 +1043,7 @@ impl SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
         if policy == CachePolicy::FullSelectedProjects {
             upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
         } else {
@@ -2032,9 +2042,7 @@ impl SqliteStorage {
     /// `MetadataOnly` tenant, and then usually removes nothing and rewrites nothing.
     pub fn purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let content_kinds = params![
             tenant.account_id.as_str(),
@@ -2102,9 +2110,7 @@ impl SqliteStorage {
         remove_account_record: bool,
     ) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         // Delete FTS5 entries matching tenant's search_documents first
         {
@@ -2188,7 +2194,7 @@ impl SqliteStorage {
     fn scrub_purged_content(&self, conn: &Connection) -> Result<(), JiraError> {
         conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
             .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
-        if self.file_backed {
+        if self.location.is_file() {
             checkpoint_and_truncate_wal(conn)?;
             conn.execute_batch("VACUUM")
                 .map_err(|e| JiraError::Storage(format!("vacuum: {e}")))?;
@@ -2196,6 +2202,43 @@ impl SqliteStorage {
         }
         Ok(())
     }
+}
+
+/// Begins a transaction that writes with `BEGIN IMMEDIATE` (ADR-011), so it takes the write
+/// lock, waiting up to the busy timeout, before its first statement. A transaction that read
+/// first and then tried to take the lock could find another connection had written since its
+/// snapshot, and fail with `SQLITE_BUSY` without waiting.
+fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
+/// Brings the schema up to date in one transaction (ADR-011): the embedded migration, run
+/// idempotently (which also verifies FTS5 support), the columns added since, and its record.
+/// If any step fails, none is kept.
+fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
+    let tx = begin_write(conn).map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
+    tx.execute_batch(MIGRATION_0001)
+        .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
+    // Columns added after the first release, for databases created before them.
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
+    )?;
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+        params![Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| JiraError::Storage(format!("record migration: {e}")))?;
+    tx.commit()
+        .map_err(|e| JiraError::Storage(format!("commit migration: {e}")))
 }
 
 /// Copies every WAL frame into the database and truncates the WAL to zero bytes.

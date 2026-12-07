@@ -2915,7 +2915,10 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
 // -----------------------------------------------------------------------------
 
 fn pragma_value(storage: &SqliteStorage, name: &str) -> String {
-    let conn = storage.lock_conn().expect("lock");
+    connection_pragma(&storage.lock_conn().expect("lock"), name)
+}
+
+fn connection_pragma(conn: &Connection, name: &str) -> String {
     conn.query_row(&format!("PRAGMA {name}"), [], |r| {
         r.get::<_, rusqlite::types::Value>(0)
     })
@@ -3707,4 +3710,190 @@ fn a_lock_left_by_a_killed_process_does_not_block_the_next_open() {
     child.0.wait().expect("wait for the child");
 
     SqliteStorage::open_file(&path).expect("open after the holder was killed");
+}
+
+// -----------------------------------------------------------------------------
+// Connection set-up (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// Asserts the settings every connection to a storage's database gets, whichever opened it.
+fn assert_connection_settings(conn: &Connection, file: bool) {
+    assert_eq!(connection_pragma(conn, "foreign_keys"), "1", "foreign_keys");
+    assert_eq!(
+        connection_pragma(conn, "busy_timeout"),
+        "5000",
+        "busy_timeout"
+    );
+    assert_eq!(
+        connection_pragma(conn, "secure_delete"),
+        "1",
+        "secure_delete"
+    );
+    assert_eq!(connection_pragma(conn, "temp_store"), "2", "temp_store");
+    let folded: String = conn
+        .query_row("SELECT rj_casefold('ÉCLAIR')", [], |r| r.get(0))
+        .expect("rj_casefold is registered");
+    assert_eq!(folded, "éclair");
+    if file {
+        assert_eq!(connection_pragma(conn, "journal_mode"), "wal");
+        assert_eq!(connection_pragma(conn, "synchronous"), "1", "NORMAL");
+    }
+}
+
+#[test]
+fn every_connection_to_a_file_database_gets_the_same_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    assert_connection_settings(&storage.lock_conn().expect("lock"), true);
+
+    let second = storage
+        .location
+        .open_connection()
+        .expect("second connection");
+    assert_connection_settings(&second, true);
+}
+
+#[test]
+fn every_connection_to_a_memory_database_gets_the_same_settings() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    assert_connection_settings(&storage.lock_conn().expect("lock"), false);
+
+    let second = storage
+        .location
+        .open_connection()
+        .expect("second connection");
+    assert_connection_settings(&second, false);
+}
+
+/// Connections opened to an in-memory storage share its database, so pooled readers and a
+/// writer can use one in tests (ADR-011).
+#[test]
+fn connections_to_a_memory_database_see_each_others_committed_writes() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Shared ticket", None)],
+    );
+
+    let second = storage
+        .location
+        .open_connection()
+        .expect("second connection");
+    let summary: String = second
+        .query_row(
+            "SELECT summary FROM issues WHERE issue_key = 'ARCH-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the second connection reads the first's write");
+    assert_eq!(summary, "Shared ticket");
+
+    second
+        .execute(
+            "UPDATE issues SET summary = 'Changed elsewhere' WHERE issue_key = 'ARCH-1'",
+            [],
+        )
+        .expect("update from the second connection");
+    assert_eq!(
+        storage
+            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .map(|i| i.summary),
+        Some("Changed elsewhere".to_owned())
+    );
+}
+
+/// Each in-memory storage has a database of its own.
+#[test]
+fn separate_memory_databases_do_not_share_data() {
+    let one = SqliteStorage::open_in_memory().expect("one");
+    let two = SqliteStorage::open_in_memory().expect("two");
+    let t = tenant(&one, "acc", "site");
+    upsert(
+        &one,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Only in one", None)],
+    );
+
+    assert!(two.list_account_sites().expect("sites").is_empty());
+    assert_eq!(
+        two.get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .map(|i| i.key),
+        None
+    );
+}
+
+/// The start-up migrations run in one transaction: when a late step fails, the open fails and
+/// none of the earlier steps is left behind (ADR-011).
+#[test]
+fn a_failed_migration_leaves_no_partial_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    {
+        // A `schema_migrations` table the migration keeps, with a trigger that refuses its
+        // last step, the record of the migration.
+        let seed = Connection::open(&path).expect("seed");
+        seed.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at TEXT NOT NULL
+             );
+             CREATE TRIGGER refuse_migration_record BEFORE INSERT ON schema_migrations
+             BEGIN
+                 SELECT RAISE(ABORT, 'refused');
+             END;",
+        )
+        .expect("seed schema");
+    }
+
+    match SqliteStorage::open_file(&path) {
+        Err(JiraError::Storage(message)) => assert!(
+            message.starts_with("record migration"),
+            "fails at the last step: {message}"
+        ),
+        Err(other) => panic!("expected a storage error, got {other:?}"),
+        Ok(_) => panic!("the migration cannot be recorded, so the open must fail"),
+    }
+
+    let conn = Connection::open(&path).expect("reopen");
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(tables, ["schema_migrations"]);
+}
+
+/// A write transaction takes the database's write lock when it begins (`BEGIN IMMEDIATE`),
+/// not at its first write, so one that reads before it writes cannot find another connection
+/// has written in between (ADR-011).
+#[test]
+fn a_write_transaction_holds_the_write_lock_from_its_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let mut writer = storage.location.open_connection().expect("writer");
+    let other = storage.location.open_connection().expect("other");
+    other
+        .pragma_update(None, "busy_timeout", 0_i64)
+        .expect("do not wait for locks");
+
+    let tx = begin_write(&mut writer).expect("begin");
+    let refused = other
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect_err("the write lock is held before any statement runs");
+    assert_eq!(
+        refused.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy),
+        "{refused}"
+    );
+
+    drop(tx);
+    other
+        .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+        .expect("the lock is released when the transaction ends");
 }
