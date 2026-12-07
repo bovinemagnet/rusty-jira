@@ -44,6 +44,11 @@ actions!(
         PanTimelineEarlier,
         PanTimelineLater,
         ToggleTimelineFocus,
+        WidenSidePane,
+        NarrowSidePane,
+        WidenSidebar,
+        NarrowSidebar,
+        ResetLayout,
     ]
 );
 
@@ -233,6 +238,18 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             "Releases",
             "Give the timeline the Release Detail pane's width, or bring the pane back",
         ),
+        binding(
+            "secondary-alt-=",
+            Box::new(WidenSidePane),
+            "Workspace",
+            "Widen the issue panel, Release Detail or Hierarchy tree",
+        ),
+        binding(
+            "secondary-alt--",
+            Box::new(NarrowSidePane),
+            "Workspace",
+            "Narrow the issue panel, Release Detail or Hierarchy tree",
+        ),
     ];
     // Windows quits with Alt-F4, which closes the window, and gives Quit no key of its own.
     if !cfg!(target_os = "windows") {
@@ -396,7 +413,7 @@ mod tests {
             register_keybindings(cx);
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
-            let actions: [&dyn Action; 25] = [
+            let actions: [&dyn Action; 27] = [
                 &OpenQuickLookup,
                 &OpenContentSearch,
                 &FocusLocalFilter,
@@ -422,6 +439,8 @@ mod tests {
                 &ZoomToRelease,
                 &PanTimelineEarlier,
                 &PanTimelineLater,
+                &WidenSidePane,
+                &NarrowSidePane,
             ];
             for action in actions {
                 assert!(
@@ -516,6 +535,37 @@ mod tests {
                 ("right", "Releases"),
                 ("secondary-shift-t", "Releases"),
             ]
+        );
+    }
+
+    /// The side pane's width keys work on every screen; the sidebar's are in the menu (#21).
+    #[test]
+    fn side_pane_keys_are_bound_in_the_workspace() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [
+                    &WidenSidePane as &dyn Action,
+                    &NarrowSidePane,
+                    &WidenSidebar,
+                    &NarrowSidebar,
+                    &ResetLayout,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("secondary-alt-=", "Workspace"),
+                ("secondary-alt--", "Workspace")
+            ]
+        );
+        assert_eq!(
+            shortcut_label("secondary-alt--"),
+            format!("{}+Alt+-", secondary())
         );
     }
 

@@ -841,7 +841,9 @@ pub enum ThemePreference {
     System,
 }
 
+/// A missing field takes its default, so preferences saved by an older version still load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspacePreferences {
     pub density: ListDensity,
     pub theme: ThemePreference,
@@ -849,6 +851,34 @@ pub struct WorkspacePreferences {
     pub open_tab_keys: Vec<IssueKey>,
     pub active_tab_key: Option<IssueKey>,
     pub selected_project_key: Option<ProjectKey>,
+    /// The widths the user gave the resizable panes (#21).
+    pub pane_widths: PaneWidths,
+}
+
+/// The widths of the resizable panes, in pixels, as the user last left them. The pane between
+/// them on each screen takes whatever width is left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneWidths {
+    /// The projects sidebar, shared by every screen.
+    pub sidebar: u32,
+    /// The issue panel (tabs and inspector) on the Issues screen.
+    pub issue_panel: u32,
+    /// The Release Detail pane on the Releases screen.
+    pub release_detail: u32,
+    /// The tree on the Hierarchy screen.
+    pub hierarchy_tree: u32,
+}
+
+impl Default for PaneWidths {
+    fn default() -> Self {
+        Self {
+            sidebar: 232,
+            issue_panel: 560,
+            release_detail: 520,
+            hierarchy_tree: 380,
+        }
+    }
 }
 
 impl Default for WorkspacePreferences {
@@ -860,6 +890,7 @@ impl Default for WorkspacePreferences {
             open_tab_keys: Vec::new(),
             active_tab_key: None,
             selected_project_key: None,
+            pane_widths: PaneWidths::default(),
         }
     }
 }
@@ -1412,6 +1443,45 @@ mod tests {
         assert!(prefs.open_tab_keys.is_empty());
         assert!(prefs.active_tab_key.is_none());
         assert!(prefs.selected_project_key.is_none());
+    }
+
+    /// Pane widths start at the layout's long-standing defaults (#21).
+    #[test]
+    fn pane_widths_default_to_the_original_layout() {
+        let widths = WorkspacePreferences::default().pane_widths;
+        assert_eq!(
+            widths,
+            PaneWidths {
+                sidebar: 232,
+                issue_panel: 560,
+                release_detail: 520,
+                hierarchy_tree: 380,
+            }
+        );
+    }
+
+    /// Preferences saved before pane widths existed still load, with the default widths, and
+    /// stored widths survive a round trip.
+    #[test]
+    fn preferences_saved_without_pane_widths_still_load() {
+        let old = r#"{"density":"Comfortable","theme":"Light","sidebar_collapsed":true,
+            "open_tab_keys":["ARCH-1"],"active_tab_key":"ARCH-1","selected_project_key":"ARCH"}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(old).expect("old preferences");
+        assert_eq!(prefs.density, ListDensity::Comfortable);
+        assert!(prefs.sidebar_collapsed);
+        assert_eq!(prefs.pane_widths, PaneWidths::default());
+
+        let partial = r#"{"pane_widths":{"issue_panel":700}}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(partial).expect("partial");
+        assert_eq!(prefs.pane_widths.issue_panel, 700);
+        assert_eq!(prefs.pane_widths.sidebar, 232);
+        assert_eq!(prefs.theme, ThemePreference::Dark);
+
+        let mut stored = WorkspacePreferences::default();
+        stored.pane_widths.hierarchy_tree = 450;
+        let json = serde_json::to_string(&stored).expect("serialise");
+        let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back, stored);
     }
 
     fn issue_type(name: &str, hierarchy_level: Option<i32>) -> IssueType {

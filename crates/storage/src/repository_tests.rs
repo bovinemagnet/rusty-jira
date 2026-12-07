@@ -2676,6 +2676,11 @@ fn preferences_default_until_saved() {
         open_tab_keys: vec![IssueKey::new("ARCH-1")],
         active_tab_key: Some(IssueKey::new("ARCH-1")),
         selected_project_key: Some(ProjectKey::new("ARCH")),
+        pane_widths: PaneWidths {
+            sidebar: 300,
+            issue_panel: 640,
+            ..PaneWidths::default()
+        },
     };
     storage.save_preferences(&t, &prefs).expect("save");
     assert_eq!(storage.load_preferences(&t).expect("load"), prefs);

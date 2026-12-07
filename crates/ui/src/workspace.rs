@@ -13,6 +13,7 @@ use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
+use crate::pane_layout::{self, Pane, Row, Screen};
 use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
 use crate::timeline_zoom::TimelineZoom;
 use crate::tokens::*;
@@ -33,8 +34,9 @@ use gpui_component::input::{
     Enter as InputEnter, Input, InputEvent, InputState, Textarea, TextareaState,
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, Disableable, Sizable};
+use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
     ConnectionSnapshot, IssueDetailBundle, StartupOutcome, WorkspaceService,
@@ -214,6 +216,16 @@ struct RowMenu {
     _subscriptions: [Subscription; 2],
 }
 
+/// What a pane divider's drag carries: the pane it resizes.
+#[derive(Clone, Copy)]
+struct PaneDrag(Pane);
+
+impl Render for PaneDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
 /// The context menu of a release on the Releases screen, opened from its bar or row.
 struct ReleaseMenu {
     /// Where the menu's top-left corner sits, in window coordinates.
@@ -284,6 +296,10 @@ pub struct WorkspaceView {
     /// Whether the sidebar panel beside the icon rail is hidden. Only the user changes it
     /// (Ctrl+B, the rail's chevron or View › Toggle sidebar); it is stored in the preferences.
     sidebar_collapsed: bool,
+    /// The widths the user gave the resizable panes, as stored in the preferences (#21).
+    pane_widths: PaneWidths,
+    /// Whether a pane divider is being dragged, so the release that ends it saves the widths.
+    pane_drag_active: bool,
     /// The project most recently shown as a list, Releases or Hierarchy, which the rail's
     /// Hierarchy and Releases buttons use from views that are not about one project.
     last_project_key: Option<ProjectKey>,
@@ -692,6 +708,8 @@ impl WorkspaceView {
             connection: None,
             coverage: None,
             sidebar_collapsed: false,
+            pane_widths: PaneWidths::default(),
+            pane_drag_active: false,
             last_project_key: None,
             expanded_projects: HashSet::new(),
             density: ListDensity::Compact,
@@ -1136,6 +1154,7 @@ impl WorkspaceView {
         self.selected_index = None;
         self.row_menu = None;
         self.release_menu = None;
+        self.pane_widths = PaneWidths::default();
         self.releases_state = ReleasesState::default();
         self.release_zooms.clear();
         self.hierarchy_state = HierarchyState::default();
@@ -1281,6 +1300,7 @@ impl WorkspaceView {
                 this.coverage = coverage;
                 this.density = prefs.density;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
+                this.pane_widths = prefs.pane_widths;
                 this.theme_preference = prefs.theme;
                 apply_theme_preference(prefs.theme, Some(window), cx);
                 this.busy_label = None;
@@ -3806,6 +3826,200 @@ impl WorkspaceView {
     /// Shows or hides the sidebar panel and stores the choice in the tenant's preferences,
     /// keeping the rest of them. The save is a write, so it is left to finish rather than
     /// superseded.
+    /// The screen whose panes are shown, for their widths.
+    fn pane_screen(&self) -> Screen {
+        match self.active_view {
+            ActiveView::Releases(_) => Screen::Releases,
+            ActiveView::Hierarchy(_) => Screen::Hierarchy,
+            _ => Screen::Issues,
+        }
+    }
+
+    /// Whether the screen's side pane is shown; Focus timeline hides the Release Detail pane.
+    fn side_pane_shown(&self) -> bool {
+        !(matches!(self.active_view, ActiveView::Releases(_)) && self.releases_state.focus_timeline)
+    }
+
+    /// The pane widths to draw in a window `window_width` pixels wide.
+    fn fitted_panes(&self, window_width: f32) -> pane_layout::Fitted {
+        pane_layout::fit(
+            &self.pane_widths,
+            self.pane_screen(),
+            window_width,
+            !self.sidebar_collapsed,
+            self.side_pane_shown(),
+        )
+    }
+
+    /// Follows a divider's drag across the panes' row, whose bounds the event gives.
+    fn on_pane_drag_move(
+        &mut self,
+        event: &gpui::DragMoveEvent<PaneDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PaneDrag(pane) = *event.drag(cx);
+        self.pane_drag_active = true;
+        let bounds = event.bounds;
+        let row = Row {
+            left: f32::from(bounds.left()) + pane_layout::RAIL_WIDTH,
+            right: f32::from(bounds.right()),
+        };
+        let widths = pane_layout::dragged(
+            &self.pane_widths,
+            pane,
+            self.pane_screen(),
+            f32::from(event.event.position.x),
+            row,
+            !self.sidebar_collapsed,
+        );
+        if widths != self.pane_widths {
+            self.hierarchy_state.keep_graph_scroll();
+            self.pane_widths = widths;
+            cx.notify();
+        }
+    }
+
+    /// Widens `pane` by `by` pixels, or narrows it when negative, and stores the width. A hidden
+    /// side pane is left alone.
+    fn step_pane(&mut self, pane: Pane, by: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == Pane::Side && !self.side_pane_shown() {
+            return;
+        }
+        self.pane_widths = pane_layout::stepped(
+            &self.pane_widths,
+            pane,
+            self.pane_screen(),
+            by,
+            f32::from(window.viewport_size().width),
+            !self.sidebar_collapsed,
+        );
+        self.hierarchy_state.keep_graph_scroll();
+        self.save_pane_widths(window, cx);
+        cx.notify();
+    }
+
+    fn on_widen_side_pane(
+        &mut self,
+        _: &WidenSidePane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pane(Pane::Side, pane_layout::STEP, window, cx);
+    }
+
+    fn on_narrow_side_pane(
+        &mut self,
+        _: &NarrowSidePane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pane(Pane::Side, -pane_layout::STEP, window, cx);
+    }
+
+    fn on_widen_sidebar(&mut self, _: &WidenSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_pane(Pane::Sidebar, pane_layout::STEP, window, cx);
+    }
+
+    fn on_narrow_sidebar(
+        &mut self,
+        _: &NarrowSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pane(Pane::Sidebar, -pane_layout::STEP, window, cx);
+    }
+
+    /// Gives every pane, on every screen, its default width, and stores them.
+    fn on_reset_layout(&mut self, _: &ResetLayout, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_widths = PaneWidths::default();
+        self.hierarchy_state.keep_graph_scroll();
+        self.save_pane_widths(window, cx);
+        cx.notify();
+    }
+
+    /// Gives `pane` on the screen shown its default width, and stores it.
+    fn reset_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_widths = pane_layout::reset(&self.pane_widths, pane, self.pane_screen());
+        self.hierarchy_state.keep_graph_scroll();
+        self.save_pane_widths(window, cx);
+        cx.notify();
+    }
+
+    /// Ends a divider's drag when the mouse button is released, wherever the pointer is, and
+    /// stores the widths it left. A release with no drag under way does nothing.
+    fn end_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.pane_drag_active) {
+            self.save_pane_widths(window, cx);
+        }
+    }
+
+    /// Stores the pane widths in the tenant's preferences, keeping the rest of them. Called when
+    /// a drag ends rather than as it moves. The save is a write, so it is left to finish rather
+    /// than superseded.
+    fn save_pane_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let widths = self.pane_widths;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            let mut prefs = svc.load_preferences().await?;
+            prefs.pane_widths = widths;
+            svc.save_preferences(&prefs).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "pane widths were not saved");
+                    this.record_error("The pane widths could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `content` at `width`, with the divider that resizes it on its `edge`.
+    fn resizable_pane(
+        &self,
+        pane: Pane,
+        width: f32,
+        edge: HandleEdge,
+        content: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (pane_selector, divider_selector, label) = match (pane, self.pane_screen()) {
+            (Pane::Sidebar, _) => ("pane-sidebar", "divider-sidebar", "Resize sidebar"),
+            (Pane::Side, Screen::Issues) => ("pane-side", "divider-side", "Resize issue panel"),
+            (Pane::Side, Screen::Releases) => {
+                ("pane-side", "divider-side", "Resize release detail")
+            }
+            (Pane::Side, Screen::Hierarchy) => {
+                ("pane-side", "divider-side", "Resize hierarchy tree")
+            }
+        };
+        div()
+            .debug_selector(move || pane_selector.to_owned())
+            .relative()
+            .flex_none()
+            .h_full()
+            .w(px(width))
+            .flex()
+            .flex_row()
+            .child(content)
+            .child(
+                resize_handle::<PaneDrag, PaneDrag>(divider_selector, gpui::Axis::Horizontal)
+                    .inside(edge)
+                    .debug_selector(move || divider_selector.to_owned())
+                    .role(gpui::Role::Splitter)
+                    .aria_label(label)
+                    .on_drag(PaneDrag(pane), |drag, _, _, cx| cx.new(|_| *drag))
+                    .on_double_click(cx.listener(move |this, _, window, cx| {
+                        this.reset_pane(pane, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hierarchy_state.keep_graph_scroll();
         self.sidebar_collapsed = !self.sidebar_collapsed;
@@ -4672,8 +4886,7 @@ impl WorkspaceView {
         let mut sidebar = div()
             .id("workspace-sidebar")
             .debug_selector(|| "workspace-sidebar".to_owned())
-            .w(px(232.0))
-            .min_w(px(200.0))
+            .w_full()
             .h_full()
             .flex()
             .flex_col()
@@ -5228,8 +5441,9 @@ impl WorkspaceView {
         .w_full();
 
         div()
+            .debug_selector(|| "issue-list-pane".to_owned())
             .flex_1()
-            .min_w(px(520.0))
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
@@ -5727,8 +5941,8 @@ impl WorkspaceView {
         let Some(bundle) = self.active_detail.as_ref() else {
             if active_unavailable {
                 return div()
-                    .w(px(560.0))
-                    .min_w(px(560.0))
+                    .debug_selector(|| "inspector-pane".to_owned())
+                    .w_full()
                     .h_full()
                     .flex()
                     .flex_col()
@@ -5768,8 +5982,8 @@ impl WorkspaceView {
                     .into_any_element();
             }
             return div()
-                .w(px(560.0))
-                .min_w(px(560.0))
+                .debug_selector(|| "inspector-pane".to_owned())
+                .w_full()
                 .h_full()
                 .flex()
                 .flex_col()
@@ -6409,8 +6623,8 @@ impl WorkspaceView {
 
         div()
             .track_focus(&self.inspector_focus_handle)
-            .w(px(560.0))
-            .min_w(px(560.0))
+            .debug_selector(|| "inspector-pane".to_owned())
+            .w_full()
             .h_full()
             .flex()
             .flex_col()
@@ -8986,14 +9200,17 @@ impl Render for WorkspaceView {
         let dark = pal.dark;
         let site_base_url = self.site_base_url();
 
+        let fitted = self.fitted_panes(f32::from(window.viewport_size().width));
+        let sidebar = fitted.sidebar.map(|width| {
+            let content = self.render_sidebar(&pal, cx);
+            self.resizable_pane(Pane::Sidebar, width, HandleEdge::Trailing, content, cx)
+        });
         let left_nav = div()
             .h_full()
             .flex()
             .flex_row()
             .child(self.render_icon_rail(&pal, cx))
-            .when(!self.sidebar_collapsed, |nav| {
-                nav.child(self.render_sidebar(&pal, cx))
-            });
+            .children(sidebar);
 
         let (mid_pane, right_pane) = match &self.active_view {
             ActiveView::Releases(_) => render_releases_panes(
@@ -9078,6 +9295,18 @@ impl Render for WorkspaceView {
                 self.render_inspector_pane(&pal, cx),
             ),
         };
+        // The side pane is the tree, on the left, on Hierarchy, and on the right elsewhere.
+        let (mid_pane, right_pane) = match (fitted.side, self.pane_screen()) {
+            (None, _) => (mid_pane, right_pane),
+            (Some(width), Screen::Hierarchy) => (
+                self.resizable_pane(Pane::Side, width, HandleEdge::Trailing, mid_pane, cx),
+                right_pane,
+            ),
+            (Some(width), _) => (
+                mid_pane,
+                self.resizable_pane(Pane::Side, width, HandleEdge::Leading, right_pane, cx),
+            ),
+        };
 
         let mut root = div()
             .size_full()
@@ -9093,6 +9322,13 @@ impl Render for WorkspaceView {
                 "Workspace"
             })
             .track_focus(&self.focus_handle)
+            // A divider's drag ends when the button comes up, over the window or over the
+            // divider, which hides the window from the pointer: one of these hears it.
+            .capture_any_mouse_up(cx.listener(|this, _, window, cx| this.end_pane_drag(window, cx)))
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.end_pane_drag(window, cx)),
+            )
             .on_action(cx.listener(Self::on_open_quick_lookup))
             .on_action(cx.listener(Self::on_open_content_search))
             .on_action(cx.listener(Self::on_focus_local_filter))
@@ -9130,6 +9366,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_pan_timeline_earlier))
             .on_action(cx.listener(Self::on_pan_timeline_later))
             .on_action(cx.listener(Self::on_toggle_timeline_focus))
+            .on_action(cx.listener(Self::on_widen_side_pane))
+            .on_action(cx.listener(Self::on_narrow_side_pane))
+            .on_action(cx.listener(Self::on_widen_sidebar))
+            .on_action(cx.listener(Self::on_narrow_sidebar))
+            .on_action(cx.listener(Self::on_reset_layout))
             .child(self.render_title_bar(&pal, cx))
             .child(
                 div()
@@ -9138,6 +9379,7 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .flex()
                     .flex_row()
+                    .on_drag_move(cx.listener(Self::on_pane_drag_move))
                     .child(left_nav)
                     .child(mid_pane)
                     .child(right_pane),
@@ -16462,6 +16704,338 @@ mod tests {
     }
 
     /// The width of the element tagged `selector`, which must be drawn.
+    /// Drags the divider `selector` to `to_x`, as base's own tests drive a resize handle: down
+    /// on the band, a small move to start the drag, a move to the target, then up.
+    fn drag_divider(demo: &mut DemoWorkspace, selector: &'static str, to_x: f32) {
+        drag_divider_without_release(demo, selector, to_x);
+        let at = gpui::point(px(to_x), px(300.0));
+        demo.cx
+            .simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+        demo.cx.run_until_parked();
+    }
+
+    fn drag_divider_without_release(demo: &mut DemoWorkspace, selector: &'static str, to_x: f32) {
+        let band = demo
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"));
+        let start = gpui::point(band.center().x, px(300.0));
+        demo.cx
+            .simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        demo.cx.simulate_mouse_move(
+            gpui::point(start.x + px(10.0), start.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        demo.cx.simulate_mouse_move(
+            gpui::point(px(to_x), start.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        demo.cx.run_until_parked();
+    }
+
+    /// The Issues screen draws the sidebar and issue panel at their stored widths (#21).
+    #[gpui::test]
+    fn the_issues_screen_draws_its_panes_at_the_stored_widths(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths.sidebar = 300;
+            prefs.pane_widths.issue_panel = 700;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 300.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 700.0);
+    }
+
+    /// Dragging the issue panel's divider resizes it as the pointer moves, and stores the width
+    /// when the button is released, not before.
+    #[gpui::test]
+    fn dragging_the_issue_panel_divider_resizes_it_and_saves_on_release(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+
+        drag_divider_without_release(&mut demo, "divider-side", 1000.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 600.0);
+        let service = demo.read(|view| view.service.clone());
+        let stored = demo
+            .runtime
+            .block_on(service.load_preferences())
+            .expect("load");
+        assert_eq!(stored.pane_widths.issue_panel, 560, "not saved mid-drag");
+
+        demo.cx.simulate_mouse_up(
+            gpui::point(px(1000.0), px(300.0)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        stored_preferences_when(&mut demo, "the issue panel width", |prefs| {
+            prefs.pane_widths.issue_panel == 600
+        });
+    }
+
+    /// The Release Detail pane has its own width, which its divider changes; the sidebar is the
+    /// one the Issues screen uses.
+    #[gpui::test]
+    fn the_release_detail_divider_resizes_only_that_pane(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths.sidebar = 300;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        open_releases_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 300.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 520.0);
+
+        drag_divider(&mut demo, "divider-side", 1000.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 600.0);
+        assert_eq!(
+            drawn_width(&mut demo, "releases-detail-pane"),
+            600.0,
+            "the detail fills its pane"
+        );
+        let saved = stored_preferences_when(&mut demo, "the release detail width", |prefs| {
+            prefs.pane_widths.release_detail == 600
+        });
+        assert_eq!(
+            saved.pane_widths.issue_panel, 560,
+            "the issue panel keeps its width"
+        );
+    }
+
+    /// On Hierarchy the resizable pane is the tree, on the left, after the sidebar.
+    #[gpui::test]
+    fn the_hierarchy_tree_divider_resizes_the_tree(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 380.0);
+        let tree = demo.cx.debug_bounds("pane-side").expect("tree");
+        let sidebar = demo.cx.debug_bounds("pane-sidebar").expect("sidebar");
+        assert!(
+            tree.left() >= sidebar.right(),
+            "the tree follows the sidebar"
+        );
+
+        // Rail 52 + sidebar 232 + tree 500.
+        drag_divider(&mut demo, "divider-side", 784.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 500.0);
+        assert_eq!(
+            drawn_width(&mut demo, "hierarchy-tree-pane"),
+            500.0,
+            "the tree fills its pane"
+        );
+        stored_preferences_when(&mut demo, "the tree width", |prefs| {
+            prefs.pane_widths.hierarchy_tree == 500
+        });
+    }
+
+    fn double_click_divider(demo: &mut DemoWorkspace, selector: &'static str) {
+        let at = demo
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"))
+            .center();
+        demo.cx.simulate_click(at, gpui::Modifiers::none());
+        demo.cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: at,
+            click_count: 2,
+            ..Default::default()
+        });
+        demo.cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: at,
+            click_count: 2,
+            ..Default::default()
+        });
+        demo.cx.run_until_parked();
+    }
+
+    /// Double-clicking a divider gives its pane back its default width, and stores it.
+    #[gpui::test]
+    fn double_clicking_a_divider_restores_the_default_width(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths.sidebar = 300;
+            prefs.pane_widths.issue_panel = 700;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+
+        double_click_divider(&mut demo, "divider-side");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        assert_eq!(
+            drawn_width(&mut demo, "pane-sidebar"),
+            300.0,
+            "only that pane"
+        );
+        stored_preferences_when(&mut demo, "the default issue panel width", |prefs| {
+            prefs.pane_widths.issue_panel == 560 && prefs.pane_widths.sidebar == 300
+        });
+
+        double_click_divider(&mut demo, "divider-sidebar");
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+    }
+
+    /// Cmd/Ctrl+Alt+= and - widen and narrow the screen's side pane by a step, and store it.
+    #[gpui::test]
+    fn keys_widen_and_narrow_the_side_pane_on_each_screen(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.press("secondary-alt-=");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 600.0, "issue panel");
+        stored_preferences_when(&mut demo, "the wider issue panel", |prefs| {
+            prefs.pane_widths.issue_panel == 600
+        });
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.press("secondary-alt--");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 340.0, "tree");
+        stored_preferences_when(&mut demo, "the narrower tree", |prefs| {
+            prefs.pane_widths.hierarchy_tree == 340 && prefs.pane_widths.issue_panel == 600
+        });
+    }
+
+    /// With Focus timeline on, Release Detail is hidden, so its width keys leave it alone.
+    #[gpui::test]
+    fn side_pane_keys_leave_a_hidden_release_detail_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-shift-t");
+        demo.press("secondary-alt-=");
+        assert_eq!(demo.read(|view| view.pane_widths.release_detail), 520);
+        demo.press("secondary-shift-t");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 520.0);
+    }
+
+    /// View › Widen and Narrow sidebar resize the sidebar, and Reset layout gives every pane
+    /// its default width back.
+    #[gpui::test]
+    fn the_view_menu_resizes_the_sidebar_and_resets_the_layout(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths.issue_panel = 700;
+            prefs.pane_widths.hierarchy_tree = 600;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.cx.dispatch_action(WidenSidebar);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 272.0);
+        demo.cx.dispatch_action(NarrowSidebar);
+        demo.cx.dispatch_action(NarrowSidebar);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 192.0);
+
+        demo.cx.dispatch_action(ResetLayout);
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        stored_preferences_when(&mut demo, "the default layout", |prefs| {
+            prefs.pane_widths == PaneWidths::default()
+        });
+    }
+
+    /// A narrower window takes width from the issue list first, then from the issue panel and
+    /// the sidebar down to their minimums, and a wider one gives it back.
+    #[gpui::test]
+    fn the_panes_follow_the_window_as_it_is_resized(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let list = drawn_width(&mut demo, "issue-list-pane");
+
+        demo.cx.simulate_resize(size(px(1300.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        assert_eq!(drawn_width(&mut demo, "issue-list-pane"), list - 300.0);
+
+        demo.cx.simulate_resize(size(px(1000.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 400.0);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 188.0);
+        assert_eq!(drawn_width(&mut demo, "issue-list-pane"), 360.0);
+
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+    }
+
+    /// At their narrowest the panes' contents still fit their panes, rather than spilling over
+    /// their neighbours.
+    #[gpui::test]
+    fn pane_contents_fit_their_panes_at_the_narrowest(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths = PaneWidths {
+                sidebar: 180,
+                issue_panel: 400,
+                release_detail: 360,
+                hierarchy_tree: 260,
+            };
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "workspace-sidebar"), 180.0);
+        assert_eq!(drawn_width(&mut demo, "inspector-pane"), 400.0);
+        open_releases_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "releases-detail-pane"), 360.0);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "hierarchy-tree-pane"), 260.0);
+    }
+
+    /// In a narrow window every screen's panes end at the window's edge, with nothing pushed
+    /// past it.
+    #[gpui::test]
+    fn no_screen_overflows_a_narrow_window(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1000.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let edge = |demo: &mut DemoWorkspace, selector: &'static str| {
+            f32::from(
+                demo.cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} was not rendered"))
+                    .right(),
+            )
+        };
+        assert!(edge(&mut demo, "pane-side") <= 1000.0, "Issues");
+
+        open_releases_from_the_sidebar(&mut demo);
+        assert!(edge(&mut demo, "pane-side") <= 1000.0, "Releases");
+        assert!(drawn_width(&mut demo, "releases-middle-pane") >= 360.0);
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert!(
+            edge(&mut demo, "hierarchy-graph-pane") <= 1000.0,
+            "Hierarchy"
+        );
+        assert!(drawn_width(&mut demo, "hierarchy-graph-pane") >= 360.0);
+    }
+
+    /// A divider stops at its pane's limits.
+    #[gpui::test]
+    fn dragging_the_sidebar_divider_stops_at_its_widest(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+
+        drag_divider(&mut demo, "divider-sidebar", 1000.0);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 480.0);
+        stored_preferences_when(&mut demo, "the sidebar width", |prefs| {
+            prefs.pane_widths.sidebar == 480
+        });
+    }
+
     fn drawn_width(demo: &mut DemoWorkspace, selector: &'static str) -> f32 {
         f32::from(
             demo.cx

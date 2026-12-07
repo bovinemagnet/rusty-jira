@@ -1182,7 +1182,7 @@ pub fn render_releases_panes<V: 'static>(
     let middle_pane = div()
         .debug_selector(|| "releases-middle-pane".to_owned())
         .flex_1()
-        .min_w(px(520.0))
+        .min_w_0()
         .h_full()
         .flex()
         .flex_col()
@@ -1379,7 +1379,7 @@ pub fn render_releases_panes<V: 'static>(
     // Right Release Detail pane
     let detail_pane = match selected {
         None => div()
-            .w(px(520.0))
+            .w_full()
             .h_full()
             .bg(pal.bg_inspector)
             .flex()
@@ -1574,7 +1574,7 @@ pub fn render_releases_panes<V: 'static>(
 
             div()
                 .id("rel-detail-scroll")
-                .w(px(520.0))
+                .w_full()
                 .h_full()
                 .overflow_y_scroll()
                 .px_6()
@@ -1840,6 +1840,7 @@ pub fn render_releases_panes<V: 'static>(
     } else {
         div()
             .debug_selector(|| "releases-detail-pane".to_owned())
+            .w_full()
             .h_full()
             .flex()
             .child(detail_pane)

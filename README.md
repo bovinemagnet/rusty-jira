@@ -100,6 +100,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+S` | Save active issue edits |
 | `Ctrl/Cmd+Shift+C` | Copy issue key & link |
 | `Ctrl/Cmd+B` | Show or hide the sidebar panel (the icon rail stays) |
+| `Ctrl/Cmd+Alt+=` / `Ctrl/Cmd+Alt+-` | Widen or narrow the issue panel, Release Detail or Hierarchy tree |
 | `Ctrl/Cmd+R` | Sync active project |
 | `Ctrl/Cmd+Shift+R` | Full resync of the active project: list projects again, re-read every issue and drop what Jira no longer has |
 | `Ctrl/Cmd+,` | Open Settings |
@@ -114,6 +115,10 @@ git push origin vX.Y.Z
 | `Esc` | Dismiss modal / overlay |
 
 Every command is also in the application menu: the button at the left of the title bar opens File, Edit, View, Go and Help, and each item shows its shortcut. Help › Keyboard shortcuts lists the shortcuts in the app, built from the same key-binding table.
+
+### Layout
+
+The projects sidebar and each screen's side pane (the issue panel, Release Detail and the Hierarchy tree) can be resized by dragging the divider at their edge; double-clicking a divider restores that pane's default width. View › Widen sidebar, Narrow sidebar, Widen side pane and Narrow side pane do the same from the keyboard, and View › Reset layout restores every default. The sidebar is the same width on every screen, and each side pane keeps its own. Widths are kept within each pane's limits, the pane between them gives way first when the window narrows, and they are saved for each site and account.
 
 ### Releases
 

@@ -25,6 +25,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where it changes. While zoomed, the list shows only the releases with dates in view. **Focus
   timeline** (`Ctrl/Cmd+Shift+T`) hides the Release Detail pane to give the timeline its width.
   Each project keeps its zoom until the app quits.
+- The projects sidebar, the issue panel, Release Detail and the Hierarchy tree can be resized by
+  dragging their divider, and from the keyboard: `Ctrl/Cmd+Alt+=` and `Ctrl/Cmd+Alt+-` widen and
+  narrow the screen's side pane, and View › Widen sidebar and Narrow sidebar resize the sidebar.
+  Double-clicking a divider restores its pane's default width, and View › Reset layout restores
+  them all. Widths stay within each pane's limits and are saved for each site and account
+  ([#21](https://github.com/bovinemagnet/rusty-jira/issues/21)).
 
 ### Changed
 
