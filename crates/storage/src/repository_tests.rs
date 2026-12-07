@@ -194,6 +194,55 @@ fn reopening_file_database_reapplies_migration_idempotently() {
 }
 
 #[test]
+fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let at = ts("2026-03-01T00:00:00Z");
+    {
+        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let t = tenant(&storage, "acc", "site");
+        storage
+            .upsert_sync_state(
+                &t,
+                &SyncState {
+                    scope: "project:ARCH".into(),
+                    watermark: Some(at),
+                    last_completed_at: Some(at),
+                    indexed_issues: 0,
+                    indexed_comments: 0,
+                    comments_complete: false,
+                    last_error: None,
+                },
+            )
+            .expect("checkpoint");
+        // Recreate the table as an older version of the schema had it.
+        storage
+            .lock_conn()
+            .expect("lock")
+            .execute_batch("ALTER TABLE sync_state DROP COLUMN last_reconciled_at")
+            .expect("drop column");
+    }
+
+    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let t = site("acc", "site").tenant_key();
+    assert_eq!(
+        storage
+            .last_reconciled_at(&t, "project:ARCH")
+            .expect("read"),
+        None
+    );
+    storage
+        .record_reconciled_at(&t, "project:ARCH", at)
+        .expect("record");
+    assert_eq!(
+        storage
+            .last_reconciled_at(&t, "project:ARCH")
+            .expect("read"),
+        Some(at)
+    );
+}
+
+#[test]
 fn issues_require_a_registered_tenant() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let unregistered = TenantKey::new("ghost", "nowhere");
@@ -435,10 +484,17 @@ fn every_repository_is_partitioned_by_account_and_site() {
     storage
         .delete_draft(&a1.tenant, &DraftId::new("d-1"))
         .expect("delete draft");
+    // The eviction took the issue's favourite with it, so toggling adds it back.
     assert!(
-        !storage
+        storage
+            .list_favourite_issues(&a1.tenant)
+            .expect("favourites")
+            .is_empty()
+    );
+    assert!(
+        storage
             .toggle_favourite_issue(&a1.tenant, &IssueKey::new("ARCH-1"))
-            .expect("unfavourite")
+            .expect("favourite again")
     );
 
     assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
@@ -1066,6 +1122,278 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
             .expect("reconcile again"),
         0
     );
+}
+
+fn project_record(key: &str) -> Project {
+    Project {
+        id: ProjectId::new(format!("p-{key}")),
+        key: ProjectKey::new(key),
+        name: format!("{key} project"),
+        project_type_key: None,
+        style: None,
+        avatar_url: None,
+        is_favourite: false,
+    }
+}
+
+fn draft_for(i: &Issue, text: &str) -> Draft {
+    Draft {
+        id: DraftId::new(format!("d-{}", i.id.as_str())),
+        issue_id: i.id.clone(),
+        issue_key: i.key.clone(),
+        kind: DraftKind::Comment,
+        payload_json: format!("{{\"text\":\"{text}\"}}"),
+        updated_at: ts("2026-02-01T00:00:00Z"),
+    }
+}
+
+fn checkpoint(scope: &str) -> SyncState {
+    SyncState {
+        scope: scope.into(),
+        watermark: Some(ts("2026-02-03T00:00:00Z")),
+        last_completed_at: Some(ts("2026-02-03T00:00:00Z")),
+        indexed_issues: 1,
+        indexed_comments: 0,
+        comments_complete: true,
+        last_error: None,
+    }
+}
+
+fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+    sorted(
+        storage
+            .list_favourite_issues(t)
+            .expect("favourites")
+            .into_iter()
+            .map(|k| k.as_str().to_owned())
+            .collect(),
+    )
+}
+
+fn recent_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+    sorted(
+        storage
+            .list_recent_issues(t, 100)
+            .expect("recents")
+            .into_iter()
+            .map(|r| r.issue_key.as_str().to_owned())
+            .collect(),
+    )
+}
+
+#[test]
+fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let keep = issue("1", "ARCH-1", "ARCH", "Retained", None);
+    let gone = issue("2", "ARCH-2", "ARCH", "Deleted", None);
+    upsert(&storage, &t, &[keep.clone(), gone.clone()]);
+    for i in [&keep, &gone] {
+        storage.record_recent_issue(&t, FULL, i).expect("recent");
+        assert!(storage.toggle_favourite_issue(&t, &i.key).expect("fav"));
+    }
+    let draft = draft_for(&gone, "unsent reply");
+    storage.save_draft(&t, FULL, &draft).expect("draft");
+
+    let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
+    let evicted = storage
+        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .expect("reconcile");
+
+    assert_eq!(evicted, 1);
+    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
+    // A draft is the user's unsent text: it outlives the cached copy of its issue.
+    assert_eq!(
+        storage.list_drafts_for_issue(&t, &gone.id).expect("drafts"),
+        vec![draft]
+    );
+}
+
+#[test]
+fn complete_project_listing_evicts_missing_projects_with_their_data() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+    // A tenant that can still see its own OPS project keeps it.
+    let still_listed = tenant(&storage, "acc-c", "site-c");
+    storage
+        .upsert_projects(&still_listed, FULL, &[project_record("OPS")])
+        .expect("other projects");
+    upsert(
+        &storage,
+        &still_listed,
+        &[issue(
+            "2",
+            "OPS-1",
+            "OPS",
+            "Survivor",
+            Some("survivor body"),
+        )],
+    );
+    storage
+        .upsert_projects(&t, FULL, &[project_record("ARCH"), project_record("OPS")])
+        .expect("projects");
+    let kept = issue("1", "ARCH-1", "ARCH", "Kept ticket", Some("kept body"));
+    let gone = issue("2", "OPS-1", "OPS", "Gone ticket", Some("vanished body"));
+    upsert(&storage, &t, &[kept.clone(), gone.clone()]);
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &gone.id,
+            &gone.key,
+            &gone.project_key,
+            &[comment(
+                "c-1",
+                "2",
+                "orphanable remark",
+                "Bob",
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+    for scope in ["project:ARCH", "project:OPS"] {
+        storage
+            .upsert_sync_state(&t, &checkpoint(scope))
+            .expect("checkpoint");
+    }
+    for i in [&kept, &gone] {
+        storage.record_recent_issue(&t, FULL, i).expect("recent");
+        assert!(storage.toggle_favourite_issue(&t, &i.key).expect("fav"));
+    }
+    // A favourite of an issue in the project that was never cached goes too.
+    assert!(
+        storage
+            .toggle_favourite_issue(&t, &IssueKey::new("OPS-77"))
+            .expect("fav")
+    );
+    let draft = draft_for(&gone, "unsent reply");
+    storage.save_draft(&t, FULL, &draft).expect("draft");
+
+    let evicted = storage
+        .evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .expect("evict");
+
+    assert_eq!(evicted, 1);
+    let keys: Vec<String> = storage
+        .list_projects(&t)
+        .expect("projects")
+        .into_iter()
+        .map(|p| p.key.as_str().to_owned())
+        .collect();
+    assert_eq!(keys, vec!["ARCH"]);
+    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
+    assert!(
+        storage
+            .list_comments(&t, &gone.id)
+            .expect("comments")
+            .is_empty()
+    );
+    assert!(hits(&storage, &t, "\"vanished\"").is_empty());
+    assert!(hits(&storage, &t, "\"orphanable\"").is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"kept\""), vec!["ARCH-1"]);
+    assert!(
+        storage
+            .get_sync_state(&t, "project:OPS")
+            .expect("state")
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_sync_state(&t, "project:ARCH")
+            .expect("state")
+            .is_some()
+    );
+    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(
+        storage.list_drafts_for_issue(&t, &gone.id).expect("drafts"),
+        vec![draft]
+    );
+    assert_fts_consistent(&storage);
+    assert_sees_only_own_data(&storage, &other, &["vanished", "orphanable"]);
+    assert_eq!(
+        storage.list_projects(&still_listed).expect("other").len(),
+        1
+    );
+    assert_eq!(
+        hit_keys(&storage, &still_listed, "\"survivor\""),
+        vec!["OPS-1"]
+    );
+
+    // Evicting again with the same listing finds nothing left to remove.
+    assert_eq!(
+        storage
+            .evict_projects_missing_from(&t, &[project_record("ARCH")])
+            .expect("evict again"),
+        0
+    );
+}
+
+#[test]
+fn evicting_a_project_keeps_data_under_a_key_a_listed_project_now_holds() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let mut old = project_record("ARCH");
+    old.id = ProjectId::new("p-old");
+    storage
+        .upsert_projects(&t, FULL, &[old])
+        .expect("old project");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Current", None)],
+    );
+
+    // The listed project now holds the key the missing one had.
+    let evicted = storage
+        .evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .expect("evict");
+
+    assert_eq!(evicted, 1);
+    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
+}
+
+#[test]
+fn reconcile_time_is_stored_apart_from_the_checkpoint() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let at = ts("2026-03-01T00:00:00Z");
+    let read = |t: &TenantKey| {
+        storage
+            .last_reconciled_at(t, "project:ARCH")
+            .expect("read reconcile time")
+    };
+
+    // Recording needs an existing sync record: it never creates one.
+    storage
+        .record_reconciled_at(&t, "project:ARCH", at)
+        .expect("record without a row");
+    assert!(
+        storage
+            .get_sync_state(&t, "project:ARCH")
+            .expect("state")
+            .is_none()
+    );
+    assert_eq!(read(&t), None);
+
+    storage
+        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .expect("checkpoint");
+    assert_eq!(read(&t), None);
+    storage
+        .record_reconciled_at(&t, "project:ARCH", at)
+        .expect("record");
+    assert_eq!(read(&t), Some(at));
+
+    // A later checkpoint write keeps it; another tenant has none.
+    storage
+        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .expect("checkpoint again");
+    assert_eq!(read(&t), Some(at));
+    let other = tenant(&storage, "acc-b", "site-b");
+    assert_eq!(read(&other), None);
 }
 
 // -----------------------------------------------------------------------------
@@ -2484,6 +2812,41 @@ fn purging_issue_content_leaves_no_trace_in_the_database_files() {
             .is_some(),
         "issue metadata remains"
     );
+    drop(storage);
+}
+
+#[test]
+fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    let evicted = storage
+        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &HashSet::new())
+        .expect("reconcile");
+
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+}
+
+#[test]
+fn evicting_a_project_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    storage
+        .upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .expect("project");
+
+    let evicted = storage.evict_projects_missing_from(&t, &[]).expect("evict");
+
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
     drop(storage);
 }
 
