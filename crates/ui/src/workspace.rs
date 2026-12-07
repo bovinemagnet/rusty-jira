@@ -1717,8 +1717,7 @@ impl WorkspaceView {
                             page.next_page_token
                         };
                         if append {
-                            this.issues.extend(page.issues);
-                            this.recompute_filter();
+                            this.append_issues(page.issues);
                         } else {
                             this.set_issues(page.issues);
                             this.listed_request = Some(request);
@@ -3194,6 +3193,17 @@ impl WorkspaceView {
         let selected = self.selected_issue_id();
         self.issues = issues;
         self.apply_filter(selected);
+    }
+
+    /// Adds a later page's issues to the list, skipping any already listed: a page read after
+    /// the list changed in Jira can repeat an issue from an earlier one.
+    fn append_issues(&mut self, page: Vec<Issue>) {
+        let mut listed: HashSet<IssueId> = self.issues.iter().map(|i| i.id.clone()).collect();
+        self.issues.extend(
+            page.into_iter()
+                .filter(|issue| listed.insert(issue.id.clone())),
+        );
+        self.recompute_filter();
     }
 
     /// Re-applies the local filter to the loaded issues. Call whenever `issues` or
@@ -10601,6 +10611,27 @@ mod tests {
         update_and_redraw(&mut demo, |view| view.set_issues(reordered));
 
         assert_eq!(demo.read(|view| view.selected_index), Some(moved_to));
+    }
+
+    #[gpui::test]
+    fn a_page_that_repeats_listed_issues_does_not_add_them_twice(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let listed: Vec<IssueId> =
+            demo.read(|view| view.issues.iter().map(|i| i.id.clone()).collect());
+
+        // The demo's page token is an offset, so offset 1 repeats every listed issue but one.
+        demo.update_in(|view, window, cx| {
+            view.load_active_view(Some("1".into()), window, cx);
+        });
+        demo.run_until("the next page to be appended", |view| {
+            view.busy_label.is_none()
+        });
+
+        let ids: Vec<IssueId> =
+            demo.read(|view| view.issues.iter().map(|i| i.id.clone()).collect());
+        assert_eq!(ids, listed, "each issue is listed once, in its first place");
+        assert_eq!(demo.read(|view| view.filtered_len()), listed.len());
     }
 
     #[gpui::test]
