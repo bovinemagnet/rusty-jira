@@ -3997,6 +3997,10 @@ fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
     assert_eq!(idle_readers(&storage), 0, "the four reads use every reader");
 
     let fifth = in_background(&storage, |s| s.list_account_sites());
+    assert!(
+        wait_for_pool(&storage, |s| s.waiting == 1),
+        "the fifth read waits while four are running"
+    );
     if let Some(one) = held.pop() {
         one.finish();
     }
