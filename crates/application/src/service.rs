@@ -3193,6 +3193,123 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
+    // Projects and issues gone from Jira are evicted (issue #22)
+    // ---------------------------------------------------------------------
+
+    async fn mount_project_listing(server: &MockServer, start_at: u32, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param(
+                "startAt",
+                start_at.to_string(),
+            ))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn listing(projects: &[(&str, &str)], total: u32, is_last: bool) -> ResponseTemplate {
+        let values: Vec<Value> = projects
+            .iter()
+            .map(|(id, key)| json!({ "id": id, "key": key, "name": format!("{key} project") }))
+            .collect();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "values": values,
+            "startAt": 0,
+            "total": total,
+            "isLast": is_last
+        }))
+    }
+
+    fn cached_project_keys(storage: &SqliteStorage, tenant: &TenantKey) -> Vec<String> {
+        let mut keys: Vec<String> = storage
+            .list_projects(tenant)
+            .expect("projects")
+            .into_iter()
+            .map(|p| p.key.as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn project_missing_from_a_complete_listing_is_evicted_and_a_failed_one_evicts_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accountId": LIVE_ACCOUNT,
+                "displayName": "Live Developer"
+            })))
+            .mount(&server)
+            .await;
+        mount_project_listing(
+            &server,
+            0,
+            listing(&[("10001", "ARCH"), ("10002", "OPS")], 2, true),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [{
+                    "id": "60001",
+                    "key": "OPS-1",
+                    "fields": {
+                        "summary": "Rotate the quarantined certificates",
+                        "project": { "id": "10002", "key": "OPS" },
+                        "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                        "issuetype": { "id": "10", "name": "Task", "subtask": false },
+                        "labels": []
+                    }
+                }],
+                "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        svc.sync_project_now(&ProjectKey::new("OPS"), false)
+            .await
+            .expect("sync OPS");
+        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
+        let ops_issue = IssueKey::new("OPS-1");
+        let quarantined = |storage: &SqliteStorage| {
+            storage
+                .search_fts(&tenant, "\"quarantined\"", &SearchFilter::default(), 10)
+                .expect("fts")
+                .len()
+        };
+        assert_eq!(quarantined(&storage), 1);
+
+        // The second page of the listing fails: OPS's absence proves nothing.
+        server.reset().await;
+        mount_project_listing(&server, 0, listing(&[("10001", "ARCH")], 2, false)).await;
+        mount_project_listing(&server, 1, ResponseTemplate::new(404)).await;
+        let _ = svc.list_projects().await;
+        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &ops_issue)
+                .expect("read")
+                .is_some()
+        );
+
+        // A complete listing without OPS evicts it with its issues and search entries.
+        server.reset().await;
+        mount_project_listing(&server, 0, listing(&[("10001", "ARCH")], 1, true)).await;
+        let listed = svc.list_projects().await.expect("projects");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH"]);
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &ops_issue)
+                .expect("read")
+                .is_none()
+        );
+        assert_eq!(quarantined(&storage), 0);
+    }
+
+    // ---------------------------------------------------------------------
     // Offline issue lists honour their filters and sort (issue #7)
     // ---------------------------------------------------------------------
 

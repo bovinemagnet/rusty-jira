@@ -22,6 +22,18 @@ use tracing::{debug, info, warn};
 /// server clock granularity and indexing lag.
 const WATERMARK_OVERLAP_MINS: i64 = 5;
 
+/// Days after which an incremental project sync also runs a complete membership scan, to
+/// evict issues deleted or moved out since the last one (ADR-008).
+pub const RECONCILE_INTERVAL_DAYS: i64 = 7;
+
+/// Bounds the pages one traversal fetches, for memory and work per cycle.
+const MAX_PAGES_PER_SYNC: usize = 200;
+
+/// Issues asked for per page of a membership scan. Jira returns the most issues per page
+/// when only the ID is requested, and may return fewer than asked; pagination follows its
+/// token either way.
+const MEMBERSHIP_PAGE_SIZE: u32 = 1000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct SyncOptions {
     pub sync_comments: bool,
@@ -48,7 +60,9 @@ impl SyncCoordinator {
         Self { storage }
     }
 
-    /// Syncs all accessible projects for the tenant.
+    /// Syncs all accessible projects for the tenant. When the listing is complete, cached
+    /// projects missing from it are evicted with their issues and related data; a failed or
+    /// partial listing evicts nothing.
     pub async fn sync_projects(
         &self,
         tenant: &TenantKey,
@@ -58,6 +72,8 @@ impl SyncCoordinator {
     ) -> Result<Vec<Project>, JiraError> {
         let mut all = Vec::new();
         let mut start_at = 0u32;
+        let mut reached_last_page = false;
+        let mut reported_total = None;
 
         loop {
             if cancel.is_cancelled() {
@@ -73,13 +89,36 @@ impl SyncCoordinator {
                 .await?;
             let count = page.projects.len() as u32;
             all.extend(page.projects);
-            if page.is_last || count == 0 {
+            reported_total = page.total.or(reported_total);
+            if page.is_last {
+                reached_last_page = true;
+                break;
+            }
+            if count == 0 {
                 break;
             }
             start_at = start_at.saturating_add(count);
         }
 
         self.storage.upsert_projects(tenant, policy, &all)?;
+
+        // Absence is proof of removal only when the server marked the last page and the
+        // listing holds as many projects as any total it reported. Anything less, such as
+        // an empty page that was not marked last, is inconclusive.
+        let distinct = all.iter().map(|p| &p.id).collect::<HashSet<_>>().len();
+        let complete =
+            reached_last_page && reported_total.is_none_or(|total| distinct == total as usize);
+        if complete {
+            let evicted = self.storage.evict_projects_missing_from(tenant, &all)?;
+            if evicted > 0 {
+                info!(evicted, "evicted projects no longer listed by Jira");
+            }
+        } else {
+            warn!(
+                listed = distinct,
+                "project listing incomplete; no projects evicted"
+            );
+        }
         Ok(all)
     }
 
@@ -129,7 +168,6 @@ impl SyncCoordinator {
         let mut pages_fetched = 0usize;
         // Set when the page cap stops the traversal while the server still had more pages.
         let mut truncated = false;
-        const MAX_PAGES_PER_SYNC: usize = 200; // bounded memory/work per cycle
 
         let traverse_result: Result<(), JiraError> = async {
             loop {
@@ -191,11 +229,42 @@ impl SyncCoordinator {
             return Err(err);
         }
 
-        // Only reconcile and evict missing issues on a COMPLETE non-incremental traversal
-        // (PRD Section 9: never treat incomplete or failed scans as deletion proof).
+        // Only reconcile and evict missing issues on a COMPLETE membership traversal (PRD
+        // Section 9: never treat incomplete or failed scans as deletion proof). A full scan is
+        // one; an incremental run adds a key-only scan of the project once the last
+        // reconcile is RECONCILE_INTERVAL_DAYS old, or was never recorded.
+        let reconcile_due = use_incremental
+            && !truncated
+            && self
+                .storage
+                .last_reconciled_at(tenant, &scope)?
+                .is_none_or(|at| sync_started_at - at >= Duration::days(RECONCILE_INTERVAL_DAYS));
+        let mut reconciled = false;
         let issues_evicted = if !use_incremental && !truncated {
+            reconciled = true;
             self.storage
                 .reconcile_project_membership(tenant, project_key, &seen_ids)?
+        } else if reconcile_due {
+            match self.scan_membership(project_key, gateway, cancel).await {
+                Ok(Some(live_ids)) => {
+                    reconciled = true;
+                    self.storage
+                        .reconcile_project_membership(tenant, project_key, &live_ids)?
+                }
+                Ok(None) => {
+                    warn!(scope = %scope, "membership scan stopped at the page cap; nothing evicted");
+                    0
+                }
+                Err(JiraError::Cancelled) => {
+                    debug!(scope = %scope, "membership scan cancelled; checkpoint unchanged");
+                    return Err(JiraError::Cancelled);
+                }
+                // The delta itself is committed; the reconcile stays due and runs next time.
+                Err(err) => {
+                    warn!(scope = %scope, error = %err, "membership scan failed; nothing evicted");
+                    0
+                }
+            }
         } else {
             0
         };
@@ -274,6 +343,10 @@ impl SyncCoordinator {
         };
         if keeps_checkpoint {
             self.storage.upsert_sync_state(tenant, &new_state)?;
+            if reconciled {
+                self.storage
+                    .record_reconciled_at(tenant, &scope, sync_started_at)?;
+            }
         }
 
         info!(
@@ -292,6 +365,40 @@ impl SyncCoordinator {
             issues_evicted,
             completed_at,
         })
+    }
+
+    /// Lists the IDs of every issue in a project on the server, requesting nothing else.
+    /// Returns `None` when the page cap stops the scan first: an incomplete membership is no
+    /// proof of deletion. The sparse results are never stored.
+    async fn scan_membership(
+        &self,
+        project_key: &ProjectKey,
+        gateway: &Arc<dyn JiraGateway>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<HashSet<IssueId>>, JiraError> {
+        // Key order keeps pages stable while issues are updated during the scan.
+        let jql = JqlBuilder::new()
+            .project(project_key)
+            .order_by(SortField::Key, SortDirection::Asc)
+            .build();
+        let mut live_ids = HashSet::new();
+        let mut next_token: Option<String> = None;
+        for _ in 0..MAX_PAGES_PER_SYNC {
+            if cancel.is_cancelled() {
+                return Err(JiraError::Cancelled);
+            }
+            let mut query = IssueQuery::for_jql(jql.clone());
+            query.fields = vec!["id".into()];
+            query.max_results = MEMBERSHIP_PAGE_SIZE;
+            query.next_page_token = next_token.take();
+            let page = gateway.search(query).await?;
+            live_ids.extend(page.issues.into_iter().map(|issue| issue.id));
+            if page.is_last || page.next_page_token.is_none() {
+                return Ok(Some(live_ids));
+            }
+            next_token = page.next_page_token;
+        }
+        Ok(None)
     }
 
     /// Reads every cached issue of a project, page by page, for a full comment backfill.

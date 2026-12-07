@@ -97,6 +97,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   issue and comment counts. Offline releases and hierarchy views show when their issues were
   fetched instead of the current time, and report that nothing is cached when that is the case
   ([#18](https://github.com/bovinemagnet/rusty-jira/issues/18)).
+- Projects and issues removed from Jira, or that the user can no longer see, no longer stay in
+  the cache. A complete project listing evicts the cached projects it lacks, with their issues,
+  comments, search entries, sync records, recent issues and favourites. A listing counts as
+  complete only when Jira marks its last page and it holds as many projects as the total Jira
+  reported. An incremental project sync now also runs a key-only scan of the whole project when
+  the last complete scan is 7 days old or was never recorded, and evicts issues it does not
+  list, with their recents and favourites. A failed, cancelled or capped scan evicts nothing and
+  is tried again on the next sync. Drafts of evicted issues are kept, and evicted content is
+  scrubbed from the database files
+  ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
 
 ### Security
 
