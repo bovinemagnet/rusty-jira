@@ -1074,9 +1074,12 @@ impl SqliteStorage {
                     let last_error: Option<String> = r.get(2)?;
                     let completed_at: Option<String> = r.get(3)?;
                     let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
+                    // A row from a sync under `FullSelectedProjects` stays complete after a
+                    // move to a lower policy purges the comments, so only that policy counts it.
                     let st = if last_error.is_some() {
                         ProjectIndexState::SyncFailed
-                    } else if comments_complete == 0 {
+                    } else if comments_complete == 0 || policy != CachePolicy::FullSelectedProjects
+                    {
                         ProjectIndexState::CommentsPartial
                     } else {
                         ProjectIndexState::Complete

@@ -1216,7 +1216,13 @@ impl WorkspaceService {
     }
 
     pub async fn list_recent_issues(&self, limit: usize) -> Result<Vec<RecentIssue>, JiraError> {
-        let tenant = self.active_tenant().await;
+        let (tenant, policy, offline, allow_offline, _) = self.session_parts().await;
+        // Recents hold cached issue keys and summaries, so they follow the cache-read rule.
+        if offline && !cached_reads_allowed(policy, allow_offline, true) {
+            return Err(JiraError::Offline {
+                operation: "list recent issues (offline reads disabled by policy)".into(),
+            });
+        }
         self.storage.list_recent_issues(&tenant, limit)
     }
 
@@ -2433,6 +2439,53 @@ mod tests {
             Err(JiraError::Offline { .. }) => {}
             other => panic!("content search must be refused offline: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn no_project_reports_complete_comments_after_lowering_to_metadata_only() {
+        let (svc, _, _) = full_content_demo_service().await;
+        let before = svc.index_coverage().await.expect("coverage");
+        assert!(
+            before
+                .project_states
+                .iter()
+                .any(|(_, st)| *st == ProjectIndexState::Complete),
+            "the seeded Full demo starts with complete comment coverage"
+        );
+
+        svc.update_cache_config(CacheConfig::default())
+            .await
+            .expect("lower to MetadataOnly");
+        let after = svc.index_coverage().await.expect("coverage");
+        assert!(!after.comments_complete);
+        assert!(
+            after
+                .project_states
+                .iter()
+                .all(|(_, st)| *st != ProjectIndexState::Complete),
+            "MetadataOnly purged the comments: {:?}",
+            after.project_states
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_recent_issues_are_refused_when_offline_reads_are_disallowed() {
+        let (svc, _, _) = demo_service().await;
+        svc.load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("view an issue");
+        assert!(
+            !svc.list_recent_issues(10)
+                .await
+                .expect("recents")
+                .is_empty()
+        );
+        disallow_offline_reads(&svc, CachePolicy::MetadataOnly).await;
+        svc.set_offline(true).await;
+        assert!(matches!(
+            svc.list_recent_issues(10).await,
+            Err(JiraError::Offline { .. })
+        ));
     }
 
     #[tokio::test]
