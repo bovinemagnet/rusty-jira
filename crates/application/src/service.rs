@@ -34,6 +34,24 @@ pub struct IssueDetailBundle {
 /// Upper bound on comment pages read for one issue detail.
 const MAX_COMMENT_PAGES: usize = 50;
 
+/// Issues asked for per page of a project snapshot (Releases, Hierarchy). Jira may return
+/// fewer; the snapshot follows its token either way.
+const PROJECT_SNAPSHOT_PAGE_SIZE: u32 = 100;
+/// Upper bound on pages read for one project snapshot, and with the page size on the cached
+/// issues read offline.
+const MAX_PROJECT_SNAPSHOT_PAGES: usize = 50;
+
+/// A project's issues as read for Releases or Hierarchy.
+#[derive(Debug, Clone)]
+pub struct ProjectIssueSnapshot {
+    pub issues: Vec<Issue>,
+    /// When the issues were read from Jira, or offline the oldest stored fetch time.
+    pub fetched_at: chrono::DateTime<Utc>,
+    /// False when the read stopped at its bound before the end of the project, so `issues`
+    /// holds only part of it.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
     pub site: AccountSite,
@@ -621,12 +639,22 @@ impl WorkspaceService {
         &self,
         project_key: &ProjectKey,
     ) -> Result<(Vec<ProjectVersion>, Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
+        let (versions, snapshot) = self.load_project_releases(project_key).await?;
+        Ok((versions, snapshot.issues, snapshot.fetched_at))
+    }
+
+    /// Loads project fix versions and the project's issues for the Releases screen (§2.4).
+    /// Offline, there are no versions and the issues come from the cache.
+    pub async fn load_project_releases(
+        &self,
+        project_key: &ProjectKey,
+    ) -> Result<(Vec<ProjectVersion>, ProjectIssueSnapshot), JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
             let operation = format!("load versions for {project_key}");
-            let (cached, as_of) =
+            let snapshot =
                 self.cached_project_issues(&tenant, project_key, policy, allow_offline, operation)?;
-            return Ok((Vec::new(), cached, as_of));
+            return Ok((Vec::new(), snapshot));
         }
 
         let versions = gateway.versions(project_key).await?;
@@ -634,11 +662,10 @@ impl WorkspaceService {
             .project(project_key)
             .order_by(SortField::Updated, SortDirection::Desc)
             .build();
-        let mut query = IssueQuery::for_jql(jql);
-        query.max_results = 200;
-        let page = gateway.search(query).await?;
-        let _ = self.storage.upsert_issues(&tenant, policy, &page.issues);
-        Ok((versions, page.issues, Utc::now()))
+        let snapshot = self
+            .read_project_snapshot(&tenant, policy, gateway.as_ref(), jql)
+            .await?;
+        Ok((versions, snapshot))
     }
 
     /// Loads all issues in a project (bounded) for the Epic Hierarchy tree & graph (§2.5).
@@ -646,6 +673,16 @@ impl WorkspaceService {
         &self,
         project_key: &ProjectKey,
     ) -> Result<(Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
+        let snapshot = self.load_project_hierarchy(project_key).await?;
+        Ok((snapshot.issues, snapshot.fetched_at))
+    }
+
+    /// Loads a project's issues for the Epic Hierarchy tree and graph (§2.5), from the cache
+    /// when offline.
+    pub async fn load_project_hierarchy(
+        &self,
+        project_key: &ProjectKey,
+    ) -> Result<ProjectIssueSnapshot, JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
             let operation = format!("load hierarchy for {project_key}");
@@ -661,14 +698,47 @@ impl WorkspaceService {
             .project(project_key)
             .order_by(SortField::Key, SortDirection::Asc)
             .build();
-        let mut query = IssueQuery::for_jql(jql);
-        query.max_results = 200;
-        let page = gateway.search(query).await?;
-        let _ = self.storage.upsert_issues(&tenant, policy, &page.issues);
-        Ok((page.issues, Utc::now()))
+        self.read_project_snapshot(&tenant, policy, gateway.as_ref(), jql)
+            .await
     }
 
-    /// Offline, the cached issues of a project (bounded) with the time they were fetched.
+    /// Reads every page of `jql` from Jira, following its token, and caches each page as it
+    /// arrives. Stops after [`MAX_PROJECT_SNAPSHOT_PAGES`] and then reports the snapshot as
+    /// incomplete.
+    async fn read_project_snapshot(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        gateway: &dyn JiraGateway,
+        jql: String,
+    ) -> Result<ProjectIssueSnapshot, JiraError> {
+        let mut issues = Vec::new();
+        let mut next_page_token = None;
+        for _ in 0..MAX_PROJECT_SNAPSHOT_PAGES {
+            let mut query = IssueQuery::for_jql(jql.clone());
+            query.max_results = PROJECT_SNAPSHOT_PAGE_SIZE;
+            query.next_page_token = next_page_token.take();
+            let page = gateway.search(query).await?;
+            let _ = self.storage.upsert_issues(tenant, policy, &page.issues);
+            issues.extend(page.issues);
+            if page.is_last || page.next_page_token.is_none() {
+                return Ok(ProjectIssueSnapshot {
+                    issues,
+                    fetched_at: Utc::now(),
+                    complete: true,
+                });
+            }
+            next_page_token = page.next_page_token;
+        }
+        Ok(ProjectIssueSnapshot {
+            issues,
+            fetched_at: Utc::now(),
+            complete: false,
+        })
+    }
+
+    /// Offline, the cached issues of a project (bounded, and marked incomplete when more are
+    /// cached) with the oldest time they were fetched.
     /// Refused as `operation` when the policy disallows cached reads or nothing is cached,
     /// as there is then no stored time to report.
     fn cached_project_issues(
@@ -678,15 +748,23 @@ impl WorkspaceService {
         policy: CachePolicy,
         allow_offline: bool,
         operation: String,
-    ) -> Result<(Vec<Issue>, chrono::DateTime<Utc>), JiraError> {
+    ) -> Result<ProjectIssueSnapshot, JiraError> {
         if !cached_reads_allowed(policy, allow_offline, true) {
             return Err(JiraError::Offline { operation });
         }
-        let cached = self
+        // One row past the bound tells whether the cache holds more than is shown.
+        let limit = MAX_PROJECT_SNAPSHOT_PAGES * PROJECT_SNAPSHOT_PAGE_SIZE as usize;
+        let mut cached = self
             .storage
-            .list_issues(tenant, Some(project_key), None, 500, 0)?;
+            .list_issues(tenant, Some(project_key), None, limit + 1, 0)?;
+        let complete = cached.len() <= limit;
+        cached.truncate(limit);
         match cached_as_of(&cached) {
-            Some(as_of) => Ok((cached, as_of)),
+            Some(as_of) => Ok(ProjectIssueSnapshot {
+                issues: cached,
+                fetched_at: as_of,
+                complete,
+            }),
             None => Err(JiraError::Offline {
                 operation: format!("{operation} (nothing cached)"),
             }),
@@ -1731,7 +1809,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use std::time::Duration;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const LIVE_ACCOUNT: &str = "acc-live";
@@ -2925,6 +3003,143 @@ mod tests {
             .await
             .expect("sync after raise");
         assert!(last_sync_was_full(&server).await);
+    }
+
+    fn project_issue_json(n: usize) -> Value {
+        let mut issue = live_issue_json();
+        issue["id"] = json!(format!("{}", 60_000 + n));
+        issue["key"] = json!(format!("ARCH-{n}"));
+        issue
+    }
+
+    /// Serves the ARCH versions and, for issue searches, a first page whose token leads to a
+    /// second, last page.
+    async fn mount_two_issue_pages(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/ARCH/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_partial_json(json!({ "nextPageToken": "page-2" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [project_issue_json(2)],
+                "isLast": true
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [project_issue_json(1)],
+                "nextPageToken": "page-2",
+                "isLast": false
+            })))
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn releases_and_hierarchy_follow_every_page_of_project_issues() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_two_issue_pages(&server).await;
+        let arch = ProjectKey::new("ARCH");
+
+        let (_, issues, _) = svc.load_project_versions(&arch).await.expect("releases");
+        assert_eq!(key_set(&issues), vec!["ARCH-1", "ARCH-2"]);
+        let (_, snapshot) = svc.load_project_releases(&arch).await.expect("releases");
+        assert_eq!(snapshot.issues.len(), 2);
+        assert!(snapshot.complete);
+
+        let (issues, _) = svc
+            .load_project_hierarchy_issues(&arch)
+            .await
+            .expect("hierarchy");
+        assert_eq!(key_set(&issues), vec!["ARCH-1", "ARCH-2"]);
+        let snapshot = svc.load_project_hierarchy(&arch).await.expect("hierarchy");
+        assert_eq!(snapshot.issues.len(), 2);
+        assert!(snapshot.complete);
+    }
+
+    #[tokio::test]
+    async fn releases_and_hierarchy_report_a_project_cut_off_at_the_page_cap() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/ARCH/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        // A search that always has another page.
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [project_issue_json(1)],
+                "nextPageToken": "more",
+                "isLast": false
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let arch = ProjectKey::new("ARCH");
+        let searches = || async {
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.url.path().ends_with("/search/jql"))
+                .count()
+        };
+
+        let before = searches().await;
+        let (_, snapshot) = svc.load_project_releases(&arch).await.expect("releases");
+        assert!(!snapshot.complete, "the cut-off is reported");
+        assert_eq!(searches().await - before, MAX_PROJECT_SNAPSHOT_PAGES);
+
+        let before = searches().await;
+        let snapshot = svc.load_project_hierarchy(&arch).await.expect("hierarchy");
+        assert!(!snapshot.complete);
+        assert_eq!(searches().await - before, MAX_PROJECT_SNAPSHOT_PAGES);
+    }
+
+    #[tokio::test]
+    async fn offline_releases_and_hierarchy_read_past_500_cached_issues_and_report_the_cap() {
+        let (svc, storage, _) = demo_service().await;
+        let tenant = svc.active_tenant().await;
+        let template = DemoJiraGateway::seeded()
+            .issue("ARCH-124")
+            .await
+            .expect("demo issue");
+        let cap = MAX_PROJECT_SNAPSHOT_PAGES * PROJECT_SNAPSHOT_PAGE_SIZE as usize;
+        let cached: Vec<Issue> = (1..=cap + 1)
+            .map(|n| {
+                let mut issue = template.clone();
+                issue.key = IssueKey::new(format!("BIG-{n}"));
+                issue.id = IssueId::new(format!("big-{n}"));
+                issue.project_key = ProjectKey::new("BIG");
+                issue
+            })
+            .collect();
+        storage
+            .upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .expect("cache");
+        svc.set_offline(true).await;
+        let big = ProjectKey::new("BIG");
+
+        let (_, issues, _) = svc.load_project_versions(&big).await.expect("releases");
+        assert_eq!(issues.len(), cap, "more than 500 cached issues are read");
+        let (_, snapshot) = svc.load_project_releases(&big).await.expect("releases");
+        assert!(!snapshot.complete, "one more is cached than is shown");
+        let snapshot = svc.load_project_hierarchy(&big).await.expect("hierarchy");
+        assert_eq!(snapshot.issues.len(), cap);
+        assert!(!snapshot.complete);
     }
 
     #[tokio::test]
