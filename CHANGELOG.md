@@ -21,6 +21,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   JQL, live content search, and sorting by priority or status) say that they need a connection
   and show no issues, instead of an unfiltered list
   ([#7](https://github.com/bovinemagnet/rusty-jira/issues/7)).
+- The `MetadataOnly` cache policy now keeps no issue content. Switching to it from
+  `FullSelectedProjects`, or reconnecting a site with it, removes cached descriptions, custom
+  fields, comments and their search entries in one step, while projects and issue metadata (key,
+  summary, status, assignee and so on) stay. Later syncs no longer keep an old description or
+  store custom fields or comments, and content search no longer returns description or comment
+  matches under this policy. Key and summary entries stay searchable. Drafts are unchanged
+  ([#17](https://github.com/bovinemagnet/rusty-jira/issues/17)).
 
 ## [0.0.1] - 2026-12-07
 

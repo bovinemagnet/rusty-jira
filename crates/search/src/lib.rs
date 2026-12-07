@@ -233,7 +233,7 @@ impl SearchService {
         let limit = if filter.limit == 0 { 50 } else { filter.limit };
         let raw_fetch = (limit + filter.offset).saturating_mul(4).max(100);
 
-        let raw_matches = if filter.literal_substring {
+        let mut raw_matches = if filter.literal_substring {
             self.storage
                 .search_literal(tenant, trimmed, filter, raw_fetch)?
         } else if let Some(fts_expr) = sanitize_fts_query(trimmed) {
@@ -251,6 +251,16 @@ impl SearchService {
             self.storage
                 .search_literal(tenant, trimmed, filter, raw_fetch)?
         };
+        if cache_config.policy == CachePolicy::MetadataOnly {
+            // ADR-004: MetadataOnly keeps no descriptions or comments, so never serve them,
+            // even if an index entry from a fuller policy has not been purged yet.
+            raw_matches.retain(|m| {
+                matches!(
+                    m.source_type,
+                    SearchFieldKind::Key | SearchFieldKind::Summary
+                )
+            });
+        }
 
         let grouped = group_and_rank(raw_matches, trimmed);
         let total_matched = grouped.len();

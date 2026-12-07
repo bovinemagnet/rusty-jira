@@ -570,6 +570,8 @@ impl SqliteStorage {
 
     /// Replaces the cached comments for an issue when a full comment scan completes,
     /// ensuring deleted server comments are evicted from both `comments` and `search_fts`.
+    /// Under `MetadataOnly` nothing is stored, but comments cached under a fuller policy
+    /// are still evicted.
     pub fn replace_issue_comments(
         &self,
         tenant: &TenantKey,
@@ -579,9 +581,10 @@ impl SqliteStorage {
         project_key: &ProjectKey,
         comments: &[Comment],
     ) -> Result<(), JiraError> {
-        if policy != CachePolicy::FullSelectedProjects {
+        if policy == CachePolicy::Disabled {
             return Ok(());
         }
+        let stores_comments = policy == CachePolicy::FullSelectedProjects;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
@@ -599,8 +602,10 @@ impl SqliteStorage {
         )
         .map_err(|e| JiraError::Storage(e.to_string()))?;
 
-        for c in comments {
-            upsert_comment_tx(&tx, tenant, issue_key, project_key, c)?;
+        if stores_comments {
+            for c in comments {
+                upsert_comment_tx(&tx, tenant, issue_key, project_key, c)?;
+            }
         }
 
         tx.execute(
@@ -626,14 +631,34 @@ impl SqliteStorage {
         project_key: &ProjectKey,
         comment: &Comment,
     ) -> Result<(), JiraError> {
-        if policy != CachePolicy::FullSelectedProjects {
+        if policy == CachePolicy::Disabled {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
-        upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
+        if policy == CachePolicy::FullSelectedProjects {
+            upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
+        } else {
+            // MetadataOnly stores no comments; evict any copy cached under a fuller policy.
+            delete_search_doc_tx(
+                &tx,
+                tenant,
+                comment.issue_id.as_str(),
+                SearchFieldKind::Comment,
+                comment.id.as_str(),
+            )?;
+            tx.execute(
+                "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND comment_id = ?3",
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    comment.id.as_str()
+                ],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        }
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -1348,6 +1373,64 @@ impl SqliteStorage {
     // Explicit Sign-Out / Cache Purge (FR-15, PRD Section 12)
     // -------------------------------------------------------------------------
 
+    /// Purges the issue content that `MetadataOnly` does not allow (ADR-004) for the
+    /// given tenant in one transaction: descriptions, custom fields, comments and their
+    /// search entries. Projects, issue metadata (key, summary, status, assignee and so
+    /// on), their key and summary index entries, drafts and sync checkpoints remain.
+    pub fn purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let content_kinds = params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            SearchFieldKind::Description.as_str(),
+            SearchFieldKind::Comment.as_str(),
+        ];
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT doc_id, extracted_text FROM search_documents
+                     WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let docs: Vec<(i64, String)> = stmt
+                .query_map(content_kinds, |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| JiraError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            for (doc_id, text) in docs {
+                tx.execute(
+                    "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+                    params![doc_id, text],
+                )
+                .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM search_documents
+             WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
+            content_kinds,
+        )
+        .map_err(|e| JiraError::Storage(format!("purge search_documents: {e}")))?;
+        tx.execute(
+            "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        )
+        .map_err(|e| JiraError::Storage(format!("purge comments: {e}")))?;
+        tx.execute(
+            "UPDATE issues SET description_adf_json = NULL, custom_fields_json = '{}'
+             WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        )
+        .map_err(|e| JiraError::Storage(format!("purge issue content: {e}")))?;
+
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     /// Purges all cached issues, comments, FTS5 entries, drafts, sync checkpoints,
     /// and optionally the account/site record itself for the given tenant.
     pub fn purge_tenant(
@@ -1430,9 +1513,10 @@ fn upsert_issue_tx(
     issue: &Issue,
 ) -> Result<(), JiraError> {
     // Every full-content fetch requests `description`, so under FullSelectedProjects a
-    // missing description means it was cleared on the server. Other policies withhold it,
-    // so the cached value is left untouched.
-    let stores_description = policy == CachePolicy::FullSelectedProjects;
+    // missing description means it was cleared on the server. Other policies never keep
+    // issue content (ADR-004), so any description or custom fields cached under a fuller
+    // policy are dropped rather than preserved.
+    let stores_content = policy == CachePolicy::FullSelectedProjects;
     let description_json = match policy {
         CachePolicy::FullSelectedProjects => issue
             .description_adf
@@ -1467,8 +1551,12 @@ fn upsert_issue_tx(
         serde_json::to_string(&issue.labels).map_err(|e| JiraError::Storage(e.to_string()))?;
     let fix_versions_json = serde_json::to_string(&issue.fix_versions)
         .map_err(|e| JiraError::Storage(e.to_string()))?;
-    let custom_fields_json = serde_json::to_string(&issue.custom_fields)
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let custom_fields_json = if stores_content {
+        serde_json::to_string(&issue.custom_fields)
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+    } else {
+        "{}".to_owned()
+    };
     let links_json =
         serde_json::to_string(&issue.links).map_err(|e| JiraError::Storage(e.to_string()))?;
     let capabilities_json = serde_json::to_string(&issue.capabilities)
@@ -1493,10 +1581,7 @@ fn upsert_issue_tx(
             project_id = excluded.project_id,
             project_key = excluded.project_key,
             summary = excluded.summary,
-            description_adf_json = CASE WHEN ?28
-                THEN excluded.description_adf_json
-                ELSE COALESCE(excluded.description_adf_json, issues.description_adf_json)
-            END,
+            description_adf_json = excluded.description_adf_json,
             status_id = excluded.status_id,
             status_name = excluded.status_name,
             status_category = excluded.status_category,
@@ -1543,7 +1628,6 @@ fn upsert_issue_tx(
             issue.comment_count as i64,
             capabilities_json,
             fix_versions_json,
-            stores_description,
         ],
     )
     .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
@@ -1575,36 +1659,39 @@ fn upsert_issue_tx(
         &issue.summary,
     )?;
 
-    if stores_description {
-        let extracted = issue
+    let extracted = if stores_content {
+        issue
             .description_adf
             .as_ref()
             .and_then(|desc_val| AdfDocument::from_value(desc_val.clone()).ok())
             .map(|doc| doc.extract_plain_text())
-            .unwrap_or_default();
-        if extracted.is_empty() {
-            // The stored description no longer has text; drop any stale index entry.
-            delete_search_doc_tx(
-                tx,
-                tenant,
-                issue.id.as_str(),
-                SearchFieldKind::Description,
-                issue.id.as_str(),
-            )?;
-        } else {
-            upsert_search_doc_tx(
-                tx,
-                tenant,
-                issue.id.as_str(),
-                issue.key.as_str(),
-                issue.project_key.as_str(),
-                SearchFieldKind::Description,
-                issue.id.as_str(),
-                None,
-                &updated_str,
-                &extracted,
-            )?;
-        }
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if extracted.is_empty() {
+        // No description text is stored (cleared on the server or withheld by policy);
+        // drop any stale index entry.
+        delete_search_doc_tx(
+            tx,
+            tenant,
+            issue.id.as_str(),
+            SearchFieldKind::Description,
+            issue.id.as_str(),
+        )?;
+    } else {
+        upsert_search_doc_tx(
+            tx,
+            tenant,
+            issue.id.as_str(),
+            issue.key.as_str(),
+            issue.project_key.as_str(),
+            SearchFieldKind::Description,
+            issue.id.as_str(),
+            None,
+            &updated_str,
+            &extracted,
+        )?;
     }
 
     Ok(())

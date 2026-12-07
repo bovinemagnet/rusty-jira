@@ -444,6 +444,74 @@ fn disabled_policy_never_returns_cached_hits() {
 }
 
 #[test]
+fn metadata_only_policy_never_returns_description_or_comment_hits() {
+    // Content indexed under a fuller policy must not be served once the policy is
+    // MetadataOnly, even before any purge has run.
+    let fx = fixture(&[issue(
+        "1",
+        "ARCH-1",
+        "Visible headline",
+        Some("confidential rollout"),
+    )]);
+    let i = issue("1", "ARCH-1", "", None);
+    fx.storage
+        .replace_issue_comments(
+            &fx.tenant,
+            CachePolicy::FullSelectedProjects,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[Comment {
+                id: CommentId::new("c-1"),
+                issue_id: i.id.clone(),
+                author: UserRef {
+                    account_id: UserAccountId::new("u-1"),
+                    display_name: "Alice".into(),
+                    email_address: None,
+                    avatar_url: None,
+                },
+                body_adf: AdfDocument::from_plain_text("private remark").into_value(),
+                created_at: ts("2026-02-02T00:00:00Z"),
+                updated_at: ts("2026-02-02T00:00:00Z"),
+                fetched_at: ts("2026-02-02T00:00:00Z"),
+            }],
+        )
+        .expect("comments");
+    let cfg = CacheConfig {
+        policy: CachePolicy::MetadataOnly,
+        ..CacheConfig::default()
+    };
+    let run = |query: &str, literal: bool| {
+        let filter = SearchFilter {
+            literal_substring: literal,
+            ..SearchFilter::default()
+        };
+        fx.service
+            .local_content_search(&fx.tenant, query, &filter, &cfg)
+            .expect("search")
+    };
+
+    for literal in [false, true] {
+        for query in ["confidential", "private"] {
+            let resp = run(query, literal);
+            assert!(
+                resp.hits.is_empty(),
+                "{query} (literal: {literal}) must not match withheld content"
+            );
+            assert_eq!(resp.total_matched, 0);
+        }
+        let summary = run("headline", literal);
+        assert_eq!(keys(&summary), vec!["ARCH-1"]);
+        assert!(
+            summary.hits[0]
+                .excerpts
+                .iter()
+                .all(|e| matches!(e.field, SearchFieldKind::Key | SearchFieldKind::Summary))
+        );
+    }
+}
+
+#[test]
 fn freshness_is_stale_until_a_sync_completes_within_max_age() {
     let fx = fixture(&[issue("1", "ARCH-1", "Freshness", None)]);
     assert!(search(&fx, "Freshness", &SearchFilter::default()).stale);
