@@ -406,6 +406,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RawValue` could get past the nesting-depth limit and overflow the stack. Rusty Jira does not
   use `RawValue`, but it parses untrusted Jira responses
   ([#88](https://github.com/bovinemagnet/rusty-jira/issues/88)).
+- The optional Rovo MCP support, still a stub, now enforces its trust boundary before any
+  AI-proposed write can be applied ([#93](https://github.com/bovinemagnet/rusty-jira/issues/93)):
+  - An AI-proposed change can no longer be altered after it is built. It records the site it was
+    proposed for, and approving or applying it is refused on another site, or when Jira returns
+    the issue from another site or under another key.
+  - Ticket text and tool output passed to an AI model are encoded, so no spelling of the closing
+    tag, such as `</UNTRUSTED_DATA>` or `</untrusted_data >`, can end the untrusted-data wrapper,
+    and the content cannot open a tag of its own.
+  - Only the documented endpoint, `https://mcp.atlassian.com/v2/mcp`, is accepted; tests can use
+    others.
+  - MCP settings are kept for each account and site, so enabling MCP or changing its allowlist on
+    one site no longer applies to the others. Signing out removes them.
 
 ## [0.0.1] - 2026-12-07
 

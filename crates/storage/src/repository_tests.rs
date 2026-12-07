@@ -2682,6 +2682,54 @@ fn preferences_default_until_saved() {
 }
 
 #[test]
+fn mcp_settings_are_kept_per_tenant() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let a = tenant(&storage, "acc-a", "site-1");
+    let other_site = tenant(&storage, "acc-a", "site-2");
+    let other_account = tenant(&storage, "acc-b", "site-1");
+    assert_eq!(storage.load_mcp_settings(&a).expect("load"), None);
+
+    storage
+        .save_mcp_settings(&a, r#"{"enabled":true}"#)
+        .expect("save");
+    assert_eq!(
+        storage.load_mcp_settings(&a).expect("load").as_deref(),
+        Some(r#"{"enabled":true}"#)
+    );
+    for t in [&other_site, &other_account] {
+        assert_eq!(storage.load_mcp_settings(t).expect("load"), None, "{t:?}");
+    }
+
+    storage
+        .save_mcp_settings(&a, r#"{"enabled":false}"#)
+        .expect("replace");
+    assert_eq!(
+        storage.load_mcp_settings(&a).expect("load").as_deref(),
+        Some(r#"{"enabled":false}"#)
+    );
+}
+
+#[test]
+fn sign_out_removes_only_that_tenants_mcp_settings() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let a = tenant(&storage, "acc-a", "site-1");
+    let b = tenant(&storage, "acc-a", "site-2");
+    for t in [&a, &b] {
+        storage
+            .save_mcp_settings(t, r#"{"enabled":true}"#)
+            .expect("save");
+    }
+
+    // A cache purge, as when the cache policy is lowered to Disabled, is not a sign-out.
+    storage.purge_tenant(&a, false).expect("purge cache");
+    assert!(storage.load_mcp_settings(&a).expect("load").is_some());
+
+    storage.purge_tenant(&a, true).expect("purge account");
+    assert_eq!(storage.load_mcp_settings(&a).expect("load"), None);
+    assert!(storage.load_mcp_settings(&b).expect("load").is_some());
+}
+
+#[test]
 fn account_site_upsert_updates_in_place() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let mut s = site("acc", "site");
