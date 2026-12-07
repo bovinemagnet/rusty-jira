@@ -142,9 +142,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#44](https://github.com/bovinemagnet/rusty-jira/issues/44)).
 - Connecting a new site no longer gives it the active site's cache policy. A new site starts
   from the default, `MetadataOnly`, and reconnecting a site keeps the policy stored for it,
-  unless a policy is picked in Settings before connecting. A policy picked for one site is not
-  used for the next. If the cache settings fail to load, Settings starts at the default rather
-  than `FullSelectedProjects`
+  unless a policy is picked in Settings before connecting. A pick lasts until the workspace
+  changes site. If the cache settings fail to load, Settings starts at the default rather than
+  `FullSelectedProjects`
   ([#41](https://github.com/bovinemagnet/rusty-jira/issues/41)).
 
 ### Security

@@ -13172,7 +13172,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_policy_picked_for_one_connection_is_not_used_for_the_next(cx: &mut TestAppContext) {
+    fn a_policy_picked_before_changing_site_is_not_used_for_a_new_site(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
         let server = mock_live_site(&demo, LiveSite::default());
