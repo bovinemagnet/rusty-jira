@@ -871,6 +871,15 @@ pub struct WorkspacePreferences {
 pub struct NotificationSettings {
     /// How often to check Jira for changes, in seconds; see [`Self::check_interval`].
     pub check_interval_secs: u32,
+    /// Whether to show desktop alerts: `None` until the user has been asked, which counts as
+    /// off.
+    pub desktop_alerts: Option<bool>,
+    /// Which kinds of change raise a desktop alert. The panel lists every kind regardless.
+    pub alert_kinds: AlertKinds,
+    /// How much of the issue a desktop alert shows, as alerts can appear on a locked screen.
+    pub alert_content: AlertContent,
+    /// Whether checks and desktop alerts are paused.
+    pub pause: NotificationPause,
 }
 
 impl NotificationSettings {
@@ -886,10 +895,95 @@ impl NotificationSettings {
     }
 }
 
+impl NotificationSettings {
+    /// Whether desktop alerts are on: only once the user has turned them on.
+    pub fn desktop_alerts_on(&self) -> bool {
+        self.desktop_alerts == Some(true)
+    }
+}
+
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
             check_interval_secs: 60,
+            desktop_alerts: None,
+            alert_kinds: AlertKinds::default(),
+            alert_content: AlertContent::default(),
+            pause: NotificationPause::default(),
+        }
+    }
+}
+
+/// The Settings › Notifications "Notify me about" options: which kinds of change raise a
+/// desktop alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertKinds {
+    /// Assigned to or unassigned from the user.
+    pub assigned: bool,
+    pub mentioned: bool,
+    pub commented: bool,
+    pub status_changed: bool,
+    /// Any other field changed.
+    pub updated: bool,
+}
+
+impl AlertKinds {
+    /// Whether a change of `kind` raises an alert.
+    pub fn allows(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::Assigned | NotificationKind::Unassigned => self.assigned,
+            NotificationKind::Mentioned => self.mentioned,
+            NotificationKind::Commented => self.commented,
+            NotificationKind::StatusChanged => self.status_changed,
+            NotificationKind::Updated => self.updated,
+        }
+    }
+}
+
+impl Default for AlertKinds {
+    fn default() -> Self {
+        Self {
+            assigned: true,
+            mentioned: true,
+            commented: true,
+            status_changed: true,
+            updated: true,
+        }
+    }
+}
+
+/// How much of an issue a desktop alert shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertContent {
+    /// The issue key and the kinds of change only.
+    KeyOnly,
+    /// The key, the summary and what changed.
+    #[default]
+    KeyAndSummary,
+    /// The key, the summary, what changed and who changed it.
+    KeySummaryAndActor,
+}
+
+/// Whether notification checks and desktop alerts are paused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationPause {
+    /// Not paused.
+    #[default]
+    Off,
+    /// Paused until this time.
+    Until(DateTime<Utc>),
+    /// Paused until the user resumes.
+    UntilResumed,
+}
+
+impl NotificationPause {
+    /// Whether the pause holds at `now`.
+    pub fn is_paused(&self, now: DateTime<Utc>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Until(until) => now < *until,
+            Self::UntilResumed => true,
         }
     }
 }
@@ -1689,6 +1783,67 @@ mod tests {
         assert_eq!(back, stored);
     }
 
+    /// Desktop alerts start unasked, so off; every kind is on, and alerts show the key and
+    /// summary. Settings saved before these options existed load with them (#32).
+    #[test]
+    fn desktop_alerts_start_unasked_with_every_kind_and_the_key_and_summary() {
+        let settings = NotificationSettings::default();
+        assert_eq!(settings.desktop_alerts, None);
+        assert!(!settings.desktop_alerts_on());
+        assert_eq!(settings.alert_content, AlertContent::KeyAndSummary);
+        assert_eq!(settings.pause, NotificationPause::Off);
+        for kind in NotificationKind::ALL {
+            assert!(settings.alert_kinds.allows(kind), "{kind:?}");
+        }
+
+        let old = r#"{"check_interval_secs":120}"#;
+        let loaded: NotificationSettings = serde_json::from_str(old).expect("old settings");
+        assert_eq!(loaded.check_interval_secs, 120);
+        assert_eq!(loaded.desktop_alerts, None);
+
+        let on = NotificationSettings {
+            desktop_alerts: Some(true),
+            ..settings
+        };
+        assert!(on.desktop_alerts_on());
+    }
+
+    /// The five kind options cover the six kinds: "assigned" takes in being unassigned too.
+    #[test]
+    fn the_assigned_option_covers_unassigned_too() {
+        let kinds = AlertKinds {
+            assigned: false,
+            ..AlertKinds::default()
+        };
+        assert!(!kinds.allows(NotificationKind::Assigned));
+        assert!(!kinds.allows(NotificationKind::Unassigned));
+        assert!(kinds.allows(NotificationKind::Mentioned));
+        let only_comments = AlertKinds {
+            assigned: false,
+            mentioned: false,
+            commented: true,
+            status_changed: false,
+            updated: false,
+        };
+        let allowed: Vec<_> = NotificationKind::ALL
+            .into_iter()
+            .filter(|k| only_comments.allows(*k))
+            .collect();
+        assert_eq!(allowed, vec![NotificationKind::Commented]);
+    }
+
+    /// A pause holds until its time, or until resumed; a pause whose time has passed is over.
+    #[test]
+    fn a_pause_holds_until_its_time_or_until_resumed() {
+        let now = Utc::now();
+        assert!(!NotificationPause::Off.is_paused(now));
+        assert!(NotificationPause::UntilResumed.is_paused(now));
+        let later = now + chrono::Duration::hours(1);
+        assert!(NotificationPause::Until(later).is_paused(now));
+        assert!(!NotificationPause::Until(later).is_paused(later));
+        assert!(!NotificationPause::Until(now - chrono::Duration::seconds(1)).is_paused(now));
+    }
+
     /// Notifications are checked every 60 seconds by default, never more often than every 30,
     /// and preferences saved before the setting existed load with the default.
     #[test]
@@ -1701,6 +1856,7 @@ mod tests {
         );
         let eager = NotificationSettings {
             check_interval_secs: 5,
+            ..NotificationSettings::default()
         };
         assert_eq!(eager.check_interval(), std::time::Duration::from_secs(30));
 

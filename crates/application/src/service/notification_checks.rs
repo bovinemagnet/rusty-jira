@@ -6,15 +6,35 @@ use super::*;
 use crate::demo::demo_notifications;
 use crate::notifications::{cutoff, detect, merge, watch_jql, window_minutes};
 use chrono::DateTime;
+use std::collections::BTreeSet;
 
 /// How one notification check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationCheck {
     /// Not run: the demo workspace, offline, or a check already under way.
     Skipped,
-    /// Ran. `new` notifications were added or made unread again. `complete` says whether every
-    /// changed issue was looked at; only then does the checkpoint move on.
-    Checked { new: usize, complete: bool },
+    /// Ran. `complete` says whether every changed issue was looked at; only then does the
+    /// checkpoint move on.
+    Checked { complete: bool },
+}
+
+/// What one notification check found and kept, and how it ended. A check stopped by a
+/// failure still reports what it kept before stopping, as the next check will not find it
+/// again.
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    /// The activity the check kept, one per issue.
+    pub activity: Vec<NewActivity>,
+    pub result: Result<NotificationCheck, JiraError>,
+}
+
+/// New activity on one issue, found by one check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewActivity {
+    /// The issue's notification, with every kind gathered since it was last read.
+    pub notification: IssueNotification,
+    /// The kinds this check found, for saying what is new.
+    pub kinds: BTreeSet<NotificationKind>,
 }
 
 /// Issues per page of the watch search.
@@ -51,8 +71,18 @@ impl WorkspaceService {
     /// reported or watches, since the last complete check, and records them. The first check
     /// on a site only marks where checking starts. Nothing is sent offline, in the demo
     /// workspace or while another check runs. A rate limit or failure stops the check: what
-    /// was found is kept and the error returned, and the next check covers the same window.
-    pub async fn check_notifications(&self) -> Result<NotificationCheck, JiraError> {
+    /// was found is kept and reported with the error, and the next check covers the same window.
+    pub async fn check_notifications(&self) -> CheckReport {
+        let mut activity = Vec::new();
+        let result = self.run_notification_check(&mut activity).await;
+        CheckReport { activity, result }
+    }
+
+    /// Runs a check, setting `kept` to the activity it stored.
+    async fn run_notification_check(
+        &self,
+        kept: &mut Vec<NewActivity>,
+    ) -> Result<NotificationCheck, JiraError> {
         let Ok(_running) = self.notification_check.try_lock() else {
             return Ok(NotificationCheck::Skipped);
         };
@@ -67,10 +97,7 @@ impl WorkspaceService {
                 seen_through: now,
             };
             self.keep_check(&parts, &[], Some(start)).await?;
-            return Ok(NotificationCheck::Checked {
-                new: 0,
-                complete: true,
-            });
+            return Ok(NotificationCheck::Checked { complete: true });
         };
         let existing: HashMap<IssueKey, IssueNotification> = self
             .listed_notifications(&parts)?
@@ -120,7 +147,11 @@ impl WorkspaceService {
                     Ok((history, comments)) => {
                         if let Some(detected) = detect(issue, &history, &comments, &parts.me, after)
                         {
-                            found.push(merge(prior, issue, detected));
+                            let kinds = detected.kinds.clone();
+                            found.push(NewActivity {
+                                notification: merge(prior, issue, detected),
+                                kinds,
+                            });
                         }
                     }
                     // An issue the user can no longer see is skipped, not retried forever.
@@ -139,11 +170,14 @@ impl WorkspaceService {
             checked_at: now,
             seen_through,
         });
-        let new = found.len();
-        self.keep_check(&parts, &found, next).await?;
+        let notifications: Vec<IssueNotification> =
+            found.iter().map(|a| a.notification.clone()).collect();
+        if self.keep_check(&parts, &notifications, next).await? {
+            *kept = found;
+        }
         match failure {
             Some(error) => Err(error),
-            None => Ok(NotificationCheck::Checked { new, complete }),
+            None => Ok(NotificationCheck::Checked { complete }),
         }
     }
 
@@ -227,19 +261,19 @@ impl WorkspaceService {
     /// Keeps a check's `found` notifications and, after a complete check, its `checkpoint`,
     /// unless the session has changed since the check started: its site may have been signed
     /// out of and purged meanwhile. The session is held while writing, so it cannot change
-    /// part-way.
+    /// part-way. Says whether they were kept.
     async fn keep_check(
         &self,
         parts: &Parts,
         found: &[IssueNotification],
         checkpoint: Option<NotificationCheckpoint>,
-    ) -> Result<(), JiraError> {
+    ) -> Result<bool, JiraError> {
         let session = self.session.read().await;
         if Generation(session.site_changes) != parts.session {
-            return Ok(());
+            return Ok(false);
         }
         if parts.in_memory {
-            return self.with_memory(parts, |memory| {
+            self.with_memory(parts, |memory| {
                 for n in found {
                     memory
                         .notifications
@@ -249,14 +283,15 @@ impl WorkspaceService {
                 if checkpoint.is_some() {
                     memory.checkpoint = checkpoint;
                 }
-            });
+            })?;
+            return Ok(true);
         }
         self.storage.upsert_notifications(&parts.tenant, found)?;
         if let Some(checkpoint) = checkpoint {
             self.storage
                 .save_notification_checkpoint(&parts.tenant, &checkpoint)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Runs `f` on the in-memory notifications of `parts`'s session, starting them afresh
