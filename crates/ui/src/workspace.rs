@@ -3191,13 +3191,30 @@ impl WorkspaceView {
 
     /// Replaces the loaded issues and re-applies the local filter to them.
     fn set_issues(&mut self, issues: Vec<Issue>) {
+        let selected = self.selected_issue_id();
         self.issues = issues;
-        self.recompute_filter();
+        self.apply_filter(selected);
     }
 
     /// Re-applies the local filter to the loaded issues. Call whenever `issues` or
     /// `filter_query` changes; rendering reads the cached result.
     fn recompute_filter(&mut self) {
+        let selected = self.selected_issue_id();
+        self.apply_filter(selected);
+    }
+
+    /// The id of the issue on the selected row, if a row is selected.
+    fn selected_issue_id(&self) -> Option<IssueId> {
+        self.selected_index
+            .and_then(|pos| self.filtered_issue(pos))
+            .map(|issue| issue.id.clone())
+    }
+
+    /// Works out the rows the local filter keeps, then keeps `selected` selected wherever its
+    /// row now is. When it is no longer listed, the selection moves to the nearest row still
+    /// listed, so Enter and the row menu act on a row that is shown; with no rows, nothing is
+    /// selected.
+    fn apply_filter(&mut self, selected: Option<IssueId>) {
         #[cfg(test)]
         self.filter_recomputes.set(self.filter_recomputes.get() + 1);
         let q = self.filter_query.as_str();
@@ -3216,6 +3233,17 @@ impl WorkspaceView {
             })
             .map(|(pos, _)| pos)
             .collect();
+        let len = self.filtered_rows.len();
+        let still_listed = selected.and_then(|id| {
+            self.filtered_rows
+                .iter()
+                .position(|&idx| self.issues.get(idx).is_some_and(|issue| issue.id == id))
+        });
+        self.selected_index = match (still_listed, self.selected_index) {
+            (Some(pos), _) => Some(pos),
+            (None, Some(pos)) if len > 0 => Some(pos.min(len - 1)),
+            _ => None,
+        };
     }
 
     /// Number of rows the local filter leaves in the list.
@@ -10458,6 +10486,121 @@ mod tests {
             Some(expected[1].clone()),
             "enter should open the selected filtered row"
         );
+    }
+
+    /// Selects the row at `pos` of the whole list, before the local filter is typed.
+    fn select_unfiltered_row(demo: &mut DemoWorkspace, pos: usize) {
+        demo.update(|view| view.selected_index = Some(pos));
+    }
+
+    #[gpui::test]
+    fn filtering_keeps_the_selected_issue_when_it_is_still_listed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // The last matching issue sits further down the whole list than in the filtered one.
+        let (kept, pos) = demo.read(|view| {
+            view.issues
+                .iter()
+                .enumerate()
+                .filter(|(_, issue)| local_filter_matches(issue, FILTER_QUERY))
+                .map(|(pos, issue)| (issue.key.clone(), pos))
+                .last()
+                .expect("a matching issue")
+        });
+        select_unfiltered_row(&mut demo, pos);
+        let expected = type_local_filter(&mut demo);
+        let filtered_pos = expected
+            .iter()
+            .position(|key| key == &kept)
+            .expect("still listed");
+        assert_ne!(filtered_pos, pos, "the filter moves the selected row up");
+
+        assert_eq!(demo.read(|view| view.selected_index), Some(filtered_pos));
+        let workspace = demo.read(|view| view.focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&workspace, cx));
+        demo.press("enter");
+        demo.run_until("the issue to open", |view| view.busy_label.is_none());
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(kept),
+            "enter should open the issue that was selected before filtering"
+        );
+    }
+
+    #[gpui::test]
+    fn filtering_out_the_selected_issue_selects_a_listed_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = demo.read(|view| {
+            view.issues
+                .iter()
+                .rposition(|issue| !local_filter_matches(issue, FILTER_QUERY))
+                .expect("an issue the filter hides")
+        });
+        select_unfiltered_row(&mut demo, pos);
+        let expected = type_local_filter(&mut demo);
+        assert!(
+            pos >= expected.len(),
+            "the old row is past the filtered list"
+        );
+
+        // Each typed character narrows the list, so the row it lands on depends on the
+        // filters on the way; it must be one that is listed.
+        let selected = demo
+            .read(|view| view.selected_index)
+            .expect("a row stays selected");
+        assert!(
+            selected < expected.len(),
+            "the selection {selected} is clamped to the {} listed rows",
+            expected.len()
+        );
+        let workspace = demo.read(|view| view.focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&workspace, cx));
+        demo.press("enter");
+        demo.run_until("the issue to open", |view| view.busy_label.is_none());
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(expected[selected].clone()),
+            "enter should open the selected row without pressing down first"
+        );
+        demo.press("shift-f10");
+        assert_eq!(
+            demo.read(|view| view.row_menu.as_ref().map(|m| m.issue_key.clone())),
+            Some(expected[selected].clone()),
+            "shift-f10 should open the selected row's menu"
+        );
+    }
+
+    #[gpui::test]
+    fn a_filter_that_hides_every_row_clears_the_selection(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        select_unfiltered_row(&mut demo, 1);
+        demo.press("secondary-f");
+        demo.cx.simulate_input("no issue matches this");
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.filtered_len()), 0);
+        assert_eq!(demo.read(|view| view.selected_index), None);
+    }
+
+    #[gpui::test]
+    fn a_reload_keeps_the_selected_issue_where_it_moved(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let (selected, mut reordered) =
+            demo.read(|view| (view.issues[1].key.clone(), view.issues.clone()));
+        select_unfiltered_row(&mut demo, 1);
+        reordered.rotate_left(1);
+        let moved_to = reordered
+            .iter()
+            .position(|issue| issue.key == selected)
+            .expect("still listed");
+        assert_ne!(moved_to, 1);
+
+        update_and_redraw(&mut demo, |view| view.set_issues(reordered));
+
+        assert_eq!(demo.read(|view| view.selected_index), Some(moved_to));
     }
 
     #[gpui::test]
