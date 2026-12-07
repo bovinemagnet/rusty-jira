@@ -12,7 +12,7 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use rusty_jira_domain::*;
 use std::collections::BTreeMap;
@@ -451,21 +451,26 @@ pub fn render_releases_panes<V: 'static>(
 
     let visible_owned: Vec<ProjectVersion> = visible_versions.iter().copied().cloned().collect();
     let timeline = compute_timeline(&visible_owned, today);
-    let timeline_width_px = 520.0_f32;
     let lane_h = 22.0_f32;
     let timeline_h = (timeline.bars.len().max(2) as f32 * lane_h + 24.0).max(96.0);
 
-    // Build Timeline section
-    let mut month_labels = div().relative().h(px(18.0)).w(px(timeline_width_px));
-    let mut timeline_canvas = div().relative().h(px(timeline_h)).w(px(timeline_width_px));
+    // The timeline spans its pane: ticks, bars and today's marker are placed as fractions of
+    // its width, so they follow the pane as the window or panes are resized.
+    let mut tick_labels = div().relative().h(px(18.0)).w_full().overflow_hidden();
+    let mut timeline_canvas = div()
+        .debug_selector(|| "releases-timeline".to_owned())
+        .relative()
+        .h(px(timeline_h))
+        .w_full()
+        .overflow_hidden();
 
     for (label, f) in &timeline.ticks {
-        let x = f * timeline_width_px;
-        month_labels = month_labels.child(
+        tick_labels = tick_labels.child(
             div()
                 .absolute()
-                .left(px(x))
+                .left(relative(*f))
                 .top(px(0.0))
+                .whitespace_nowrap()
                 .text_size(px(11.0))
                 .text_color(pal.text_caption)
                 .child(label.clone()),
@@ -473,7 +478,7 @@ pub fn render_releases_panes<V: 'static>(
         timeline_canvas = timeline_canvas.child(
             div()
                 .absolute()
-                .left(px(x))
+                .left(relative(*f))
                 .top(px(0.0))
                 .bottom(px(0.0))
                 .w(px(1.0))
@@ -483,12 +488,11 @@ pub fn render_releases_panes<V: 'static>(
 
     // Today vertical line + badge, when today is among the dates shown.
     if let Some(today_frac) = timeline.today_frac {
-        let today_x = today_frac * timeline_width_px;
         timeline_canvas = timeline_canvas
             .child(
                 div()
                     .absolute()
-                    .left(px(today_x))
+                    .left(relative(today_frac))
                     .top(px(0.0))
                     .bottom(px(14.0))
                     .w(px(2.0))
@@ -497,12 +501,15 @@ pub fn render_releases_panes<V: 'static>(
             .child(
                 div()
                     .absolute()
-                    .left(px((today_x - 36.0).max(0.0)))
+                    .left(relative(today_frac))
+                    // Centred on the line, except near the left edge where it would be cut off.
+                    .when(today_frac > 0.1, |badge| badge.ml(px(-36.0)))
                     .bottom(px(0.0))
                     .px(px(6.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .bg(pal.accent)
+                    .whitespace_nowrap()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.accent_on)
@@ -513,16 +520,16 @@ pub fn render_releases_panes<V: 'static>(
     for bar in &timeline.bars {
         let is_sel = selected.is_some_and(|s| s.id == bar.version_id);
         let sc = version_state_colors(bar.state, dark);
-        let bw = (bar.width_frac * timeline_width_px).max(12.0);
-        let bx = (bar.left_frac * timeline_width_px).min(timeline_width_px - bw);
         let by = bar.lane as f32 * lane_h + 2.0;
         let vid = bar.version_id.clone();
         let select_cb = on_select_version.clone();
-        let label_el = div().absolute().top(px(by));
+        let label_el = div().absolute().top(px(by)).whitespace_nowrap();
         let label_el = match bar.label_side {
-            TimelineLabelSide::After => label_el.left(px(bx + bw + 6.0)),
-            TimelineLabelSide::Before => label_el.right(px(timeline_width_px - bx + 6.0)),
-            TimelineLabelSide::Inside => label_el.left(px(bx + 6.0)),
+            TimelineLabelSide::After => label_el
+                .left(relative(bar.left_frac + bar.width_frac))
+                .ml(px(6.0)),
+            TimelineLabelSide::Before => label_el.right(relative(1.0 - bar.left_frac)).mr(px(6.0)),
+            TimelineLabelSide::Inside => label_el.left(relative(bar.left_frac)).ml(px(6.0)),
         };
 
         timeline_canvas = timeline_canvas
@@ -530,11 +537,15 @@ pub fn render_releases_panes<V: 'static>(
                 div()
                     .id(SharedString::from(format!("tl-bar-{}", bar.version_id)))
                     .absolute()
-                    .left(px(bx))
+                    .left(relative(bar.left_frac))
                     .top(px(by))
-                    .w(px(bw))
+                    .w(relative(bar.width_frac))
+                    .min_w(px(12.0))
                     .h(px(14.0))
                     .rounded(px(4.0))
+                    // A bar cut by the edge of the dates shown has a square end there.
+                    .when(bar.continues_before, |b| b.rounded_l(px(0.0)))
+                    .when(bar.continues_after, |b| b.rounded_r(px(0.0)))
                     .cursor_pointer()
                     .bg(if is_sel { sc.dot } else { sc.bg })
                     .border_1()
@@ -709,6 +720,7 @@ pub fn render_releases_panes<V: 'static>(
 
     // Middle Releases pane
     let middle_pane = div()
+        .debug_selector(|| "releases-middle-pane".to_owned())
         .flex_1()
         .min_w(px(520.0))
         .h_full()
@@ -827,16 +839,15 @@ pub fn render_releases_panes<V: 'static>(
         .child(
             // Timeline panel
             div()
-                .id("rel-timeline-scroll")
+                .id("rel-timeline")
                 .px_4()
                 .py_3()
                 .border_b_1()
                 .border_color(pal.border)
-                .overflow_x_scroll()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(month_labels)
+                .child(tick_labels)
                 .child(timeline_canvas),
         )
         .child(

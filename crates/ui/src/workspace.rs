@@ -15900,6 +15900,42 @@ mod tests {
         assert_eq!(issue_list_state(&mut demo), before);
     }
 
+    /// The width of the element tagged `selector`, which must be drawn.
+    fn drawn_width(demo: &mut DemoWorkspace, selector: &'static str) -> f32 {
+        f32::from(
+            demo.cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} was not rendered"))
+                .size
+                .width,
+        )
+    }
+
+    /// The timeline spans its pane, less the pane's padding, and widens with the window (#9).
+    #[gpui::test]
+    fn the_releases_timeline_fills_its_pane_as_the_window_widens(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        let padding = 32.0;
+
+        let pane = drawn_width(&mut demo, "releases-middle-pane");
+        let timeline = drawn_width(&mut demo, "releases-timeline");
+        assert!(
+            (timeline - (pane - padding)).abs() < 2.0,
+            "timeline {timeline} in a {pane} pane"
+        );
+
+        demo.cx.simulate_resize(size(px(2400.0), px(900.0)));
+        demo.cx.run_until_parked();
+        let wider_pane = drawn_width(&mut demo, "releases-middle-pane");
+        let wider = drawn_width(&mut demo, "releases-timeline");
+        assert!(wider_pane > pane + 500.0, "{pane} -> {wider_pane}");
+        assert!(
+            (wider - (wider_pane - padding)).abs() < 2.0,
+            "timeline {wider} in a {wider_pane} pane"
+        );
+    }
+
     #[gpui::test]
     fn enter_on_releases_leaves_the_issue_list_alone(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
