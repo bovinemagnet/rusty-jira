@@ -651,7 +651,7 @@ impl JiraGateway for JiraCloudClient {
             .into_iter()
             .map(|e| HistoryEntry {
                 id: e.id,
-                author: e.author.map(UserRef::from),
+                author: e.author.and_then(UserDto::into_user_ref),
                 created_at: e
                     .created
                     .as_deref()
@@ -691,13 +691,14 @@ impl JiraGateway for JiraCloudClient {
             if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
                 params.push(("query", q.to_owned()));
             }
-            let dtos: Vec<UserDto> = self
+            let records: Vec<Value> = self
                 .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
                 .await?;
-            if dtos.is_empty() {
+            // Paging follows what Jira returned, not what could be read from it.
+            if records.is_empty() {
                 break;
             }
-            for user in dtos.into_iter().map(UserRef::from) {
+            for user in read_user_records(records) {
                 if seen.insert(user.account_id.clone()) {
                     users.push(user);
                 }
@@ -719,10 +720,10 @@ impl JiraGateway for JiraCloudClient {
         if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             params.push(("query", q.to_owned()));
         }
-        let dtos: Vec<UserDto> = self
+        let records: Vec<Value> = self
             .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
             .await?;
-        Ok(dtos.into_iter().map(UserRef::from).collect())
+        Ok(read_user_records(records))
     }
 
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
@@ -801,6 +802,19 @@ impl JiraGateway for JiraCloudClient {
             }
         }
     }
+}
+
+/// Maps assignable-user records, logging only how many could not be used: the records
+/// themselves hold names and email addresses.
+fn read_user_records(records: Vec<Value>) -> Vec<UserRef> {
+    let (users, skipped) = map_user_records(records);
+    if skipped > 0 {
+        debug!(
+            skipped,
+            "skipped assignable users without a readable account id"
+        );
+    }
+    users
 }
 
 /// Describes a `reqwest` failure without its request URL, which carries the site host,
@@ -2946,6 +2960,268 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert_eq!(comment.author.display_name, "Unknown user");
         assert_eq!(comment.body_adf["type"], "doc");
         assert_eq!(comment.issue_id.as_str(), "10001");
+    }
+
+    #[test]
+    fn users_with_null_or_missing_names_map_to_a_former_user_placeholder() {
+        for record in [
+            json!({ "accountId": "acc-9", "displayName": null }),
+            json!({ "accountId": "acc-9" }),
+            json!({ "accountId": "acc-9", "displayName": "" }),
+            json!({ "accountId": "acc-9", "displayName": null, "avatarUrls": null,
+                    "emailAddress": null }),
+        ] {
+            let user = serde_json::from_value::<UserDto>(record.clone())
+                .ok()
+                .and_then(UserDto::into_user_ref);
+            let Some(user) = user else {
+                panic!("{record} should map");
+            };
+            assert_eq!(user.account_id.as_str(), "acc-9");
+            assert_eq!(user.display_name, "Former user");
+        }
+    }
+
+    #[test]
+    fn users_without_an_account_id_are_not_mapped() {
+        for record in [
+            json!({ "displayName": "No id" }),
+            json!({ "accountId": null, "displayName": "No id" }),
+            json!({ "accountId": "", "displayName": "No id" }),
+        ] {
+            let user = serde_json::from_value::<UserDto>(record.clone())
+                .ok()
+                .and_then(UserDto::into_user_ref);
+            assert!(user.is_none(), "{record}");
+        }
+    }
+
+    #[test]
+    fn unfamiliar_user_fields_are_ignored() {
+        let user = serde_json::from_value::<UserDto>(json!({
+            "accountId": "acc-1",
+            "displayName": "Ada Example",
+            "accountType": "something-new",
+            "timeZone": "Europe/London",
+            "active": null
+        }))
+        .ok()
+        .and_then(UserDto::into_user_ref);
+        assert_eq!(user.map(|u| u.display_name), Some("Ada Example".to_owned()));
+    }
+
+    #[test]
+    fn issue_assignee_with_a_null_name_is_kept_as_a_former_user() {
+        let dto: IssueDto = serde_json::from_value(json!({
+            "id": "1",
+            "key": "ARCH-1",
+            "fields": {
+                "assignee": { "accountId": "acc-gone", "displayName": null },
+                "reporter": { "displayName": "No account id" }
+            }
+        }))
+        .expect("dto");
+        let issue = map_issue_dto(&SiteId::new("s"), dto);
+        let assignee = issue.assignee.expect("assignee kept");
+        assert_eq!(assignee.account_id.as_str(), "acc-gone");
+        assert_eq!(assignee.display_name, "Former user");
+        assert!(issue.reporter.is_none());
+    }
+
+    #[test]
+    fn explicit_nulls_decode_like_missing_defaults() {
+        let meta: FieldMetaDto = serde_json::from_value(json!({
+            "name": "Priority",
+            "required": null,
+            "allowedValues": null
+        }))
+        .expect("allowedValues: null decodes");
+        assert!(meta.allowed_values.is_empty());
+        assert!(!meta.required);
+
+        let transitions: TransitionsResponseDto = serde_json::from_value(json!({
+            "transitions": [{
+                "id": "31",
+                "name": "Done",
+                "to": { "id": "3", "name": "Done" },
+                "hasScreen": null,
+                "fields": null
+            }]
+        }))
+        .expect("fields: null decodes");
+        assert!(transitions.transitions[0].fields.is_empty());
+
+        assert!(
+            serde_json::from_value::<TransitionsResponseDto>(json!({ "transitions": null }))
+                .is_ok()
+        );
+        assert!(serde_json::from_value::<EditMetaDto>(json!({ "fields": null })).is_ok());
+        let issue: IssueDto =
+            serde_json::from_value(json!({ "id": "1", "key": "A-1", "fields": null }))
+                .expect("issue fields: null decodes");
+        assert!(issue.fields.is_empty());
+        let comments: CommentsPageDto = serde_json::from_value(json!({
+            "comments": null, "startAt": null, "total": null, "maxResults": null
+        }))
+        .expect("comment page nulls decode");
+        assert!(comments.comments.is_empty());
+        let changelog: ChangelogPageDto = serde_json::from_value(json!({
+            "values": [{ "id": "1", "items": null }]
+        }))
+        .expect("changelog nulls decode");
+        assert!(changelog.values[0].items.is_empty());
+        let search: SearchJqlResponseDto =
+            serde_json::from_value(json!({ "issues": null })).expect("search nulls decode");
+        assert!(search.issues.is_empty());
+        let projects: ProjectSearchDto = serde_json::from_value(json!({
+            "values": null, "startAt": null, "isLast": null
+        }))
+        .expect("project page nulls decode");
+        assert!(projects.values.is_empty());
+        let errors: JiraErrorBodyDto =
+            serde_json::from_value(json!({ "errorMessages": null, "errors": null }))
+                .expect("error body nulls decode");
+        assert!(errors.error_messages.is_empty());
+        let me: MyselfDto = serde_json::from_value(json!({
+            "accountId": "acc-1", "displayName": "Ada", "active": null
+        }))
+        .expect("myself nulls decode");
+        assert!(
+            me.active,
+            "null `active` defaults to true like a missing one"
+        );
+    }
+
+    #[test]
+    fn issue_link_with_a_null_outward_issue_keeps_the_inward_link() {
+        let dto: IssueDto = serde_json::from_value(json!({
+            "id": "1",
+            "key": "ARCH-1",
+            "fields": {
+                "issuelinks": [{
+                    "id": "l1",
+                    "type": { "inward": "is blocked by", "outward": "blocks" },
+                    "outwardIssue": null,
+                    "inwardIssue": { "key": "ARCH-6" }
+                }]
+            }
+        }))
+        .expect("dto");
+        let issue = map_issue_dto(&SiteId::new("s"), dto);
+        assert_eq!(issue.links.len(), 1, "{:?}", issue.links);
+        assert_eq!(issue.links[0].relation, "is blocked by");
+        assert_eq!(issue.links[0].target_key.as_str(), "ARCH-6");
+    }
+
+    #[tokio::test]
+    async fn comment_page_with_unusual_authors_keeps_every_comment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 3,
+                "comments": [
+                    { "id": "c1", "author": { "accountId": "acc-1", "displayName": "Ada" } },
+                    { "id": "c2", "author": { "accountId": "acc-gone", "displayName": null } },
+                    { "id": "c3", "author": { "accountId": 42, "displayName": ["odd"] } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let page = test_client(&server.uri())
+            .comments("ARCH-1", PageRequest::default())
+            .await
+            .expect("the page decodes");
+        let names: Vec<_> = page
+            .comments
+            .iter()
+            .map(|c| c.author.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["Ada", "Former user", "Unknown user"]);
+        assert!(page.is_last);
+    }
+
+    #[tokio::test]
+    async fn changelog_page_with_unusual_authors_keeps_every_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "isLast": true,
+                "values": [
+                    { "id": "h1", "author": { "accountId": "acc-gone", "displayName": null },
+                      "items": [] },
+                    { "id": "h2", "author": "not a user", "items": [] }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let history = test_client(&server.uri())
+            .changelog("ARCH-1")
+            .await
+            .expect("the page decodes");
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(
+            history.entries[0]
+                .author
+                .as_ref()
+                .map(|a| a.display_name.as_str()),
+            Some("Former user")
+        );
+        assert!(history.entries[1].author.is_none());
+    }
+
+    #[tokio::test]
+    async fn assignable_user_pages_skip_records_that_cannot_be_mapped() {
+        let server = MockServer::start().await;
+        // The first page holds nothing usable; paging must still go on to the next one.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                "not a user",
+                { "displayName": "No account id" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param(
+                "startAt",
+                ASSIGNABLE_USERS_PAGE_SIZE.to_string().as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "accountId": "acc-1", "displayName": "Ada Example", "accountType": "new-kind" },
+                { "accountId": 7 },
+                { "accountId": "acc-gone", "displayName": null }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let users = client
+            .assignable_users(&ProjectKey::new("ARCH"), None)
+            .await
+            .expect("users ok");
+        let ids: Vec<_> = users.iter().map(|u| u.account_id.as_str()).collect();
+        assert_eq!(ids, ["acc-1", "acc-gone"]);
+        assert_eq!(users[1].display_name, "Former user");
+
+        let searched = client
+            .search_assignable_users(&ProjectKey::new("ARCH"), None)
+            .await
+            .expect("search ok");
+        assert!(searched.is_empty(), "{searched:?}");
     }
 
     #[test]
