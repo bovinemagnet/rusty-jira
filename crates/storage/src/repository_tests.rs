@@ -2155,3 +2155,225 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
     );
     assert_fts_consistent(&storage);
 }
+
+// -----------------------------------------------------------------------------
+// Hardening: pragmas, scrubbing purged content and file permissions (#16)
+// -----------------------------------------------------------------------------
+
+fn pragma_value(storage: &SqliteStorage, name: &str) -> String {
+    let conn = storage.lock_conn().expect("lock");
+    conn.query_row(&format!("PRAGMA {name}"), [], |r| {
+        r.get::<_, rusqlite::types::Value>(0)
+    })
+    .map(|v| match v {
+        rusqlite::types::Value::Integer(i) => i.to_string(),
+        rusqlite::types::Value::Text(t) => t,
+        other => format!("{other:?}"),
+    })
+    .expect("pragma")
+}
+
+#[test]
+fn opened_databases_overwrite_deleted_content_and_keep_temporary_data_in_memory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("file db");
+    assert_eq!(pragma_value(&file, "secure_delete"), "1");
+    assert_eq!(pragma_value(&file, "temp_store"), "2", "MEMORY");
+    assert_eq!(pragma_value(&file, "journal_mode"), "wal");
+
+    let memory = SqliteStorage::open_in_memory().expect("memory db");
+    assert_eq!(pragma_value(&memory, "secure_delete"), "1");
+    assert_eq!(pragma_value(&memory, "temp_store"), "2", "MEMORY");
+}
+
+/// A token no other test data contains, lower case so a leftover FTS5 term matches too.
+const SENTINEL: &str = "quokkasentinel7731";
+
+/// Whether the sentinel appears, in any case, in the bytes of `path`. A missing file holds
+/// nothing.
+fn file_contains_sentinel(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let needle = SENTINEL.as_bytes();
+    bytes
+        .to_ascii_lowercase()
+        .windows(needle.len())
+        .any(|w| w == needle)
+}
+
+/// Opens a file database holding the sentinel in a description, a comment and their search
+/// entries, and checks that the sentinel reached the files on disk.
+fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::PathBuf; 2]) {
+    let path = dir.join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("file db");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Harmless summary",
+        Some(&format!("Confidential {SENTINEL} rollout")),
+    );
+    upsert(&storage, &t, std::slice::from_ref(&i));
+    storage
+        .replace_issue_comments(
+            &t,
+            FULL,
+            &i.id,
+            &i.key,
+            &i.project_key,
+            &[comment(
+                "c-1",
+                "1",
+                &format!("Private {SENTINEL} remark"),
+                "Alice",
+                "2026-02-02T00:00:00Z",
+            )],
+        )
+        .expect("comments");
+    let files = [path.clone(), dir.join("cache.db-wal")];
+    assert!(
+        files.iter().any(|f| file_contains_sentinel(f)),
+        "the sentinel must reach disk before the purge"
+    );
+    (storage, t, files)
+}
+
+#[test]
+fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    storage.purge_tenant(&t, true).expect("purge");
+
+    // Read while the database is open: closing it would checkpoint and delete the WAL.
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    drop(storage);
+}
+
+#[test]
+fn purging_issue_content_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    storage.purge_issue_content(&t).expect("purge content");
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert!(
+        storage
+            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .expect("read")
+            .is_some(),
+        "issue metadata remains"
+    );
+    drop(storage);
+}
+
+#[test]
+fn a_failed_fts_optimise_on_purge_is_reported() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    storage
+        .upsert_projects(
+            &t,
+            FULL,
+            &[Project {
+                id: ProjectId::new("p-1"),
+                key: ProjectKey::new("ARCH"),
+                name: "Architecture".into(),
+                project_type_key: None,
+                style: None,
+                avatar_url: None,
+                is_favourite: false,
+            }],
+        )
+        .expect("project");
+    // Without the index the optimise step cannot run; the tenant has no search entries,
+    // so nothing before it touches the index.
+    storage
+        .lock_conn()
+        .expect("lock")
+        .execute_batch("DROP TABLE search_fts")
+        .expect("drop index");
+
+    let result = storage.purge_tenant(&t, false);
+
+    assert!(
+        matches!(&result, Err(JiraError::Storage(m)) if m.contains("optimise")),
+        "{result:?}"
+    );
+    assert!(storage.list_projects(&t).expect("projects").is_empty());
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_database_and_its_directory_are_private_to_the_user() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    let path = data_dir.join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Summary", None)],
+    );
+
+    assert_eq!(mode(&data_dir), 0o700, "data directory");
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+        assert_eq!(mode(&data_dir.join(name)), 0o600, "{name}");
+    }
+    drop(storage);
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_tightens_an_existing_database_and_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("rusty-jira");
+    let path = data_dir.join("cache.db");
+    {
+        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let t = tenant(&storage, "acc", "site");
+        upsert(
+            &storage,
+            &t,
+            &[issue("1", "ARCH-1", "ARCH", "Summary", None)],
+        );
+    }
+    let loosen = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod")
+    };
+    loosen(&data_dir, 0o755);
+    loosen(&path, 0o644);
+
+    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let t = site("acc", "site").tenant_key();
+    upsert(
+        &storage,
+        &t,
+        &[issue("2", "ARCH-2", "ARCH", "Summary", None)],
+    );
+
+    assert_eq!(mode(&data_dir), 0o700, "data directory");
+    for name in ["cache.db", "cache.db-wal", "cache.db-shm"] {
+        assert_eq!(mode(&data_dir.join(name)), 0o600, "{name}");
+    }
+    drop(storage);
+}
