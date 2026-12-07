@@ -1616,9 +1616,15 @@ impl WorkspaceView {
     ) {
         let opening = self.active_view != ActiveView::Hierarchy(project_key.clone());
         if opening && !self.dialog_open() {
-            // The tree takes focus, so its arrow keys work without a click first. A reload of
-            // the hierarchy shown leaves focus where it is, such as in the tree filter.
-            window.focus(&self.tree_focus_handle, cx);
+            // The tree takes focus, so its arrow keys work without a click first, unless it is
+            // collapsed. A reload of the hierarchy shown leaves focus where it is, such as in
+            // the tree filter.
+            let target = if self.hierarchy_tree_collapsed() {
+                &self.focus_handle
+            } else {
+                &self.tree_focus_handle
+            };
+            window.focus(target, cx);
         }
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
@@ -3613,8 +3619,7 @@ impl WorkspaceView {
     /// Where keyboard focus goes when nothing more specific holds it, as when a dialog closes:
     /// the tree on Hierarchy, so its arrow keys work at once, and the workspace elsewhere.
     fn home_focus(&self) -> &FocusHandle {
-        if matches!(self.active_view, ActiveView::Hierarchy(_))
-            && !pane_layout::is_collapsed(&self.shown_widths(), Pane::Side, Screen::Hierarchy)
+        if matches!(self.active_view, ActiveView::Hierarchy(_)) && !self.hierarchy_tree_collapsed()
         {
             &self.tree_focus_handle
         } else {
@@ -3633,6 +3638,10 @@ impl WorkspaceView {
     ) {
         if self.dialog_open() {
             return;
+        }
+        if matches!(self.active_view, ActiveView::Hierarchy(_)) && self.hierarchy_tree_collapsed() {
+            // The filter is in the tree, which opens so the filter can take focus.
+            self.reset_pane(Pane::Side, window, cx);
         }
         let filter = match self.active_view {
             ActiveView::Releases(_) => return,
@@ -3881,6 +3890,12 @@ impl WorkspaceView {
     /// Whether the screen's side pane is shown; Focus timeline hides the Release Detail pane.
     fn side_pane_shown(&self) -> bool {
         !(matches!(self.active_view, ActiveView::Releases(_)) && self.releases_state.focus_timeline)
+    }
+
+    /// Whether the Hierarchy tree is collapsed, whichever screen is shown.
+    fn hierarchy_tree_collapsed(&self) -> bool {
+        let widths = pane_layout::for_screen(&self.pane_widths, &self.layout, Screen::Hierarchy);
+        pane_layout::is_collapsed(&widths, Pane::Side, Screen::Hierarchy)
     }
 
     /// The stored widths as the shown screen uses them, with its own sidebar width when each
@@ -17462,6 +17477,49 @@ mod tests {
         );
         demo.press("secondary-alt-=");
         assert_eq!(drawn_width(&mut demo, "pane-side"), 260.0);
+    }
+
+    /// Opening Hierarchy with its tree collapsed gives focus to the workspace, not the tree
+    /// that is not drawn. Focusing the tree filter opens the tree first. Focus in an input of
+    /// the issue panel moves to the workspace when the panel is dragged shut.
+    #[gpui::test]
+    fn focus_never_goes_to_a_collapsed_pane(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.layout.collapse_past_minimum = true;
+            prefs.pane_widths.hierarchy_tree = 0;
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let view = demo.view.clone();
+        let workspace_focused = |demo: &mut DemoWorkspace| {
+            demo.cx
+                .update(|window, cx| view.read(cx).focus_handle.is_focused(window))
+        };
+
+        let comment = demo.read(|view| view.comment_input.clone());
+        demo.cx
+            .update(|window, cx| window.focus(&comment.focus_handle(cx), cx));
+        drag_divider(&mut demo, "divider-side", 1580.0);
+        assert!(workspace_focused(&mut demo), "focus left the comment box");
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert_eq!(
+            drawn_width(&mut demo, "pane-side"),
+            pane_layout::COLLAPSED_WIDTH
+        );
+        assert!(
+            workspace_focused(&mut demo),
+            "focus is not in the hidden tree"
+        );
+
+        demo.press("secondary-f");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 380.0);
+        let filter = demo.read(|view| view.tree_filter_input.clone());
+        assert!(
+            demo.cx
+                .update(|window, cx| filter.focus_handle(cx).is_focused(window)),
+            "the tree filter has focus"
+        );
     }
 
     /// The timeline spans its pane, less the pane's padding, and widens with the window (#9).
