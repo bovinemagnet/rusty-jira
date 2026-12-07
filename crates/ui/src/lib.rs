@@ -7,6 +7,7 @@ pub mod icons;
 pub mod menus;
 pub mod releases_view;
 pub mod tokens;
+mod transition_prompt;
 mod verify;
 pub mod workspace;
 
