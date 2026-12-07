@@ -104,6 +104,10 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Quick lookup", || Box::new(OpenQuickLookup)),
             Item("Content search", || Box::new(OpenContentSearch)),
             Item("Local filter", || Box::new(FocusLocalFilter)),
+            Item("Notifications", || Box::new(OpenNotifications)),
+            Item("Mark all notifications read", || {
+                Box::new(MarkAllNotificationsRead)
+            }),
             Separator,
             Item("Open selected issue", || Box::new(OpenSelectedIssue)),
             Item("Open in Hierarchy", || Box::new(OpenInHierarchy)),
@@ -133,6 +137,10 @@ const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::OpenRowMenu",
     "rusty_jira::PanTimelineEarlier",
     "rusty_jira::PanTimelineLater",
+    "rusty_jira::SelectNextNotification",
+    "rusty_jira::SelectPrevNotification",
+    "rusty_jira::OpenSelectedNotification",
+    "rusty_jira::ToggleNotificationRead",
 ];
 
 /// An item of a menu as shown.
@@ -505,6 +513,8 @@ mod tests {
                 "Quick lookup",
                 "Content search",
                 "Local filter",
+                "Notifications",
+                "Mark all notifications read",
                 "-",
                 "Open selected issue",
                 "Open in Hierarchy",
