@@ -2720,8 +2720,11 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
             .expect("save");
     }
 
-    // Even a sign-out that keeps the site registered forgets the opt-in to MCP.
-    storage.purge_tenant(&a, false).expect("purge");
+    // A cache purge, as when the cache policy is lowered to Disabled, is not a sign-out.
+    storage.purge_tenant(&a, false).expect("purge cache");
+    assert!(storage.load_mcp_settings(&a).expect("load").is_some());
+
+    storage.purge_tenant(&a, true).expect("purge account");
     assert_eq!(storage.load_mcp_settings(&a).expect("load"), None);
     assert!(storage.load_mcp_settings(&b).expect("load").is_some());
 }

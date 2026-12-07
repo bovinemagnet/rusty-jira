@@ -2121,8 +2121,6 @@ impl SqliteStorage {
             "drafts",
             "favourite_issues",
             "recent_issues",
-            // Signing out withdraws the opt-in to MCP for the tenant (ADR-009).
-            "mcp_settings",
         ] {
             removed += tx
                 .execute(
@@ -2133,7 +2131,13 @@ impl SqliteStorage {
         }
 
         if remove_account_record {
-            for table in ["saved_views", "preferences", "accounts_sites"] {
+            // Signing out of a site withdraws its opt-in to MCP (ADR-009).
+            for table in [
+                "saved_views",
+                "preferences",
+                "mcp_settings",
+                "accounts_sites",
+            ] {
                 removed += tx
                     .execute(
                         &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
