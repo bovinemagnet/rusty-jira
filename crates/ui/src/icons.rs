@@ -41,6 +41,10 @@ pub enum StrokeIcon {
     Check,
     /// A cross: a check that failed.
     Cross,
+    /// A bell: notifications.
+    Bell,
+    /// A bell struck through: notifications paused.
+    BellOff,
 }
 
 pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
@@ -390,6 +394,42 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(18.0, 18.0));
                     b.move_to(pt(18.0, 6.0));
                     b.line_to(pt(6.0, 18.0));
+                }
+                StrokeIcon::Bell => {
+                    // A bell on a flared rim, with its clapper below.
+                    b.move_to(pt(4.5, 17.0));
+                    b.line_to(pt(19.5, 17.0));
+                    b.line_to(pt(17.5, 14.5));
+                    b.line_to(pt(17.5, 10.0));
+                    b.line_to(pt(16.0, 6.5));
+                    b.line_to(pt(12.0, 4.5));
+                    b.line_to(pt(8.0, 6.5));
+                    b.line_to(pt(6.5, 10.0));
+                    b.line_to(pt(6.5, 14.5));
+                    b.close();
+                    b.move_to(pt(10.0, 20.0));
+                    b.line_to(pt(14.0, 20.0));
+                    b.move_to(pt(12.0, 3.0));
+                    b.line_to(pt(12.0, 4.5));
+                }
+                StrokeIcon::BellOff => {
+                    // The bell, struck through.
+                    b.move_to(pt(4.5, 17.0));
+                    b.line_to(pt(19.5, 17.0));
+                    b.line_to(pt(17.5, 14.5));
+                    b.line_to(pt(17.5, 10.0));
+                    b.line_to(pt(16.0, 6.5));
+                    b.line_to(pt(12.0, 4.5));
+                    b.line_to(pt(8.0, 6.5));
+                    b.line_to(pt(6.5, 10.0));
+                    b.line_to(pt(6.5, 14.5));
+                    b.close();
+                    b.move_to(pt(10.0, 20.0));
+                    b.line_to(pt(14.0, 20.0));
+                    b.move_to(pt(12.0, 3.0));
+                    b.line_to(pt(12.0, 4.5));
+                    b.move_to(pt(4.0, 4.0));
+                    b.line_to(pt(20.0, 20.0));
                 }
             }
 
