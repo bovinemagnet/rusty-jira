@@ -1,9 +1,29 @@
 //! Help content for connecting Rusty Jira to a Jira Cloud site, shown by the Help overlay.
 
+use crate::actions::shortcut_label;
+
 /// Atlassian's API token page for the signed-in Atlassian account.
 pub const API_TOKEN_URL: &str = "https://id.atlassian.com/manage-profile/security/api-tokens";
 
-/// One line of a help section.
+/// `text` as Help shows it: each `{keys}` marker, such as `{secondary-r}`, replaced by the
+/// shortcut as the platform names it (`Ctrl+R`, or `Cmd+R` on macOS).
+pub fn help_text(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let Some(len) = rest[start..].find('}') else {
+            break;
+        };
+        shown.push_str(&rest[..start]);
+        shown.push_str(&shortcut_label(&rest[start + 1..start + len]));
+        rest = &rest[start + len + 1..];
+    }
+    shown.push_str(rest);
+    shown
+}
+
+/// One line of a help section. Text may name shortcuts with `{keys}` markers, which
+/// [`help_text`] replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpLine {
     /// A paragraph of plain text.
@@ -59,8 +79,8 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
         heading: "Connect in Settings",
         lines: &[
             HelpLine::Text(
-                "Open Settings (Ctrl+, or Cmd+, on macOS, or Connect to Jira in the File menu) \
-                 and enter the site address, email and token.",
+                "Open Settings ({secondary-,} or Connect to Jira in the File menu) and enter \
+                 the site address, email and token.",
             ),
             HelpLine::Text(
                 "Select Verify to check them without connecting: it shows who you are signed in \
@@ -115,8 +135,8 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                  account.",
             ),
             HelpLine::Text(
-                "Refresh (Ctrl+R or Cmd+R on macOS) fetches what changed in the active project. \
-                 Full resync (Ctrl+Shift+R or Cmd+Shift+R, or View › Full resync) lists the \
+                "Refresh ({secondary-r}) fetches what changed in the active project. Full \
+                 resync ({secondary-shift-r}, or View › Full resync) lists the \
                  projects again and re-reads every issue of the active project, removing from \
                  this device the projects and issues Jira no longer has. A removed issue's tab \
                  is closed, unless it holds unsaved text: it then stays open, marked \
@@ -353,6 +373,33 @@ mod tests {
         ] {
             assert!(offline.contains(expected), "should mention {expected:?}");
         }
+    }
+
+    /// Shortcuts in Help are named as the platform names them, through `shortcut_label`.
+    #[test]
+    fn help_text_names_shortcuts_as_the_platform_does() {
+        use crate::actions::shortcut_label;
+        let shown: Vec<String> = HELP_SECTIONS
+            .iter()
+            .flat_map(|s| s.lines.iter())
+            .filter_map(|line| match line {
+                HelpLine::Text(text) => Some(help_text(text)),
+                HelpLine::Link { .. } => None,
+            })
+            .collect();
+        let shown = shown.join("\n");
+        for keys in ["secondary-,", "secondary-r", "secondary-shift-r"] {
+            let label = shortcut_label(keys);
+            assert!(shown.contains(&label), "help should name {label}");
+        }
+        assert!(
+            !shown.contains('{') && !shown.contains('}'),
+            "every shortcut marker is replaced"
+        );
+        assert_eq!(
+            help_text("Press {secondary-k}."),
+            format!("Press {}.", shortcut_label("secondary-k"))
+        );
     }
 
     #[test]

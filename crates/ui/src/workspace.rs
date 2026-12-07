@@ -9,7 +9,7 @@
 use crate::actions::*;
 use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
-use crate::help::{HELP_SECTIONS, HelpLine};
+use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
@@ -33,7 +33,7 @@ use gpui_component::input::{
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, Sizable};
+use gpui_component::{ActiveTheme, Disableable, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
     ConnectionSnapshot, IssueDetailBundle, StartupOutcome, WorkspaceService,
@@ -53,6 +53,15 @@ const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_mil
 /// What a sync says when no project is on screen or listed to stand in for one.
 const NO_PROJECT_TO_SYNC: &str =
     "No project is selected, and none is listed, so no issues were synced.";
+
+/// Said when Sync or Full resync is asked for while a sync is still running.
+const SYNC_ALREADY_RUNNING: &str =
+    "A sync is already running. Wait for it to finish before starting another.";
+
+/// Why the inspector's edit, comment and status controls are disabled offline.
+const OFFLINE_WRITES_REASON: &str = "You are offline, so edits, comments and status changes \
+     cannot be sent to Jira. What you type is kept. Turn the network back on in Settings to \
+     send it.";
 
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
@@ -254,6 +263,8 @@ pub struct WorkspaceView {
     tokio: TokioHandle,
     focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
+    /// The inspector pane, where focus goes when an inline edit is cancelled with escape.
+    inspector_focus_handle: FocusHandle,
     tree_focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
 
@@ -325,6 +336,9 @@ pub struct WorkspaceView {
     /// only when a site's workspace is loaded, never from a later snapshot, so issues still
     /// shown from the previous session cannot borrow the next session's value.
     service_session: Generation,
+    /// The session a sync is running for, if one is. A sync left behind by a site switch
+    /// no longer counts, since `session_generation` has moved on.
+    sync_session: Option<Generation>,
     /// In-flight read for each generation above, aborted when a newer request supersedes it.
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
@@ -437,6 +451,9 @@ pub struct WorkspaceView {
     /// How many writes have been handed to the service.
     #[cfg(test)]
     writes_sent: usize,
+    /// How many syncs (incremental or full) have been handed to the service.
+    #[cfg(test)]
+    syncs_started: usize,
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
@@ -655,6 +672,7 @@ impl WorkspaceView {
             tokio,
             focus_handle,
             list_focus_handle: cx.focus_handle(),
+            inspector_focus_handle: cx.focus_handle(),
             tree_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             connection: None,
@@ -693,6 +711,7 @@ impl WorkspaceView {
             total_approx: None,
             next_page_token: None,
             selected_index: None,
+            sync_session: None,
             list_generation: Generation::default(),
             detail_generation: Generation::default(),
             search_generation: Generation::default(),
@@ -775,6 +794,8 @@ impl WorkspaceView {
             write_gate: None,
             #[cfg(test)]
             writes_sent: 0,
+            #[cfg(test)]
+            syncs_started: 0,
             #[cfg(test)]
             stale_writes_dropped: 0,
             #[cfg(test)]
@@ -1541,7 +1562,7 @@ impl WorkspaceView {
                 this.busy_label = None;
                 match res {
                     Ok(snapshot) => {
-                        this.hierarchy_state.issues = snapshot.issues;
+                        this.hierarchy_state.set_issues(snapshot.issues);
                         this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
                         this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
@@ -1644,40 +1665,17 @@ impl WorkspaceView {
                 ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => {
                     svc.load_issues_by_jql(&jql, next_page_token).await
                 }
+                // Read from the cache in one query, with one search for the rest.
                 ActiveView::Recent => match svc.list_recent_issues(50).await {
                     Ok(recents) => {
-                        let mut issues = Vec::new();
-                        for r in recents {
-                            if let Ok(bundle) = svc.load_issue_detail(&r.issue_key).await {
-                                issues.push(bundle.issue);
-                            }
-                        }
-                        Ok(IssuePage {
-                            issues,
-                            next_page_token: None,
-                            is_last: true,
-                            total_approx: None,
-                            source: DataSource::LocalCache,
-                        })
+                        let keys: Vec<IssueKey> =
+                            recents.into_iter().map(|r| r.issue_key).collect();
+                        svc.load_issues_by_keys(&keys).await
                     }
                     Err(e) => Err(e),
                 },
                 ActiveView::Favourites => match svc.list_favourite_issues().await {
-                    Ok(keys) => {
-                        let mut issues = Vec::new();
-                        for k in keys {
-                            if let Ok(bundle) = svc.load_issue_detail(&k).await {
-                                issues.push(bundle.issue);
-                            }
-                        }
-                        Ok(IssuePage {
-                            issues,
-                            next_page_token: None,
-                            is_last: true,
-                            total_approx: None,
-                            source: DataSource::LocalCache,
-                        })
-                    }
+                    Ok(keys) => svc.load_issues_by_keys(&keys).await,
                     Err(e) => Err(e),
                 },
                 // Not reached: both views return early above, before `view` is cloned. An empty
@@ -1717,8 +1715,7 @@ impl WorkspaceView {
                             page.next_page_token
                         };
                         if append {
-                            this.issues.extend(page.issues);
-                            this.recompute_filter();
+                            this.append_issues(page.issues);
                         } else {
                             this.set_issues(page.issues);
                             this.listed_request = Some(request);
@@ -2047,17 +2044,66 @@ impl WorkspaceView {
     /// is never saved unseen with another field.
     fn toggle_labels_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_labels = !self.editing_labels;
-        if !self.editing_labels
-            && let Some(labels) = self
-                .active_detail
-                .as_ref()
-                .map(|d| d.issue.labels.join(", "))
+        if self.editing_labels {
+            window.focus(&self.labels_input.focus_handle(cx), cx);
+        } else if let Some(labels) = self
+            .active_detail
+            .as_ref()
+            .map(|d| d.issue.labels.join(", "))
         {
             self.labels_input
                 .update(cx, |s, cx| s.set_value(labels, window, cx));
         }
         self.refresh_inputs_dirty(cx);
         cx.notify();
+    }
+
+    /// Whether the active site is offline, when no change can be sent to Jira.
+    fn writes_offline(&self) -> bool {
+        self.connection.as_ref().is_some_and(|c| c.offline)
+    }
+
+    /// Opens the summary editor with focus in its field.
+    fn start_summary_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_summary = true;
+        window.focus(&self.summary_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Shows the description editor, with focus in it, or its preview. Leaving the editor
+    /// keeps what was typed, so returning to it shows the text again.
+    fn toggle_description_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_description = !self.editing_description;
+        if self.editing_description {
+            window.focus(&self.description_input.focus_handle(cx), cx);
+        }
+        self.refresh_inputs_dirty(cx);
+        cx.notify();
+    }
+
+    /// Cancels the inline edit whose field has focus, for escape, and says whether there was
+    /// one. The summary and labels go back to the loaded values; the description editor goes
+    /// back to its preview and keeps its text, as Preview does, so a longer text is not lost to
+    /// one key. Focus moves to the inspector, which stays in the workspace's key context.
+    fn cancel_focused_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let has_focus = |handle: FocusHandle| handle.is_focused(window);
+        if self.editing_summary && has_focus(self.summary_input.focus_handle(cx)) {
+            self.editing_summary = false;
+            if let Some(summary) = self.active_detail.as_ref().map(|d| d.issue.summary.clone()) {
+                self.summary_input
+                    .update(cx, |s, cx| s.set_value(summary, window, cx));
+            }
+        } else if self.editing_labels && has_focus(self.labels_input.focus_handle(cx)) {
+            self.toggle_labels_editor(window, cx);
+        } else if self.editing_description && has_focus(self.description_input.focus_handle(cx)) {
+            self.editing_description = false;
+        } else {
+            return false;
+        }
+        self.refresh_inputs_dirty(cx);
+        window.focus(&self.inspector_focus_handle, cx);
+        cx.notify();
+        true
     }
 
     fn save_active_edits(
@@ -2790,8 +2836,14 @@ impl WorkspaceView {
     /// listing the projects again. Removed issues open in tabs, and a removed active project,
     /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
     /// say. With no project listed nothing is synced, and says so; `full` still lists the
-    /// projects again.
+    /// projects again. While a sync runs for this session another is not started, only
+    /// reported, so two never run at once.
     fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_session == Some(self.session_generation) {
+            self.toast_banner = Some(SYNC_ALREADY_RUNNING.to_owned());
+            cx.notify();
+            return;
+        }
         let project_key = self.active_project_key();
         if project_key.is_none() && !full {
             self.toast_banner = Some(NO_PROJECT_TO_SYNC.to_owned());
@@ -2807,6 +2859,11 @@ impl WorkspaceView {
         cx.notify();
 
         let session = self.session_generation;
+        self.sync_session = Some(session);
+        #[cfg(test)]
+        {
+            self.syncs_started += 1;
+        }
         let svc = self.service.clone();
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
@@ -2848,6 +2905,10 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Only this sync's own marker is cleared, not that of a sync started since.
+                if this.sync_session == Some(session) {
+                    this.sync_session = None;
+                }
                 if this.left_site_since(session) {
                     this.drop_stale_read();
                     return;
@@ -3191,13 +3252,41 @@ impl WorkspaceView {
 
     /// Replaces the loaded issues and re-applies the local filter to them.
     fn set_issues(&mut self, issues: Vec<Issue>) {
+        let selected = self.selected_issue_id();
         self.issues = issues;
+        self.apply_filter(selected);
+    }
+
+    /// Adds a later page's issues to the list, skipping any already listed: a page read after
+    /// the list changed in Jira can repeat an issue from an earlier one.
+    fn append_issues(&mut self, page: Vec<Issue>) {
+        let mut listed: HashSet<IssueId> = self.issues.iter().map(|i| i.id.clone()).collect();
+        self.issues.extend(
+            page.into_iter()
+                .filter(|issue| listed.insert(issue.id.clone())),
+        );
         self.recompute_filter();
     }
 
     /// Re-applies the local filter to the loaded issues. Call whenever `issues` or
     /// `filter_query` changes; rendering reads the cached result.
     fn recompute_filter(&mut self) {
+        let selected = self.selected_issue_id();
+        self.apply_filter(selected);
+    }
+
+    /// The id of the issue on the selected row, if a row is selected.
+    fn selected_issue_id(&self) -> Option<IssueId> {
+        self.selected_index
+            .and_then(|pos| self.filtered_issue(pos))
+            .map(|issue| issue.id.clone())
+    }
+
+    /// Works out the rows the local filter keeps, then keeps `selected` selected wherever its
+    /// row now is. When it is no longer listed, the selection moves to the nearest row still
+    /// listed, so Enter and the row menu act on a row that is shown; with no rows, nothing is
+    /// selected.
+    fn apply_filter(&mut self, selected: Option<IssueId>) {
         #[cfg(test)]
         self.filter_recomputes.set(self.filter_recomputes.get() + 1);
         let q = self.filter_query.as_str();
@@ -3216,6 +3305,17 @@ impl WorkspaceView {
             })
             .map(|(pos, _)| pos)
             .collect();
+        let len = self.filtered_rows.len();
+        let still_listed = selected.and_then(|id| {
+            self.filtered_rows
+                .iter()
+                .position(|&idx| self.issues.get(idx).is_some_and(|issue| issue.id == id))
+        });
+        self.selected_index = match (still_listed, self.selected_index) {
+            (Some(pos), _) => Some(pos),
+            (None, Some(pos)) if len > 0 => Some(pos.min(len - 1)),
+            _ => None,
+        };
     }
 
     /// Number of rows the local filter leaves in the list.
@@ -3237,17 +3337,37 @@ impl WorkspaceView {
         self.copy_issue_link(&issue, cx);
     }
 
-    /// Copies `issue`'s key and browser link to the clipboard.
+    /// Copies `issue`'s key and browser link to the clipboard: the link Open in Jira opens.
     fn copy_issue_link(&mut self, issue: &Issue, cx: &mut Context<Self>) {
-        let base = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.base_url.as_str())
-            .unwrap_or("https://demo.atlassian.net");
-        let text = format!("{} — {}", issue.key, issue.browser_url(base));
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast_banner = Some(format!("Copied {} link", issue.key));
+        match issue.browser_url(&self.site_base_url()) {
+            Ok(link) => {
+                let text = format!("{} — {link}", issue.key);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.toast_banner = Some(format!("Copied {} link", issue.key));
+            }
+            Err(error) => self.record_error(format!("The link could not be copied. {error}")),
+        }
         cx.notify();
+    }
+
+    /// The address of the active site, from which issue and release links are built.
+    fn site_base_url(&self) -> String {
+        self.connection
+            .as_ref()
+            .map(|c| c.site.base_url.clone())
+            .unwrap_or_else(|| "https://demo.atlassian.net".into())
+    }
+
+    /// Opens `link` in the default browser. The platform does so off the UI thread, so a slow
+    /// browser launch never stalls the window.
+    fn open_link(&mut self, link: Result<String, JiraError>, cx: &mut Context<Self>) {
+        match link {
+            Ok(url) => cx.open_url(&url),
+            Err(error) => {
+                self.record_error(format!("The link could not be opened. {error}"));
+                cx.notify();
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3518,12 +3638,7 @@ impl WorkspaceView {
         }
         if matches!(self.active_view, ActiveView::Hierarchy(_)) {
             if let Some(key) = self.hierarchy_state.selected_node_key.clone() {
-                let sum = self
-                    .hierarchy_state
-                    .issues
-                    .iter()
-                    .find(|i| i.key == key)
-                    .map(|i| i.summary.clone());
+                let sum = self.hierarchy_state.issue(&key).map(|i| i.summary.clone());
                 self.open_issue_in_tab(key, sum, window, cx);
             }
             return;
@@ -3628,6 +3743,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The field passes escape on after handling it; one escape does one thing.
+        if self.cancel_focused_inline_edit(window, cx) {
+            return;
+        }
         if self.overlay != ActiveOverlay::None {
             // Focus was inside the overlay, which is no longer rendered; without this the
             // `Workspace` shortcuts stop working until something is clicked.
@@ -3673,6 +3792,35 @@ impl WorkspaceView {
                 if let Some(Err(error)) = this.task_output(joined) {
                     tracing::warn!(%error, "sidebar preference was not saved");
                     this.record_error("The sidebar preference could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Switches the issue list between compact and comfortable rows and stores the choice in
+    /// the tenant's preferences, keeping the rest of them. The save is a write, so it is left
+    /// to finish rather than superseded.
+    fn toggle_density(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.density = match self.density {
+            ListDensity::Compact => ListDensity::Comfortable,
+            ListDensity::Comfortable => ListDensity::Compact,
+        };
+        let density = self.density;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            let mut prefs = svc.load_preferences().await?;
+            prefs.density = density;
+            svc.save_preferences(&prefs).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "density preference was not saved");
+                    this.record_error("The list density preference could not be saved.".into());
                     cx.notify();
                 }
             });
@@ -4029,8 +4177,7 @@ impl WorkspaceView {
                                 .text_color(pal.text_muted)
                                 .child("Search issues, keys, commands…"),
                         )
-                        .child(kbd_cap("Ctrl", pal, &mono))
-                        .child(kbd_cap("K", pal, &mono)),
+                        .children(kbd_caps("secondary-k", pal, &mono)),
                 ),
             )
             // Right: Content Search, Sync, Settings, Offline, Theme, User Initials
@@ -4721,6 +4868,8 @@ impl WorkspaceView {
 
         let loaded_summary =
             format_loaded_summary(row_count, self.total_approx, self.next_page_token.is_some());
+        // Where the listed rows came from, when not all were just read from Jira.
+        let source_note = list_source_note(self.issues_source).filter(|_| !self.issues.is_empty());
         let sort_label = match self.sort {
             (SortField::Updated, SortDirection::Desc) => "Sort: Updated ↓",
             (SortField::Priority, SortDirection::Desc) => "Sort: Priority ↓",
@@ -4957,9 +5106,19 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
                                     .text_size(px(12.0))
                                     .text_color(pal.text_muted)
-                                    .child(loaded_summary.clone()),
+                                    .child(loaded_summary.clone())
+                                    .when_some(source_note, |el, note| {
+                                        el.child(
+                                            div()
+                                                .debug_selector(|| "list-source-note".to_owned())
+                                                .child(note),
+                                        )
+                                    }),
                             ),
                     )
                     // Filter chips + Sort + Density
@@ -5096,6 +5255,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("density-toggle")
+                                    .debug_selector(|| "density-toggle".to_owned())
                                     .h(px(26.0))
                                     .px_2()
                                     .rounded(px(6.0))
@@ -5109,12 +5269,8 @@ impl WorkspaceView {
                                     } else {
                                         "Comfortable"
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.density = match this.density {
-                                            ListDensity::Compact => ListDensity::Comfortable,
-                                            ListDensity::Comfortable => ListDensity::Compact,
-                                        };
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_density(window, cx);
                                     })),
                             ),
                     )
@@ -5455,7 +5611,10 @@ impl WorkspaceView {
                         .justify_center()
                         .text_size(px(13.0))
                         .text_color(pal.text_muted)
-                        .child("Select a ticket or press Ctrl+K to jump by key."),
+                        .child(format!(
+                            "Select a ticket or press {} to jump by key.",
+                            shortcut_label("secondary-k")
+                        )),
                 )
                 .into_any_element();
         };
@@ -5489,12 +5648,7 @@ impl WorkspaceView {
             .map(|r| r.display_name.as_str())
             .unwrap_or("Unknown");
         let proj_name = self.project_display_name(&issue.project_key);
-        let base_url = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.base_url.clone())
-            .unwrap_or_else(|| "https://demo.atlassian.net".into());
-        let browse_url = issue.browser_url(&base_url);
+        let browse_url = issue.browser_url(&self.site_base_url());
         let transition_prompt = self.render_transition_prompt(&browse_url, pal, cx);
         let freshness = format_freshness(bundle.source, issue.fetched_at, now);
 
@@ -5540,8 +5694,11 @@ impl WorkspaceView {
                             .text_size(px(12.0))
                             .text_color(tr_sc.text)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.trigger_transition(tr_c.clone(), window, cx);
+                                if !this.writes_offline() {
+                                    this.trigger_transition(tr_c.clone(), window, cx);
+                                }
                             }))
+                            .when(is_offline, |el| offline_disabled(el, "tr-drop-offline"))
                             .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(tr_sc.dot))
                             .child(tr.name.clone()),
                     );
@@ -5786,8 +5943,11 @@ impl WorkspaceView {
                     .text_color(pal.text_muted)
                     .child("+")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_labels_editor(window, cx);
-                    })),
+                        if !this.writes_offline() {
+                            this.toggle_labels_editor(window, cx);
+                        }
+                    }))
+                    .when(is_offline, |el| offline_disabled(el, "edit-labels-offline")),
             )
             .child(div().flex_1())
             .child(format!(
@@ -5976,8 +6136,7 @@ impl WorkspaceView {
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(kbd_cap("Ctrl", pal, &mono))
-                                        .child(kbd_cap("Enter", pal, &mono))
+                                        .children(kbd_caps("secondary-enter", pal, &mono))
                                         .child(
                                             div()
                                                 .id("submit-comment-btn")
@@ -5999,7 +6158,13 @@ impl WorkspaceView {
                                                     .opacity(0.5)
                                                     .child("Sending…")
                                                 })
-                                                .when(!sending, |el| {
+                                                .when(!sending && is_offline, |el| {
+                                                    offline_disabled(
+                                                        el.child("Comment"),
+                                                        "comment-offline",
+                                                    )
+                                                })
+                                                .when(!sending && !is_offline, |el| {
                                                     el.cursor_pointer().child("Comment").on_click(
                                                         cx.listener(|this, _, window, cx| {
                                                             this.submit_comment(window, cx);
@@ -6071,6 +6236,7 @@ impl WorkspaceView {
             .is_none_or(|d| d.is_plain_editable());
 
         div()
+            .track_focus(&self.inspector_focus_handle)
             .w(px(560.0))
             .min_w(px(560.0))
             .h_full()
@@ -6185,6 +6351,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("insp-copy-link")
+                                                    .debug_selector(|| "insp-copy-link".to_owned())
                                                     .h(px(28.0))
                                                     .px(px(10.0))
                                                     .rounded(px(6.0))
@@ -6203,6 +6370,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("insp-open-jira")
+                                                    .debug_selector(|| "insp-open-jira".to_owned())
                                                     .h(px(28.0))
                                                     .px(px(10.0))
                                                     .rounded(px(6.0))
@@ -6216,13 +6384,7 @@ impl WorkspaceView {
                                                     .child("Open in Jira ↗")
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            if let Err(e) = open::that(&browse_url)
-                                                            {
-                                                                this.record_error(format!(
-                                                                    "Failed to open browser: {e}"
-                                                                ));
-                                                                cx.notify();
-                                                            }
+                                                            this.open_link(browse_url.clone(), cx);
                                                         },
                                                     )),
                                             ),
@@ -6250,22 +6412,32 @@ impl WorkspaceView {
                                             .items_center()
                                             .child("Save")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_active_edits(false, window, cx);
-                                            })),
+                                                if !this.writes_offline() {
+                                                    this.save_active_edits(false, window, cx);
+                                                }
+                                            }))
+                                            .when(is_offline, |el| {
+                                                offline_disabled(el, "save-summary-inline-offline")
+                                            }),
                                     )
                                     .into_any_element()
                             } else {
                                 div()
                                     .id("summary-heading")
+                                    .debug_selector(|| "summary-heading".to_owned())
                                     .cursor_pointer()
                                     .text_size(px(21.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_strong)
                                     .child(issue.summary.clone())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editing_summary = true;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.writes_offline() {
+                                            this.start_summary_edit(window, cx);
+                                        }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "summary-heading-offline")
+                                    })
                                     .into_any_element()
                             }),
                     )
@@ -6317,6 +6489,10 @@ impl WorkspaceView {
                                                 .danger()
                                                 .small()
                                                 .label("Overwrite Server")
+                                                .disabled(is_offline)
+                                                .when(is_offline, |b| {
+                                                    b.tooltip(OFFLINE_WRITES_REASON)
+                                                })
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.submit_issue_patch(
@@ -6330,6 +6506,25 @@ impl WorkspaceView {
                                                 )),
                                         ),
                                 ),
+                        )
+                    })
+                    .when(is_offline, |el| {
+                        el.child(
+                            div()
+                                .id("offline-writes-note")
+                                .debug_selector(|| "offline-writes-note".to_owned())
+                                .role(gpui::Role::Note)
+                                .aria_label("Offline")
+                                .aria_description(OFFLINE_WRITES_REASON)
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.0))
+                                .bg(pal.warning_bg)
+                                .border_1()
+                                .border_color(pal.warning_border)
+                                .text_size(px(12.0))
+                                .text_color(pal.warning_text)
+                                .child(OFFLINE_WRITES_REASON),
                         )
                     })
                     // Three dropdown field cards: Status, Priority, Assignee (§2.1)
@@ -6367,6 +6562,9 @@ impl WorkspaceView {
                                             cx.notify();
                                         }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "card-status-offline")
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -6424,6 +6622,9 @@ impl WorkspaceView {
                                             this.open_priority_picker(window, cx);
                                         }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "card-priority-offline")
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -6475,6 +6676,9 @@ impl WorkspaceView {
                                             this.open_assignee_picker(window, cx);
                                         }
                                     }))
+                                    .when(is_offline, |el| {
+                                        offline_disabled(el, "card-assignee-offline")
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -6536,8 +6740,13 @@ impl WorkspaceView {
                                         .items_center()
                                         .child("Save")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_active_edits(false, window, cx);
-                                        })),
+                                            if !this.writes_offline() {
+                                                this.save_active_edits(false, window, cx);
+                                            }
+                                        }))
+                                        .when(is_offline, |el| {
+                                            offline_disabled(el, "save-labels-btn-offline")
+                                        }),
                                 ),
                         )
                     })
@@ -6570,15 +6779,17 @@ impl WorkspaceView {
                                             })
                                             // A note starts empty (see `description_editor_text`),
                                             // so previewing and returning keeps what was typed.
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if is_offline {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.writes_offline()
+                                                    && !this.editing_description
+                                                {
                                                     return;
                                                 }
-                                                this.editing_description =
-                                                    !this.editing_description;
-                                                this.refresh_inputs_dirty(cx);
-                                                cx.notify();
-                                            })),
+                                                this.toggle_description_editor(window, cx);
+                                            }))
+                                            .when(is_offline && !self.editing_description, |el| {
+                                                offline_disabled(el, "toggle-desc-edit-offline")
+                                            }),
                                     ),
                             )
                             .child(if self.editing_description {
@@ -6601,10 +6812,18 @@ impl WorkspaceView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child("Save (Ctrl+S)")
+                                            .child(format!(
+                                                "Save ({})",
+                                                shortcut_label("secondary-s")
+                                            ))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_active_edits(false, window, cx);
-                                            })),
+                                                if !this.writes_offline() {
+                                                    this.save_active_edits(false, window, cx);
+                                                }
+                                            }))
+                                            .when(is_offline, |el| {
+                                                offline_disabled(el, "save-desc-btn-offline")
+                                            }),
                                     )
                                     .into_any_element()
                             } else {
@@ -6719,7 +6938,7 @@ impl WorkspaceView {
     /// offers Open in Jira instead of Confirm.
     fn render_transition_prompt(
         &self,
-        browse_url: &str,
+        browse_url: &Result<String, JiraError>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -6753,17 +6972,14 @@ impl WorkspaceView {
             .gap_2();
 
         if !prompt.blocked.is_empty() {
-            let url = browse_url.to_owned();
+            let link = browse_url.clone();
             let open_jira = button("tr-open-jira")
                 .border_1()
                 .border_color(pal.border_control)
                 .text_color(pal.text_secondary)
                 .child("Open in Jira ↗")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(e) = open::that(&url) {
-                        this.record_error(format!("Failed to open browser: {e}"));
-                        cx.notify();
-                    }
+                    this.open_link(link.clone(), cx);
                 }));
             panel = panel
                 .child(
@@ -6868,8 +7084,13 @@ impl WorkspaceView {
             .font_weight(FontWeight::SEMIBOLD)
             .child("Confirm Transition")
             .on_click(cx.listener(|this, _, window, cx| {
-                this.confirm_pending_transition(window, cx);
-            }));
+                if !this.writes_offline() {
+                    this.confirm_pending_transition(window, cx);
+                }
+            }))
+            .when(self.writes_offline(), |el| {
+                offline_disabled(el, "confirm-tr-offline")
+            });
         panel = panel.child(div().flex().flex_row().gap_2().child(confirm).child(cancel));
         Some(panel.into_any_element())
     }
@@ -7072,9 +7293,7 @@ impl WorkspaceView {
                                 format!("Search content for “{trimmed_q}”")
                             }),
                     )
-                    .child(kbd_cap("Ctrl", pal, &mono))
-                    .child(kbd_cap("Shift", pal, &mono))
-                    .child(kbd_cap("F", pal, &mono)),
+                    .children(kbd_caps("secondary-shift-f", pal, &mono)),
             );
 
         let ql = trimmed_q.to_lowercase();
@@ -8298,7 +8517,7 @@ impl WorkspaceView {
                     HelpLine::Text(text) => div()
                         .text_size(px(12.5))
                         .text_color(pal.text_secondary)
-                        .child(text)
+                        .child(help_text(text))
                         .into_any_element(),
                     HelpLine::Link { label, url } => div()
                         .id("help-link-api-token")
@@ -8584,11 +8803,7 @@ impl Render for WorkspaceView {
         }
         let pal = self.palette(cx);
         let dark = pal.dark;
-        let site_base_url = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.base_url.clone())
-            .unwrap_or_else(|| "https://demo.atlassian.net".into());
+        let site_base_url = self.site_base_url();
 
         let left_nav = div()
             .h_full()
@@ -8628,11 +8843,8 @@ impl Render for WorkspaceView {
                     this.toast_banner = Some("Release notes copied as Markdown".into());
                     cx.notify();
                 },
-                |url, this, _, cx| {
-                    if let Err(e) = open::that(&url) {
-                        this.record_error(format!("Failed to open browser: {e}"));
-                        cx.notify();
-                    }
+                |link, this, _, cx| {
+                    this.open_link(link, cx);
                 },
             ),
             ActiveView::Hierarchy(_) => {
@@ -8983,6 +9195,31 @@ fn caption_label(text: &str, pal: &Palette) -> AnyElement {
         .text_color(pal.text_caption)
         .child(text.to_owned())
         .into_any_element()
+}
+
+/// Shows `control`, which sends a change to Jira, as disabled while offline: dimmed, without
+/// the pointer, and with [`OFFLINE_WRITES_REASON`] as its tooltip and accessible description,
+/// so the reason is given in words and not by colour alone. Its click handler must also refuse
+/// offline. `selector` names it for tests.
+fn offline_disabled(
+    control: gpui::Stateful<gpui::Div>,
+    selector: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    control
+        .debug_selector(move || selector.to_owned())
+        .opacity(0.5)
+        .cursor_default()
+        .aria_description(OFFLINE_WRITES_REASON)
+        .tooltip(|window, cx| Tooltip::new(OFFLINE_WRITES_REASON).build(window, cx))
+}
+
+/// One key cap for each key of the shortcut `keys` (as in the binding table), named as the
+/// platform names them: `Ctrl` `K`, or `Cmd` `K` on macOS.
+fn kbd_caps(keys: &str, pal: &Palette, mono: &SharedString) -> Vec<AnyElement> {
+    shortcut_label(keys)
+        .split('+')
+        .map(|key| kbd_cap(key, pal, mono))
+        .collect()
 }
 
 fn kbd_cap(text: &str, pal: &Palette, mono: &SharedString) -> AnyElement {
@@ -10460,6 +10697,142 @@ mod tests {
         );
     }
 
+    /// Selects the row at `pos` of the whole list, before the local filter is typed.
+    fn select_unfiltered_row(demo: &mut DemoWorkspace, pos: usize) {
+        demo.update(|view| view.selected_index = Some(pos));
+    }
+
+    #[gpui::test]
+    fn filtering_keeps_the_selected_issue_when_it_is_still_listed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // The last matching issue sits further down the whole list than in the filtered one.
+        let (kept, pos) = demo.read(|view| {
+            view.issues
+                .iter()
+                .enumerate()
+                .filter(|(_, issue)| local_filter_matches(issue, FILTER_QUERY))
+                .map(|(pos, issue)| (issue.key.clone(), pos))
+                .next_back()
+                .expect("a matching issue")
+        });
+        select_unfiltered_row(&mut demo, pos);
+        let expected = type_local_filter(&mut demo);
+        let filtered_pos = expected
+            .iter()
+            .position(|key| key == &kept)
+            .expect("still listed");
+        assert_ne!(filtered_pos, pos, "the filter moves the selected row up");
+
+        assert_eq!(demo.read(|view| view.selected_index), Some(filtered_pos));
+        let workspace = demo.read(|view| view.focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&workspace, cx));
+        demo.press("enter");
+        demo.run_until("the issue to open", |view| view.busy_label.is_none());
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(kept),
+            "enter should open the issue that was selected before filtering"
+        );
+    }
+
+    #[gpui::test]
+    fn filtering_out_the_selected_issue_selects_a_listed_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = demo.read(|view| {
+            view.issues
+                .iter()
+                .rposition(|issue| !local_filter_matches(issue, FILTER_QUERY))
+                .expect("an issue the filter hides")
+        });
+        select_unfiltered_row(&mut demo, pos);
+        let expected = type_local_filter(&mut demo);
+        assert!(
+            pos >= expected.len(),
+            "the old row is past the filtered list"
+        );
+
+        // Each typed character narrows the list, so the row it lands on depends on the
+        // filters on the way; it must be one that is listed.
+        let selected = demo
+            .read(|view| view.selected_index)
+            .expect("a row stays selected");
+        assert!(
+            selected < expected.len(),
+            "the selection {selected} is clamped to the {} listed rows",
+            expected.len()
+        );
+        let workspace = demo.read(|view| view.focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&workspace, cx));
+        demo.press("enter");
+        demo.run_until("the issue to open", |view| view.busy_label.is_none());
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(expected[selected].clone()),
+            "enter should open the selected row without pressing down first"
+        );
+        demo.press("shift-f10");
+        assert_eq!(
+            demo.read(|view| view.row_menu.as_ref().map(|m| m.issue_key.clone())),
+            Some(expected[selected].clone()),
+            "shift-f10 should open the selected row's menu"
+        );
+    }
+
+    #[gpui::test]
+    fn a_filter_that_hides_every_row_clears_the_selection(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        select_unfiltered_row(&mut demo, 1);
+        demo.press("secondary-f");
+        demo.cx.simulate_input("no issue matches this");
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.filtered_len()), 0);
+        assert_eq!(demo.read(|view| view.selected_index), None);
+    }
+
+    #[gpui::test]
+    fn a_reload_keeps_the_selected_issue_where_it_moved(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let (selected, mut reordered) =
+            demo.read(|view| (view.issues[1].key.clone(), view.issues.clone()));
+        select_unfiltered_row(&mut demo, 1);
+        reordered.rotate_left(1);
+        let moved_to = reordered
+            .iter()
+            .position(|issue| issue.key == selected)
+            .expect("still listed");
+        assert_ne!(moved_to, 1);
+
+        update_and_redraw(&mut demo, |view| view.set_issues(reordered));
+
+        assert_eq!(demo.read(|view| view.selected_index), Some(moved_to));
+    }
+
+    #[gpui::test]
+    fn a_page_that_repeats_listed_issues_does_not_add_them_twice(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let listed: Vec<IssueId> =
+            demo.read(|view| view.issues.iter().map(|i| i.id.clone()).collect());
+
+        // The demo's page token is an offset, so offset 1 repeats every listed issue but one.
+        demo.update_in(|view, window, cx| {
+            view.load_active_view(Some("1".into()), window, cx);
+        });
+        demo.run_until("the next page to be appended", |view| {
+            view.busy_label.is_none()
+        });
+
+        let ids: Vec<IssueId> =
+            demo.read(|view| view.issues.iter().map(|i| i.id.clone()).collect());
+        assert_eq!(ids, listed, "each issue is listed once, in its first place");
+        assert_eq!(demo.read(|view| view.filtered_len()), listed.len());
+    }
+
     #[gpui::test]
     fn a_long_list_lays_out_only_the_rows_in_view(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
@@ -11121,6 +11494,43 @@ mod tests {
             copied.contains("ARCH-131") && copied.contains("/browse/ARCH-131"),
             "{copied}"
         );
+    }
+
+    #[gpui::test]
+    fn open_in_jira_hands_the_platform_the_link_copy_link_copies(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let key = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("an issue is open");
+
+        click(&mut demo, "insp-open-jira".to_owned());
+        let opened = demo
+            .cx
+            .opened_url()
+            .expect("the link is handed to the platform to open");
+        assert!(opened.ends_with(&format!("/browse/{key}")), "{opened}");
+
+        click(&mut demo, "insp-copy-link".to_owned());
+        let copied = demo
+            .cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("a link should be copied");
+        assert_eq!(copied, format!("{key} — {opened}"));
+    }
+
+    #[gpui::test]
+    fn open_in_jira_on_releases_hands_the_platform_the_version_link(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+
+        click(&mut demo, "rel-open-jira".to_owned());
+        let opened = demo
+            .cx
+            .opened_url()
+            .expect("the link is handed to the platform to open");
+        assert!(opened.contains("/projects/ARCH/versions/"), "{opened}");
     }
 
     // -------------------------------------------------------------------------
@@ -12172,6 +12582,31 @@ mod tests {
         rail_bounds(&mut demo, "start-up with a closed panel");
     }
 
+    #[gpui::test]
+    fn a_density_change_survives_a_restart(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(demo.read(|view| view.density), ListDensity::Compact);
+
+        click(&mut demo, "density-toggle".to_owned());
+        assert_eq!(demo.read(|view| view.density), ListDensity::Comfortable);
+        stored_preferences_when(&mut demo, "the comfortable density to be stored", |prefs| {
+            prefs.density == ListDensity::Comfortable
+        });
+
+        // A restart boots a new service on the same cache.
+        let storage = demo.storage.clone();
+        drop(demo);
+        let runtime = DemoWorkspace::runtime(cx);
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let mut restarted = DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {});
+        wait_for_workspace_loaded(&mut restarted);
+        assert_eq!(
+            restarted.read(|view| view.density),
+            ListDensity::Comfortable
+        );
+    }
+
     #[test]
     fn the_sidebar_toggle_points_the_way_the_panel_will_move() {
         assert_eq!(
@@ -12817,6 +13252,140 @@ mod tests {
         let (toast, busy, _) = save_outcome(&mut demo);
         assert_eq!(toast.as_deref(), Some("No unsaved changes."));
         assert_eq!(busy, None, "the hidden label is never submitted");
+    }
+
+    /// Whether keyboard focus is in the inspector itself, rather than in one of its fields.
+    fn inspector_focused(demo: &mut DemoWorkspace) -> bool {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|window, cx| view.read(cx).inspector_focus_handle.is_focused(window))
+    }
+
+    /// Cancels the inline edit with escape, then checks that only the edit was cancelled: a
+    /// message already shown stays, focus stays in the inspector and the workspace shortcuts
+    /// still work.
+    fn escape_cancels_only_the_edit(demo: &mut DemoWorkspace, key: &IssueKey) {
+        demo.press("escape");
+        assert!(
+            inspector_focused(demo),
+            "escape keeps focus in the inspector"
+        );
+        assert!(!tab_dirty(demo, key), "the cancelled edit is not unsaved");
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()).as_deref(),
+            Some("Kept"),
+            "the escape that cancels the edit does nothing else"
+        );
+        let (toast, busy, _) = save_outcome(demo);
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "the cancelled edit is never submitted");
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "workspace shortcuts work after the edit is cancelled"
+        );
+    }
+
+    #[gpui::test]
+    fn a_summary_edit_takes_focus_and_escape_cancels_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.summary_input.clone());
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+
+        click(&mut demo, "summary-heading".to_owned());
+        assert!(demo.read(|view| view.editing_summary));
+        assert!(
+            focused(&mut demo, |view| view.summary_input.clone()),
+            "the summary field takes focus when the edit starts"
+        );
+        demo.cx.simulate_input(" changed");
+        demo.cx.run_until_parked();
+        assert!(tab_dirty(&mut demo, &a));
+
+        demo.press("escape");
+        assert!(
+            !demo.read(|view| view.editing_summary),
+            "escape ends the edit"
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            original,
+            "escape discards what was typed"
+        );
+        // A second escape would clear the banner; only the first one is checked here.
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+        click(&mut demo, "summary-heading".to_owned());
+        demo.cx.simulate_input(" again");
+        demo.cx.run_until_parked();
+        escape_cancels_only_the_edit(&mut demo, &a);
+    }
+
+    #[gpui::test]
+    fn a_labels_edit_takes_focus_and_escape_cancels_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.labels_input.clone());
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+
+        click(&mut demo, "edit-labels-btn".to_owned());
+        assert!(
+            focused(&mut demo, |view| view.labels_input.clone()),
+            "the labels field takes focus when the edit starts"
+        );
+        demo.cx.simulate_input(", escaped-label");
+        demo.cx.run_until_parked();
+
+        escape_cancels_only_the_edit(&mut demo, &a);
+        assert!(
+            !demo.read(|view| view.editing_labels),
+            "escape ends the edit"
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.labels_input.clone()),
+            original
+        );
+    }
+
+    #[gpui::test]
+    fn escape_in_the_description_editor_returns_to_the_preview_keeping_the_text(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        let input = demo.read(|view| view.description_input.clone());
+        assert!(
+            demo.cx
+                .update(|window, cx| input.focus_handle(cx).is_focused(window)),
+            "the description field takes focus when the edit starts"
+        );
+        demo.cx.simulate_input("Typed note");
+        demo.cx.run_until_parked();
+        let typed = description_text(&mut demo);
+
+        demo.press("escape");
+        assert!(
+            !demo.read(|view| view.editing_description),
+            "escape leaves the editor"
+        );
+        assert!(
+            inspector_focused(&mut demo),
+            "escape keeps focus in the inspector"
+        );
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()).as_deref(),
+            Some("Kept")
+        );
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        assert_eq!(
+            description_text(&mut demo),
+            typed,
+            "a longer text is not lost to one key: returning to the editor shows it again"
+        );
     }
 
     #[gpui::test]
@@ -13536,6 +14105,13 @@ mod tests {
         );
         assert!(rendered(&mut demo, "tr-open-jira"));
         assert_eq!(writes_sent(&mut demo), 0);
+
+        click(&mut demo, "tr-open-jira".to_owned());
+        let opened = demo
+            .cx
+            .opened_url()
+            .expect("the link is handed to the platform to open");
+        assert!(opened.contains("/browse/"), "{opened}");
     }
 
     #[gpui::test]
@@ -13758,7 +14334,7 @@ mod tests {
                 .iter()
                 .chain(&view.live_search_issues)
                 .chain(&view.releases_state.project_issues)
-                .chain(&view.hierarchy_state.issues)
+                .chain(view.hierarchy_state.issues())
                 .filter(|i| foreign(i))
             {
                 found.push(format!("search or project screen {}", issue.key));
@@ -13815,7 +14391,7 @@ mod tests {
             view.releases_state.project_key = Some(ProjectKey::new("ARCH"));
             view.releases_state.project_issues = vec![issue.clone()];
             view.hierarchy_state.project_key = Some(ProjectKey::new("ARCH"));
-            view.hierarchy_state.issues = vec![issue.clone()];
+            view.hierarchy_state.set_issues(vec![issue.clone()]);
             view.quick_lookup_hits = vec![issue.clone()];
             view.live_search_issues = vec![issue.clone()];
             view.conflict_state = Some(ConflictState {
@@ -15085,7 +15661,7 @@ mod tests {
     fn drawn_tree_rows(demo: &mut DemoWorkspace) -> Vec<IssueKey> {
         let keys = demo.read(|view| {
             view.hierarchy_state
-                .issues
+                .issues()
                 .iter()
                 .map(|i| i.key.clone())
                 .collect::<Vec<_>>()
@@ -15101,6 +15677,61 @@ mod tests {
         }
         rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         rows.into_iter().map(|(_, key)| key).collect()
+    }
+
+    #[gpui::test]
+    fn drawing_a_large_hierarchy_does_not_rescan_its_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let template = demo
+            .read(|view| view.hierarchy_state.issues().first().cloned())
+            .expect("the demo hierarchy has issues");
+        let typed = |key: String, epic: bool, parent: Option<String>| {
+            let mut issue = template.clone();
+            issue.key = IssueKey::new(key.clone());
+            issue.id = IssueId::new(key);
+            issue.parent_key = parent.map(IssueKey::new);
+            issue.issue_type = IssueType {
+                id: if epic { "epic" } else { "story" }.into(),
+                name: if epic { "Epic" } else { "Story" }.into(),
+                subtask: false,
+                hierarchy_level: Some(if epic { 1 } else { 0 }),
+            };
+            issue
+        };
+        // 100 epics of 19 stories each, and 100 stories with no epic.
+        let mut issues = Vec::new();
+        for e in 0..100 {
+            let epic = format!("BIG-{}", e * 100);
+            issues.push(typed(epic.clone(), true, None));
+            for s in 1..20 {
+                issues.push(typed(
+                    format!("BIG-{}", e * 100 + s),
+                    false,
+                    Some(epic.clone()),
+                ));
+            }
+        }
+        for o in 0..100 {
+            issues.push(typed(format!("BIG-{}", 50_000 + o), false, None));
+        }
+        assert_eq!(issues.len(), 2_100);
+        update_and_redraw(&mut demo, |view| {
+            view.hierarchy_state.set_issues(issues);
+            view.hierarchy_state.selected_epic_key = Some(IssueKey::new("BIG-0"));
+            view.hierarchy_state.expand_no_epic = true;
+        });
+
+        let before = crate::hierarchy_view::full_scans();
+        for _ in 0..3 {
+            demo.cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert_eq!(
+            crate::hierarchy_view::full_scans(),
+            before,
+            "drawing reads the lookups built when the issues were loaded"
+        );
+        assert!(rendered(&mut demo, "tr-no-epic-toggle"));
     }
 
     /// The releases listed for the archived setting shown, in list order.
@@ -15289,10 +15920,7 @@ mod tests {
     fn select_expanded_epic(demo: &mut DemoWorkspace) -> IssueKey {
         update_and_redraw(demo, |view| {
             let state = &mut view.hierarchy_state;
-            if let Some(epic) = crate::hierarchy_view::collect_epics(&state.issues)
-                .first()
-                .map(|e| e.key.clone())
-            {
+            if let Some(epic) = state.epics().first().map(|e| e.key.clone()) {
                 state.expanded_epics.insert(epic.clone());
                 state.selected_node_key = Some(epic);
             }
@@ -15914,7 +16542,7 @@ mod tests {
             view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
         });
         demo.run_until("the hierarchy to load", |view| {
-            view.busy_label.is_none() && !view.hierarchy_state.issues.is_empty()
+            view.busy_label.is_none() && !view.hierarchy_state.issues().is_empty()
         });
 
         demo.read(|view| assert!(view.hierarchy_state.incomplete));
@@ -16057,6 +16685,138 @@ mod tests {
         demo.read(|view| {
             assert_eq!(view.issues_source, DataSource::LocalCache);
             assert!(!view.issues.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn recent_lists_the_cached_issues_and_says_they_are_cached(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            !rendered(&mut demo, "list-source-note"),
+            "the project list was just read"
+        );
+        let viewed = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("start-up opens an issue, which is recorded as viewed");
+        let generation = demo.read(|view| view.list_generation);
+
+        click(&mut demo, "nav-recent".to_owned());
+        demo.run_until("Recent to list the viewed issues", |view| {
+            view.list_generation != generation
+                && view.busy_label.is_none()
+                && view.issues.iter().any(|i| i.key == viewed)
+        });
+
+        assert_eq!(demo.read(|view| view.issues_source), DataSource::LocalCache);
+        assert!(rendered(&mut demo, "list-source-note"));
+    }
+
+    #[gpui::test]
+    fn opening_recent_does_not_load_each_issue_or_mark_it_viewed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        let recents = |demo: &mut DemoWorkspace| {
+            demo.runtime
+                .block_on(service.list_recent_issues(50))
+                .expect("recents")
+        };
+        let before = recents(&mut demo);
+        assert!(!before.is_empty(), "start-up opens an issue");
+        let generation = demo.read(|view| view.list_generation);
+
+        click(&mut demo, "nav-recent".to_owned());
+        demo.run_until("Recent to be listed", |view| {
+            view.list_generation != generation
+                && view.busy_label.is_none()
+                && !view.issues.is_empty()
+        });
+
+        assert_eq!(
+            recents(&mut demo),
+            before,
+            "listing Recent reads no issue's details, so none is recorded as viewed again"
+        );
+    }
+
+    /// Takes the workspace offline with the Settings switch's method and waits for it to show.
+    fn switch_offline(demo: &mut DemoWorkspace) {
+        demo.update_in(|view, window, cx| view.set_network_offline(true, window, cx));
+        demo.run_until("the workspace to show it is offline", |view| {
+            view.connection.as_ref().is_some_and(|c| c.offline) && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn offline_the_write_controls_are_disabled_with_a_reason_and_text_is_kept(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // Edits and a comment begun online.
+        click(&mut demo, "summary-heading".to_owned());
+        demo.cx.simulate_input(" edited");
+        click(&mut demo, "edit-labels-btn".to_owned());
+        demo.cx.simulate_input(", offline-label");
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        demo.cx.simulate_input("Offline note");
+        focus_textarea(&mut demo, |view| view.comment_input.clone());
+        demo.cx.simulate_input("Typed before going offline");
+        demo.cx.run_until_parked();
+        let texts = |demo: &mut DemoWorkspace| {
+            (
+                input_text(demo, |view| view.summary_input.clone()),
+                input_text(demo, |view| view.labels_input.clone()),
+                description_text(demo),
+                comment_text(demo),
+            )
+        };
+        let typed = texts(&mut demo);
+
+        switch_offline(&mut demo);
+        let sent = writes_sent(&mut demo);
+
+        assert!(
+            rendered(&mut demo, "offline-writes-note"),
+            "the inspector says in words why changes cannot be made"
+        );
+        assert!(OFFLINE_WRITES_REASON.contains("offline"));
+        for control in [
+            "save-summary-inline-offline",
+            "save-labels-btn-offline",
+            "save-desc-btn-offline",
+            "comment-offline",
+            "card-status-offline",
+            "card-priority-offline",
+            "card-assignee-offline",
+        ] {
+            assert!(rendered(&mut demo, control), "{control} is shown disabled");
+            click(&mut demo, control.to_owned());
+        }
+        assert_eq!(writes_sent(&mut demo), sent, "nothing is sent offline");
+        assert_eq!(texts(&mut demo), typed, "what was typed is kept");
+        demo.read(|view| {
+            assert!(view.editing_summary && view.editing_labels && view.editing_description);
+            assert_eq!(view.open_dropdown, ActiveDropdown::None);
+        });
+
+        // With the editors closed, starting an edit is disabled too.
+        update_and_redraw(&mut demo, |view| {
+            view.editing_summary = false;
+            view.editing_labels = false;
+            view.editing_description = false;
+        });
+        for control in [
+            "summary-heading-offline",
+            "edit-labels-offline",
+            "toggle-desc-edit-offline",
+        ] {
+            assert!(rendered(&mut demo, control), "{control} is shown disabled");
+            click(&mut demo, control.to_owned());
+        }
+        demo.read(|view| {
+            assert!(!view.editing_summary && !view.editing_labels && !view.editing_description);
         });
     }
 
@@ -16744,7 +17504,7 @@ mod tests {
             },
             |view| {
                 view.hierarchy_state
-                    .issues
+                    .issues()
                     .iter()
                     .any(|i| i.project_key == arch)
             },
@@ -16754,9 +17514,9 @@ mod tests {
             let state = &view.hierarchy_state;
             assert_eq!(view.active_view, ActiveView::Hierarchy(plat.clone()));
             assert_eq!(state.project_key.as_ref(), Some(&plat));
-            assert!(!state.issues.is_empty(), "PLAT's hierarchy is shown");
+            assert!(!state.issues().is_empty(), "PLAT's hierarchy is shown");
             assert!(
-                state.issues.iter().all(|i| i.project_key == plat),
+                state.issues().iter().all(|i| i.project_key == plat),
                 "the previous project's hierarchy replaced PLAT's"
             );
             assert_eq!(view.busy_label, None);
@@ -16964,6 +17724,61 @@ mod tests {
             );
             assert!(!state.show_done_issues, "done issues are shown for PLAT");
         });
+    }
+
+    #[gpui::test]
+    fn a_second_sync_while_one_runs_is_reported_and_not_started(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.toast_banner = None);
+
+        // Both requests arrive before the first sync's result can, as two quick presses do.
+        // The notice is read in the same update: the first sync's own toast replaces it later.
+        let notices = demo.update_in(|view, window, cx| {
+            view.sync_active_project(window, cx);
+            let mut notices = Vec::new();
+            view.sync_active_project(window, cx);
+            notices.push(view.toast_banner.clone());
+            view.full_resync(window, cx);
+            notices.push(view.toast_banner.clone());
+            notices
+        });
+        assert_eq!(demo.read(|view| view.syncs_started), 1);
+        assert_eq!(
+            notices,
+            vec![Some(SYNC_ALREADY_RUNNING.to_owned()); 2],
+            "each ignored request is reported"
+        );
+
+        demo.run_until("the sync to end", |view| {
+            view.sync_session.is_none() && view.busy_label.is_none()
+        });
+        demo.update_in(|view, window, cx| view.sync_active_project(window, cx));
+        assert_eq!(
+            demo.read(|view| view.syncs_started),
+            2,
+            "a sync can start again once the last one has ended"
+        );
+        demo.run_until("the second sync to end", |view| {
+            view.sync_session.is_none() && view.busy_label.is_none()
+        });
+    }
+
+    #[gpui::test]
+    fn a_sync_left_behind_by_a_site_switch_does_not_block_the_next_one(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.sync_active_project(window, cx);
+            view.leave_site(window, cx);
+        });
+        demo.update_in(|view, window, cx| view.full_resync(window, cx));
+        assert_eq!(
+            demo.read(|view| view.syncs_started),
+            2,
+            "the old site's sync does not count as running on the next one"
+        );
+        demo.run_until("both syncs to end", |view| view.sync_session.is_none());
     }
 
     /// Runs `start`, a read, then leaves the site in the same update, as a site switch that
