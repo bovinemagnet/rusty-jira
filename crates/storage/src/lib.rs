@@ -272,30 +272,8 @@ impl SqliteStorage {
     }
 
     fn initialize(location: DatabaseLocation) -> Result<Self, JiraError> {
-        let conn = location.open_connection()?;
-
-        // Run embedded migration idempotently and verify FTS5 support.
-        conn.execute_batch(MIGRATION_0001)
-            .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
-        // Columns added after the first release, for databases created before them.
-        add_column_if_missing(
-            &conn,
-            "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
-        )?;
-        add_column_if_missing(
-            &conn,
-            "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
-        )?;
-        add_column_if_missing(
-            &conn,
-            "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![Utc::now().to_rfc3339()],
-        )
-        .map_err(|e| JiraError::Storage(format!("record migration: {e}")))?;
-
+        let mut conn = location.open_connection()?;
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             location,
@@ -2240,6 +2218,37 @@ impl SqliteStorage {
         }
         Ok(())
     }
+}
+
+/// Brings the schema up to date in one transaction (ADR-011): the embedded migration, run
+/// idempotently (which also verifies FTS5 support), the columns added since, and its record.
+/// If any step fails, none is kept.
+fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
+    tx.execute_batch(MIGRATION_0001)
+        .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
+    // Columns added after the first release, for databases created before them.
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE issues ADD COLUMN fix_versions_json TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
+    )?;
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+        params![Utc::now().to_rfc3339()],
+    )
+    .map_err(|e| JiraError::Storage(format!("record migration: {e}")))?;
+    tx.commit()
+        .map_err(|e| JiraError::Storage(format!("commit migration: {e}")))
 }
 
 /// Copies every WAL frame into the database and truncates the WAL to zero bytes.

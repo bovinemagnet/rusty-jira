@@ -3820,3 +3820,46 @@ fn separate_memory_databases_do_not_share_data() {
         None
     );
 }
+
+/// The start-up migrations run in one transaction: when a late step fails, the open fails and
+/// none of the earlier steps is left behind (ADR-011).
+#[test]
+fn a_failed_migration_leaves_no_partial_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    {
+        // A `schema_migrations` table the migration keeps, with a trigger that refuses its
+        // last step, the record of the migration.
+        let seed = Connection::open(&path).expect("seed");
+        seed.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at TEXT NOT NULL
+             );
+             CREATE TRIGGER refuse_migration_record BEFORE INSERT ON schema_migrations
+             BEGIN
+                 SELECT RAISE(ABORT, 'refused');
+             END;",
+        )
+        .expect("seed schema");
+    }
+
+    match SqliteStorage::open_file(&path) {
+        Err(JiraError::Storage(message)) => assert!(
+            message.starts_with("record migration"),
+            "fails at the last step: {message}"
+        ),
+        Err(other) => panic!("expected a storage error, got {other:?}"),
+        Ok(_) => panic!("the migration cannot be recorded, so the open must fail"),
+    }
+
+    let conn = Connection::open(&path).expect("reopen");
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(tables, ["schema_migrations"]);
+}
