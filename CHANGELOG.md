@@ -140,6 +140,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Ctrl/Cmd+Enter in the comment box submits the comment instead of adding a new line; Enter
   still adds a new line, and an empty comment is not sent
   ([#44](https://github.com/bovinemagnet/rusty-jira/issues/44)).
+- Connecting a new site no longer gives it the active site's cache policy. A new site starts
+  from the default, `MetadataOnly`, and reconnecting a site keeps the policy stored for it,
+  unless a policy is picked in Settings before connecting. A policy picked for one site is not
+  used for the next. If the cache settings fail to load, Settings starts at the default rather
+  than `FullSelectedProjects`
+  ([#41](https://github.com/bovinemagnet/rusty-jira/issues/41)).
 
 ### Security
 

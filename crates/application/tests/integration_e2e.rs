@@ -115,10 +115,7 @@ async fn wiremock_e2e_connect_sync_search_and_purge() {
             &server.uri(),
             "dev@acme.test",
             SecretToken::new("ATATT3x-test-token"),
-            CacheConfig {
-                policy: CachePolicy::FullSelectedProjects,
-                ..CacheConfig::default()
-            },
+            Some(CachePolicy::FullSelectedProjects),
         )
         .await
         .expect("connect ok");
