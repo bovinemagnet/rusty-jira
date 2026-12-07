@@ -43,6 +43,7 @@ Rusty Jira keeps a SQLite cache, `cache.db`, in a `rusty-jira` folder in the pla
 - **The cache is not encrypted yet** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)).
 - The default cache policy is `MetadataOnly`: projects and issue details such as summary, status and assignee, without descriptions, comments or custom fields. Choosing `FullSelectedProjects` in Settings stores descriptions, comments and their search index on disk unencrypted. Sites that already had a policy keep it.
 - On Linux and macOS the folder is readable only by your user account (`0700`) and the database files only by you (`0600`).
+- Notifications are kept in the same database for each site and account: the issue key and summary, what changed, who changed it and when, never comment or description text. With the cache policy `Disabled` they are kept in memory only.
 - Deleted content is overwritten (`secure_delete`), and temporary tables stay in memory. Signing out, or lowering the cache policy, also rebuilds the database file and empties its write-ahead log, so purged content does not stay on disk.
 
 ## Packaging
@@ -94,6 +95,7 @@ git push origin vX.Y.Z
 |---|---|
 | `Ctrl/Cmd+K` | Global quick lookup |
 | `Ctrl/Cmd+Shift+F` | Content search (SQLite FTS5 & Live JQL) |
+| `Ctrl/Cmd+Shift+N` | Notifications; in the panel, `Up` / `Down` move, `Enter` opens the issue and `R` marks it read or unread |
 | `Ctrl/Cmd+F` | Filter loaded ticket list |
 | `Up` / `Down` / `Enter` | Navigate & open focused issue |
 | `Ctrl/Cmd+W` | Close active ticket tab (warns on unsaved edits) |
@@ -125,6 +127,12 @@ Settings › Layout changes how the panes behave:
 - **Sidebar width:** *Same on every screen* (the default) or *Per screen*, where Issues, Releases and Hierarchy each keep their own sidebar width. Switching back to one width keeps the width on screen.
 - **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
 - **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
+
+### Notifications
+
+The bell in the rail counts the unread notifications: what others changed on issues you are assigned to, reported or watch. It, Go › Notifications and `Ctrl/Cmd+Shift+N` open a panel listing them newest first, with the unread marked *New*, or *Updated* when there has been more activity since you read them. Chips filter it by kind (assigned, unassigned, mentioned, commented, status changed, updated), and Mark all as read clears the badge.
+
+Rusty Jira checks Jira in the background, every minute by default; Settings › Notifications offers 30 seconds to 5 minutes. A quiet site costs one search a minute, plus two requests for each issue that changed. The first check on a site only marks where checking starts, so no old activity appears, and activity more than 24 hours before the last complete check is not reported. After a failure or a rate limit, checks back off, and the panel says so. There are no checks offline, and the demo workspace has a few synthetic notifications instead. See [ADR-012](docs/adr/ADR-012-notifications-by-polling.md).
 
 ### Releases
 

@@ -39,6 +39,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   double-clicking the divider, dragging it back out or View › Reset layout opens it again, and
   `Ctrl/Cmd+B` does so for the sidebar.
 
+- **Notifications** ([#32](https://github.com/bovinemagnet/rusty-jira/issues/32), ADR-012). A
+  bell in the rail counts what others changed on issues you are assigned to, reported or watch:
+  assignments, mentions, comments, status changes and other edits. It, Go › Notifications and
+  `Ctrl/Cmd+Shift+N` open a panel where `Enter` opens the issue and marks it read, `R` marks it
+  read or unread, chips filter by kind, and Mark all as read clears the badge. Rusty Jira checks
+  Jira in the background every minute by default (Settings › Notifications: 30 seconds to 5
+  minutes) and backs off after failures and rate limits.
+
 ### Changed
 
 - The default cache policy is now `MetadataOnly`, so new sites, and a new demo workspace, keep no
