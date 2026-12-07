@@ -824,7 +824,8 @@ pub fn render_hierarchy_panes<V: 'static>(
     }
 
     let tree_pane = div()
-        .w(px(380.0))
+        .debug_selector(|| "hierarchy-tree-pane".to_owned())
+        .w_full()
         .h_full()
         .flex()
         .flex_col()
