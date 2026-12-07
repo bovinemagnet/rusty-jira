@@ -194,6 +194,7 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
                 id: "1".into(),
                 name: "Task".into(),
                 subtask: false,
+                hierarchy_level: None,
             },
             priority: None,
             assignee: None,

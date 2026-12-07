@@ -50,6 +50,10 @@ use tokio::task::AbortHandle;
 /// sends one search rather than one per letter.
 const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// What a sync says when no project is on screen or listed to stand in for one.
+const NO_PROJECT_TO_SYNC: &str =
+    "No project is selected, and none is listed, so no issues were synced.";
+
 /// The app icon (the packaged 256 px PNG), drawn at the start of the title bar.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/rusty-jira-256.png");
 
@@ -108,6 +112,26 @@ enum ActiveDropdown {
     Status,
     Priority,
     Assignee,
+}
+
+/// What the priority picker offers, read from the issue's edit screen when it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PriorityChoices {
+    Loading,
+    /// The allowed values, in Jira's order.
+    Loaded(Vec<String>),
+    /// The edit screen has no priority, so it cannot be changed.
+    NotEditable,
+    /// Why the allowed values could not be read.
+    Failed(String),
+}
+
+/// What the title bar names: the site, its host, and the person signed in, if known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitleBarIdentity {
+    site: String,
+    host: String,
+    user: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +329,12 @@ pub struct WorkspaceView {
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
     search_task: Option<AbortHandle>,
+    /// Like the generations above, for the loads of the Releases and Hierarchy screens, so a
+    /// slower load of the project shown before cannot replace the current project's.
+    releases_generation: Generation,
+    hierarchy_generation: Generation,
+    releases_task: Option<AbortHandle>,
+    hierarchy_task: Option<AbortHandle>,
 
     // Releases & Hierarchy screen states
     releases_state: ReleasesState,
@@ -334,6 +364,11 @@ pub struct WorkspaceView {
     /// result is dropped.
     assignee_generation: Generation,
     assignee_task: Option<AbortHandle>,
+    /// The priorities the priority picker offers: those the issue's edit screen allows.
+    priority_choices: PriorityChoices,
+    /// Bumped each time the priority picker opens, so a superseded read's result is dropped.
+    priority_generation: Generation,
+    priority_task: Option<AbortHandle>,
     /// Issues with a save, comment or transition still in flight. Another write to the same
     /// issue is refused until it finishes.
     writes_in_flight: HashSet<IssueKey>,
@@ -408,10 +443,25 @@ pub struct WorkspaceView {
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
+    /// When set, a finished Releases or Hierarchy load of this project waits for a permit from
+    /// it before it is applied, so a test decides when its result arrives.
+    #[cfg(test)]
+    project_screen_gate: Option<(ProjectKey, Arc<tokio::sync::Semaphore>)>,
+    /// How many finished Releases or Hierarchy loads have waited at `project_screen_gate`.
+    #[cfg(test)]
+    project_screen_results_held: usize,
+    /// How many read results arrived after a newer read or a site change superseded them, and
+    /// were dropped.
+    #[cfg(test)]
+    stale_reads_dropped: usize,
     /// When set, a switch to the demo reports that the demo could not be seeded once the
     /// service has switched, as when its cache cannot be written.
     #[cfg(test)]
     demo_seed_fails: bool,
+    /// When set, saving a view or a cache policy fails with a storage error before the service
+    /// is called, as when the cache database cannot be written.
+    #[cfg(test)]
+    local_saves_fail: bool,
 }
 
 impl WorkspaceView {
@@ -597,9 +647,6 @@ impl WorkspaceView {
             });
         });
 
-        let mut expanded_projects = HashSet::new();
-        expanded_projects.insert(ProjectKey::new("ARCH"));
-
         let focus_handle = cx.focus_handle();
         let app_menu = cx.new(|_| AppMenu::new(focus_handle.clone()));
 
@@ -614,7 +661,7 @@ impl WorkspaceView {
             coverage: None,
             sidebar_collapsed: false,
             last_project_key: None,
-            expanded_projects,
+            expanded_projects: HashSet::new(),
             density: ListDensity::Compact,
             theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
@@ -633,10 +680,8 @@ impl WorkspaceView {
             saved_views: Vec::new(),
             recent_issues: Vec::new(),
             favourite_keys: Vec::new(),
-            active_view: ActiveView::Project {
-                key: ProjectKey::new("ARCH"),
-                preset: ProjectPreset::All,
-            },
+            // No project is listed until the start-up load delivers; it then opens the first.
+            active_view: ActiveView::MyWork,
             status_filter: "All".into(),
             type_filter: "All".into(),
             show_jql_bar: false,
@@ -656,6 +701,10 @@ impl WorkspaceView {
             list_task: None,
             detail_task: None,
             search_task: None,
+            releases_generation: Generation::default(),
+            hierarchy_generation: Generation::default(),
+            releases_task: None,
+            hierarchy_task: None,
             releases_state: ReleasesState::default(),
             hierarchy_state: HierarchyState::default(),
             open_tabs: Vec::new(),
@@ -675,6 +724,9 @@ impl WorkspaceView {
             assignee_error: None,
             assignee_generation: Generation::default(),
             assignee_task: None,
+            priority_choices: PriorityChoices::Loading,
+            priority_generation: Generation::default(),
+            priority_task: None,
             app_menu,
             brand_icon: Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
@@ -728,7 +780,15 @@ impl WorkspaceView {
             #[cfg(test)]
             stale_restores_dropped: 0,
             #[cfg(test)]
+            project_screen_gate: None,
+            #[cfg(test)]
+            project_screen_results_held: 0,
+            #[cfg(test)]
+            stale_reads_dropped: 0,
+            #[cfg(test)]
             demo_seed_fails: false,
+            #[cfg(test)]
+            local_saves_fail: false,
         };
 
         view.bootstrap_load(None, window, cx);
@@ -834,16 +894,14 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn active_project_key(&self) -> ProjectKey {
+    /// The project a sync acts on: the one on screen, else the first listed as a stand-in;
+    /// `None` when no project is listed.
+    fn active_project_key(&self) -> Option<ProjectKey> {
         match &self.active_view {
             ActiveView::Project { key, .. }
             | ActiveView::Releases(key)
-            | ActiveView::Hierarchy(key) => key.clone(),
-            _ => self
-                .projects
-                .first()
-                .map(|p| p.key.clone())
-                .unwrap_or_else(|| ProjectKey::new("ARCH")),
+            | ActiveView::Hierarchy(key) => Some(key.clone()),
+            _ => self.projects.first().map(|p| p.key.clone()),
         }
     }
 
@@ -984,10 +1042,14 @@ impl WorkspaceView {
         self.list_generation.bump();
         self.detail_generation.bump();
         self.search_generation.bump();
+        self.releases_generation.bump();
+        self.hierarchy_generation.bump();
         for task in [
             self.list_task.take(),
             self.detail_task.take(),
             self.search_task.take(),
+            self.releases_task.take(),
+            self.hierarchy_task.take(),
         ]
         .into_iter()
         .flatten()
@@ -1014,6 +1076,11 @@ impl WorkspaceView {
         self.cancel_assignee_search();
         self.assignee_results.clear();
         self.assignee_error = None;
+        self.priority_generation.bump();
+        if let Some(task) = self.priority_task.take() {
+            task.abort();
+        }
+        self.priority_choices = PriorityChoices::Loading;
         self.editing_summary = false;
         self.editing_labels = false;
         self.editing_description = false;
@@ -1068,6 +1135,44 @@ impl WorkspaceView {
         }
     }
 
+    /// Test seam: a finished Releases or Hierarchy load of the project held by
+    /// `project_screen_gate` waits here for a permit, so a test decides when it is applied.
+    #[cfg(test)]
+    async fn hold_project_screen_result(
+        this: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncWindowContext,
+        project_key: &ProjectKey,
+    ) {
+        let gate = this
+            .update(cx, |this, _| {
+                let gate = this
+                    .project_screen_gate
+                    .as_ref()
+                    .filter(|(key, _)| key == project_key)
+                    .map(|(_, gate)| gate.clone());
+                if gate.is_some() {
+                    this.project_screen_results_held += 1;
+                }
+                gate
+            })
+            .ok()
+            .flatten();
+        if let Some(gate) = gate
+            && let Ok(permit) = gate.acquire().await
+        {
+            permit.forget();
+        }
+    }
+
+    /// Drops the result of a read superseded by a newer read of its kind, or started for a site
+    /// the workspace has since left. Nothing is shown for it.
+    fn drop_stale_read(&mut self) {
+        #[cfg(test)]
+        {
+            self.stale_reads_dropped += 1;
+        }
+    }
+
     /// Loads the active site's projects, views and preferences, then its first project.
     /// `report` is recorded as an error once that load has started, since starting it clears
     /// the error banner.
@@ -1094,6 +1199,7 @@ impl WorkspaceView {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(session) {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some((conn, projects, saved_views, recents, favs, coverage, prefs)) =
@@ -1328,21 +1434,30 @@ impl WorkspaceView {
     ) {
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Releases(project_key.clone());
+        if self.releases_state.project_key.as_ref() != Some(&project_key) {
+            // Nothing selected or loaded for the project shown before carries over to this one.
+            self.releases_state = ReleasesState::default();
+        }
         self.releases_state.project_key = Some(project_key.clone());
         self.releases_state.project_name = self.project_display_name(&project_key);
         self.busy_label = Some(format!("Loading releases for {project_key}…"));
         self.error_banner = None;
         cx.notify();
 
+        let req_gen = self.releases_generation.bump();
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_releases(&pk).await });
+        Self::supersede_read(&mut self.releases_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
+            #[cfg(test)]
+            Self::hold_project_screen_result(&this, cx, &project_key).await;
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.left_site_since(session) {
+                if this.left_site_since(session) || this.releases_generation != req_gen {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some(res) = this.task_output(joined) else {
@@ -1392,22 +1507,32 @@ impl WorkspaceView {
         }
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
+        if self.hierarchy_state.project_key.as_ref() != Some(&project_key) {
+            // The epic selected and expanded before belongs to the project shown before, and
+            // would stop this project's default epic being expanded once it loads.
+            self.hierarchy_state = HierarchyState::default();
+        }
         self.hierarchy_state.project_key = Some(project_key.clone());
         self.hierarchy_state.project_name = self.project_display_name(&project_key);
         self.busy_label = Some(format!("Loading hierarchy for {project_key}…"));
         self.error_banner = None;
         cx.notify();
 
+        let req_gen = self.hierarchy_generation.bump();
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_hierarchy(&pk).await });
+        Self::supersede_read(&mut self.hierarchy_task, handle.abort_handle());
         let pk = project_key;
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
+            #[cfg(test)]
+            Self::hold_project_screen_result(&this, cx, &pk).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.left_site_since(session) {
+                if this.left_site_since(session) || this.hierarchy_generation != req_gen {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some(res) = this.task_output(joined) else {
@@ -1645,13 +1770,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         // If opening a ticket from Releases or Hierarchy, switch back to Issues workspace
-        if matches!(
-            self.active_view,
-            ActiveView::Releases(_) | ActiveView::Hierarchy(_)
-        ) {
-            let pk = self.active_project_key();
+        if let ActiveView::Releases(pk) | ActiveView::Hierarchy(pk) = &self.active_view {
             self.active_view = ActiveView::Project {
-                key: pk,
+                key: pk.clone(),
                 preset: ProjectPreset::All,
             };
             if self.issues.is_empty() {
@@ -2402,6 +2523,60 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Opens the priority picker for the issue shown and reads the priorities its edit screen
+    /// allows. A newer opening supersedes this read: it is aborted and a late result dropped.
+    fn open_priority_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active_detail.as_ref().map(|d| d.issue.key.clone()) else {
+            return;
+        };
+        self.open_dropdown = ActiveDropdown::Priority;
+        self.priority_choices = PriorityChoices::Loading;
+        let generation = self.priority_generation.bump();
+        let svc = self.service.clone();
+        let read_key = key.clone();
+        let handle = self.run_tokio(async move { svc.priority_choices(&read_key).await });
+        Self::supersede_read(&mut self.priority_task, handle.abort_handle());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.priority_generation != generation {
+                    return;
+                }
+                this.priority_task = None;
+                let Some(result) = this.task_output(joined) else {
+                    return;
+                };
+                this.apply_priority_choices(generation, &key, result);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows `result` in the priority picker if it answers the picker opened as `generation`
+    /// for `key`, still open on that issue.
+    fn apply_priority_choices(
+        &mut self,
+        generation: Generation,
+        key: &IssueKey,
+        result: Result<Option<Vec<String>>, JiraError>,
+    ) {
+        let shown = self.active_detail.as_ref().map(|d| &d.issue.key);
+        if self.priority_generation != generation
+            || self.open_dropdown != ActiveDropdown::Priority
+            || shown != Some(key)
+        {
+            return;
+        }
+        self.priority_choices = match result {
+            Ok(Some(names)) => PriorityChoices::Loaded(names),
+            Ok(None) => PriorityChoices::NotEditable,
+            Err(e) => PriorityChoices::Failed(e.actionable_message()),
+        };
+    }
+
     /// Drops the assignee search in flight, so its result is not shown.
     fn cancel_assignee_search(&mut self) {
         self.assignee_generation.bump();
@@ -2614,13 +2789,19 @@ impl WorkspaceView {
     /// Syncs the active project: incrementally, or with `full` every issue re-read, after
     /// listing the projects again. Removed issues open in tabs, and a removed active project,
     /// are then dealt with as [`Self::drop_removed_tabs`] and [`Self::leave_removed_project`]
-    /// say.
+    /// say. With no project listed nothing is synced, and says so; `full` still lists the
+    /// projects again.
     fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
         let project_key = self.active_project_key();
-        self.busy_label = Some(if full {
-            format!("Full resync of {project_key}…")
-        } else {
-            format!("Syncing {project_key}…")
+        if project_key.is_none() && !full {
+            self.toast_banner = Some(NO_PROJECT_TO_SYNC.to_owned());
+            cx.notify();
+            return;
+        }
+        self.busy_label = Some(match &project_key {
+            Some(key) if full => format!("Full resync of {key}…"),
+            Some(key) => format!("Syncing {key}…"),
+            None => "Listing projects again…".to_owned(),
         });
         self.error_banner = None;
         cx.notify();
@@ -2629,9 +2810,11 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
-        // Away from a project's screens the key synced is a stand-in, and may not be a project
-        // at all; only one listed before can have been removed.
-        let listed_before = self.projects.iter().any(|p| p.key == project_key);
+        // Away from a project's screens the key synced is a stand-in, the first one listed;
+        // only a project listed before can have been removed.
+        let listed_before = project_key
+            .as_ref()
+            .is_some_and(|key| self.projects.iter().any(|p| &p.key == key));
         let handle = self.run_tokio(async move {
             // A complete listing removes from this device the projects Jira no longer lists,
             // the active one included; only the stored projects are returned.
@@ -2643,12 +2826,12 @@ impl WorkspaceView {
             let project_gone = listed_before
                 && matches!(
                     &listing,
-                    Some(Ok((projects, _))) if !projects.iter().any(|p| p.key == pk)
+                    Some(Ok((projects, _)))
+                        if !projects.iter().any(|p| Some(&p.key) == pk.as_ref())
                 );
-            let report = if project_gone {
-                None
-            } else {
-                Some(svc.sync_project_now(&pk, full).await)
+            let report = match &pk {
+                Some(pk) if !project_gone => Some(svc.sync_project_now(pk, full).await),
+                _ => None,
             };
             let evicted = project_gone || matches!(&report, Some(Ok(r)) if r.issues_evicted > 0);
             let removed = if evicted {
@@ -2666,6 +2849,7 @@ impl WorkspaceView {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(session) {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some((listing, report, removed, cov)) = this.task_output(joined) else {
@@ -2686,6 +2870,11 @@ impl WorkspaceView {
                     None => {}
                 }
                 let tabs_notice = this.drop_removed_tabs(&removed, window, cx);
+                let Some(project_key) = project_key else {
+                    this.toast_banner = Some(format!("{NO_PROJECT_TO_SYNC}{tabs_notice}"));
+                    cx.notify();
+                    return;
+                };
                 match report {
                     None => this.leave_removed_project(&project_key, tabs_notice, window, cx),
                     Some(Ok(report)) => {
@@ -3720,25 +3909,37 @@ impl WorkspaceView {
     // Chrome: Title Bar (48 px) & Status Bar (28 px)
     // -------------------------------------------------------------------------
 
+    /// The title bar's site, host and signed-in person: those of the workspace loaded. Before
+    /// the start-up load delivers, nothing is loaded, so no site or person is claimed: the
+    /// saved site being connected to is named, else the app.
+    fn title_bar_identity(&self) -> TitleBarIdentity {
+        match (&self.connection, &self.connecting_to) {
+            (Some(c), _) => TitleBarIdentity {
+                site: c.site.display_name.clone(),
+                host: host_from_url(&c.site.base_url),
+                user: Some(c.identity.display_name.clone()),
+            },
+            (None, Some(site)) => TitleBarIdentity {
+                site: site.clone(),
+                host: "Connecting…".into(),
+                user: None,
+            },
+            (None, None) => TitleBarIdentity {
+                site: "Rusty Jira".into(),
+                host: "Loading workspace…".into(),
+                user: None,
+            },
+        }
+    }
+
     fn render_title_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = mono_font(cx);
-        let site_name = self
-            .connection
-            .as_ref()
-            .map(|c| c.site.display_name.clone())
-            .unwrap_or_else(|| "Demo Workspace".into());
-        let host = self
-            .connection
-            .as_ref()
-            .map(|c| host_from_url(&c.site.base_url))
-            .unwrap_or_else(|| "demo.atlassian.net".into());
-        let user_name = self
-            .connection
-            .as_ref()
-            .map(|c| c.identity.display_name.clone())
-            .unwrap_or_else(|| "Priya Nair".into());
-        let initials = user_initials(&user_name);
-        let av_bg = user_avatar_bg(&user_name, pal.dark);
+        let TitleBarIdentity {
+            site: site_name,
+            host,
+            user,
+        } = self.title_bar_identity();
+        let avatar = user.map(|name| (user_initials(&name), user_avatar_bg(&name, pal.dark)));
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
 
         div()
@@ -3900,31 +4101,37 @@ impl WorkspaceView {
                             this.open_settings(window, cx);
                         }),
                     ))
-                    .child(
-                        div()
-                            .id("hdr-user-avatar")
-                            .ml_1()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(14.0))
-                            .bg(av_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_strong)
-                            .child(initials),
-                    ),
+                    .when_some(avatar, |el, (initials, av_bg)| {
+                        el.child(
+                            div()
+                                .id("hdr-user-avatar")
+                                .ml_1()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(14.0))
+                                .bg(av_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_strong)
+                                .child(initials),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
     /// The status bar's connection state: the saved site being connected to at startup, else
-    /// whether the active site is offline, the demo, or connected.
+    /// loading until the start-up load delivers, else whether the active site is offline, the
+    /// demo, or connected.
     fn connection_label(&self) -> String {
         if let Some(site) = &self.connecting_to {
             return format!("Connecting to {site}…");
+        }
+        if self.connection.is_none() {
+            return "Loading…".into();
         }
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
         let is_demo = self.connection.as_ref().is_some_and(|c| c.is_demo);
@@ -3941,13 +4148,14 @@ impl WorkspaceView {
         let now = Utc::now();
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
         let conn_label = self.connection_label();
-        let (dot_color, conn_text_color) = if self.connecting_to.is_some() {
-            (pal.info, pal.info_text)
-        } else if is_offline {
-            (pal.warning, pal.warning_text)
-        } else {
-            (pal.success, pal.success_text)
-        };
+        let (dot_color, conn_text_color) =
+            if self.connecting_to.is_some() || self.connection.is_none() {
+                (pal.info, pal.info_text)
+            } else if is_offline {
+                (pal.warning, pal.warning_text)
+            } else {
+                (pal.success, pal.success_text)
+            };
 
         let last_sync = self
             .coverage
@@ -4519,6 +4727,7 @@ impl WorkspaceView {
             (SortField::Key, SortDirection::Asc) => "Sort: Key ↑",
             _ => "Sort: Updated ↓",
         };
+        let chips_reason = list_chips_unavailable_reason(&self.active_view);
 
         // Only the rows in view are built, straight from the cached filter result.
         let row_mono = mono.clone();
@@ -4762,47 +4971,86 @@ impl WorkspaceView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .child(filter_chip(
-                                "chip-status",
-                                &chip_label("Status", &self.status_filter),
-                                self.status_filter != "All",
-                                pal,
-                                cx.listener(|this, _, window, cx| {
-                                    this.status_filter = match this.status_filter.as_str() {
-                                        "All" => "In Progress".into(),
-                                        "In Progress" => "To Do".into(),
-                                        "To Do" => "In Review".into(),
-                                        "In Review" => "Done".into(),
-                                        _ => "All".into(),
-                                    };
-                                    this.load_active_view(None, window, cx);
-                                }),
-                            ))
-                            .child(filter_chip(
-                                "chip-type",
-                                &chip_label("Type", &self.type_filter),
-                                self.type_filter != "All",
-                                pal,
-                                cx.listener(|this, _, window, cx| {
-                                    this.type_filter = match this.type_filter.as_str() {
-                                        "All" => "Story".into(),
-                                        "Story" => "Bug".into(),
-                                        "Bug" => "Task".into(),
-                                        "Task" => "Epic".into(),
-                                        _ => "All".into(),
-                                    };
-                                    this.load_active_view(None, window, cx);
-                                }),
-                            ))
-                            .child(filter_chip(
-                                "chip-jql",
-                                "JQL",
-                                self.show_jql_bar,
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_jql_bar = !this.show_jql_bar;
-                                    cx.notify();
-                                }),
+                            .when(chips_reason.is_none(), |row| {
+                                row.child(div().debug_selector(|| "chip-status".to_owned()).child(
+                                    filter_chip(
+                                        "chip-status",
+                                        &chip_label("Status", &self.status_filter),
+                                        self.status_filter != "All",
+                                        pal,
+                                        cx.listener(|this, _, window, cx| {
+                                            if list_chips_unavailable_reason(&this.active_view)
+                                                .is_some()
+                                            {
+                                                return;
+                                            }
+                                            this.status_filter = match this.status_filter.as_str() {
+                                                "All" => "In Progress".into(),
+                                                "In Progress" => "To Do".into(),
+                                                "To Do" => "In Review".into(),
+                                                "In Review" => "Done".into(),
+                                                _ => "All".into(),
+                                            };
+                                            this.load_active_view(None, window, cx);
+                                        }),
+                                    ),
+                                ))
+                                .child(
+                                    div().debug_selector(|| "chip-type".to_owned()).child(
+                                        filter_chip(
+                                            "chip-type",
+                                            &chip_label("Type", &self.type_filter),
+                                            self.type_filter != "All",
+                                            pal,
+                                            cx.listener(|this, _, window, cx| {
+                                                if list_chips_unavailable_reason(&this.active_view)
+                                                    .is_some()
+                                                {
+                                                    return;
+                                                }
+                                                this.type_filter = match this.type_filter.as_str() {
+                                                    "All" => "Story".into(),
+                                                    "Story" => "Bug".into(),
+                                                    "Bug" => "Task".into(),
+                                                    "Task" => "Epic".into(),
+                                                    _ => "All".into(),
+                                                };
+                                                this.load_active_view(None, window, cx);
+                                            }),
+                                        ),
+                                    ),
+                                )
+                            })
+                            .when_some(chips_reason, |row, reason| {
+                                row.child(
+                                    div()
+                                        .id("list-chips-project-only")
+                                        .debug_selector(|| "list-chips-project-only".to_owned())
+                                        .role(gpui::Role::Note)
+                                        .aria_label("Status, type and sort")
+                                        .aria_description(reason)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(reason).build(window, cx)
+                                        })
+                                        .h(px(26.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_muted)
+                                        .child("Status, type and sort: project lists only"),
+                                )
+                            })
+                            .child(div().debug_selector(|| "chip-jql".to_owned()).child(
+                                filter_chip(
+                                    "chip-jql",
+                                    "JQL",
+                                    self.show_jql_bar,
+                                    pal,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_jql_bar = !this.show_jql_bar;
+                                        cx.notify();
+                                    }),
+                                ),
                             ))
                             // Fills the space before Sort, so it never wraps the row.
                             .child(
@@ -4812,31 +5060,39 @@ impl WorkspaceView {
                                     .min_w(px(72.0))
                                     .child(Input::new(&self.local_filter_input).small()),
                             )
-                            .child(
-                                div()
-                                    .id("sort-cycle")
-                                    .h(px(26.0))
-                                    .px_2()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_secondary)
-                                    .child(sort_label)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.sort = match this.sort {
-                                            (SortField::Updated, _) => {
-                                                (SortField::Priority, SortDirection::Desc)
+                            .when(chips_reason.is_none(), |row| {
+                                row.child(
+                                    div()
+                                        .id("sort-cycle")
+                                        .debug_selector(|| "sort-cycle".to_owned())
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(pal.text_secondary)
+                                        .child(sort_label)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if list_chips_unavailable_reason(&this.active_view)
+                                                .is_some()
+                                            {
+                                                return;
                                             }
-                                            (SortField::Priority, _) => {
-                                                (SortField::Key, SortDirection::Asc)
-                                            }
-                                            _ => (SortField::Updated, SortDirection::Desc),
-                                        };
-                                        this.load_active_view(None, window, cx);
-                                    })),
-                            )
+                                            this.sort = match this.sort {
+                                                (SortField::Updated, _) => {
+                                                    (SortField::Priority, SortDirection::Desc)
+                                                }
+                                                (SortField::Priority, _) => {
+                                                    (SortField::Key, SortDirection::Asc)
+                                                }
+                                                _ => (SortField::Updated, SortDirection::Desc),
+                                            };
+                                            this.load_active_view(None, window, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("density-toggle")
@@ -5311,12 +5567,43 @@ impl WorkspaceView {
                             .mr_1()
                             .child("Set priority:"),
                     );
-                for p in ["Highest", "High", "Medium", "Low", "Lowest"] {
-                    let p_owned = p.to_owned();
-                    let baseline = issue.clone();
+                let note = match &self.priority_choices {
+                    PriorityChoices::Loading => Some(("Reading priorities…".to_owned(), false)),
+                    PriorityChoices::Loaded(names) if names.is_empty() => Some((
+                        "Jira offers no priorities for this issue.".to_owned(),
+                        false,
+                    )),
+                    PriorityChoices::Loaded(_) => None,
+                    PriorityChoices::NotEditable => Some((
+                        "Priority is not on this issue's edit screen, so it cannot be changed."
+                            .to_owned(),
+                        false,
+                    )),
+                    PriorityChoices::Failed(error) => {
+                        Some((format!("Priorities could not be read. {error}"), true))
+                    }
+                };
+                if let Some((text, failed)) = note {
                     row = row.child(
                         div()
-                            .id(SharedString::from(format!("prio-drop-{p}")))
+                            .debug_selector(|| "prio-drop-unavailable".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(if failed { pal.danger } else { pal.text_muted })
+                            .child(text),
+                    );
+                }
+                let names: &[String] = match &self.priority_choices {
+                    PriorityChoices::Loaded(names) => names,
+                    _ => &[],
+                };
+                for p in names {
+                    let p_owned = p.clone();
+                    let baseline = issue.clone();
+                    let selector = format!("prio-drop-{p}");
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -5343,7 +5630,7 @@ impl WorkspaceView {
                                 );
                             }))
                             .child(priority_icon(p, 13.0, pal.dark))
-                            .child(p),
+                            .child(p.clone()),
                     );
                 }
                 Some(row.into_any_element())
@@ -6108,6 +6395,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("card-priority")
+                                    .debug_selector(|| "card-priority".to_owned())
                                     .flex_1()
                                     .px(px(10.0))
                                     .py(px(8.0))
@@ -6125,15 +6413,15 @@ impl WorkspaceView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_offline {
-                                            this.open_dropdown =
-                                                if this.open_dropdown == ActiveDropdown::Priority {
-                                                    ActiveDropdown::None
-                                                } else {
-                                                    ActiveDropdown::Priority
-                                                };
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_offline {
+                                            return;
+                                        }
+                                        if this.open_dropdown == ActiveDropdown::Priority {
+                                            this.open_dropdown = ActiveDropdown::None;
                                             cx.notify();
+                                        } else {
+                                            this.open_priority_picker(window, cx);
                                         }
                                     }))
                                     .child(
@@ -8139,6 +8427,9 @@ impl WorkspaceView {
     }
 
     /// Saves the JQL typed in the query bar as a view named in the view-name field.
+    ///
+    /// The sidebar lists the view, and the name field is cleared, only once the service has
+    /// stored it. A failed save is reported and leaves what was typed, so it can be retried.
     fn save_view_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.save_view_name_input.read(cx).value().trim().to_owned();
         let jql = self.jql_input.read(cx).value().trim().to_owned();
@@ -8147,9 +8438,17 @@ impl WorkspaceView {
         }
         let session = self.session_generation;
         let svc = self.service.clone();
+        #[cfg(test)]
+        let save_fails = self.local_saves_fail;
         let h = self.run_tokio(async move {
-            let _ = svc.save_view(&name, &jql, None).await;
-            svc.list_saved_views().await.unwrap_or_default()
+            #[cfg(test)]
+            if save_fails {
+                return Err(JiraError::Storage(
+                    "the cache database could not be written".into(),
+                ));
+            }
+            svc.save_view(&name, &jql, None).await?;
+            svc.list_saved_views().await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = h.await;
@@ -8158,13 +8457,21 @@ impl WorkspaceView {
                     this.drop_stale_write();
                     return;
                 }
-                let Some(views) = this.task_output(joined) else {
+                let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                this.saved_views = views;
-                this.save_view_name_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                this.toast_banner = Some("Saved search view.".into());
+                match res {
+                    Ok(views) => {
+                        this.saved_views = views;
+                        this.save_view_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.toast_banner = Some("Saved search view.".into());
+                    }
+                    Err(e) => this.record_error(format!(
+                        "The view could not be saved. {}",
+                        e.actionable_message()
+                    )),
+                }
                 cx.notify();
             });
         })
@@ -8172,14 +8479,15 @@ impl WorkspaceView {
     }
 
     /// Applies the cache policy picked in Settings to the active site.
+    ///
+    /// Settings shows the policy, and the next connection uses it, only once the service has
+    /// stored it. A failed save is reported and the control keeps the policy it showed before.
     fn choose_cache_policy(
         &mut self,
         target: CachePolicy,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_cache_policy = target;
-        self.picked_cache_policy = Some(target);
         let cfg = CacheConfig {
             policy: target,
             allow_offline_reads: self.settings_allow_offline,
@@ -8187,9 +8495,17 @@ impl WorkspaceView {
         };
         let session = self.session_generation;
         let svc = self.service.clone();
+        #[cfg(test)]
+        let save_fails = self.local_saves_fail;
         let h = self.run_tokio(async move {
-            let _ = svc.update_cache_config(cfg).await;
-            svc.index_coverage().await.ok()
+            #[cfg(test)]
+            if save_fails {
+                return Err(JiraError::Storage(
+                    "the cache database could not be written".into(),
+                ));
+            }
+            svc.update_cache_config(cfg).await?;
+            Ok::<_, JiraError>(svc.index_coverage().await.ok())
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = h.await;
@@ -8198,11 +8514,21 @@ impl WorkspaceView {
                     this.drop_stale_write();
                     return;
                 }
-                let Some(cov) = this.task_output(joined) else {
+                let Some(res) = this.task_output(joined) else {
                     return;
                 };
-                this.coverage = cov;
-                this.toast_banner = Some(format!("Cache policy: {target:?}"));
+                match res {
+                    Ok(cov) => {
+                        this.settings_cache_policy = target;
+                        this.picked_cache_policy = Some(target);
+                        this.coverage = cov;
+                        this.toast_banner = Some(format!("Cache policy: {target:?}"));
+                    }
+                    Err(e) => this.record_error(format!(
+                        "The cache policy could not be saved. {}",
+                        e.actionable_message()
+                    )),
+                }
                 cx.notify();
             });
         })
@@ -8871,6 +9197,24 @@ fn unsaved_edits_detail(keys: &[String]) -> String {
 /// `Filter (Cmd+F)` on macOS.
 fn local_filter_placeholder() -> String {
     format!("Filter ({})", shortcut_label("secondary-f"))
+}
+
+/// Why the Status, Type and Sort chips do not apply to `view`, or `None` on a project list,
+/// the only list they narrow and order. My Work, saved views and custom JQL are read with
+/// their own JQL, whose clauses and `ORDER BY` are not rewritten; Recent and Favourites are
+/// kept on this device in their own order.
+fn list_chips_unavailable_reason(view: &ActiveView) -> Option<&'static str> {
+    match view {
+        ActiveView::Project { .. } | ActiveView::Releases(_) | ActiveView::Hierarchy(_) => None,
+        ActiveView::MyWork | ActiveView::SavedView { .. } | ActiveView::CustomJql(_) => Some(
+            "Status, type and sort apply to project lists only. This list is read with its own \
+             JQL query, which sets what it shows and its order.",
+        ),
+        ActiveView::Recent | ActiveView::Favourites => Some(
+            "Status, type and sort apply to project lists only. This list is kept on this \
+             device, in its own order.",
+        ),
+    }
 }
 
 /// A filter chip's label: just `{name} ▾` while it filters nothing, as in the design, and
@@ -9978,6 +10322,65 @@ mod tests {
             row.size.height < px(40.0),
             "the chip row should stay on one line, not {:?}",
             row.size.height
+        );
+    }
+
+    #[test]
+    fn status_type_and_sort_chips_apply_to_project_lists_only() {
+        let project = ActiveView::Project {
+            key: ProjectKey::new("ARCH"),
+            preset: ProjectPreset::All,
+        };
+        assert_eq!(list_chips_unavailable_reason(&project), None);
+        for view in [
+            ActiveView::MyWork,
+            ActiveView::Recent,
+            ActiveView::Favourites,
+            ActiveView::SavedView {
+                id: SavedViewId::new("v1"),
+                name: "Mine".into(),
+                jql: "assignee = currentUser()".into(),
+            },
+            ActiveView::CustomJql("project = ARCH".into()),
+        ] {
+            let reason = list_chips_unavailable_reason(&view);
+            assert!(
+                reason.is_some_and(|r| r.contains("project lists")),
+                "{view:?}: {reason:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn on_my_work_the_type_chip_is_replaced_by_its_reason(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(rendered(&mut demo, "chip-type"), "shown on a project list");
+        assert!(!rendered(&mut demo, "list-chips-project-only"));
+
+        demo.update_in(|view, window, cx| {
+            view.type_filter = "Bug".into();
+            view.select_my_work(window, cx);
+        });
+        demo.run_until("My Work to be listed", |view| {
+            view.busy_label.is_none()
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::MyWork)
+        });
+
+        for chip in ["chip-status", "chip-type", "sort-cycle"] {
+            assert!(!rendered(&mut demo, chip), "{chip} is shown on My Work");
+        }
+        assert!(rendered(&mut demo, "list-chips-project-only"));
+        assert!(
+            rendered(&mut demo, "chip-jql"),
+            "the JQL chip still applies"
+        );
+        assert!(
+            rendered(&mut demo, "local-filter"),
+            "the filter still applies"
         );
     }
 
@@ -14326,6 +14729,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn while_connecting_the_title_names_the_demo_on_screen(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_held_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_workspace_loaded(&mut demo);
+        assert!(demo.read(|view| view.connecting_to.is_some()));
+
+        let (identity, snapshot) = demo.read(|view| {
+            let connection = view.connection.clone().expect("the demo is loaded");
+            (view.title_bar_identity(), connection)
+        });
+
+        assert!(snapshot.is_demo);
+        assert_eq!(identity.site, snapshot.site.display_name);
+        assert_eq!(identity.user, Some(snapshot.identity.display_name));
+        assert_eq!(
+            demo.read(|view| view.connection_label()),
+            format!("Connecting to {SAVED_SITE_NAME}…")
+        );
+    }
+
+    #[gpui::test]
+    fn before_the_start_up_load_the_title_names_no_demo_site_or_person(cx: &mut TestAppContext) {
+        let runtime = DemoWorkspace::runtime(cx);
+        let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+        let site = AccountSite {
+            account_id: AccountId::new("acc-live"),
+            site_id: SiteId::new("127.0.0.1"),
+            display_name: SAVED_SITE_NAME.into(),
+            base_url: unreachable_origin(),
+            cloud_id: None,
+            auth_mode: AuthMode::PersonalApiToken {
+                email: "dev@example.com".into(),
+            },
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        };
+        storage.upsert_account_site(&site).expect("saved site");
+        let service = Arc::new(
+            runtime
+                .block_on(WorkspaceService::bootstrap(
+                    storage,
+                    Arc::new(InMemoryCredentialStore::new()),
+                ))
+                .expect("bootstrap"),
+        );
+        // Holding the one Tokio worker keeps the start-up load and the restore from delivering.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("tokio worker held");
+
+        let (view, vcx) = open_view(cx, service, runtime.handle().clone());
+        let (loaded, identity) = vcx.update(|_, cx| {
+            let view = view.read(cx);
+            (view.connection.is_some(), view.title_bar_identity())
+        });
+        drop(release_tx);
+
+        assert!(!loaded, "the start-up load has not delivered");
+        assert_eq!(
+            identity,
+            TitleBarIdentity {
+                site: SAVED_SITE_NAME.into(),
+                host: "Connecting…".into(),
+                user: None,
+            },
+            "no demo site or person is claimed before anything has loaded"
+        );
+    }
+
+    #[gpui::test]
     fn choosing_the_demo_while_connecting_wins(cx: &mut TestAppContext) {
         let (mut demo, jira) = restart_with_held_saved_site(
             cx,
@@ -15703,6 +16185,124 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
+    // Saves shown only once the service confirms them (issue #28)
+    // -------------------------------------------------------------------------
+
+    /// Runs GPUI tasks until a save started by `start` has reported back, by error or by toast.
+    fn start_failing_save(
+        demo: &mut DemoWorkspace,
+        start: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+    ) {
+        demo.update(|view| {
+            view.local_saves_fail = true;
+            view.error_banner = None;
+            view.toast_banner = None;
+        });
+        demo.update_in(start);
+        demo.run_until("the save to report back", |view| {
+            view.error_banner.is_some() || view.toast_banner.is_some()
+        });
+    }
+
+    #[gpui::test]
+    fn a_cache_policy_that_cannot_be_saved_is_reported_and_the_control_reverts(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let (shown, picked) =
+            demo.read(|view| (view.settings_cache_policy, view.picked_cache_policy));
+        let tenant = demo
+            .read(|view| view.connection.as_ref().map(|c| c.site.tenant_key()))
+            .expect("the demo is connected");
+        assert_ne!(shown, CachePolicy::FullSelectedProjects);
+
+        start_failing_save(&mut demo, |view, window, cx| {
+            view.choose_cache_policy(CachePolicy::FullSelectedProjects, window, cx)
+        });
+
+        demo.read(|view| {
+            let error = view.error_banner.as_deref().unwrap_or_default();
+            assert!(error.contains("cache policy"), "{error:?}");
+            assert_eq!(
+                view.toast_banner, None,
+                "the failed save was shown as saved"
+            );
+            assert_eq!(
+                view.settings_cache_policy, shown,
+                "the control kept the failed pick"
+            );
+            assert_eq!(
+                view.picked_cache_policy, picked,
+                "the failed pick would be used for the next connection"
+            );
+        });
+        assert_eq!(stored_policy(&demo, &tenant), Some(shown));
+    }
+
+    #[gpui::test]
+    fn a_cache_policy_is_shown_and_picked_once_it_has_been_saved(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let tenant = demo
+            .read(|view| view.connection.as_ref().map(|c| c.site.tenant_key()))
+            .expect("the demo is connected");
+        let target = CachePolicy::FullSelectedProjects;
+        assert_ne!(demo.read(|view| view.settings_cache_policy), target);
+
+        demo.update_in(|view, window, cx| view.choose_cache_policy(target, window, cx));
+        demo.run_until("the policy to be saved", |view| {
+            view.error_banner.is_some() || view.toast_banner.is_some()
+        });
+
+        demo.read(|view| {
+            assert_eq!(view.error_banner, None);
+            assert_eq!(
+                view.settings_cache_policy, target,
+                "Settings shows the old policy"
+            );
+            assert_eq!(view.picked_cache_policy, Some(target));
+        });
+        assert_eq!(stored_policy(&demo, &tenant), Some(target));
+    }
+
+    #[gpui::test]
+    fn a_view_that_cannot_be_saved_is_not_listed_and_keeps_what_was_typed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.save_view_name_input
+                .update(cx, |s, cx| s.set_value("Not saved", window, cx));
+            view.jql_input
+                .update(cx, |s, cx| s.set_value("project = ARCH", window, cx));
+        });
+        let listed = demo.read(|view| view.saved_views.clone());
+
+        start_failing_save(&mut demo, |view, window, cx| {
+            view.save_view_from_inputs(window, cx)
+        });
+
+        let typed = demo.cx.update(|_, cx| {
+            demo.view
+                .read(cx)
+                .save_view_name_input
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        demo.read(|view| {
+            let error = view.error_banner.as_deref().unwrap_or_default();
+            assert!(error.contains("view could not be saved"), "{error:?}");
+            assert_eq!(
+                view.toast_banner, None,
+                "the failed save was shown as saved"
+            );
+            assert_eq!(view.saved_views, listed, "the sidebar changed");
+        });
+        assert_eq!(typed, "Not saved", "the name typed was cleared");
+    }
+
+    // -------------------------------------------------------------------------
     // Full resync and evicted issues and projects (issue #22)
     // -------------------------------------------------------------------------
 
@@ -15785,7 +16385,7 @@ mod tests {
         connect_from_settings(&mut demo, &server);
         assert_eq!(
             demo.read(|view| view.active_project_key()),
-            ProjectKey::new("ARCH")
+            Some(ProjectKey::new("ARCH"))
         );
         // Jira now lists only another project, and none of ARCH's issues.
         demo.runtime.block_on(
@@ -15882,6 +16482,108 @@ mod tests {
             let toast = view.toast_banner.clone().unwrap_or_default();
             assert!(!toast.contains("no longer available"), "{toast}");
         });
+    }
+
+    #[gpui::test]
+    fn with_no_project_listed_sync_says_so_and_asks_jira_nothing(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        // The site lists no projects at all.
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "values": [], "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(&server),
+        );
+        connect_from_settings(&mut demo, &server);
+        assert_eq!(demo.read(|view| view.active_project_key()), None);
+        let requests = |demo: &DemoWorkspace, wanted: (&str, &str)| {
+            demo.runtime
+                .block_on(server.received_requests())
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.method.as_str() == wanted.0 && r.url.path() == wanted.1)
+                .count()
+        };
+        let searches = ("POST", "/rest/api/3/search/jql");
+        let listings = ("GET", "/rest/api/3/project/search");
+        let (searched, listed) = (requests(&demo, searches), requests(&demo, listings));
+
+        for full in [false, true] {
+            demo.update(|view| view.toast_banner = None);
+            demo.update_in(|view, window, cx| view.run_sync(full, window, cx));
+            demo.run_until("the sync to end", |view| view.busy_label.is_none());
+
+            let toast = demo.read(|view| view.toast_banner.clone().unwrap_or_default());
+            assert!(toast.contains("No project is selected"), "{toast}");
+        }
+        assert_eq!(
+            requests(&demo, searches),
+            searched,
+            "Jira was asked to sync a project"
+        );
+        assert_eq!(
+            requests(&demo, listings),
+            listed + 1,
+            "a full resync still lists the projects again"
+        );
+    }
+
+    #[gpui::test]
+    fn before_the_workspace_loads_no_project_site_or_connection_is_claimed(
+        cx: &mut TestAppContext,
+    ) {
+        let runtime = DemoWorkspace::runtime(cx);
+        let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+        let service = Arc::new(
+            runtime
+                .block_on(WorkspaceService::bootstrap(
+                    storage,
+                    Arc::new(InMemoryCredentialStore::new()),
+                ))
+                .expect("bootstrap demo workspace"),
+        );
+        // Holding the one Tokio worker keeps the start-up load from delivering.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("tokio worker held");
+
+        let (view, vcx) = open_view(cx, service, runtime.handle().clone());
+        let (projects, key, identity, label) = vcx.update(|_, cx| {
+            let view = view.read(cx);
+            (
+                view.projects.len(),
+                view.active_project_key(),
+                view.title_bar_identity(),
+                view.connection_label(),
+            )
+        });
+        drop(release_tx);
+
+        assert_eq!(projects, 0, "the projects are not listed yet");
+        assert_eq!(key, None);
+        assert_eq!(
+            identity,
+            TitleBarIdentity {
+                site: "Rusty Jira".into(),
+                host: "Loading workspace…".into(),
+                user: None,
+            }
+        );
+        assert_eq!(label, "Loading…", "nothing is connected yet");
     }
 
     #[gpui::test]
@@ -15993,5 +16695,475 @@ mod tests {
         let person = demo.read(|view| view.assignee_results[0].account_id.clone());
         click(&mut demo, format!("assign-drop-{person}"));
         assert_shortcuts_work(&mut demo, "assigning from the picker");
+    }
+
+    // -------------------------------------------------------------------------
+    // Late and carried-over Releases and Hierarchy screens (issue #26)
+    // -------------------------------------------------------------------------
+
+    /// Opens a project screen with `open` for ARCH and holds its finished load, then opens it
+    /// for PLAT and waits until `loaded` says PLAT's has been applied. ARCH's result then
+    /// arrives last; waits until it has been dropped, or applied as `applied` shows.
+    fn arch_load_arrives_after_plats(
+        demo: &mut DemoWorkspace,
+        open: fn(&mut WorkspaceView, ProjectKey, &mut Window, &mut Context<WorkspaceView>),
+        loaded: impl Fn(&WorkspaceView) -> bool,
+        applied: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = gate.clone();
+        demo.update(|view| view.project_screen_gate = Some((ProjectKey::new("ARCH"), held)));
+        demo.update_in(|view, window, cx| open(view, ProjectKey::new("ARCH"), window, cx));
+        demo.run_until("ARCH's load to finish", |view| {
+            view.project_screen_results_held == 1
+        });
+
+        demo.update_in(|view, window, cx| open(view, ProjectKey::new("PLAT"), window, cx));
+        demo.run_until("PLAT's load to be applied", loaded);
+        let dropped = demo.read(|view| view.stale_reads_dropped);
+        gate.add_permits(1);
+        demo.run_until("ARCH's late result", move |view| {
+            view.stale_reads_dropped > dropped || applied(view)
+        });
+    }
+
+    #[gpui::test]
+    fn a_slower_hierarchy_load_of_the_previous_project_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let arch = ProjectKey::new("ARCH");
+        let plat = ProjectKey::new("PLAT");
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| view.open_hierarchy(key, None, window, cx),
+            |view| {
+                view.active_view == ActiveView::Hierarchy(ProjectKey::new("PLAT"))
+                    && view.hierarchy_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                view.hierarchy_state
+                    .issues
+                    .iter()
+                    .any(|i| i.project_key == arch)
+            },
+        );
+
+        demo.read(|view| {
+            let state = &view.hierarchy_state;
+            assert_eq!(view.active_view, ActiveView::Hierarchy(plat.clone()));
+            assert_eq!(state.project_key.as_ref(), Some(&plat));
+            assert!(!state.issues.is_empty(), "PLAT's hierarchy is shown");
+            assert!(
+                state.issues.iter().all(|i| i.project_key == plat),
+                "the previous project's hierarchy replaced PLAT's"
+            );
+            assert_eq!(view.busy_label, None);
+            assert_eq!(view.error_banner, None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_slower_releases_load_of_the_previous_project_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let arch = ProjectKey::new("ARCH");
+        let plat = ProjectKey::new("PLAT");
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| view.open_releases(key, window, cx),
+            |view| {
+                view.active_view == ActiveView::Releases(ProjectKey::new("PLAT"))
+                    && view.releases_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                let state = &view.releases_state;
+                state.versions.iter().any(|v| v.project_key == arch)
+                    || state.project_issues.iter().any(|i| i.project_key == arch)
+            },
+        );
+
+        demo.read(|view| {
+            let state = &view.releases_state;
+            assert_eq!(view.active_view, ActiveView::Releases(plat.clone()));
+            assert_eq!(state.project_key.as_ref(), Some(&plat));
+            assert!(!state.versions.is_empty(), "PLAT's releases are shown");
+            assert!(
+                state.versions.iter().all(|v| v.project_key == plat)
+                    && state.project_issues.iter().all(|i| i.project_key == plat),
+                "the previous project's releases replaced PLAT's"
+            );
+            assert_eq!(view.busy_label, None);
+            assert_eq!(view.error_banner, None);
+        });
+    }
+
+    #[gpui::test]
+    fn project_screen_reads_record_their_in_flight_task(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let release = hold_tokio_worker(&demo);
+        let view = demo.view.clone();
+        let (earlier, latest) = demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_releases(ProjectKey::new("ARCH"), window, cx);
+                view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx);
+                let earlier = (view.releases_task.clone(), view.hierarchy_task.clone());
+                view.open_releases(ProjectKey::new("PLAT"), window, cx);
+                view.open_hierarchy(ProjectKey::new("PLAT"), None, window, cx);
+                (
+                    earlier,
+                    (view.releases_task.clone(), view.hierarchy_task.clone()),
+                )
+            })
+        });
+        release.send(()).expect("release tokio worker");
+
+        for (kind, earlier, latest) in [
+            ("releases", earlier.0, latest.0),
+            ("hierarchy", earlier.1, latest.1),
+        ] {
+            let earlier = earlier.unwrap_or_else(|| panic!("{kind} read recorded"));
+            let latest = latest.unwrap_or_else(|| panic!("{kind} read recorded"));
+            assert_ne!(
+                earlier.id(),
+                latest.id(),
+                "{kind} slot holds the newest read"
+            );
+            demo.run_until("both reads to finish", |_| {
+                earlier.is_finished() && latest.is_finished()
+            });
+        }
+    }
+
+    /// An issue of a mock live site's project hierarchy.
+    fn hierarchy_issue_json(
+        key: &str,
+        id: &str,
+        project: &str,
+        issue_type: &str,
+        parent: Option<&str>,
+    ) -> serde_json::Value {
+        let mut issue = serde_json::json!({
+            "id": id,
+            "key": key,
+            "fields": {
+                "summary": format!("Live ticket {key}"),
+                "project": { "id": format!("1{id}"), "key": project },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": issue_type, "subtask": false },
+                "labels": []
+            }
+        });
+        if let Some(parent) = parent {
+            issue["fields"]["parent"] = serde_json::json!({ "key": parent });
+        }
+        issue
+    }
+
+    /// Connects to a live site with projects ALPHA and BETA, each an epic with a story under it.
+    fn connect_to_two_projects_with_epics(demo: &mut DemoWorkspace) -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = mock_live_site(demo, LiveSite::default());
+        connect_from_settings(demo, &server);
+        demo.runtime.block_on(async {
+            for (project, first_id) in [("ALPHA", 61001), ("BETA", 62001)] {
+                let issues = serde_json::json!({
+                    "issues": [
+                        hierarchy_issue_json(
+                            &format!("{project}-1"),
+                            &format!("{first_id}"),
+                            project,
+                            "Epic",
+                            None,
+                        ),
+                        hierarchy_issue_json(
+                            &format!("{project}-2"),
+                            &format!("{}", first_id + 1),
+                            project,
+                            "Story",
+                            Some(&format!("{project}-1")),
+                        ),
+                    ],
+                    "isLast": true
+                });
+                Mock::given(method("POST"))
+                    .and(path("/rest/api/3/search/jql"))
+                    .and(body_string_contains(project))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(issues))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+        });
+        server
+    }
+
+    #[gpui::test]
+    fn switching_the_hierarchy_to_another_project_expands_its_first_epic(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _server = connect_to_two_projects_with_epics(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ALPHA"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_epic_key.clone()),
+            Some(IssueKey::new("ALPHA-1"))
+        );
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("BETA"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "BETA");
+
+        let state = demo.read(|view| view.hierarchy_state.clone());
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("BETA-1")));
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("BETA-2")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("BETA-1")));
+        assert!(
+            !state.expanded_epics.contains(&IssueKey::new("ALPHA-1")),
+            "the previous project's epic is still expanded"
+        );
+    }
+
+    #[gpui::test]
+    fn the_selected_release_does_not_carry_over_to_another_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        let last = listed_release_ids(&mut demo)
+            .last()
+            .cloned()
+            .expect("ARCH has releases");
+        demo.update(|view| {
+            view.releases_state.selected_version_id = Some(last.clone());
+            view.releases_state.show_done_issues = true;
+        });
+
+        // Reloading the project shown keeps the release selected.
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("ARCH"), window, cx));
+        wait_for_releases(&mut demo, "ARCH");
+        assert_eq!(
+            demo.read(|view| view.releases_state.selected_version_id.clone()),
+            Some(last)
+        );
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("PLAT"), window, cx));
+        wait_for_releases(&mut demo, "PLAT");
+        demo.read(|view| {
+            let state = &view.releases_state;
+            assert_eq!(
+                state.selected_version_id.as_deref(),
+                Some("v-p12"),
+                "PLAT's own release is selected"
+            );
+            assert!(!state.show_done_issues, "done issues are shown for PLAT");
+        });
+    }
+
+    /// Runs `start`, a read, then leaves the site in the same update, as a site switch that
+    /// finishes before the read's result arrives. Waits for that result to be dropped, or to be
+    /// applied as `applied` shows, and fails unless it was dropped.
+    fn start_read_then_leave_site(
+        demo: &mut DemoWorkspace,
+        start: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+        applied: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let dropped = demo.read(|view| view.stale_reads_dropped);
+        demo.update_in(|view, window, cx| {
+            start(view, window, cx);
+            view.leave_site(window, cx);
+        });
+        demo.run_until("the late result to arrive", move |view| {
+            view.stale_reads_dropped > dropped || applied(view)
+        });
+        assert_eq!(
+            demo.read(|view| view.stale_reads_dropped),
+            dropped + 1,
+            "the result for the site left was applied"
+        );
+    }
+
+    #[gpui::test]
+    fn a_workspace_load_started_before_a_site_switch_is_not_shown_after_it(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        start_read_then_leave_site(
+            &mut demo,
+            |view, window, cx| view.bootstrap_load(None, window, cx),
+            |view| !view.projects.is_empty(),
+        );
+
+        demo.read(|view| {
+            assert!(
+                view.projects.is_empty(),
+                "the old site's projects are listed"
+            );
+            assert!(view.issues.is_empty(), "the old site's issues are listed");
+        });
+    }
+
+    #[gpui::test]
+    fn a_sync_started_before_a_site_switch_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.toast_banner = None);
+
+        start_read_then_leave_site(
+            &mut demo,
+            |view, window, cx| view.sync_active_project(window, cx),
+            |view| view.coverage.is_some() || view.toast_banner.is_some(),
+        );
+
+        demo.read(|view| {
+            assert!(view.coverage.is_none(), "the old site's coverage is shown");
+            assert_eq!(view.toast_banner, None);
+        });
+    }
+
+    /// Makes `server` answer `editmeta` for `key`: a priority field allowing `priorities`,
+    /// or no priority field at all when `priorities` is `None`.
+    fn mount_priority_editmeta(
+        demo: &DemoWorkspace,
+        server: &wiremock::MockServer,
+        key: &str,
+        priorities: Option<&[&str]>,
+    ) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let fields = match priorities {
+            Some(names) => {
+                let allowed: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| json!({ "id": format!("{}", 10 + n), "name": name }))
+                    .collect();
+                json!({ "priority": { "name": "Priority", "allowedValues": allowed } })
+            }
+            None => json!({ "summary": { "name": "Summary", "required": true } }),
+        };
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{key}/editmeta")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "fields": fields })))
+                .mount(server),
+        );
+    }
+
+    /// Clicks the priority card of the issue shown and waits until its picker has read the
+    /// issue's edit screen.
+    fn open_priority_picker_and_wait(demo: &mut DemoWorkspace) {
+        click(demo, "card-priority".to_owned());
+        assert_eq!(
+            demo.read(|view| view.open_dropdown),
+            ActiveDropdown::Priority
+        );
+        demo.run_until("the priority picker to read the edit screen", |view| {
+            view.priority_choices != PriorityChoices::Loading
+        });
+    }
+
+    #[gpui::test]
+    fn the_priority_picker_offers_the_priorities_editmeta_allows(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        mount_priority_editmeta(
+            &demo,
+            &server,
+            LIVE_ISSUE,
+            Some(&["P0 - Drop everything", "P1", "Whenever"]),
+        );
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+
+        open_priority_picker_and_wait(&mut demo);
+
+        assert_eq!(
+            demo.read(|view| view.priority_choices.clone()),
+            PriorityChoices::Loaded(vec![
+                "P0 - Drop everything".into(),
+                "P1".into(),
+                "Whenever".into()
+            ])
+        );
+        assert!(rendered(&mut demo, "prio-drop-P0 - Drop everything"));
+        assert!(rendered(&mut demo, "prio-drop-Whenever"));
+        assert!(
+            !rendered(&mut demo, "prio-drop-Highest"),
+            "a priority the site does not allow is offered"
+        );
+    }
+
+    #[gpui::test]
+    fn the_priority_picker_says_so_when_priority_cannot_be_edited(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE],
+                ..Default::default()
+            },
+        );
+        mount_priority_editmeta(&demo, &server, LIVE_ISSUE, None);
+        connect_from_settings(&mut demo, &server);
+        open_tab_and_wait(&mut demo, &IssueKey::new(LIVE_ISSUE));
+
+        open_priority_picker_and_wait(&mut demo);
+
+        assert_eq!(
+            demo.read(|view| view.priority_choices.clone()),
+            PriorityChoices::NotEditable
+        );
+        assert!(rendered(&mut demo, "prio-drop-unavailable"));
+        assert!(!rendered(&mut demo, "prio-drop-Highest"));
+    }
+
+    #[gpui::test]
+    fn a_late_priority_answer_for_another_issue_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(
+            &demo,
+            LiveSite {
+                listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+                ..Default::default()
+            },
+        );
+        mount_priority_editmeta(&demo, &server, LIVE_ISSUE, Some(&["Alpha"]));
+        mount_priority_editmeta(&demo, &server, LIVE_OTHER_ISSUE, Some(&["Beta"]));
+        connect_from_settings(&mut demo, &server);
+        let (first, other) = (IssueKey::new(LIVE_ISSUE), IssueKey::new(LIVE_OTHER_ISSUE));
+        open_tab_and_wait(&mut demo, &first);
+        open_priority_picker_and_wait(&mut demo);
+        let first_generation = demo.read(|view| view.priority_generation);
+
+        open_tab_and_wait(&mut demo, &other);
+        open_priority_picker_and_wait(&mut demo);
+        // The first issue's answer arrives only now.
+        demo.update(|view| {
+            view.apply_priority_choices(first_generation, &first, Ok(Some(vec!["Alpha".into()])))
+        });
+
+        assert_eq!(
+            demo.read(|view| view.priority_choices.clone()),
+            PriorityChoices::Loaded(vec!["Beta".into()])
+        );
     }
 }
