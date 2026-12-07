@@ -74,6 +74,20 @@ fn entry_key(tenant: &TenantKey, purpose: CredentialPurpose) -> String {
     )
 }
 
+/// A credential error for a failed keyring call, described by `context`.
+///
+/// An ambiguous match is counted rather than listed: the keyring lists each matching item
+/// with its attributes, which carry the entry key and so the site and account ID.
+fn keyring_failure(context: &str, e: &keyring::Error) -> JiraError {
+    match e {
+        keyring::Error::Ambiguous(items) => JiraError::Credential(format!(
+            "{context}: the entry is matched by {} credentials",
+            items.len()
+        )),
+        _ => JiraError::Credential(format!("{context}: {e}")),
+    }
+}
+
 /// Port for OS-backed credential persistence.
 pub trait CredentialStore: Send + Sync {
     fn store(
@@ -134,10 +148,10 @@ impl CredentialStore for OsKeyringStore {
     ) -> Result<(), JiraError> {
         let key = entry_key(tenant, purpose);
         let entry = keyring::Entry::new(&self.service, &key)
-            .map_err(|e| JiraError::Credential(format!("keyring init failed: {e}")))?;
+            .map_err(|e| keyring_failure("keyring init failed", &e))?;
         entry
             .set_password(secret.expose())
-            .map_err(|e| JiraError::Credential(format!("failed to save secret to OS keyring: {e}")))
+            .map_err(|e| keyring_failure("failed to save secret to OS keyring", &e))
     }
 
     fn load(
@@ -147,25 +161,24 @@ impl CredentialStore for OsKeyringStore {
     ) -> Result<Option<SecretToken>, JiraError> {
         let key = entry_key(tenant, purpose);
         let entry = keyring::Entry::new(&self.service, &key)
-            .map_err(|e| JiraError::Credential(format!("keyring init failed: {e}")))?;
+            .map_err(|e| keyring_failure("keyring init failed", &e))?;
         match entry.get_password() {
             Ok(val) => Ok(Some(SecretToken::new(val))),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(JiraError::Credential(format!(
-                "failed to read secret from OS keyring: {e}"
-            ))),
+            Err(e) => Err(keyring_failure("failed to read secret from OS keyring", &e)),
         }
     }
 
     fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
         let key = entry_key(tenant, purpose);
         let entry = keyring::Entry::new(&self.service, &key)
-            .map_err(|e| JiraError::Credential(format!("keyring init failed: {e}")))?;
+            .map_err(|e| keyring_failure("keyring init failed", &e))?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(JiraError::Credential(format!(
-                "failed to delete secret from OS keyring: {e}"
-            ))),
+            Err(e) => Err(keyring_failure(
+                "failed to delete secret from OS keyring",
+                &e,
+            )),
         }
     }
 }
@@ -239,6 +252,54 @@ pub fn redact_sensitive_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keyring item that describes itself with its entry key, as the Linux secret-service
+    /// backend's credentials do in `Debug`.
+    #[derive(Debug)]
+    struct DescribedItem {
+        username: String,
+    }
+
+    impl keyring::credential::CredentialApi for DescribedItem {
+        fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
+            Ok(())
+        }
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            Err(keyring::Error::NoEntry)
+        }
+        fn delete_credential(&self) -> keyring::Result<()> {
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(self, f)
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_keyring_match_is_reported_without_the_entry_key() {
+        let key = entry_key(
+            &TenantKey::new("557058:private-account", "acme.example.net"),
+            CredentialPurpose::JiraApiToken,
+        );
+        let items: Vec<Box<keyring::credential::Credential>> = vec![
+            Box::new(DescribedItem {
+                username: key.clone(),
+            }),
+            Box::new(DescribedItem { username: key }),
+        ];
+        let message = keyring_failure(
+            "failed to read secret from OS keyring",
+            &keyring::Error::Ambiguous(items),
+        )
+        .to_string();
+        assert!(message.contains("2"), "{message}");
+        for leaked in ["private-account", "acme.example.net"] {
+            assert!(!message.contains(leaked), "{leaked} in {message:?}");
+        }
+    }
 
     #[test]
     fn secret_token_never_leaks_in_debug_or_display() {

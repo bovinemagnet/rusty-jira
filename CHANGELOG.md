@@ -109,6 +109,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   database files to `0600`. If the local data directory cannot be found, the app exits with an
   error instead of keeping its cache in the current directory
   ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
+- The Settings **Sign Out & Purge Local Data** button now asks first, as the menu's Sign out does,
+  so one click no longer deletes the stored token, the cache and unsaved drafts. Connecting no
+  longer logs the user's display name or the site host. Network errors no longer include the
+  request URL, which named the site host, issue keys and query parameters, in logs or error
+  messages. A keyring that matches more than one stored token now reports how many, not the items
+  themselves, whose attributes name the site and account ID
+  ([#19](https://github.com/bovinemagnet/rusty-jira/issues/19)).
 
 ## [0.0.1] - 2026-12-07
 

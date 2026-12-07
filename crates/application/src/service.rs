@@ -343,7 +343,7 @@ impl WorkspaceService {
             .sync_projects(&tenant, site.cache_config.policy, &gateway, &cancel)
             .await;
 
-        info!(site = %site.display_name, user = %identity.display_name, "connected to Jira Cloud");
+        info!("connected to Jira Cloud");
         Ok(ConnectionSnapshot {
             site,
             identity,
