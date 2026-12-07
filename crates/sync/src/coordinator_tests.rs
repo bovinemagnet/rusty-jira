@@ -109,6 +109,10 @@ struct FakeJira {
     unterminated_project_listing: bool,
     /// The project listing reports this total instead of the true one.
     reported_project_total: Option<u32>,
+    /// When set, searches are answered from these issues instead of `issue_pages`: filtered by
+    /// the JQL's relative `updated >=` window, ordered by `updated` as the JQL asks, one issue
+    /// per page.
+    timeline: Option<Vec<Issue>>,
     searches: Mutex<Vec<IssueQuery>>,
     project_requests: Mutex<Vec<u32>>,
     comment_requests: Mutex<Vec<(String, u32)>>,
@@ -152,6 +156,52 @@ impl FakeJira {
             .map(|q| q.next_page_token.clone())
             .collect()
     }
+}
+
+/// One page of a timeline search: the issue at `index` among those `jql` selects.
+fn timeline_page(timeline: &[Issue], jql: &str, index: usize) -> IssuePage {
+    // `JqlBuilder::updated_since` writes `updated >= "-<minutes>m"`.
+    let since = jql.split("updated >= \"-").nth(1).map(|rest| {
+        let minutes: i64 = rest
+            .split('m')
+            .next()
+            .and_then(|m| m.parse().ok())
+            .expect("relative minutes");
+        Utc::now() - Duration::minutes(minutes)
+    });
+    let mut selected: Vec<&Issue> = timeline
+        .iter()
+        .filter(|i| since.is_none_or(|since| i.updated_at >= since))
+        .collect();
+    selected.sort_by_key(|i| i.updated_at);
+    if jql.contains("ORDER BY updated DESC") {
+        selected.reverse();
+    }
+    let has_more = index + 1 < selected.len();
+    IssuePage {
+        issues: selected
+            .get(index)
+            .map(|i| (*i).clone())
+            .into_iter()
+            .collect(),
+        next_page_token: has_more.then(|| (index + 1).to_string()),
+        is_last: !has_more,
+        total_approx: None,
+        source: DataSource::LiveServer,
+    }
+}
+
+/// `count` issues ARCH-1..ARCH-<count>, each updated an hour after the one before, the last
+/// an hour ago.
+fn hourly_timeline(count: usize) -> Vec<Issue> {
+    let now = Utc::now();
+    (1..=count)
+        .map(|n| {
+            let mut i = issue(&n.to_string(), &format!("ARCH-{n}"), "timeline");
+            i.updated_at = now - Duration::hours((count + 1 - n) as i64);
+            i
+        })
+        .collect()
 }
 
 fn is_membership_scan(query: &IssueQuery) -> bool {
@@ -205,6 +255,11 @@ impl JiraGateway for FakeJira {
             .as_deref()
             .map_or(0, |t| t.parse::<usize>().expect("token is a page index"));
         let membership = is_membership_scan(&query);
+        if let Some(timeline) = &self.timeline {
+            let page = timeline_page(timeline, &query.jql, index);
+            self.searches.lock().expect("lock").push(query);
+            return Ok(page);
+        }
         self.searches.lock().expect("lock").push(query);
         let (pages, fail_at) = match (&self.membership_pages, membership) {
             (Some(pages), true) => (pages, self.fail_membership_page),
@@ -756,6 +811,109 @@ async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() 
         coverage.project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::SyncFailed)]
     );
+}
+
+#[tokio::test]
+async fn truncated_sync_is_reported_as_partial() {
+    let h = harness();
+    let fake = Arc::new(FakeJira::with_pages(one_issue_pages(201)));
+
+    let report = h
+        .sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("fetched pages are still kept");
+
+    assert!(
+        report.truncated,
+        "a sync cut off at the page cap is partial"
+    );
+
+    let complete = Arc::new(FakeJira::with_pages(one_issue_pages(2)));
+    let report = h
+        .sync(&complete, RECONCILE, &CancellationToken::new())
+        .await
+        .expect("sync");
+    assert!(!report.truncated);
+}
+
+#[tokio::test]
+async fn truncated_sync_fetches_comments_only_for_issues_it_visited() {
+    let h = harness();
+    // Comment coverage was left partial, which would otherwise backfill every cached issue.
+    h.seed(&[issue("999", "ARCH-999", "cached, beyond the page cap")]);
+    let mut prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    prior.comments_complete = false;
+    h.storage
+        .upsert_sync_state(&h.tenant, &prior)
+        .expect("partial comment coverage");
+    let fake = Arc::new(FakeJira::with_pages(one_issue_pages(201)));
+
+    let report = h
+        .sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("sync");
+
+    assert!(report.truncated);
+    let requested: HashSet<String> = fake
+        .comment_requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    assert!(
+        !requested.contains("ARCH-999"),
+        "no comments for an issue this run did not reach"
+    );
+    assert_eq!(
+        requested.len(),
+        200,
+        "comments for every issue it did reach"
+    );
+    assert!(!h.state().expect("state").comments_complete);
+}
+
+#[tokio::test]
+async fn truncated_sync_resumes_where_it_stopped_on_the_next_run() {
+    let h = harness();
+    let timeline = hourly_timeline(201);
+    let fake = Arc::new(FakeJira {
+        timeline: Some(timeline.clone()),
+        ..FakeJira::with_pages(Vec::new())
+    });
+
+    let first = h
+        .sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("first sync");
+    assert!(first.truncated);
+    let state = h.state().expect("state");
+    let committed: Vec<Issue> = h
+        .storage
+        .list_issues(&h.tenant, None, None, 1000, 0)
+        .expect("cached");
+    let newest_committed = committed.iter().map(|i| i.updated_at).max();
+    assert_eq!(
+        state.watermark, newest_committed,
+        "the checkpoint advances only as far as the issues committed"
+    );
+    assert_eq!(state.last_completed_at, None, "not a completed sync");
+    assert!(state.last_error.is_some());
+
+    let second = h
+        .sync(&fake, COMPLETE, &CancellationToken::new())
+        .await
+        .expect("second sync");
+    assert!(!second.truncated, "the rest fits in one run");
+    let expected: Vec<String> = {
+        let mut keys: Vec<String> = timeline.iter().map(|i| i.key.as_str().to_owned()).collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(h.cached_keys(), expected, "the second run reaches the rest");
+    let state = h.state().expect("state");
+    assert!(state.last_error.is_none());
+    assert!(state.last_completed_at.is_some());
 }
 
 #[tokio::test]
