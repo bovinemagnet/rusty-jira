@@ -7,6 +7,7 @@
 //! - Full tenant purge on sign-out/cache reset.
 
 use chrono::{DateTime, Utc};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
@@ -32,6 +33,119 @@ pub struct RawSearchMatch {
     pub doc_updated_at: DateTime<Utc>,
     pub snippet: String,
     pub raw_rank: f64,
+    /// Relevance after the field boost, higher first. Only [`SqliteStorage::search_page`]
+    /// ranks documents; the unranked `search_fts` and `search_literal` leave it at `0.0`.
+    pub score: f64,
+}
+
+/// How a local search selects documents.
+#[derive(Debug, Clone, Copy)]
+pub enum TextMatch<'a> {
+    /// An FTS5 `MATCH` expression, ranked by BM25.
+    Fts(&'a str),
+    /// A substring of the document text, matched ignoring case (see [`fold_case`]).
+    Literal(&'a str),
+}
+
+/// A page of local search documents and the number of issues that matched in all.
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub matches: Vec<RawSearchMatch>,
+    pub total_issues: usize,
+}
+
+/// Folds `text` for case-insensitive literal matching, character by character with
+/// Unicode lower-casing (so `ÉCLAIR` matches `éclair`, unlike SQLite's ASCII-only
+/// `lower()`). The same folding locates the match for excerpts.
+pub fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Most matching documents [`SqliteStorage::search_page`] returns for one issue, best
+/// first. Ten excerpts show why an issue matched; more would let one issue with hundreds
+/// of matching comments flood the page and the excerpt work done under the lock.
+pub const MAX_EXCERPTS_PER_ISSUE: usize = 10;
+
+/// Columns 0 to 10 of a [`RawSearchMatch`] row.
+const MATCH_COLUMNS: &str = "d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name,
+    i.status_category, i.updated_at, d.source_type, d.source_id, d.author, d.updated_at";
+
+/// The boosted score of one document, higher first: its base relevance times the weight
+/// of the field it came from. An exact key outweighs any other key, then summaries,
+/// descriptions and comments. `?{key_param}` is the issue key the query names, if any.
+fn score_sql(relevance: &str, key_param: usize) -> String {
+    format!(
+        "({relevance}) * CASE d.source_type
+            WHEN 'key' THEN CASE WHEN upper(d.issue_key) = upper(?{key_param}) THEN 100.0 ELSE 20.0 END
+            WHEN 'summary' THEN 8.0
+            WHEN 'comment' THEN 1.5
+            ELSE 2.5
+         END"
+    )
+}
+
+/// The `FROM ... WHERE ...` of a tenant-scoped, filtered local search, with its bound
+/// values (`?1` to `?n`) and the SQL for each document's excerpt, raw rank and relevance.
+struct MatchSql {
+    from_where: String,
+    values: Vec<rusqlite::types::Value>,
+    excerpt: &'static str,
+    rank: &'static str,
+    relevance: &'static str,
+}
+
+impl MatchSql {
+    fn new(
+        text: TextMatch<'_>,
+        tenant: &TenantKey,
+        filter: &SearchFilter,
+        include_content: bool,
+    ) -> Self {
+        let join_issues = "JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id";
+        let (mut from_where, first, excerpt, rank, relevance) = match text {
+            TextMatch::Fts(expr) => (
+                format!(
+                    "FROM search_fts
+                     JOIN search_documents d ON d.doc_id = search_fts.rowid
+                     {join_issues}
+                     WHERE search_fts MATCH ?1"
+                ),
+                expr.to_owned(),
+                "snippet(search_fts, 0, '«', '»', '…', 20)",
+                "search_fts.rank",
+                // BM25 is negative, more negative being better.
+                "max(-search_fts.rank, 0.1)",
+            ),
+            TextMatch::Literal(needle) => (
+                format!(
+                    "FROM search_documents d
+                     {join_issues}
+                     WHERE instr(rj_casefold(d.extracted_text), ?1) > 0"
+                ),
+                fold_case(needle),
+                "d.extracted_text",
+                "0.0",
+                "0.1",
+            ),
+        };
+        from_where.push_str(" AND d.account_id = ?2 AND d.site_id = ?3");
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            first.into(),
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+        ];
+        append_search_filters(&mut from_where, &mut values, filter);
+        if !include_content {
+            from_where.push_str(" AND d.source_type IN ('key', 'summary')");
+        }
+        Self {
+            from_where,
+            values,
+            excerpt,
+            rank,
+            relevance,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -80,6 +194,13 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(format!("enable secure_delete: {e}")))?;
         conn.pragma_update(None, "temp_store", "MEMORY")
             .map_err(|e| JiraError::Storage(format!("set temp_store: {e}")))?;
+        conn.create_scalar_function(
+            "rj_casefold",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(fold_case(ctx.get_raw(0).as_str().unwrap_or_default())),
+        )
+        .map_err(|e| JiraError::Storage(format!("register rj_casefold: {e}")))?;
         if file_backed {
             let _ = conn.pragma_update(None, "journal_mode", "WAL");
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
@@ -978,13 +1099,13 @@ impl SqliteStorage {
              JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id
              WHERE d.account_id = ?1
                AND d.site_id = ?2
-               AND instr(lower(d.extracted_text), lower(?3)) > 0",
+               AND instr(rj_casefold(d.extracted_text), ?3) > 0",
         );
 
         let mut values: Vec<rusqlite::types::Value> = vec![
             tenant.account_id.as_str().to_owned().into(),
             tenant.site_id.as_str().to_owned().into(),
-            needle.to_owned().into(),
+            fold_case(needle).into(),
         ];
 
         append_search_filters(&mut sql, &mut values, filter);
@@ -1007,6 +1128,137 @@ impl SqliteStorage {
             .map_err(|e| JiraError::Storage(format!("execute literal query: {e}")))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// One page of a local search, ranked by issue.
+    ///
+    /// Each matching document is scored with its field boost (see `score_sql`) before
+    /// anything is limited, and an issue ranks by its best document. An issue whose key
+    /// equals `query_key` (ignoring case) ranks first whatever its score, so an exact key
+    /// match is never pushed off the page by better text matches. `include_content: false`
+    /// restricts matching to keys and summaries, as `MetadataOnly` requires, before
+    /// counting. `total_issues` counts every matching issue, not just this page.
+    ///
+    /// The page's documents come back grouped by issue in rank order, best first within
+    /// each issue, with [`RawSearchMatch::score`] set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_page(
+        &self,
+        tenant: &TenantKey,
+        text: TextMatch<'_>,
+        query_key: &str,
+        filter: &SearchFilter,
+        include_content: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SearchPage, JiraError> {
+        let conn = self.lock_conn()?;
+        let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("search page: {e}"));
+        let base = MatchSql::new(text, tenant, filter, include_content);
+
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(DISTINCT d.issue_id) {}", base.from_where),
+                rusqlite::params_from_iter(base.values.iter()),
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        let total_issues = usize::try_from(total).unwrap_or(0);
+        if limit == 0 || offset >= total_issues {
+            return Ok(SearchPage {
+                matches: Vec::new(),
+                total_issues,
+            });
+        }
+
+        // Rank issues by exact key first, then by their best boosted document.
+        let mut values = base.values.clone();
+        values.push(query_key.to_owned().into());
+        let key_param = values.len();
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
+        let ranked_sql = format!(
+            "SELECT d.issue_id,
+                    MAX(d.source_type = 'key' AND upper(d.issue_key) = upper(?{key_param})) AS exact,
+                    MAX({score}) AS best,
+                    MAX(i.updated_at) AS upd
+             {from_where}
+             GROUP BY d.issue_id
+             ORDER BY exact DESC, best DESC, upd DESC, d.issue_id ASC
+             LIMIT ?{limit_param} OFFSET ?{offset_param}",
+            score = score_sql(base.relevance, key_param),
+            from_where = base.from_where,
+            limit_param = key_param + 1,
+            offset_param = key_param + 2,
+        );
+        let page_ids: Vec<String> = {
+            let mut stmt = conn.prepare(&ranked_sql).map_err(storage_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+                .map_err(storage_err)?;
+            rows.collect::<Result<_, _>>().map_err(storage_err)?
+        };
+
+        // Fetch the best documents, with excerpts, of this page's issues only. Excerpts are
+        // built only for the documents kept, so a busy issue cannot hold the lock for long.
+        let mut values = base.values.clone();
+        values.push(query_key.to_owned().into());
+        let key_param = values.len();
+        values.push(
+            i64::try_from(MAX_EXCERPTS_PER_ISSUE)
+                .unwrap_or(i64::MAX)
+                .into(),
+        );
+        let cap_param = values.len();
+        let mut placeholders = Vec::with_capacity(page_ids.len());
+        for id in &page_ids {
+            values.push(id.clone().into());
+            placeholders.push(format!("?{}", values.len()));
+        }
+        let score = score_sql(base.relevance, key_param);
+        let docs_sql = format!(
+            "SELECT {MATCH_COLUMNS}, {excerpt}, {rank}, {score}
+             {from_where} AND d.doc_id IN (
+                SELECT doc_id FROM (
+                    SELECT d.doc_id AS doc_id,
+                           ROW_NUMBER() OVER (PARTITION BY d.issue_id ORDER BY {score} DESC, d.doc_id ASC) AS n
+                    {from_where} AND d.issue_id IN ({ids})
+                ) WHERE n <= ?{cap_param}
+             )",
+            excerpt = base.excerpt,
+            rank = base.rank,
+            from_where = base.from_where,
+            ids = placeholders.join(", "),
+        );
+        let mut matches: Vec<RawSearchMatch> = {
+            let mut stmt = conn.prepare(&docs_sql).map_err(storage_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    let mut m = row_to_raw_match(row)?;
+                    m.score = row.get(13)?;
+                    if let TextMatch::Literal(needle) = text {
+                        m.snippet = build_literal_excerpt(&m.snippet, needle, 140);
+                    }
+                    Ok(m)
+                })
+                .map_err(storage_err)?;
+            rows.collect::<Result<_, _>>().map_err(storage_err)?
+        };
+        let position = |m: &RawSearchMatch| {
+            page_ids
+                .iter()
+                .position(|id| id == m.issue_id.as_str())
+                .unwrap_or(usize::MAX)
+        };
+        matches.sort_by(|a, b| {
+            position(a)
+                .cmp(&position(b))
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+        Ok(SearchPage {
+            matches,
+            total_issues,
+        })
     }
 
     pub fn quick_lookup_issues(
@@ -2523,6 +2775,7 @@ fn row_to_raw_match(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSearchMatch>
         doc_updated_at: parse_rfc3339(&row.get::<_, String>(10)?),
         snippet: row.get(11)?,
         raw_rank: row.get(12)?,
+        score: 0.0,
     })
 }
 

@@ -1464,11 +1464,28 @@ impl WorkspaceService {
     // Search (FR-08, FR-10)
     // -------------------------------------------------------------------------
 
+    /// Quick lookup as issues with one overall source: `LiveServer` when Jira supplied a
+    /// hit, otherwise `LocalCache`. [`Self::quick_lookup_hits`] labels each hit instead.
     pub async fn quick_lookup(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<(Vec<Issue>, DataSource), JiraError> {
+        let hits = self.quick_lookup_hits(query, limit).await?;
+        let source = if hits.iter().any(|h| h.source == DataSource::LiveServer) {
+            DataSource::LiveServer
+        } else {
+            DataSource::LocalCache
+        };
+        Ok((hits.into_iter().map(|h| h.issue).collect(), source))
+    }
+
+    /// Quick lookup returning at most `limit` hits, each labelled cached or live.
+    pub async fn quick_lookup_hits(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<QuickLookupHit>, JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline && !cached_reads_allowed(policy, allow_offline, true) {
             return Err(JiraError::Offline {
@@ -3694,6 +3711,24 @@ mod tests {
         })
         .await
         .expect("config");
+    }
+
+    #[tokio::test]
+    async fn quick_lookup_hits_are_labelled_and_kept_within_the_limit() {
+        let (svc, _, _) = demo_service().await;
+        let hits = svc.quick_lookup_hits("ARCH", 2).await.expect("lookup");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.source == DataSource::LocalCache));
+
+        let (issues, source) = svc.quick_lookup("ARCH", 2).await.expect("lookup");
+        assert_eq!(source, DataSource::LocalCache);
+        let keys = |it: &mut dyn Iterator<Item = &Issue>| -> Vec<String> {
+            it.map(|i| i.key.as_str().to_owned()).collect()
+        };
+        assert_eq!(
+            keys(&mut issues.iter()),
+            keys(&mut hits.iter().map(|h| &h.issue))
+        );
     }
 
     #[tokio::test]

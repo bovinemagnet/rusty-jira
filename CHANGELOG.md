@@ -208,6 +208,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   resync removes the project on screen, the workspace moves to the first project left, or My
   Work, and says why
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
+- Local search is bounded, splits words as the index does, and ranks before it limits
+  ([#72](https://github.com/bovinemagnet/rusty-jira/issues/72)):
+  - Only the first 256 characters and 16 terms of a query are searched, so a pasted wall of
+    text no longer holds the database for seconds. The response says when a query was
+    shortened.
+  - Punctuation the index treats as a separator now separates search terms too, so
+    `user@company` finds "user@company.example". `.`, `_` and `-` still keep identifiers
+    such as `ARCH-124` and `com.example.Service` whole.
+  - Literal search ignores case for all letters, not just ASCII, so "ÉCLAIR" finds "éclair".
+  - Field boosts are applied before results are limited, an exact key match always comes
+    first, and the reported total counts every matching issue. An issue shows at most 10
+    excerpts, so one issue with many matching comments no longer crowds out the page.
+  - Quick lookup never returns more than its limit, and each hit says whether it came from
+    the cache or from Jira.
 
 ### Security
 

@@ -6,7 +6,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 use rusty_jira_domain::*;
-use rusty_jira_storage::{RawSearchMatch, SqliteStorage};
+use rusty_jira_storage::{RawSearchMatch, SqliteStorage, TextMatch};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -126,39 +127,83 @@ impl JqlBuilder {
     }
 }
 
-/// Sanitizes arbitrary user search input into a valid SQLite FTS5 `MATCH` expression.
-/// Preserves technical identifiers (`ARCH-124`, `com.example.Service`, `NullPointerException`,
-/// `spring.graphql`) and prevents FTS5 syntax errors from unmatched quotes or operators.
-pub fn sanitize_fts_query(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+/// Longest local search query, in characters; the rest is ignored. Jira caps summaries at
+/// 255 characters, so a longer query is pasted text rather than something typed to find
+/// an issue, and searching all of it holds the shared database connection for longer.
+pub const MAX_QUERY_CHARS: usize = 256;
 
+/// Most terms one FTS query combines; later terms are ignored. Every term must match, so
+/// a few already narrow the results, while each extra term (a prefix query) adds index
+/// work under the database lock: 1,000 terms held it for seconds.
+pub const MAX_FTS_TERMS: usize = 16;
+
+/// Cuts `query` to [`MAX_QUERY_CHARS`] characters, reporting whether anything was cut.
+pub fn bound_query(query: &str) -> (&str, bool) {
+    match query.char_indices().nth(MAX_QUERY_CHARS) {
+        Some((end, _)) => (&query[..end], true),
+        None => (query, false),
+    }
+}
+
+/// Whether the search index's tokenizer keeps `c` inside a token. The migration uses
+/// `unicode61 tokenchars '._-'`: letters, numbers (Unicode categories `L*` and `N*`),
+/// private-use characters (`Co`) and `.`, `_` and `-` are token characters, and
+/// everything else separates tokens. Rust's `is_alphanumeric` also accepts a few
+/// combining marks that unicode61 treats as separators; FTS5 re-tokenises each quoted
+/// term, so such a term still matches, as a phrase.
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(c, '.' | '_' | '-')
+        || matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
+/// A sanitised FTS5 `MATCH` expression, and whether the query was shortened to build it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FtsQuery {
+    pub expr: String,
+    pub shortened: bool,
+}
+
+/// Builds a valid SQLite FTS5 `MATCH` expression from arbitrary user input.
+///
+/// The input is cut to [`MAX_QUERY_CHARS`], then split into terms wherever the index's
+/// tokenizer would split it (see `is_token_char`), so `user@company` searches for
+/// `user` and `company`. Every term must match, and only the first [`MAX_FTS_TERMS`] are
+/// kept. Technical identifiers (`ARCH-124`, `com.example.Service`, `snake_case`) stay
+/// whole, and quoting each term stops FTS5 reading operators or unbalanced syntax.
+pub fn build_fts_query(raw: &str) -> Option<FtsQuery> {
+    let (bounded, mut shortened) = bound_query(raw.trim());
     let mut terms = Vec::new();
-    for token in trimmed.split_whitespace() {
-        let cleaned: String = token
-            .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            .collect();
-        if cleaned.is_empty() {
-            continue;
+    for term in bounded
+        .split(|c| !is_token_char(c))
+        .filter(|t| !t.is_empty())
+    {
+        if terms.len() == MAX_FTS_TERMS {
+            shortened = true;
+            break;
         }
-        // Quote each token so hyphens (ARCH-124) aren't parsed as FTS5 NOT operator,
-        // and add prefix wildcard `*` for interactive incremental typing when length >= 2.
-        let escaped = cleaned.replace('"', "\"\"");
-        if cleaned.len() >= 2 && !cleaned.contains('.') {
-            terms.push(format!("\"{escaped}\"*"));
+        // Quote each term so hyphens (ARCH-124) aren't parsed as the FTS5 NOT operator,
+        // and add a prefix wildcard `*` for incremental typing when it has 2+ characters.
+        if term.len() >= 2 && !term.contains('.') {
+            terms.push(format!("\"{term}\"*"));
         } else {
-            terms.push(format!("\"{escaped}\""));
+            terms.push(format!("\"{term}\""));
         }
     }
 
     if terms.is_empty() {
         None
     } else {
-        Some(terms.join(" AND "))
+        Some(FtsQuery {
+            expr: terms.join(" AND "),
+            shortened,
+        })
     }
+}
+
+/// The FTS5 `MATCH` expression [`build_fts_query`] builds, without the shortened flag.
+pub fn sanitize_fts_query(raw: &str) -> Option<String> {
+    build_fts_query(raw).map(|q| q.expr)
 }
 
 #[derive(Clone)]
@@ -171,25 +216,40 @@ impl SearchService {
         Self { storage }
     }
 
-    /// Quick lookup (Ctrl/Cmd+K):
+    /// Quick lookup (Ctrl/Cmd+K), returning at most `limit` hits, each labelled with its
+    /// source:
     /// 1. Searches local cached keys & titles (exact key first, prefix next).
     /// 2. If `query` looks like an exact Jira key (e.g. `ARCH-124`) and isn't found
-    ///    locally, falls back to an authoritative server lookup via `JiraGateway`.
+    ///    locally, falls back to an authoritative server lookup via `JiraGateway`. The
+    ///    live issue comes first, and the cached matches after it stay labelled as cached.
     pub async fn quick_lookup(
         &self,
         tenant: &TenantKey,
         query: &str,
         gateway: Option<&Arc<dyn JiraGateway>>,
         limit: usize,
-    ) -> Result<(Vec<Issue>, DataSource), JiraError> {
+    ) -> Result<Vec<QuickLookupHit>, JiraError> {
+        let cached = |issues: Vec<Issue>| {
+            issues
+                .into_iter()
+                .map(|issue| QuickLookupHit {
+                    issue,
+                    source: DataSource::LocalCache,
+                })
+                .collect::<Vec<_>>()
+        };
         let q = query.trim();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         if q.is_empty() {
             let recent = self.storage.list_issues(tenant, None, None, limit, 0)?;
-            return Ok((recent, DataSource::LocalCache));
+            return Ok(cached(recent));
         }
 
-        let mut local = self.storage.quick_lookup_issues(tenant, q, limit)?;
+        let local = self.storage.quick_lookup_issues(tenant, q, limit)?;
         let exact_local = local.iter().any(|i| i.key.as_str().eq_ignore_ascii_case(q));
+        let mut hits = cached(local);
 
         if !exact_local
             && is_valid_issue_key(q)
@@ -197,8 +257,14 @@ impl SearchService {
         {
             match gw.issue(q).await {
                 Ok(remote_issue) => {
-                    local.insert(0, remote_issue);
-                    return Ok((local, DataSource::LiveServer));
+                    hits.insert(
+                        0,
+                        QuickLookupHit {
+                            issue: remote_issue,
+                            source: DataSource::LiveServer,
+                        },
+                    );
+                    hits.truncate(limit);
                 }
                 // Rejected credentials must be shown, not hidden behind cached matches.
                 Err(e @ (JiraError::Unauthorized(_) | JiraError::Forbidden(_))) => return Err(e),
@@ -206,7 +272,7 @@ impl SearchService {
             }
         }
 
-        Ok((local, DataSource::LocalCache))
+        Ok(hits)
     }
 
     /// Local SQLite FTS5 content search (Ctrl/Cmd+Shift+F) with BM25 ranking,
@@ -234,7 +300,7 @@ impl SearchService {
             Utc::now() - ts > Duration::hours(i64::from(cache_config.max_age_hours))
         });
 
-        let trimmed = query.trim();
+        let (trimmed, mut shortened) = bound_query(query.trim());
         if trimmed.is_empty() || cache_config.policy == CachePolicy::Disabled {
             return Ok(SearchResponse {
                 query: trimmed.to_owned(),
@@ -243,56 +309,49 @@ impl SearchService {
                 source: DataSource::LocalCache,
                 coverage,
                 stale,
+                shortened,
             });
         }
 
         let limit = if filter.limit == 0 { 50 } else { filter.limit };
-        let raw_fetch = (limit + filter.offset).saturating_mul(4).max(100);
-
-        let mut raw_matches = if filter.literal_substring {
-            self.storage
-                .search_literal(tenant, trimmed, filter, raw_fetch)?
-        } else if let Some(fts_expr) = sanitize_fts_query(trimmed) {
-            let mut fts_hits = self
-                .storage
-                .search_fts(tenant, &fts_expr, filter, raw_fetch)?;
-            // Fallback to literal identifier match if FTS returns nothing for punctuated symbols
-            if fts_hits.is_empty() && trimmed.chars().any(|c| matches!(c, '.' | ':' | '/')) {
-                fts_hits = self
-                    .storage
-                    .search_literal(tenant, trimmed, filter, raw_fetch)?;
-            }
-            fts_hits
-        } else {
-            self.storage
-                .search_literal(tenant, trimmed, filter, raw_fetch)?
+        // ADR-004: MetadataOnly keeps no descriptions or comments, so never serve them,
+        // even if an index entry from a fuller policy has not been purged yet.
+        let include_content = cache_config.policy != CachePolicy::MetadataOnly;
+        let page = |text: TextMatch<'_>| {
+            self.storage.search_page(
+                tenant,
+                text,
+                trimmed,
+                filter,
+                include_content,
+                filter.offset,
+                limit,
+            )
         };
-        if cache_config.policy == CachePolicy::MetadataOnly {
-            // ADR-004: MetadataOnly keeps no descriptions or comments, so never serve them,
-            // even if an index entry from a fuller policy has not been purged yet.
-            raw_matches.retain(|m| {
-                matches!(
-                    m.source_type,
-                    SearchFieldKind::Key | SearchFieldKind::Summary
-                )
-            });
-        }
 
-        let grouped = group_and_rank(raw_matches, trimmed);
-        let total_matched = grouped.len();
-        let page_hits = grouped
-            .into_iter()
-            .skip(filter.offset)
-            .take(limit)
-            .collect();
+        let page = if filter.literal_substring {
+            page(TextMatch::Literal(trimmed))?
+        } else if let Some(fts) = build_fts_query(trimmed) {
+            shortened |= fts.shortened;
+            let fts_page = page(TextMatch::Fts(&fts.expr))?;
+            // Fall back to a literal identifier match if FTS finds nothing for punctuated symbols.
+            if fts_page.total_issues == 0 && trimmed.chars().any(|c| matches!(c, '.' | ':' | '/')) {
+                page(TextMatch::Literal(trimmed))?
+            } else {
+                fts_page
+            }
+        } else {
+            page(TextMatch::Literal(trimmed))?
+        };
 
         Ok(SearchResponse {
             query: trimmed.to_owned(),
-            hits: page_hits,
-            total_matched,
+            hits: group_ranked(page.matches),
+            total_matched: page.total_issues,
             source: DataSource::LocalCache,
             coverage,
             stale,
+            shortened,
         })
     }
 
@@ -311,40 +370,22 @@ impl SearchService {
     }
 }
 
-fn group_and_rank(raw_matches: Vec<RawSearchMatch>, query: &str) -> Vec<SearchHit> {
-    let q_upper = query.to_ascii_uppercase();
-    let mut by_issue: BTreeMap<String, SearchHit> = BTreeMap::new();
-
-    for m in raw_matches {
-        // SQLite BM25 returns negative values where more negative = better.
-        // Invert to positive score and apply domain boosts (exact key > summary > description > comment).
-        let base_score = (-m.raw_rank).max(0.1);
-        let field_boost = match m.source_type {
-            SearchFieldKind::Key => {
-                if m.issue_key.as_str().to_ascii_uppercase() == q_upper {
-                    100.0
-                } else {
-                    20.0
-                }
-            }
-            SearchFieldKind::Summary => 8.0,
-            SearchFieldKind::Description => 2.5,
-            SearchFieldKind::Comment => 1.5,
-        };
-        let score = base_score * field_boost;
-
+/// Groups ranked documents into one hit per issue, keeping storage's order: issues in rank
+/// order, and each issue's excerpts best first, so its best score is its first excerpt's.
+fn group_ranked(ranked: Vec<RawSearchMatch>) -> Vec<SearchHit> {
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for m in ranked {
         let excerpt = SearchExcerpt {
             field: m.source_type,
             source_id: m.source_id,
             snippet: m.snippet,
             author: m.author,
             updated_at: Some(m.doc_updated_at),
-            score,
+            score: m.score,
         };
-
-        let entry = by_issue
-            .entry(m.issue_id.as_str().to_owned())
-            .or_insert_with(|| SearchHit {
+        match hits.last_mut() {
+            Some(hit) if hit.issue_id == m.issue_id => hit.excerpts.push(excerpt),
+            _ => hits.push(SearchHit {
                 issue_id: m.issue_id,
                 issue_key: m.issue_key,
                 project_key: m.project_key,
@@ -352,31 +393,12 @@ fn group_and_rank(raw_matches: Vec<RawSearchMatch>, query: &str) -> Vec<SearchHi
                 status_name: m.status_name,
                 status_category: m.status_category,
                 updated_at: m.issue_updated_at,
-                best_score: score,
-                excerpts: Vec::new(),
+                best_score: m.score,
+                excerpts: vec![excerpt],
                 source: DataSource::LocalCache,
-            });
-
-        if score > entry.best_score {
-            entry.best_score = score;
+            }),
         }
-        entry.excerpts.push(excerpt);
     }
-
-    let mut hits: Vec<SearchHit> = by_issue.into_values().collect();
-    for hit in &mut hits {
-        hit.excerpts.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
-    hits.sort_by(|a, b| {
-        b.best_score
-            .partial_cmp(&a.best_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
     hits
 }
 

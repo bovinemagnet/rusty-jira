@@ -684,6 +684,14 @@ pub struct SearchHit {
     pub source: DataSource,
 }
 
+/// One quick lookup result, labelled with where it came from: the local cache, or Jira
+/// when the query named a key the cache does not hold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuickLookupHit {
+    pub issue: Issue,
+    pub source: DataSource,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub query: String,
@@ -692,6 +700,10 @@ pub struct SearchResponse {
     pub source: DataSource,
     pub coverage: IndexCoverage,
     pub stale: bool,
+    /// Whether the query was cut to the local search's length or term limits, so only
+    /// its first part was searched (and `query` holds the part searched).
+    #[serde(default)]
+    pub shortened: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
