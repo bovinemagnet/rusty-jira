@@ -485,10 +485,15 @@ impl SqliteStorage {
         let tx = conn
             .transaction()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let mut dropped_stale = false;
         for issue in issues {
-            upsert_issue_tx(&tx, tenant, policy, issue)?;
+            dropped_stale |= upsert_issue_tx(&tx, tenant, policy, issue)?;
         }
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        // A dropped stale key holder is an eviction, so its content is scrubbed (ADR-008).
+        if dropped_stale {
+            self.scrub_purged_content(&conn)?;
+        }
         Ok(())
     }
 
@@ -2142,12 +2147,14 @@ fn restrict_existing_file(path: &Path) -> Result<(), JiraError> {
 // Transactional Helpers
 // -----------------------------------------------------------------------------
 
+/// Upserts one issue with its search entries. Returns whether a stale holder of its key
+/// was dropped (see [`drop_stale_key_holder_tx`]), so the caller can scrub the files.
 fn upsert_issue_tx(
     tx: &Transaction<'_>,
     tenant: &TenantKey,
     policy: CachePolicy,
     issue: &Issue,
-) -> Result<(), JiraError> {
+) -> Result<bool, JiraError> {
     // Every full-content fetch requests `description`, so under FullSelectedProjects a
     // missing description means it was cleared on the server. Other policies never keep
     // issue content (ADR-004), so any description or custom fields cached under a fuller
@@ -2198,7 +2205,7 @@ fn upsert_issue_tx(
     let capabilities_json = serde_json::to_string(&issue.capabilities)
         .map_err(|e| JiraError::Storage(e.to_string()))?;
 
-    drop_stale_key_holder_tx(tx, tenant, issue)?;
+    let dropped_stale = drop_stale_key_holder_tx(tx, tenant, issue)?;
     tx.execute(
         "INSERT INTO issues (
             account_id, site_id, issue_id, issue_key, project_id, project_key,
@@ -2347,7 +2354,7 @@ fn upsert_issue_tx(
         )?;
     }
 
-    Ok(())
+    Ok(dropped_stale)
 }
 
 /// Drops a cached issue that holds `issue`'s key under a different issue id. Jira has given
@@ -2356,11 +2363,12 @@ fn upsert_issue_tx(
 /// search entries and recents (its comments by cascade), rather than the unique key index
 /// failing the whole batch; its next sync fetches it under its new key. Favourites name a
 /// key, which now belongs to `issue`, and drafts are the user's unsent text, so both stay.
+/// Returns whether a stale holder was dropped.
 fn drop_stale_key_holder_tx(
     tx: &Transaction<'_>,
     tenant: &TenantKey,
     issue: &Issue,
-) -> Result<(), JiraError> {
+) -> Result<bool, JiraError> {
     let stale_id: Option<String> = tx
         .query_row(
             "SELECT issue_id FROM issues
@@ -2376,7 +2384,7 @@ fn drop_stale_key_holder_tx(
         .optional()
         .map_err(|e| JiraError::Storage(format!("find stale key holder: {e}")))?;
     let Some(stale_id) = stale_id else {
-        return Ok(());
+        return Ok(false);
     };
     delete_search_docs_for_issue_tx(tx, tenant, &stale_id)?;
     let by_id = params![
@@ -2394,7 +2402,7 @@ fn drop_stale_key_holder_tx(
         by_id,
     )
     .map_err(|e| JiraError::Storage(format!("drop stale key holder: {e}")))?;
-    Ok(())
+    Ok(true)
 }
 
 fn delete_search_doc_tx(

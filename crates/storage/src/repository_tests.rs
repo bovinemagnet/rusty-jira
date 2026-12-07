@@ -2967,6 +2967,25 @@ fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
 }
 
 #[test]
+fn dropping_a_stale_key_holder_leaves_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
+    upsert(
+        &storage,
+        &t,
+        &[issue("2", "ARCH-1", "ARCH", "New holder", None)],
+    );
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+}
+
+#[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, t, files) = file_db_with_sentinel(dir.path());
