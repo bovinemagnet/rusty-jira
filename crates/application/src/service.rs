@@ -19,6 +19,10 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+mod notification_checks;
+use notification_checks::NotificationMemory;
+pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
+
 #[derive(Debug, Clone)]
 pub struct IssueDetailBundle {
     pub issue: Issue,
@@ -168,6 +172,10 @@ pub struct WorkspaceService {
     demo_gateway: Arc<dyn JiraGateway>,
     /// The live site [`Self::restore_saved_site`] opens: the most recently used one.
     site_to_restore: Option<AccountSite>,
+    /// Held while a notification check runs, so checks never overlap.
+    notification_check: Arc<tokio::sync::Mutex<()>>,
+    /// Notifications kept in memory rather than stored (#32).
+    notification_memory: Arc<std::sync::Mutex<NotificationMemory>>,
 }
 
 impl WorkspaceService {
@@ -222,6 +230,8 @@ impl WorkspaceService {
             api_gateway: Arc::from(api_gateway),
             demo_gateway,
             site_to_restore,
+            notification_check: Arc::default(),
+            notification_memory: Arc::default(),
         };
 
         // Seed demo projects, issues, comments, and default saved views into SQLite FTS5
@@ -7428,6 +7438,7 @@ mod tests {
                 ..PaneWidths::default()
             },
             layout: rusty_jira_domain::LayoutSettings::default(),
+            notifications: rusty_jira_domain::NotificationSettings::default(),
         }
     }
 
@@ -8297,5 +8308,367 @@ mod tests {
             "the token is forgotten"
         );
         assert!(svc.connection_snapshot().await.is_demo);
+    }
+
+    // ---------------------------------------------------------------------
+    // Notifications (#32)
+    // ---------------------------------------------------------------------
+
+    /// Jira's form of `when`, as its REST API writes times.
+    fn jira_time(when: chrono::DateTime<Utc>) -> String {
+        when.format("%Y-%m-%dT%H:%M:%S%.3f+0000").to_string()
+    }
+
+    /// An issue as the watch search returns it, changed `when`.
+    fn watched_issue_json(key: &str, when: chrono::DateTime<Utc>) -> Value {
+        json!({
+            "id": format!("9{}", key.trim_start_matches("ARCH-")),
+            "key": key,
+            "fields": {
+                "summary": format!("Watched {key}"),
+                "reporter": { "accountId": "bo", "displayName": "Bo Example" },
+                "created": "2026-01-01T00:00:00.000+0000",
+                "updated": jira_time(when)
+            }
+        })
+    }
+
+    /// Answers the watch search with `keys`, all changed `when`.
+    async fn mount_watch_search(server: &MockServer, keys: &[&str], when: chrono::DateTime<Utc>) {
+        let issues: Vec<Value> = keys.iter().map(|k| watched_issue_json(k, when)).collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_string_contains(
+                "watcher = currentUser()",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": issues, "isLast": true
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Answers `key`'s changelog and comments: `by` assigned it to the signed-in user and
+    /// commented mentioning them, `when`.
+    async fn mount_activity(server: &MockServer, key: &str, by: &str, when: chrono::DateTime<Utc>) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}/changelog")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{
+                    "id": "1",
+                    "author": { "accountId": by, "displayName": "Someone" },
+                    "created": jira_time(when),
+                    "items": [{ "field": "assignee", "from": null, "to": LIVE_ACCOUNT,
+                                "fromString": null, "toString": "Live Developer" }]
+                }],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}/comment")))
+            .and(query_param("orderBy", "-created"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [{
+                    "id": "7",
+                    "author": { "accountId": by, "displayName": "Someone" },
+                    "body": { "version": 1, "type": "doc", "content": [{ "type": "paragraph",
+                        "content": [{ "type": "mention", "attrs": { "id": LIVE_ACCOUNT } }] }] },
+                    "created": jira_time(when),
+                    "updated": jira_time(when)
+                }],
+                "startAt": 0, "total": 1, "maxResults": 20
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// The first check only marks where checking starts. The next reports what someone else
+    /// did to an issue the user is involved in, and a later check overlapping the same window
+    /// does not report it again, so it stays read once read.
+    #[tokio::test]
+    async fn notification_checks_report_others_changes_once() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+
+        let first = svc.check_notifications().await;
+        assert_eq!(
+            first.result.expect("first check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert!(first.activity.is_empty());
+        assert!(
+            storage
+                .notification_checkpoint(&tenant)
+                .expect("cp")
+                .is_some()
+        );
+
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7"], now).await;
+        mount_activity(&server, "ARCH-7", "bo", now).await;
+        let second = svc.check_notifications().await;
+        assert_eq!(
+            second.result.expect("second check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        let found: Vec<_> = second
+            .activity
+            .iter()
+            .map(|a| (a.notification.issue_key.clone(), a.kinds.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![(
+                IssueKey::new("ARCH-7"),
+                [
+                    NotificationKind::Assigned,
+                    NotificationKind::Mentioned,
+                    NotificationKind::Commented
+                ]
+                .into_iter()
+                .collect()
+            )]
+        );
+        let listed = svc.notifications().await.expect("listed");
+        assert_eq!(listed.len(), 1);
+        let n = &listed[0];
+        assert_eq!(n.issue_key, IssueKey::new("ARCH-7"));
+        assert!(n.is_unread());
+        assert_eq!(
+            n.kinds,
+            [
+                NotificationKind::Assigned,
+                NotificationKind::Mentioned,
+                NotificationKind::Commented
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        svc.mark_notification_read(&IssueKey::new("ARCH-7"), true)
+            .await
+            .expect("read");
+        let third = svc.check_notifications().await;
+        assert_eq!(
+            third.result.expect("third check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert!(third.activity.is_empty());
+        assert!(!svc.notifications().await.expect("listed")[0].is_unread());
+    }
+
+    /// A check reports only what it found itself: an unread notification gathers every kind,
+    /// but the activity names just the new ones, so an alert says what is new.
+    #[tokio::test]
+    async fn a_check_reports_only_the_kinds_it_found() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let earlier = Utc::now() - chrono::Duration::seconds(30);
+        mount_watch_search(&server, &["ARCH-7"], earlier).await;
+        mount_activity(&server, "ARCH-7", "bo", earlier).await;
+        svc.check_notifications()
+            .await
+            .result
+            .expect("second check");
+
+        server.reset().await;
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7"], now).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-7/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{
+                    "id": "2",
+                    "author": { "accountId": "bo", "displayName": "Someone" },
+                    "created": jira_time(now),
+                    "items": [{ "field": "status", "from": "1", "to": "3",
+                                "fromString": "To Do", "toString": "In Progress" }]
+                }],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-7/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [], "startAt": 0, "total": 0, "maxResults": 20
+            })))
+            .mount(&server)
+            .await;
+
+        let third = svc.check_notifications().await;
+        third.result.expect("third check");
+        assert_eq!(third.activity.len(), 1);
+        let activity = &third.activity[0];
+        assert_eq!(
+            activity.kinds,
+            [NotificationKind::StatusChanged].into_iter().collect()
+        );
+        assert!(
+            activity
+                .notification
+                .kinds
+                .contains(&NotificationKind::Commented)
+        );
+        assert!(
+            activity
+                .notification
+                .kinds
+                .contains(&NotificationKind::StatusChanged)
+        );
+    }
+
+    /// The watch search asks only for the fields a check needs, so it never replaces cached
+    /// issues or reads descriptions and comments it does not use, and it is never cached.
+    #[tokio::test]
+    async fn the_watch_search_asks_for_few_fields() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        mount_watch_search(&server, &[], Utc::now()).await;
+        svc.check_notifications().await.result.expect("check");
+
+        let requests = server.received_requests().await.unwrap_or_default();
+        let watch = requests
+            .iter()
+            .rev()
+            .find(|r| String::from_utf8_lossy(&r.body).contains("watcher = currentUser()"))
+            .expect("the watch search was sent");
+        let body: Value = serde_json::from_slice(&watch.body).expect("json body");
+        let fields: Vec<&str> = body["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            fields,
+            vec!["summary", "assignee", "reporter", "created", "updated"]
+        );
+    }
+
+    /// The user's own changes never notify them.
+    #[tokio::test]
+    async fn own_changes_are_not_notified() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7"], now).await;
+        mount_activity(&server, "ARCH-7", LIVE_ACCOUNT, now).await;
+        let own = svc.check_notifications().await;
+        assert_eq!(
+            own.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert!(own.activity.is_empty());
+        assert!(svc.notifications().await.expect("listed").is_empty());
+    }
+
+    /// An issue the user can no longer see is skipped without stopping the check. A rate limit
+    /// stops it: what was found is kept, the checkpoint stays, and the error says when to try
+    /// again.
+    #[tokio::test]
+    async fn a_hidden_issue_is_skipped_and_a_rate_limit_stops_the_check() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let before = storage.notification_checkpoint(&tenant).expect("cp");
+
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7", "ARCH-8", "ARCH-9"], now).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-7/changelog"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        mount_activity(&server, "ARCH-8", "bo", now).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-9/changelog"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+
+        let report = svc.check_notifications().await;
+        let err = report.result.expect_err("rate limited");
+        assert!(matches!(err, JiraError::RateLimited { .. }), "{err:?}");
+        // What was found before the rate limit is reported, so it can still raise an alert:
+        // the next check will not find it again.
+        let reported: Vec<_> = report
+            .activity
+            .iter()
+            .map(|a| a.notification.issue_key.clone())
+            .collect();
+        assert_eq!(reported, vec![IssueKey::new("ARCH-8")]);
+        let keys: Vec<IssueKey> = svc
+            .notifications()
+            .await
+            .expect("listed")
+            .into_iter()
+            .map(|n| n.issue_key)
+            .collect();
+        assert_eq!(keys, vec![IssueKey::new("ARCH-8")]);
+        assert_eq!(
+            storage.notification_checkpoint(&tenant).expect("cp"),
+            before
+        );
+    }
+
+    /// With the cache policy `Disabled`, notifications are kept in memory only.
+    #[tokio::test]
+    async fn with_the_cache_disabled_notifications_are_kept_in_memory() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, CachePolicy::Disabled).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7"], now).await;
+        mount_activity(&server, "ARCH-7", "bo", now).await;
+        svc.check_notifications().await.result.expect("check");
+
+        assert_eq!(svc.notifications().await.expect("listed").len(), 1);
+        assert!(storage.notifications(&tenant).expect("stored").is_empty());
+        assert_eq!(storage.notification_checkpoint(&tenant).expect("cp"), None);
+    }
+
+    /// Checks do not run offline or in the demo workspace. The demo shows a few synthetic
+    /// notifications, which can be read.
+    #[tokio::test]
+    async fn checks_skip_offline_and_the_demo_shows_synthetic_notifications() {
+        let (svc, _, _) = demo_service().await;
+        assert_eq!(
+            svc.check_notifications().await.result.expect("demo"),
+            NotificationCheck::Skipped
+        );
+        let demo = svc.notifications().await.expect("demo notifications");
+        assert!(demo.len() >= 3);
+        assert!(demo.iter().all(IssueNotification::is_unread));
+        svc.mark_all_notifications_read().await.expect("read all");
+        assert!(
+            svc.notifications()
+                .await
+                .expect("listed")
+                .iter()
+                .all(|n| !n.is_unread())
+        );
+
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.set_offline(true).await;
+        let before = request_count(&server).await;
+        assert_eq!(
+            svc.check_notifications().await.result.expect("offline"),
+            NotificationCheck::Skipped
+        );
+        assert_eq!(request_count(&server).await, before);
     }
 }

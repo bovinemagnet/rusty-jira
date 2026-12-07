@@ -438,6 +438,12 @@ pub struct HistoryItem {
     pub field: String,
     pub from_string: Option<String>,
     pub to_string: Option<String>,
+    /// The old value as Jira identifies it, such as an account ID for the assignee.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The new value as Jira identifies it, such as an account ID for the assignee.
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -855,6 +861,210 @@ pub struct WorkspacePreferences {
     pub pane_widths: PaneWidths,
     /// How the resizable panes behave: the Settings › Layout options.
     pub layout: LayoutSettings,
+    /// How notifications are checked: the Settings › Notifications options (#32).
+    pub notifications: NotificationSettings,
+}
+
+/// The Settings › Notifications options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    /// How often to check Jira for changes, in seconds; see [`Self::check_interval`].
+    pub check_interval_secs: u32,
+    /// Whether to show desktop alerts: `None` until the user has been asked, which counts as
+    /// off.
+    pub desktop_alerts: Option<bool>,
+    /// Which kinds of change raise a desktop alert. The panel lists every kind regardless.
+    pub alert_kinds: AlertKinds,
+    /// How much of the issue a desktop alert shows, as alerts can appear on a locked screen.
+    pub alert_content: AlertContent,
+    /// Whether checks and desktop alerts are paused.
+    pub pause: NotificationPause,
+}
+
+impl NotificationSettings {
+    /// The shortest time allowed between checks, to keep Jira's rate limits in reach.
+    pub const MIN_CHECK_INTERVAL_SECS: u32 = 30;
+
+    /// How long to wait between checks: the stored interval, but never under
+    /// [`Self::MIN_CHECK_INTERVAL_SECS`].
+    pub fn check_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(
+            self.check_interval_secs.max(Self::MIN_CHECK_INTERVAL_SECS),
+        ))
+    }
+}
+
+impl NotificationSettings {
+    /// Whether desktop alerts are on: only once the user has turned them on.
+    pub fn desktop_alerts_on(&self) -> bool {
+        self.desktop_alerts == Some(true)
+    }
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            check_interval_secs: 60,
+            desktop_alerts: None,
+            alert_kinds: AlertKinds::default(),
+            alert_content: AlertContent::default(),
+            pause: NotificationPause::default(),
+        }
+    }
+}
+
+/// The Settings › Notifications "Notify me about" options: which kinds of change raise a
+/// desktop alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertKinds {
+    /// Assigned to or unassigned from the user.
+    pub assigned: bool,
+    pub mentioned: bool,
+    pub commented: bool,
+    pub status_changed: bool,
+    /// Any other field changed.
+    pub updated: bool,
+}
+
+impl AlertKinds {
+    /// Whether a change of `kind` raises an alert.
+    pub fn allows(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::Assigned | NotificationKind::Unassigned => self.assigned,
+            NotificationKind::Mentioned => self.mentioned,
+            NotificationKind::Commented => self.commented,
+            NotificationKind::StatusChanged => self.status_changed,
+            NotificationKind::Updated => self.updated,
+        }
+    }
+}
+
+impl Default for AlertKinds {
+    fn default() -> Self {
+        Self {
+            assigned: true,
+            mentioned: true,
+            commented: true,
+            status_changed: true,
+            updated: true,
+        }
+    }
+}
+
+/// How much of an issue a desktop alert shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertContent {
+    /// The issue key and the kinds of change only.
+    KeyOnly,
+    /// The key, the summary and what changed.
+    #[default]
+    KeyAndSummary,
+    /// The key, the summary, what changed and who changed it.
+    KeySummaryAndActor,
+}
+
+/// Whether notification checks and desktop alerts are paused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationPause {
+    /// Not paused.
+    #[default]
+    Off,
+    /// Paused until this time.
+    Until(DateTime<Utc>),
+    /// Paused until the user resumes.
+    UntilResumed,
+}
+
+impl NotificationPause {
+    /// Whether the pause holds at `now`.
+    pub fn is_paused(&self, now: DateTime<Utc>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Until(until) => now < *until,
+            Self::UntilResumed => true,
+        }
+    }
+}
+
+/// What happened to an issue that a notification reports, in the order the panel lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NotificationKind {
+    /// The issue was assigned to the signed-in user.
+    Assigned,
+    /// The issue was unassigned from the signed-in user.
+    Unassigned,
+    /// A comment or the description mentions the signed-in user.
+    Mentioned,
+    /// Someone commented.
+    Commented,
+    /// The status changed.
+    StatusChanged,
+    /// Another field changed.
+    Updated,
+}
+
+impl NotificationKind {
+    /// Every kind, in panel order.
+    pub const ALL: [Self; 6] = [
+        Self::Assigned,
+        Self::Unassigned,
+        Self::Mentioned,
+        Self::Commented,
+        Self::StatusChanged,
+        Self::Updated,
+    ];
+
+    /// The kind in words, for the panel and its filter.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Assigned => "Assigned to you",
+            Self::Unassigned => "Unassigned from you",
+            Self::Mentioned => "Mentioned you",
+            Self::Commented => "Commented",
+            Self::StatusChanged => "Status changed",
+            Self::Updated => "Updated",
+        }
+    }
+}
+
+/// Activity by someone else on an issue the signed-in user is involved in: one per issue,
+/// gathering every change since it was last read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueNotification {
+    pub issue_key: IssueKey,
+    pub summary: String,
+    /// What happened, without duplicates.
+    pub kinds: std::collections::BTreeSet<NotificationKind>,
+    /// Who made the latest change, when Jira names them.
+    pub actor_account_id: Option<UserAccountId>,
+    pub actor_name: Option<String>,
+    /// A short description of the latest change, such as the new status. Never comment text.
+    pub detail: Option<String>,
+    /// When the latest change was made, by Jira's clock.
+    pub changed_at: DateTime<Utc>,
+    /// When the user read it; `None` while unread.
+    pub read_at: Option<DateTime<Utc>>,
+    /// Whether the issue had been read before this activity, so it shows as updated.
+    pub updated_since_read: bool,
+}
+
+impl IssueNotification {
+    pub fn is_unread(&self) -> bool {
+        self.read_at.is_none()
+    }
+}
+
+/// How far the notification checks of one tenant have got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationCheckpoint {
+    /// When the last complete check started, by this device's clock; it sizes the next
+    /// search window.
+    pub checked_at: DateTime<Utc>,
+    /// The newest change seen by a complete check, by Jira's clock; older activity has been
+    /// handled.
+    pub seen_through: DateTime<Utc>,
 }
 
 /// The Settings › Layout options for the resizable panes.
@@ -934,6 +1144,7 @@ impl Default for WorkspacePreferences {
             selected_project_key: None,
             pane_widths: PaneWidths::default(),
             layout: LayoutSettings::default(),
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -1570,6 +1781,114 @@ mod tests {
         let json = serde_json::to_string(&stored).expect("serialise");
         let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(back, stored);
+    }
+
+    /// Desktop alerts start unasked, so off; every kind is on, and alerts show the key and
+    /// summary. Settings saved before these options existed load with them (#32).
+    #[test]
+    fn desktop_alerts_start_unasked_with_every_kind_and_the_key_and_summary() {
+        let settings = NotificationSettings::default();
+        assert_eq!(settings.desktop_alerts, None);
+        assert!(!settings.desktop_alerts_on());
+        assert_eq!(settings.alert_content, AlertContent::KeyAndSummary);
+        assert_eq!(settings.pause, NotificationPause::Off);
+        for kind in NotificationKind::ALL {
+            assert!(settings.alert_kinds.allows(kind), "{kind:?}");
+        }
+
+        let old = r#"{"check_interval_secs":120}"#;
+        let loaded: NotificationSettings = serde_json::from_str(old).expect("old settings");
+        assert_eq!(loaded.check_interval_secs, 120);
+        assert_eq!(loaded.desktop_alerts, None);
+
+        let on = NotificationSettings {
+            desktop_alerts: Some(true),
+            ..settings
+        };
+        assert!(on.desktop_alerts_on());
+    }
+
+    /// The five kind options cover the six kinds: "assigned" takes in being unassigned too.
+    #[test]
+    fn the_assigned_option_covers_unassigned_too() {
+        let kinds = AlertKinds {
+            assigned: false,
+            ..AlertKinds::default()
+        };
+        assert!(!kinds.allows(NotificationKind::Assigned));
+        assert!(!kinds.allows(NotificationKind::Unassigned));
+        assert!(kinds.allows(NotificationKind::Mentioned));
+        let only_comments = AlertKinds {
+            assigned: false,
+            mentioned: false,
+            commented: true,
+            status_changed: false,
+            updated: false,
+        };
+        let allowed: Vec<_> = NotificationKind::ALL
+            .into_iter()
+            .filter(|k| only_comments.allows(*k))
+            .collect();
+        assert_eq!(allowed, vec![NotificationKind::Commented]);
+    }
+
+    /// A pause holds until its time, or until resumed; a pause whose time has passed is over.
+    #[test]
+    fn a_pause_holds_until_its_time_or_until_resumed() {
+        let now = Utc::now();
+        assert!(!NotificationPause::Off.is_paused(now));
+        assert!(NotificationPause::UntilResumed.is_paused(now));
+        let later = now + chrono::Duration::hours(1);
+        assert!(NotificationPause::Until(later).is_paused(now));
+        assert!(!NotificationPause::Until(later).is_paused(later));
+        assert!(!NotificationPause::Until(now - chrono::Duration::seconds(1)).is_paused(now));
+    }
+
+    /// Notifications are checked every 60 seconds by default, never more often than every 30,
+    /// and preferences saved before the setting existed load with the default.
+    #[test]
+    fn notification_checks_default_to_a_minute_and_never_run_more_often_than_every_30s() {
+        let settings = NotificationSettings::default();
+        assert_eq!(settings.check_interval_secs, 60);
+        assert_eq!(
+            settings.check_interval(),
+            std::time::Duration::from_secs(60)
+        );
+        let eager = NotificationSettings {
+            check_interval_secs: 5,
+            ..NotificationSettings::default()
+        };
+        assert_eq!(eager.check_interval(), std::time::Duration::from_secs(30));
+
+        let old = r#"{"density":"Comfortable"}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(old).expect("old preferences");
+        assert_eq!(prefs.notifications, NotificationSettings::default());
+    }
+
+    /// Changelog items cached before `from` and `to` were kept still load, without them.
+    #[test]
+    fn history_items_saved_without_account_ids_still_load() {
+        let old = r#"{"field":"assignee","from_string":"Ada","to_string":"Bo"}"#;
+        let item: HistoryItem = serde_json::from_str(old).expect("old item");
+        assert_eq!((item.from, item.to), (None, None));
+    }
+
+    /// Notification kinds sort in the order the panel lists them, and each has a label.
+    #[test]
+    fn notification_kinds_are_listed_in_a_fixed_order() {
+        let mut kinds = std::collections::BTreeSet::new();
+        kinds.insert(NotificationKind::Updated);
+        kinds.insert(NotificationKind::Mentioned);
+        kinds.insert(NotificationKind::Assigned);
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            vec![
+                NotificationKind::Assigned,
+                NotificationKind::Mentioned,
+                NotificationKind::Updated
+            ]
+        );
+        assert_eq!(NotificationKind::StatusChanged.label(), "Status changed");
     }
 
     fn issue_type(name: &str, hierarchy_level: Option<i32>) -> IssueType {

@@ -1,0 +1,321 @@
+//! Notification checks (#32): finding what others changed on the issues the signed-in user is
+//! involved in, and keeping the result. The rules are the pure functions in
+//! [`crate::notifications`]; ADR-012 records the design.
+
+use super::*;
+use crate::demo::demo_notifications;
+use crate::notifications::{cutoff, detect, merge, watch_jql, window_minutes};
+use chrono::DateTime;
+use std::collections::BTreeSet;
+
+/// How one notification check went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationCheck {
+    /// Not run: the demo workspace, offline, or a check already under way.
+    Skipped,
+    /// Ran. `complete` says whether every changed issue was looked at; only then does the
+    /// checkpoint move on.
+    Checked { complete: bool },
+}
+
+/// What one notification check found and kept, and how it ended. A check stopped by a
+/// failure still reports what it kept before stopping, as the next check will not find it
+/// again.
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    /// The activity the check kept, one per issue.
+    pub activity: Vec<NewActivity>,
+    pub result: Result<NotificationCheck, JiraError>,
+}
+
+/// New activity on one issue, found by one check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewActivity {
+    /// The issue's notification, with every kind gathered since it was last read.
+    pub notification: IssueNotification,
+    /// The kinds this check found, for saying what is new.
+    pub kinds: BTreeSet<NotificationKind>,
+}
+
+/// Issues per page of the watch search.
+const WATCH_PAGE_SIZE: u32 = 50;
+/// Pages of the watch search one check reads at most.
+const MAX_WATCH_PAGES: usize = 4;
+/// The newest comments read per changed issue.
+const COMMENTS_PER_ISSUE: u32 = 20;
+/// The fields the watch search asks for: enough to recognise an issue and its changes.
+const WATCH_FIELDS: [&str; 5] = ["summary", "assignee", "reporter", "created", "updated"];
+
+/// Notifications kept in memory: the demo workspace's, and a site's whose cache policy is
+/// `Disabled`. They belong to one session and are forgotten when it changes.
+#[derive(Default)]
+pub(super) struct NotificationMemory {
+    session: Option<Generation>,
+    notifications: Vec<IssueNotification>,
+    checkpoint: Option<NotificationCheckpoint>,
+}
+
+/// The parts of the session a notification call needs, read under one lock.
+struct Parts {
+    session: Generation,
+    tenant: TenantKey,
+    in_memory: bool,
+    is_demo: bool,
+    offline: bool,
+    gateway: Arc<dyn JiraGateway>,
+    me: UserAccountId,
+}
+
+impl WorkspaceService {
+    /// Checks Jira for changes by others to the issues the signed-in user is assigned to,
+    /// reported or watches, since the last complete check, and records them. The first check
+    /// on a site only marks where checking starts. Nothing is sent offline, in the demo
+    /// workspace or while another check runs. A rate limit or failure stops the check: what
+    /// was found is kept and reported with the error, and the next check covers the same window.
+    pub async fn check_notifications(&self) -> CheckReport {
+        let mut activity = Vec::new();
+        let result = self.run_notification_check(&mut activity).await;
+        CheckReport { activity, result }
+    }
+
+    /// Runs a check, setting `kept` to the activity it stored.
+    async fn run_notification_check(
+        &self,
+        kept: &mut Vec<NewActivity>,
+    ) -> Result<NotificationCheck, JiraError> {
+        let Ok(_running) = self.notification_check.try_lock() else {
+            return Ok(NotificationCheck::Skipped);
+        };
+        let parts = self.notification_parts().await;
+        if parts.is_demo || parts.offline {
+            return Ok(NotificationCheck::Skipped);
+        }
+        let now = Utc::now();
+        let Some(checkpoint) = self.stored_checkpoint(&parts)? else {
+            let start = NotificationCheckpoint {
+                checked_at: now,
+                seen_through: now,
+            };
+            self.keep_check(&parts, &[], Some(start)).await?;
+            return Ok(NotificationCheck::Checked { complete: true });
+        };
+        let existing: HashMap<IssueKey, IssueNotification> = self
+            .listed_notifications(&parts)?
+            .into_iter()
+            .map(|n| (n.issue_key.clone(), n))
+            .collect();
+
+        let mut query = IssueQuery {
+            jql: watch_jql(window_minutes(checkpoint.checked_at, now)),
+            next_page_token: None,
+            max_results: WATCH_PAGE_SIZE,
+            fields: WATCH_FIELDS.iter().map(|f| (*f).to_owned()).collect(),
+            reconcile_issues: Vec::new(),
+        };
+        let mut issues = Vec::new();
+        let mut complete = false;
+        for _ in 0..MAX_WATCH_PAGES {
+            let page = parts.gateway.search(query.clone()).await?;
+            issues.extend(page.issues);
+            match page.next_page_token {
+                Some(token) if !page.is_last => query.next_page_token = Some(token),
+                _ => {
+                    complete = true;
+                    break;
+                }
+            }
+        }
+
+        let mut found = Vec::new();
+        let mut seen_through: DateTime<Utc> = checkpoint.seen_through;
+        let mut failure = None;
+        for issue in &issues {
+            let prior = existing.get(&issue.key);
+            let after = cutoff(&checkpoint, prior);
+            if issue.updated_at > after {
+                let key = issue.key.as_str();
+                let activity = async {
+                    let history = parts.gateway.recent_changelog(key).await?;
+                    let comments = parts
+                        .gateway
+                        .recent_comments(key, COMMENTS_PER_ISSUE)
+                        .await?;
+                    Ok::<_, JiraError>((history, comments))
+                }
+                .await;
+                match activity {
+                    Ok((history, comments)) => {
+                        if let Some(detected) = detect(issue, &history, &comments, &parts.me, after)
+                        {
+                            let kinds = detected.kinds.clone();
+                            found.push(NewActivity {
+                                notification: merge(prior, issue, detected),
+                                kinds,
+                            });
+                        }
+                    }
+                    // An issue the user can no longer see is skipped, not retried forever.
+                    Err(JiraError::Forbidden(_) | JiraError::NotFound(_)) => {}
+                    Err(error) => {
+                        complete = false;
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            seen_through = seen_through.max(issue.updated_at);
+        }
+
+        let next = complete.then_some(NotificationCheckpoint {
+            checked_at: now,
+            seen_through,
+        });
+        let notifications: Vec<IssueNotification> =
+            found.iter().map(|a| a.notification.clone()).collect();
+        if self.keep_check(&parts, &notifications, next).await? {
+            *kept = found;
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(NotificationCheck::Checked { complete }),
+        }
+    }
+
+    /// The signed-in user's notifications, newest change first.
+    pub async fn notifications(&self) -> Result<Vec<IssueNotification>, JiraError> {
+        let parts = self.notification_parts().await;
+        let mut listed = self.listed_notifications(&parts)?;
+        listed.sort_by_key(|n| std::cmp::Reverse(n.changed_at));
+        Ok(listed)
+    }
+
+    /// Marks the notification for `key` read, or unread.
+    pub async fn mark_notification_read(
+        &self,
+        key: &IssueKey,
+        read: bool,
+    ) -> Result<(), JiraError> {
+        let parts = self.notification_parts().await;
+        let read_at = read.then(Utc::now);
+        if parts.in_memory {
+            return self.with_memory(&parts, |memory| {
+                for n in memory
+                    .notifications
+                    .iter_mut()
+                    .filter(|n| &n.issue_key == key)
+                {
+                    n.read_at = read_at;
+                }
+            });
+        }
+        self.storage
+            .set_notification_read(&parts.tenant, key, read_at)
+    }
+
+    /// Marks every notification read.
+    pub async fn mark_all_notifications_read(&self) -> Result<(), JiraError> {
+        let parts = self.notification_parts().await;
+        let now = Utc::now();
+        if parts.in_memory {
+            return self.with_memory(&parts, |memory| {
+                for n in memory.notifications.iter_mut().filter(|n| n.is_unread()) {
+                    n.read_at = Some(now);
+                }
+            });
+        }
+        self.storage.mark_all_notifications_read(&parts.tenant, now)
+    }
+
+    async fn notification_parts(&self) -> Parts {
+        let s = self.session.read().await;
+        Parts {
+            session: Generation(s.site_changes),
+            tenant: s.site.tenant_key(),
+            in_memory: s.is_demo || s.site.cache_config.policy == CachePolicy::Disabled,
+            is_demo: s.is_demo,
+            offline: s.offline,
+            gateway: s.gateway.clone(),
+            me: s.identity.account_id.clone(),
+        }
+    }
+
+    fn listed_notifications(&self, parts: &Parts) -> Result<Vec<IssueNotification>, JiraError> {
+        if parts.in_memory {
+            self.with_memory(parts, |memory| memory.notifications.clone())
+        } else {
+            self.storage.notifications(&parts.tenant)
+        }
+    }
+
+    fn stored_checkpoint(
+        &self,
+        parts: &Parts,
+    ) -> Result<Option<NotificationCheckpoint>, JiraError> {
+        if parts.in_memory {
+            self.with_memory(parts, |memory| memory.checkpoint)
+        } else {
+            self.storage.notification_checkpoint(&parts.tenant)
+        }
+    }
+
+    /// Keeps a check's `found` notifications and, after a complete check, its `checkpoint`,
+    /// unless the session has changed since the check started: its site may have been signed
+    /// out of and purged meanwhile. The session is held while writing, so it cannot change
+    /// part-way. Says whether they were kept.
+    async fn keep_check(
+        &self,
+        parts: &Parts,
+        found: &[IssueNotification],
+        checkpoint: Option<NotificationCheckpoint>,
+    ) -> Result<bool, JiraError> {
+        let session = self.session.read().await;
+        if Generation(session.site_changes) != parts.session {
+            return Ok(false);
+        }
+        if parts.in_memory {
+            self.with_memory(parts, |memory| {
+                for n in found {
+                    memory
+                        .notifications
+                        .retain(|kept| kept.issue_key != n.issue_key);
+                    memory.notifications.push(n.clone());
+                }
+                if checkpoint.is_some() {
+                    memory.checkpoint = checkpoint;
+                }
+            })?;
+            return Ok(true);
+        }
+        self.storage.upsert_notifications(&parts.tenant, found)?;
+        if let Some(checkpoint) = checkpoint {
+            self.storage
+                .save_notification_checkpoint(&parts.tenant, &checkpoint)?;
+        }
+        Ok(true)
+    }
+
+    /// Runs `f` on the in-memory notifications of `parts`'s session, starting them afresh
+    /// (with the demo's synthetic ones in the demo workspace) when the session has changed.
+    fn with_memory<R>(
+        &self,
+        parts: &Parts,
+        f: impl FnOnce(&mut NotificationMemory) -> R,
+    ) -> Result<R, JiraError> {
+        let mut memory = self
+            .notification_memory
+            .lock()
+            .map_err(|_| JiraError::Storage("notifications in memory are unavailable".into()))?;
+        if memory.session != Some(parts.session) {
+            *memory = NotificationMemory {
+                session: Some(parts.session),
+                notifications: if parts.is_demo {
+                    demo_notifications(Utc::now())
+                } else {
+                    Vec::new()
+                },
+                checkpoint: None,
+            };
+        }
+        Ok(f(&mut memory))
+    }
+}
