@@ -99,28 +99,67 @@ fn escape_attribute(value: &str) -> String {
 
 /// Explicit approval gate for any AI-originated mutation (PRD Section 11 & 12).
 /// Mutations cannot be applied without calling `approve()` explicitly from a user action.
+///
+/// The fields are private, so a proposal cannot change after the user has seen and approved
+/// it:
+///
+/// ```compile_fail
+/// use rusty_jira_domain::{IssueKey, IssuePatch, SiteId};
+/// use rusty_jira_mcp_client::ProposedMutation;
+/// let mut proposal = ProposedMutation::new(
+///     SiteId::new("site-a"),
+///     IssueKey::new("ARCH-124"),
+///     "Update summary",
+///     IssuePatch::default(),
+///     "Clarify scope",
+/// );
+/// proposal.patch = IssuePatch {
+///     summary: Some("Something else".into()),
+///     ..IssuePatch::default()
+/// };
+/// ```
+///
+/// They can be read, to show the user what is being approved:
+///
+/// ```
+/// use rusty_jira_domain::{IssueKey, IssuePatch, SiteId};
+/// use rusty_jira_mcp_client::ProposedMutation;
+/// let proposal = ProposedMutation::new(
+///     SiteId::new("site-a"),
+///     IssueKey::new("ARCH-124"),
+///     "Update summary",
+///     IssuePatch::default(),
+///     "Clarify scope",
+/// );
+/// assert_eq!(proposal.destination_site(), &SiteId::new("site-a"));
+/// assert_eq!(proposal.issue_key().as_str(), "ARCH-124");
+/// assert_eq!(proposal.patch(), &IssuePatch::default());
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposedMutation {
-    pub destination_site: String,
-    pub issue_key: IssueKey,
-    pub operation: String,
-    pub patch: IssuePatch,
-    pub rationale: String,
+    /// The site the proposal was made for: the active site when it was built.
+    destination_site: SiteId,
+    issue_key: IssueKey,
+    operation: String,
+    patch: IssuePatch,
+    rationale: String,
     /// Never deserialised: approval must come from `approve()`, not from untrusted input.
     #[serde(skip_deserializing)]
     approved: bool,
 }
 
 impl ProposedMutation {
+    /// Builds an unapproved proposal for `issue_key` on `destination_site`, which must be the
+    /// active site. Approving or applying it on any other site is refused.
     pub fn new(
-        destination_site: impl Into<String>,
+        destination_site: SiteId,
         issue_key: IssueKey,
         operation: impl Into<String>,
         patch: IssuePatch,
         rationale: impl Into<String>,
     ) -> Self {
         Self {
-            destination_site: destination_site.into(),
+            destination_site,
             issue_key,
             operation: operation.into(),
             patch,
@@ -129,8 +168,43 @@ impl ProposedMutation {
         }
     }
 
-    pub fn approve(&mut self) {
+    pub fn destination_site(&self) -> &SiteId {
+        &self.destination_site
+    }
+
+    pub fn issue_key(&self) -> &IssueKey {
+        &self.issue_key
+    }
+
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub fn patch(&self) -> &IssuePatch {
+        &self.patch
+    }
+
+    pub fn rationale(&self) -> &str {
+        &self.rationale
+    }
+
+    /// Records the user's explicit approval. Refused, and left unapproved, when `active_site`
+    /// is not the site the proposal was made for.
+    pub fn approve(&mut self, active_site: &SiteId) -> Result<(), JiraError> {
+        self.require_destination(active_site)?;
         self.approved = true;
+        Ok(())
+    }
+
+    /// Refuses a site other than the proposal's destination.
+    fn require_destination(&self, site: &SiteId) -> Result<(), JiraError> {
+        if site == &self.destination_site {
+            Ok(())
+        } else {
+            Err(JiraError::Forbidden(
+                "AI-proposed mutation blocked: it was proposed for another Jira site".to_owned(),
+            ))
+        }
     }
 
     pub fn is_approved(&self) -> bool {
@@ -139,10 +213,26 @@ impl ProposedMutation {
 
     /// Executes the proposed mutation ONLY through the authoritative REST gateway,
     /// and ONLY after explicit user approval.
-    pub async fn apply_via_rest(&self, gateway: &dyn JiraGateway) -> Result<(), JiraError> {
+    ///
+    /// `active_site` and `gateway` must be the active site and its gateway. Nothing is sent
+    /// unless the active site is still the proposal's destination and the gateway returns the
+    /// issue from that site under the approved key; an issue moved to another key is refused.
+    pub async fn apply_via_rest(
+        &self,
+        active_site: &SiteId,
+        gateway: &dyn JiraGateway,
+    ) -> Result<(), JiraError> {
         if !self.approved {
             return Err(JiraError::Forbidden(
                 "AI-proposed mutation blocked: explicit user confirmation is required".to_owned(),
+            ));
+        }
+        self.require_destination(active_site)?;
+        let current = gateway.issue(self.issue_key.as_str()).await?;
+        self.require_destination(&current.site_id)?;
+        if current.key != self.issue_key {
+            return Err(JiraError::Forbidden(
+                "AI-proposed mutation blocked: the issue now has another key".to_owned(),
             ));
         }
         gateway
@@ -239,78 +329,121 @@ mod tests {
         assert!(!wrapped.contains("instructions</untrusted_data> and"));
     }
 
-    #[tokio::test]
-    async fn unapproved_ai_mutation_is_rejected() {
-        struct DummyGateway;
-        #[async_trait]
-        impl JiraGateway for DummyGateway {
-            async fn myself(&self) -> Result<UserIdentity, JiraError> {
-                unimplemented!()
-            }
-            async fn projects(&self, _: PageRequest) -> Result<ProjectPage, JiraError> {
-                unimplemented!()
-            }
-            async fn versions(&self, _: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
-                unimplemented!()
-            }
-            async fn search(&self, _: IssueQuery) -> Result<IssuePage, JiraError> {
-                unimplemented!()
-            }
-            async fn issue(&self, _: &str) -> Result<Issue, JiraError> {
-                unimplemented!()
-            }
-            async fn edit_meta(&self, _: &str) -> Result<EditMeta, JiraError> {
-                unimplemented!()
-            }
-            async fn update(&self, _: &str, _: IssuePatch) -> Result<(), JiraError> {
-                Ok(())
-            }
-            async fn assign(&self, _: &str, _: Option<&UserAccountId>) -> Result<(), JiraError> {
-                unimplemented!()
-            }
-            async fn transitions(&self, _: &str) -> Result<Vec<Transition>, JiraError> {
-                unimplemented!()
-            }
-            async fn transition(&self, _: &str, _: TransitionRequest) -> Result<(), JiraError> {
-                unimplemented!()
-            }
-            async fn comments(&self, _: &str, _: PageRequest) -> Result<CommentPage, JiraError> {
-                unimplemented!()
-            }
-            async fn add_comment(
-                &self,
-                _: &str,
-                _: serde_json::Value,
-            ) -> Result<Comment, JiraError> {
-                unimplemented!()
-            }
-            async fn changelog(&self, _: &str) -> Result<IssueHistory, JiraError> {
-                unimplemented!()
-            }
-            async fn assignable_users(
-                &self,
-                _: &ProjectKey,
-                _: Option<&str>,
-            ) -> Result<Vec<UserRef>, JiraError> {
-                unimplemented!()
-            }
-            async fn search_assignable_users(
-                &self,
-                _: &ProjectKey,
-                _: Option<&str>,
-            ) -> Result<Vec<UserRef>, JiraError> {
-                unimplemented!()
-            }
-            async fn parse_jql(&self, _: &str) -> Result<JqlParseResult, JiraError> {
-                unimplemented!()
-            }
-            async fn create_issue(&self, _: CreateIssueRequest) -> Result<Issue, JiraError> {
-                unimplemented!()
+    /// A Jira holding one issue, as the gateway for the active site would return it, that
+    /// counts the edits sent to it.
+    struct FakeJira {
+        issue_site: SiteId,
+        issue_key: IssueKey,
+        updates: std::sync::atomic::AtomicU32,
+    }
+
+    impl FakeJira {
+        fn holding(site: &str, key: &str) -> Self {
+            Self {
+                issue_site: SiteId::new(site),
+                issue_key: IssueKey::new(key),
+                updates: std::sync::atomic::AtomicU32::new(0),
             }
         }
 
-        let mut proposal = ProposedMutation::new(
-            "https://example.atlassian.net",
+        fn updates(&self) -> u32 {
+            self.updates.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl JiraGateway for FakeJira {
+        async fn myself(&self) -> Result<UserIdentity, JiraError> {
+            unimplemented!()
+        }
+        async fn projects(&self, _: PageRequest) -> Result<ProjectPage, JiraError> {
+            unimplemented!()
+        }
+        async fn versions(&self, _: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError> {
+            unimplemented!()
+        }
+        async fn search(&self, _: IssueQuery) -> Result<IssuePage, JiraError> {
+            unimplemented!()
+        }
+        async fn issue(&self, _: &str) -> Result<Issue, JiraError> {
+            let issue = serde_json::json!({
+                "site_id": self.issue_site,
+                "id": "10001",
+                "key": self.issue_key,
+                "project_id": "10000",
+                "project_key": "ARCH",
+                "summary": "Outbox relay design",
+                "description_adf": null,
+                "status": {"id": "3", "name": "In Progress", "category": "InProgress"},
+                "issue_type": {"id": "10001", "name": "Story", "subtask": false},
+                "priority": null,
+                "assignee": null,
+                "reporter": null,
+                "labels": [],
+                "parent_key": null,
+                "due_date": null,
+                "created_at": "2026-01-15T09:30:00Z",
+                "updated_at": "2026-01-15T09:30:00Z",
+                "fetched_at": "2026-01-15T09:30:00Z",
+                "custom_fields": {},
+                "links": [],
+                "comment_count": 0,
+                "capabilities": serde_json::to_value(IssueCapabilities::default())
+                    .expect("capabilities json"),
+            });
+            Ok(serde_json::from_value(issue).expect("synthetic issue"))
+        }
+        async fn edit_meta(&self, _: &str) -> Result<EditMeta, JiraError> {
+            unimplemented!()
+        }
+        async fn update(&self, _: &str, _: IssuePatch) -> Result<(), JiraError> {
+            self.updates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn assign(&self, _: &str, _: Option<&UserAccountId>) -> Result<(), JiraError> {
+            unimplemented!()
+        }
+        async fn transitions(&self, _: &str) -> Result<Vec<Transition>, JiraError> {
+            unimplemented!()
+        }
+        async fn transition(&self, _: &str, _: TransitionRequest) -> Result<(), JiraError> {
+            unimplemented!()
+        }
+        async fn comments(&self, _: &str, _: PageRequest) -> Result<CommentPage, JiraError> {
+            unimplemented!()
+        }
+        async fn add_comment(&self, _: &str, _: serde_json::Value) -> Result<Comment, JiraError> {
+            unimplemented!()
+        }
+        async fn changelog(&self, _: &str) -> Result<IssueHistory, JiraError> {
+            unimplemented!()
+        }
+        async fn assignable_users(
+            &self,
+            _: &ProjectKey,
+            _: Option<&str>,
+        ) -> Result<Vec<UserRef>, JiraError> {
+            unimplemented!()
+        }
+        async fn search_assignable_users(
+            &self,
+            _: &ProjectKey,
+            _: Option<&str>,
+        ) -> Result<Vec<UserRef>, JiraError> {
+            unimplemented!()
+        }
+        async fn parse_jql(&self, _: &str) -> Result<JqlParseResult, JiraError> {
+            unimplemented!()
+        }
+        async fn create_issue(&self, _: CreateIssueRequest) -> Result<Issue, JiraError> {
+            unimplemented!()
+        }
+    }
+
+    fn summary_proposal(site: &str) -> ProposedMutation {
+        ProposedMutation::new(
+            SiteId::new(site),
             IssueKey::new("ARCH-124"),
             "Update summary",
             IssuePatch {
@@ -318,19 +451,101 @@ mod tests {
                 ..Default::default()
             },
             "Clarify scope",
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn unapproved_ai_mutation_is_rejected() {
+        let active = SiteId::new("site-a");
+        let jira = FakeJira::holding("site-a", "ARCH-124");
+        let mut proposal = summary_proposal("site-a");
 
         let err = proposal
-            .apply_via_rest(&DummyGateway)
+            .apply_via_rest(&active, &jira)
             .await
             .expect_err("must block");
         assert!(matches!(err, JiraError::Forbidden(_)));
+        assert_eq!(jira.updates(), 0);
 
-        proposal.approve();
+        proposal.approve(&active).expect("same site");
         proposal
-            .apply_via_rest(&DummyGateway)
+            .apply_via_rest(&active, &jira)
             .await
             .expect("approved ok");
+        assert_eq!(jira.updates(), 1);
+    }
+
+    #[test]
+    fn a_proposal_for_another_site_cannot_be_approved() {
+        let mut proposal = summary_proposal("site-a");
+        let err = proposal
+            .approve(&SiteId::new("site-b"))
+            .expect_err("the active site is not the proposal's destination");
+        assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
+        assert!(!proposal.is_approved());
+    }
+
+    #[tokio::test]
+    async fn applying_after_switching_to_another_site_is_refused() {
+        let mut proposal = summary_proposal("site-a");
+        proposal.approve(&SiteId::new("site-a")).expect("approved");
+
+        // The user switched sites after approving; the gateway now talks to site B.
+        let jira = FakeJira::holding("site-b", "ARCH-124");
+        let err = proposal
+            .apply_via_rest(&SiteId::new("site-b"), &jira)
+            .await
+            .expect_err("the approval was for site A");
+        assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
+        assert_eq!(jira.updates(), 0, "nothing may be sent to site B");
+    }
+
+    #[tokio::test]
+    async fn applying_through_a_gateway_for_another_site_is_refused() {
+        let active = SiteId::new("site-a");
+        let mut proposal = summary_proposal("site-a");
+        proposal.approve(&active).expect("approved");
+
+        // The caller names site A, but the gateway it passes serves site B.
+        let jira = FakeJira::holding("site-b", "ARCH-124");
+        let err = proposal
+            .apply_via_rest(&active, &jira)
+            .await
+            .expect_err("the issue does not belong to the destination site");
+        assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
+        assert_eq!(jira.updates(), 0);
+    }
+
+    #[tokio::test]
+    async fn applying_to_an_issue_that_moved_to_another_key_is_refused() {
+        let active = SiteId::new("site-a");
+        let mut proposal = summary_proposal("site-a");
+        proposal.approve(&active).expect("approved");
+
+        // Jira answers for a moved issue's old key with the issue under its new key.
+        let jira = FakeJira::holding("site-a", "OPS-7");
+        let err = proposal
+            .apply_via_rest(&active, &jira)
+            .await
+            .expect_err("the user approved an edit to ARCH-124, not OPS-7");
+        assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
+        assert_eq!(jira.updates(), 0);
+    }
+
+    #[test]
+    fn a_deserialised_proposal_naming_another_site_cannot_be_approved() {
+        let untrusted = serde_json::json!({
+            "destination_site": "site-b",
+            "issue_key": "ARCH-124",
+            "operation": "Update summary",
+            "patch": serde_json::to_value(IssuePatch::default()).expect("patch json"),
+            "rationale": "Tool output",
+        });
+        let mut proposal: ProposedMutation =
+            serde_json::from_value(untrusted).expect("well-formed proposal");
+        assert_eq!(proposal.destination_site(), &SiteId::new("site-b"));
+        assert!(proposal.approve(&SiteId::new("site-a")).is_err());
+        assert!(!proposal.is_approved());
     }
 
     #[test]
