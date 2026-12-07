@@ -5437,6 +5437,7 @@ impl WorkspaceView {
         .w_full();
 
         div()
+            .debug_selector(|| "issue-list-pane".to_owned())
             .flex_1()
             .min_w_0()
             .h_full()
@@ -16922,6 +16923,32 @@ mod tests {
         stored_preferences_when(&mut demo, "the default layout", |prefs| {
             prefs.pane_widths == PaneWidths::default()
         });
+    }
+
+    /// A narrower window takes width from the issue list first, then from the issue panel and
+    /// the sidebar down to their minimums, and a wider one gives it back.
+    #[gpui::test]
+    fn the_panes_follow_the_window_as_it_is_resized(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let list = drawn_width(&mut demo, "issue-list-pane");
+
+        demo.cx.simulate_resize(size(px(1300.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        assert_eq!(drawn_width(&mut demo, "issue-list-pane"), list - 300.0);
+
+        demo.cx.simulate_resize(size(px(1000.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 400.0);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 188.0);
+        assert_eq!(drawn_width(&mut demo, "issue-list-pane"), 360.0);
+
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        demo.cx.run_until_parked();
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
+        assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
     }
 
     /// A divider stops at its pane's limits.
