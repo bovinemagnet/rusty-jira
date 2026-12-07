@@ -305,6 +305,12 @@ pub struct WorkspaceView {
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
     search_task: Option<AbortHandle>,
+    /// Like the generations above, for the loads of the Releases and Hierarchy screens, so a
+    /// slower load of the project shown before cannot replace the current project's.
+    releases_generation: Generation,
+    hierarchy_generation: Generation,
+    releases_task: Option<AbortHandle>,
+    hierarchy_task: Option<AbortHandle>,
 
     // Releases & Hierarchy screen states
     releases_state: ReleasesState,
@@ -408,6 +414,17 @@ pub struct WorkspaceView {
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
+    /// When set, a finished Releases or Hierarchy load of this project waits for a permit from
+    /// it before it is applied, so a test decides when its result arrives.
+    #[cfg(test)]
+    project_screen_gate: Option<(ProjectKey, Arc<tokio::sync::Semaphore>)>,
+    /// How many finished Releases or Hierarchy loads have waited at `project_screen_gate`.
+    #[cfg(test)]
+    project_screen_results_held: usize,
+    /// How many read results arrived after a newer read or a site change superseded them, and
+    /// were dropped.
+    #[cfg(test)]
+    stale_reads_dropped: usize,
     /// When set, a switch to the demo reports that the demo could not be seeded once the
     /// service has switched, as when its cache cannot be written.
     #[cfg(test)]
@@ -660,6 +677,10 @@ impl WorkspaceView {
             list_task: None,
             detail_task: None,
             search_task: None,
+            releases_generation: Generation::default(),
+            hierarchy_generation: Generation::default(),
+            releases_task: None,
+            hierarchy_task: None,
             releases_state: ReleasesState::default(),
             hierarchy_state: HierarchyState::default(),
             open_tabs: Vec::new(),
@@ -731,6 +752,12 @@ impl WorkspaceView {
             stale_writes_dropped: 0,
             #[cfg(test)]
             stale_restores_dropped: 0,
+            #[cfg(test)]
+            project_screen_gate: None,
+            #[cfg(test)]
+            project_screen_results_held: 0,
+            #[cfg(test)]
+            stale_reads_dropped: 0,
             #[cfg(test)]
             demo_seed_fails: false,
             #[cfg(test)]
@@ -990,10 +1017,14 @@ impl WorkspaceView {
         self.list_generation.bump();
         self.detail_generation.bump();
         self.search_generation.bump();
+        self.releases_generation.bump();
+        self.hierarchy_generation.bump();
         for task in [
             self.list_task.take(),
             self.detail_task.take(),
             self.search_task.take(),
+            self.releases_task.take(),
+            self.hierarchy_task.take(),
         ]
         .into_iter()
         .flatten()
@@ -1074,6 +1105,44 @@ impl WorkspaceView {
         }
     }
 
+    /// Test seam: a finished Releases or Hierarchy load of the project held by
+    /// `project_screen_gate` waits here for a permit, so a test decides when it is applied.
+    #[cfg(test)]
+    async fn hold_project_screen_result(
+        this: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncWindowContext,
+        project_key: &ProjectKey,
+    ) {
+        let gate = this
+            .update(cx, |this, _| {
+                let gate = this
+                    .project_screen_gate
+                    .as_ref()
+                    .filter(|(key, _)| key == project_key)
+                    .map(|(_, gate)| gate.clone());
+                if gate.is_some() {
+                    this.project_screen_results_held += 1;
+                }
+                gate
+            })
+            .ok()
+            .flatten();
+        if let Some(gate) = gate
+            && let Ok(permit) = gate.acquire().await
+        {
+            permit.forget();
+        }
+    }
+
+    /// Drops the result of a read superseded by a newer read of its kind, or started for a site
+    /// the workspace has since left. Nothing is shown for it.
+    fn drop_stale_read(&mut self) {
+        #[cfg(test)]
+        {
+            self.stale_reads_dropped += 1;
+        }
+    }
+
     /// Loads the active site's projects, views and preferences, then its first project.
     /// `report` is recorded as an error once that load has started, since starting it clears
     /// the error banner.
@@ -1100,6 +1169,7 @@ impl WorkspaceView {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(session) {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some((conn, projects, saved_views, recents, favs, coverage, prefs)) =
@@ -1334,21 +1404,30 @@ impl WorkspaceView {
     ) {
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Releases(project_key.clone());
+        if self.releases_state.project_key.as_ref() != Some(&project_key) {
+            // Nothing selected or loaded for the project shown before carries over to this one.
+            self.releases_state = ReleasesState::default();
+        }
         self.releases_state.project_key = Some(project_key.clone());
         self.releases_state.project_name = self.project_display_name(&project_key);
         self.busy_label = Some(format!("Loading releases for {project_key}…"));
         self.error_banner = None;
         cx.notify();
 
+        let req_gen = self.releases_generation.bump();
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_releases(&pk).await });
+        Self::supersede_read(&mut self.releases_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
+            #[cfg(test)]
+            Self::hold_project_screen_result(&this, cx, &project_key).await;
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.left_site_since(session) {
+                if this.left_site_since(session) || this.releases_generation != req_gen {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some(res) = this.task_output(joined) else {
@@ -1398,22 +1477,32 @@ impl WorkspaceView {
         }
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
+        if self.hierarchy_state.project_key.as_ref() != Some(&project_key) {
+            // The epic selected and expanded before belongs to the project shown before, and
+            // would stop this project's default epic being expanded once it loads.
+            self.hierarchy_state = HierarchyState::default();
+        }
         self.hierarchy_state.project_key = Some(project_key.clone());
         self.hierarchy_state.project_name = self.project_display_name(&project_key);
         self.busy_label = Some(format!("Loading hierarchy for {project_key}…"));
         self.error_banner = None;
         cx.notify();
 
+        let req_gen = self.hierarchy_generation.bump();
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
         let handle = self.run_tokio(async move { svc.load_project_hierarchy(&pk).await });
+        Self::supersede_read(&mut self.hierarchy_task, handle.abort_handle());
         let pk = project_key;
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
+            #[cfg(test)]
+            Self::hold_project_screen_result(&this, cx, &pk).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.left_site_since(session) {
+                if this.left_site_since(session) || this.hierarchy_generation != req_gen {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some(res) = this.task_output(joined) else {
@@ -2672,6 +2761,7 @@ impl WorkspaceView {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(session) {
+                    this.drop_stale_read();
                     return;
                 }
                 let Some((listing, report, removed, cov)) = this.task_output(joined) else {
@@ -16155,5 +16245,337 @@ mod tests {
         let person = demo.read(|view| view.assignee_results[0].account_id.clone());
         click(&mut demo, format!("assign-drop-{person}"));
         assert_shortcuts_work(&mut demo, "assigning from the picker");
+    }
+
+    // -------------------------------------------------------------------------
+    // Late and carried-over Releases and Hierarchy screens (issue #26)
+    // -------------------------------------------------------------------------
+
+    /// Opens a project screen with `open` for ARCH and holds its finished load, then opens it
+    /// for PLAT and waits until `loaded` says PLAT's has been applied. ARCH's result then
+    /// arrives last; waits until it has been dropped, or applied as `applied` shows.
+    fn arch_load_arrives_after_plats(
+        demo: &mut DemoWorkspace,
+        open: fn(&mut WorkspaceView, ProjectKey, &mut Window, &mut Context<WorkspaceView>),
+        loaded: impl Fn(&WorkspaceView) -> bool,
+        applied: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = gate.clone();
+        demo.update(|view| view.project_screen_gate = Some((ProjectKey::new("ARCH"), held)));
+        demo.update_in(|view, window, cx| open(view, ProjectKey::new("ARCH"), window, cx));
+        demo.run_until("ARCH's load to finish", |view| {
+            view.project_screen_results_held == 1
+        });
+
+        demo.update_in(|view, window, cx| open(view, ProjectKey::new("PLAT"), window, cx));
+        demo.run_until("PLAT's load to be applied", loaded);
+        let dropped = demo.read(|view| view.stale_reads_dropped);
+        gate.add_permits(1);
+        demo.run_until("ARCH's late result", move |view| {
+            view.stale_reads_dropped > dropped || applied(view)
+        });
+    }
+
+    #[gpui::test]
+    fn a_slower_hierarchy_load_of_the_previous_project_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let arch = ProjectKey::new("ARCH");
+        let plat = ProjectKey::new("PLAT");
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| view.open_hierarchy(key, None, window, cx),
+            |view| {
+                view.active_view == ActiveView::Hierarchy(ProjectKey::new("PLAT"))
+                    && view.hierarchy_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                view.hierarchy_state
+                    .issues
+                    .iter()
+                    .any(|i| i.project_key == arch)
+            },
+        );
+
+        demo.read(|view| {
+            let state = &view.hierarchy_state;
+            assert_eq!(view.active_view, ActiveView::Hierarchy(plat.clone()));
+            assert_eq!(state.project_key.as_ref(), Some(&plat));
+            assert!(!state.issues.is_empty(), "PLAT's hierarchy is shown");
+            assert!(
+                state.issues.iter().all(|i| i.project_key == plat),
+                "the previous project's hierarchy replaced PLAT's"
+            );
+            assert_eq!(view.busy_label, None);
+            assert_eq!(view.error_banner, None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_slower_releases_load_of_the_previous_project_is_not_shown(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let arch = ProjectKey::new("ARCH");
+        let plat = ProjectKey::new("PLAT");
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| view.open_releases(key, window, cx),
+            |view| {
+                view.active_view == ActiveView::Releases(ProjectKey::new("PLAT"))
+                    && view.releases_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                let state = &view.releases_state;
+                state.versions.iter().any(|v| v.project_key == arch)
+                    || state.project_issues.iter().any(|i| i.project_key == arch)
+            },
+        );
+
+        demo.read(|view| {
+            let state = &view.releases_state;
+            assert_eq!(view.active_view, ActiveView::Releases(plat.clone()));
+            assert_eq!(state.project_key.as_ref(), Some(&plat));
+            assert!(!state.versions.is_empty(), "PLAT's releases are shown");
+            assert!(
+                state.versions.iter().all(|v| v.project_key == plat)
+                    && state.project_issues.iter().all(|i| i.project_key == plat),
+                "the previous project's releases replaced PLAT's"
+            );
+            assert_eq!(view.busy_label, None);
+            assert_eq!(view.error_banner, None);
+        });
+    }
+
+    #[gpui::test]
+    fn project_screen_reads_record_their_in_flight_task(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let release = hold_tokio_worker(&demo);
+        let view = demo.view.clone();
+        let (earlier, latest) = demo.cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_releases(ProjectKey::new("ARCH"), window, cx);
+                view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx);
+                let earlier = (view.releases_task.clone(), view.hierarchy_task.clone());
+                view.open_releases(ProjectKey::new("PLAT"), window, cx);
+                view.open_hierarchy(ProjectKey::new("PLAT"), None, window, cx);
+                (
+                    earlier,
+                    (view.releases_task.clone(), view.hierarchy_task.clone()),
+                )
+            })
+        });
+        release.send(()).expect("release tokio worker");
+
+        for (kind, earlier, latest) in [
+            ("releases", earlier.0, latest.0),
+            ("hierarchy", earlier.1, latest.1),
+        ] {
+            let earlier = earlier.unwrap_or_else(|| panic!("{kind} read recorded"));
+            let latest = latest.unwrap_or_else(|| panic!("{kind} read recorded"));
+            assert_ne!(
+                earlier.id(),
+                latest.id(),
+                "{kind} slot holds the newest read"
+            );
+            demo.run_until("both reads to finish", |_| {
+                earlier.is_finished() && latest.is_finished()
+            });
+        }
+    }
+
+    /// An issue of a mock live site's project hierarchy.
+    fn hierarchy_issue_json(
+        key: &str,
+        id: &str,
+        project: &str,
+        issue_type: &str,
+        parent: Option<&str>,
+    ) -> serde_json::Value {
+        let mut issue = serde_json::json!({
+            "id": id,
+            "key": key,
+            "fields": {
+                "summary": format!("Live ticket {key}"),
+                "project": { "id": format!("1{id}"), "key": project },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": issue_type, "subtask": false },
+                "labels": []
+            }
+        });
+        if let Some(parent) = parent {
+            issue["fields"]["parent"] = serde_json::json!({ "key": parent });
+        }
+        issue
+    }
+
+    /// Connects to a live site with projects ALPHA and BETA, each an epic with a story under it.
+    fn connect_to_two_projects_with_epics(demo: &mut DemoWorkspace) -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = mock_live_site(demo, LiveSite::default());
+        connect_from_settings(demo, &server);
+        demo.runtime.block_on(async {
+            for (project, first_id) in [("ALPHA", 61001), ("BETA", 62001)] {
+                let issues = serde_json::json!({
+                    "issues": [
+                        hierarchy_issue_json(
+                            &format!("{project}-1"),
+                            &format!("{first_id}"),
+                            project,
+                            "Epic",
+                            None,
+                        ),
+                        hierarchy_issue_json(
+                            &format!("{project}-2"),
+                            &format!("{}", first_id + 1),
+                            project,
+                            "Story",
+                            Some(&format!("{project}-1")),
+                        ),
+                    ],
+                    "isLast": true
+                });
+                Mock::given(method("POST"))
+                    .and(path("/rest/api/3/search/jql"))
+                    .and(body_string_contains(project))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(issues))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+        });
+        server
+    }
+
+    #[gpui::test]
+    fn switching_the_hierarchy_to_another_project_expands_its_first_epic(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let _server = connect_to_two_projects_with_epics(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ALPHA"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_epic_key.clone()),
+            Some(IssueKey::new("ALPHA-1"))
+        );
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("BETA"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "BETA");
+
+        let state = demo.read(|view| view.hierarchy_state.clone());
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("BETA-1")));
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("BETA-2")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("BETA-1")));
+        assert!(
+            !state.expanded_epics.contains(&IssueKey::new("ALPHA-1")),
+            "the previous project's epic is still expanded"
+        );
+    }
+
+    #[gpui::test]
+    fn the_selected_release_does_not_carry_over_to_another_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        let last = listed_release_ids(&mut demo)
+            .last()
+            .cloned()
+            .expect("ARCH has releases");
+        demo.update(|view| {
+            view.releases_state.selected_version_id = Some(last.clone());
+            view.releases_state.show_done_issues = true;
+        });
+
+        // Reloading the project shown keeps the release selected.
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("ARCH"), window, cx));
+        wait_for_releases(&mut demo, "ARCH");
+        assert_eq!(
+            demo.read(|view| view.releases_state.selected_version_id.clone()),
+            Some(last)
+        );
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("PLAT"), window, cx));
+        wait_for_releases(&mut demo, "PLAT");
+        demo.read(|view| {
+            let state = &view.releases_state;
+            assert_eq!(
+                state.selected_version_id.as_deref(),
+                Some("v-p12"),
+                "PLAT's own release is selected"
+            );
+            assert!(!state.show_done_issues, "done issues are shown for PLAT");
+        });
+    }
+
+    /// Runs `start`, a read, then leaves the site in the same update, as a site switch that
+    /// finishes before the read's result arrives. Waits for that result to be dropped, or to be
+    /// applied as `applied` shows, and fails unless it was dropped.
+    fn start_read_then_leave_site(
+        demo: &mut DemoWorkspace,
+        start: impl FnOnce(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>),
+        applied: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let dropped = demo.read(|view| view.stale_reads_dropped);
+        demo.update_in(|view, window, cx| {
+            start(view, window, cx);
+            view.leave_site(window, cx);
+        });
+        demo.run_until("the late result to arrive", move |view| {
+            view.stale_reads_dropped > dropped || applied(view)
+        });
+        assert_eq!(
+            demo.read(|view| view.stale_reads_dropped),
+            dropped + 1,
+            "the result for the site left was applied"
+        );
+    }
+
+    #[gpui::test]
+    fn a_workspace_load_started_before_a_site_switch_is_not_shown_after_it(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        start_read_then_leave_site(
+            &mut demo,
+            |view, window, cx| view.bootstrap_load(None, window, cx),
+            |view| !view.projects.is_empty(),
+        );
+
+        demo.read(|view| {
+            assert!(
+                view.projects.is_empty(),
+                "the old site's projects are listed"
+            );
+            assert!(view.issues.is_empty(), "the old site's issues are listed");
+        });
+    }
+
+    #[gpui::test]
+    fn a_sync_started_before_a_site_switch_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update(|view| view.toast_banner = None);
+
+        start_read_then_leave_site(
+            &mut demo,
+            |view, window, cx| view.sync_active_project(window, cx),
+            |view| view.coverage.is_some() || view.toast_banner.is_some(),
+        );
+
+        demo.read(|view| {
+            assert!(view.coverage.is_none(), "the old site's coverage is shown");
+            assert_eq!(view.toast_banner, None);
+        });
     }
 }

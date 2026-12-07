@@ -220,6 +220,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the next connection uses it, only once it has been stored; if storing fails, the error is
   shown and Settings keeps the previous policy. A view is listed in the sidebar only once it has
   been stored; if storing fails, the error is shown and the name typed is kept for a retry.
+- Switching Releases or Hierarchy quickly from one project to another no longer lets the
+  slower load of the first project replace the second's
+  ([#26](https://github.com/bovinemagnet/rusty-jira/issues/26)). Each load is dropped once a
+  newer one starts. Opening either screen for another project also starts it afresh: Hierarchy
+  expands that project's first epic instead of keeping the previous project's, and Releases
+  selects that project's release, shows its unarchived releases and hides its done issues.
+  Reloading the project already shown keeps its selection.
 
 ### Security
 
