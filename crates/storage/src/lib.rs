@@ -550,6 +550,47 @@ impl SqliteStorage {
         .map_err(|e| JiraError::Storage(e.to_string()))
     }
 
+    /// The cached issues among `keys`, matched without regard to case as
+    /// [`Self::get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
+    /// the issues are in no particular order.
+    pub fn get_issues_by_keys(
+        &self,
+        tenant: &TenantKey,
+        keys: &[IssueKey],
+    ) -> Result<Vec<Issue>, JiraError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (0..keys.len())
+            .map(|n| format!("UPPER(?{})", n + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                    description_adf_json, status_id, status_name, status_category,
+                    issue_type_json, priority_json, assignee_json, reporter_json,
+                    labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                    custom_fields_json, links_json, comment_count, capabilities_json,
+                    fix_versions_json
+             FROM issues
+             WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) IN ({placeholders})"
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            tenant.account_id.as_str().to_owned().into(),
+            tenant.site_id.as_str().to_owned().into(),
+        ];
+        values.extend(keys.iter().map(|k| k.as_str().to_owned().into()));
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
     pub fn get_issue_by_id(
         &self,
         tenant: &TenantKey,
@@ -3025,6 +3066,50 @@ mod tests {
             comment_count: 0,
             capabilities: IssueCapabilities::default(),
         }
+    }
+
+    #[test]
+    fn issues_are_read_by_key_in_one_query_for_the_tenant_only() {
+        let storage = SqliteStorage::open_in_memory().expect("open mem db");
+        let mine = sample_site("acc-1", "site-1");
+        let other = sample_site("acc-2", "site-1");
+        for site in [&mine, &other] {
+            storage.upsert_account_site(site).expect("site");
+        }
+        let issues: Vec<Issue> = (1..=3)
+            .map(|n| sample_issue("site-1", &format!("{n}"), &format!("ARCH-{n}"), "s", "d"))
+            .collect();
+        storage
+            .upsert_issues(&mine.tenant_key(), CachePolicy::MetadataOnly, &issues)
+            .expect("cache mine");
+        storage
+            .upsert_issues(
+                &other.tenant_key(),
+                CachePolicy::MetadataOnly,
+                &[sample_issue("site-1", "9", "ARCH-9", "s", "d")],
+            )
+            .expect("cache another account's");
+
+        let wanted = [
+            IssueKey::new("arch-3"),
+            IssueKey::new("ARCH-1"),
+            IssueKey::new("ARCH-9"),
+            IssueKey::new("ARCH-404"),
+        ];
+        let mut found: Vec<String> = storage
+            .get_issues_by_keys(&mine.tenant_key(), &wanted)
+            .expect("read")
+            .into_iter()
+            .map(|i| i.key.as_str().to_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["ARCH-1", "ARCH-3"]);
+        assert!(
+            storage
+                .get_issues_by_keys(&mine.tenant_key(), &[])
+                .expect("no keys")
+                .is_empty()
+        );
     }
 
     #[test]

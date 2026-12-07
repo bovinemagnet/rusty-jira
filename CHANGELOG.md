@@ -327,6 +327,39 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     title bar.
   - Strike-through and underlined text in descriptions and comments is drawn with a line
     through or under it, instead of as plain text.
+- Keyboard and state fixes ([#77](https://github.com/bovinemagnet/rusty-jira/issues/77)):
+  - The issue list keeps the selected issue selected when the local filter, a reload or a new
+    page changes the list. When it is no longer listed, a row that is listed is selected, so
+    Enter and Shift+F10 work without pressing Down first.
+  - Offline, the summary, labels and description editors, the Save buttons, Comment, the
+    Status, Priority and Assignee cards, transition choices, Confirm Transition and Overwrite
+    Server are disabled. A note in the inspector, and each control's tooltip and accessible
+    description, say why. Text you type is kept, and the comment box can still be typed in.
+  - Starting an inline edit puts focus in its field. Esc cancels a summary or labels edit, and
+    leaves the description editor for its preview with the text kept; that Esc does nothing
+    else, and focus stays in the inspector.
+  - Shortcut text in the title bar, inspector, comment box, content search and Help names the
+    keys as the platform does (Cmd on macOS) instead of always saying Ctrl.
+  - A later page that repeats an issue already listed no longer adds it twice.
+  - Sync or Full resync while a sync is running is not started; the status bar says a sync is
+    already running.
+- Issue list, Recent, Favourites and Hierarchy fixes
+  ([#84](https://github.com/bovinemagnet/rusty-jira/issues/84)):
+  - The list density (Compact or Comfortable) is saved with the other workspace preferences,
+    so it survives a restart.
+  - Recent and Favourites read their issues from the cache in one query, and fetch only the
+    ones not cached, in one search for at most 100 issues, instead of loading each issue's full
+    details one after another (five or more requests per issue). Opening Recent no longer marks
+    every listed issue as just viewed. The list says when its rows came from this device's
+    cache ("From this device's cache" or "Partly from this device's cache"), rather than
+    labelling issues just read from Jira as cached. If Jira cannot answer, the cached issues are
+    still listed and labelled cached; a rejected sign-in is reported instead.
+  - Hierarchy builds its parent and child lookups once when the issues load, instead of
+    searching every issue for each epic and child on every frame, so a large project no longer
+    slows the window. The graph's dot grid is drawn only where the graph is visible.
+  - The tree filter applies to the "No epic" group as it does to the epics: the group is shown
+    only when an issue in it matches, its count is of the matching issues, and a filter opens
+    it. The keyboard moves through the same rows that are drawn.
 
 ### Security
 
@@ -345,6 +378,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages. A keyring that matches more than one stored token now reports how many, not the items
   themselves, whose attributes name the site and account ID
   ([#19](https://github.com/bovinemagnet/rusty-jira/issues/19)).
+- Issue and release links are built safely before they are opened or copied
+  ([#84](https://github.com/bovinemagnet/rusty-jira/issues/84)). Each part of the path, such as
+  the issue key, is percent-encoded, so a `/`, `?` or `#` in it cannot change which page opens.
+  Any user name, password, query or fragment in the site address is dropped, and a site address
+  that is not an `http` or `https` URL is refused with an error instead of being opened. Open in
+  Jira, in the inspector, the transition prompt and Releases, hands the link to the platform
+  instead of starting the browser on the UI thread; on Linux and Windows the browser is then
+  launched in the background, so a slow launch no longer freezes the window. Copy link copies
+  the same link Open in Jira opens.
 
 ## [0.0.1] - 2026-12-07
 

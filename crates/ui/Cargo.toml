@@ -8,7 +8,6 @@ license.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
-open.workspace = true
 rusty-jira-adf.workspace = true
 rusty-jira-application.workspace = true
 rusty-jira-credentials.workspace = true
