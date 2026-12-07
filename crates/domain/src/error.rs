@@ -54,6 +54,11 @@ pub enum JiraError {
     #[error("Operation cancelled")]
     Cancelled,
 
+    /// A write for an issue loaded from a site other than the one now signed in to. It is
+    /// refused before anything is sent, so it can never reach the same key on another site.
+    #[error("{issue_key} belongs to a Jira site that is no longer active")]
+    WrongSite { issue_key: String },
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -110,6 +115,9 @@ impl JiraError {
             ),
             Self::Storage(msg) => format!("Local cache error: {msg}"),
             Self::Cancelled => "Request cancelled.".to_owned(),
+            Self::WrongSite { issue_key } => format!(
+                "{issue_key} was loaded from a Jira site you are no longer signed in to, so nothing was sent. Open it again from the current site."
+            ),
             Self::Internal(msg) => format!("Unexpected error: {msg}"),
         }
     }
