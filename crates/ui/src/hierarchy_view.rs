@@ -1364,6 +1364,7 @@ pub fn render_hierarchy_panes<V: 'static>(
             let open_sum = selected_issue.summary.clone();
 
             div()
+                .debug_selector(|| "hierarchy-graph-pane".to_owned())
                 .flex_1()
                 .min_w_0()
                 .h_full()

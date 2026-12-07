@@ -3880,8 +3880,12 @@ impl WorkspaceView {
         }
     }
 
-    /// Widens `pane` by `by` pixels, or narrows it when negative, and stores the width.
+    /// Widens `pane` by `by` pixels, or narrows it when negative, and stores the width. A hidden
+    /// side pane is left alone.
     fn step_pane(&mut self, pane: Pane, by: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == Pane::Side && !self.side_pane_shown() {
+            return;
+        }
         self.pane_widths = pane_layout::stepped(
             &self.pane_widths,
             pane,
@@ -5937,6 +5941,7 @@ impl WorkspaceView {
         let Some(bundle) = self.active_detail.as_ref() else {
             if active_unavailable {
                 return div()
+                    .debug_selector(|| "inspector-pane".to_owned())
                     .w_full()
                     .h_full()
                     .flex()
@@ -5977,6 +5982,7 @@ impl WorkspaceView {
                     .into_any_element();
             }
             return div()
+                .debug_selector(|| "inspector-pane".to_owned())
                 .w_full()
                 .h_full()
                 .flex()
@@ -6617,6 +6623,7 @@ impl WorkspaceView {
 
         div()
             .track_focus(&self.inspector_focus_handle)
+            .debug_selector(|| "inspector-pane".to_owned())
             .w_full()
             .h_full()
             .flex()
@@ -16897,6 +16904,19 @@ mod tests {
         });
     }
 
+    /// With Focus timeline on, Release Detail is hidden, so its width keys leave it alone.
+    #[gpui::test]
+    fn side_pane_keys_leave_a_hidden_release_detail_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-shift-t");
+        demo.press("secondary-alt-=");
+        assert_eq!(demo.read(|view| view.pane_widths.release_detail), 520);
+        demo.press("secondary-shift-t");
+        assert_eq!(drawn_width(&mut demo, "pane-side"), 520.0);
+    }
+
     /// View › Widen and Narrow sidebar resize the sidebar, and Reset layout gives every pane
     /// its default width back.
     #[gpui::test]
@@ -16949,6 +16969,57 @@ mod tests {
         demo.cx.run_until_parked();
         assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
         assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 232.0);
+    }
+
+    /// At their narrowest the panes' contents still fit their panes, rather than spilling over
+    /// their neighbours.
+    #[gpui::test]
+    fn pane_contents_fit_their_panes_at_the_narrowest(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.pane_widths = PaneWidths {
+                sidebar: 180,
+                issue_panel: 400,
+                release_detail: 360,
+                hierarchy_tree: 260,
+            };
+        });
+        demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "workspace-sidebar"), 180.0);
+        assert_eq!(drawn_width(&mut demo, "inspector-pane"), 400.0);
+        open_releases_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "releases-detail-pane"), 360.0);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert_eq!(drawn_width(&mut demo, "hierarchy-tree-pane"), 260.0);
+    }
+
+    /// In a narrow window every screen's panes end at the window's edge, with nothing pushed
+    /// past it.
+    #[gpui::test]
+    fn no_screen_overflows_a_narrow_window(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.simulate_resize(size(px(1000.0), px(900.0)));
+        wait_for_workspace_loaded(&mut demo);
+        let edge = |demo: &mut DemoWorkspace, selector: &'static str| {
+            f32::from(
+                demo.cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} was not rendered"))
+                    .right(),
+            )
+        };
+        assert!(edge(&mut demo, "pane-side") <= 1000.0, "Issues");
+
+        open_releases_from_the_sidebar(&mut demo);
+        assert!(edge(&mut demo, "pane-side") <= 1000.0, "Releases");
+        assert!(drawn_width(&mut demo, "releases-middle-pane") >= 360.0);
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        assert!(
+            edge(&mut demo, "hierarchy-graph-pane") <= 1000.0,
+            "Hierarchy"
+        );
+        assert!(drawn_width(&mut demo, "hierarchy-graph-pane") >= 360.0);
     }
 
     /// A divider stops at its pane's limits.
