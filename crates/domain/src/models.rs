@@ -177,6 +177,11 @@ pub struct IssueLink {
     pub target_status: Option<String>,
 }
 
+/// What the signed-in user may do to an issue.
+///
+/// Not read from Jira yet: issues from Jira Cloud carry the default (nothing granted, no
+/// fields listed), so these flags must not be used to allow or hide an action. Edits are
+/// checked against editmeta and transitions when they are made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct IssueCapabilities {
     pub can_edit: bool,
