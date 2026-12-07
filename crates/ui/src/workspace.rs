@@ -1663,13 +1663,6 @@ impl WorkspaceView {
         let busy = format!("Saving {key}…");
         self.busy_label = Some(busy.clone());
         self.error_banner = None;
-        if self
-            .conflict_state
-            .as_ref()
-            .is_some_and(|c| c.baseline.key == key)
-        {
-            self.conflict_state = None;
-        }
         self.open_dropdown = ActiveDropdown::None;
         cx.notify();
 
@@ -1690,7 +1683,14 @@ impl WorkspaceView {
                     return;
                 };
                 match res {
-                    Ok(updated) => this.apply_saved_issue(updated, window, cx),
+                    Ok(updated) => {
+                        // A conflict is resolved only once Overwrite Server has saved; any
+                        // other save, or a failed one, leaves it waiting.
+                        if force_overwrite {
+                            this.drop_conflict(&key);
+                        }
+                        this.apply_saved_issue(updated, window, cx);
+                    }
                     Err(JiraError::Conflict { message, fields }) => {
                         this.apply_conflict(ConflictState {
                             baseline,
@@ -1729,6 +1729,20 @@ impl WorkspaceView {
                     tab.dirty = draft.is_unsaved();
                 }
             }
+        }
+    }
+
+    /// Forgets the save conflict on `key`, shown or kept on its tab.
+    fn drop_conflict(&mut self, key: &IssueKey) {
+        if self
+            .conflict_state
+            .as_ref()
+            .is_some_and(|c| &c.baseline.key == key)
+        {
+            self.conflict_state = None;
+        }
+        if let Some(tab) = self.tab_mut(key) {
+            tab.conflict = None;
         }
     }
 
@@ -2243,6 +2257,7 @@ impl WorkspaceView {
             return;
         }
         self.close_tab_warning = None;
+        self.drop_conflict(&key);
         self.open_tabs.retain(|t| t.key != key);
         if self.active_tab_key.as_ref() == Some(&key) {
             if let Some(next) = self.open_tabs.last().cloned() {
@@ -4654,7 +4669,7 @@ impl WorkspaceView {
         // Comments / History section + Freshness label (§2.1)
         let activity_body: AnyElement = match self.activity_tab {
             ActivityTab::Comments => {
-                let posting = self.writes_in_flight.contains(&issue.key);
+                let sending = self.writes_in_flight.contains(&issue.key);
                 let mut col = div().flex().flex_col().gap_3();
                 for c in &bundle.comments {
                     col = col.child(
@@ -4763,14 +4778,14 @@ impl WorkspaceView {
                                                 .items_center()
                                                 // While a write to this issue is in flight the
                                                 // button is shown disabled and clicks are ignored.
-                                                .when(posting, |el| {
+                                                .when(sending, |el| {
                                                     el.debug_selector(|| {
-                                                        "comment-posting".to_owned()
+                                                        "comment-sending".to_owned()
                                                     })
                                                     .opacity(0.5)
-                                                    .child("Posting…")
+                                                    .child("Sending…")
                                                 })
-                                                .when(!posting, |el| {
+                                                .when(!sending, |el| {
                                                     el.cursor_pointer().child("Comment").on_click(
                                                         cx.listener(|this, _, window, cx| {
                                                             this.submit_comment(window, cx);
@@ -11487,13 +11502,13 @@ mod tests {
         demo.cx.run_until_parked();
         assert_eq!(writes_sent(&mut demo), 1, "the second submit is ignored");
         assert!(
-            demo.cx.debug_bounds("comment-posting").is_some(),
-            "the Comment button shows it is posting"
+            demo.cx.debug_bounds("comment-sending").is_some(),
+            "the Comment button shows the issue is busy"
         );
 
         gate.add_permits(2);
         demo.run_until("the comment to be posted", comment_posted);
-        assert!(demo.cx.debug_bounds("comment-posting").is_none());
+        assert!(demo.cx.debug_bounds("comment-sending").is_none());
         open_tab_and_wait(&mut demo, &a);
         assert_eq!(shown_comments(&mut demo).len(), before + 1, "posted once");
     }
@@ -11521,6 +11536,10 @@ mod tests {
             .read(|view| view.error_banner.clone())
             .unwrap_or_default();
         assert!(error.contains(a.as_str()), "the notice names A: {error}");
+        assert!(
+            demo.read(|view| view.writes_in_flight.is_empty()),
+            "A takes writes again after the conflict"
+        );
 
         open_tab_and_wait(&mut demo, &a);
         assert!(
@@ -11592,6 +11611,115 @@ mod tests {
         );
         assert_eq!(comment_text(&mut demo), "Typing on B");
         assert!(tab_dirty(&mut demo, &b));
+        assert!(
+            demo.read(|view| view.writes_in_flight.is_empty()),
+            "A takes writes again after the failure"
+        );
+    }
+
+    /// Saves a stale summary edit on the active issue and waits for its conflict banner.
+    fn show_a_conflict(demo: &mut DemoWorkspace) {
+        save_against_a_stale_baseline(demo);
+        demo.run_until("the conflict banner", |view| view.conflict_state.is_some());
+    }
+
+    #[gpui::test]
+    fn closing_a_tab_drops_its_conflict(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        show_a_conflict(&mut demo);
+
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.close_tab(key, true, window, cx));
+        open_tab_and_wait(&mut demo, &a);
+
+        assert!(
+            demo.read(|view| view.conflict_state.is_none()),
+            "a reopened issue does not bring back the abandoned conflict"
+        );
+        assert!(demo.cx.debug_bounds("conflict-banner").is_none());
+    }
+
+    #[gpui::test]
+    fn a_failed_save_keeps_the_unresolved_conflict(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        show_a_conflict(&mut demo);
+        let svc = demo.read(|view| view.service.clone());
+        demo.runtime.block_on(svc.set_offline(true));
+        let baseline = demo.read(|view| {
+            view.active_detail
+                .as_ref()
+                .map(|d| d.issue.clone())
+                .expect("an issue is loaded")
+        });
+        let errors = demo.read(|view| view.error_count);
+
+        demo.update_in(|view, window, cx| {
+            let patch = IssuePatch {
+                priority_name: Some("Low".into()),
+                ..Default::default()
+            };
+            view.submit_issue_patch(baseline, patch, false, window, cx)
+        });
+        demo.run_until("the priority change to fail", move |view| {
+            view.error_count > errors
+        });
+
+        assert!(
+            demo.read(|view| view
+                .conflict_state
+                .as_ref()
+                .is_some_and(|c| c.baseline.key == a)),
+            "the conflict is still waiting for Reload Server State or Overwrite Server"
+        );
+    }
+
+    #[gpui::test]
+    fn overwrite_server_clears_the_conflict_once_saved(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        show_a_conflict(&mut demo);
+        let conflict = demo
+            .read(|view| view.conflict_state.clone())
+            .expect("a conflict is shown");
+
+        demo.update_in(|view, window, cx| {
+            view.submit_issue_patch(conflict.baseline, conflict.patch, true, window, cx)
+        });
+        let key = a.clone();
+        let expected = format!("Saved {a}");
+        demo.run_until("the overwrite to save and reload", move |view| {
+            view.toast_banner.as_deref() == Some(expected.as_str())
+                && view.inputs_issue.as_ref() == Some(&key)
+        });
+
+        assert!(demo.read(|view| view.conflict_state.is_none()));
+        assert!(demo.cx.debug_bounds("conflict-banner").is_none());
+    }
+
+    #[gpui::test]
+    fn a_transition_finishing_after_its_tab_closed_does_not_reopen_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, b) = two_issue_keys(&mut demo);
+        let transition = simple_transition(&mut demo);
+        let gate = hold_writes(&mut demo);
+        let key = a.clone();
+        demo.update_in(|view, window, cx| {
+            view.execute_transition_request(key, transition_request(&transition), window, cx)
+        });
+        open_tab_and_wait(&mut demo, &b);
+        let key = a.clone();
+        demo.update_in(|view, window, cx| view.close_tab(key, true, window, cx));
+
+        gate.add_permits(1);
+        demo.run_until("the transition on A to finish", transition_done);
+
+        assert!(
+            !demo.read(|view| view.open_tabs.iter().any(|t| t.key == a)),
+            "the closed tab stays closed"
+        );
+        assert_eq!(demo.read(|view| view.active_tab_key.clone()), Some(b));
     }
 
     #[gpui::test]

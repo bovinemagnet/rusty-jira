@@ -52,11 +52,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   switches back, adds the comment to the other issue or clears that tab's typed comment or
   edits. A tab in the background drops its saved edits or posted comment, so the text is not put
   back when you return, and a closed tab is not reopened. A save conflict is shown only on its
-  own tab, and kept there until it is resolved; **Save** is refused while it is unresolved, so a
-  conflicting edit can only replace Jira's change through **Overwrite Server**. Errors from a
-  write to an issue that is not on screen name that issue. While a write to an issue is in
-  flight, a second save, comment or transition for that issue is ignored with a notice, from the
-  buttons and from `Ctrl/Cmd+S`, and the **Comment** button shows **Posting…**
+  own tab, and stays there across tab switches until **Reload Server State**, a successful
+  **Overwrite Server** or closing the tab; while it is shown, **Save** is refused, so the kept
+  edit is not sent over Jira's change unasked. Errors from a write to an issue that is not on
+  screen name that issue. While a write to an issue is in flight, a second save, comment or
+  transition for that issue is ignored with a notice, from the buttons and from `Ctrl/Cmd+S`,
+  and the **Comment** button shows **Sending…**
   ([#12](https://github.com/bovinemagnet/rusty-jira/issues/12)).
 
 ## [0.0.1] - 2026-12-07
