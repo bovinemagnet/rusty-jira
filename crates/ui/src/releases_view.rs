@@ -2,7 +2,8 @@
 //! (docs/design/2026-12-04-workspace-ui-design.md §2.4 & §5).
 
 use crate::actions::{
-    FitTimeline, ZoomTimelineIn, ZoomTimelineOut, ZoomToRelease, default_bindings, shortcut_label,
+    FitTimeline, ToggleTimelineFocus, ZoomTimelineIn, ZoomTimelineOut, ZoomToRelease,
+    default_bindings, shortcut_label,
 };
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
@@ -37,6 +38,8 @@ pub struct ReleasesState {
     pub show_done_issues: bool,
     /// What part of the timeline's dates is shown (#9).
     pub zoom: TimelineZoom,
+    /// Whether the timeline has the Release Detail pane's width, with the pane hidden.
+    pub focus_timeline: bool,
 }
 
 /// A change to the Releases timeline's zoom, from a key, menu item, button or mouse gesture.
@@ -56,6 +59,8 @@ pub enum TimelineCommand {
     Today,
     /// Move the zoomed timeline by this fraction of what is shown; negative is earlier.
     Pan(f32),
+    /// Hide the Release Detail pane to give the timeline its width, or bring the pane back.
+    ToggleFocus,
 }
 
 /// Today's date where the user is, as the Releases screen counts it.
@@ -109,6 +114,10 @@ impl ReleasesState {
             TimelineCommand::FitAll => TimelineZoom::FitAll,
             TimelineCommand::Today => self.zoom.centred_on(data, today),
             TimelineCommand::Pan(frac) => self.zoom.pan_frac(data, frac),
+            TimelineCommand::ToggleFocus => {
+                self.focus_timeline = !self.focus_timeline;
+                return;
+            }
             TimelineCommand::ZoomToSelected => {
                 let listed = self.listed_versions(today);
                 let id = self
@@ -505,6 +514,7 @@ fn timeline_tooltip(label: &str, command: &TimelineCommand) -> String {
         TimelineCommand::ZoomToSelected | TimelineCommand::ZoomToRelease(_) => {
             Some(Box::new(ZoomToRelease))
         }
+        TimelineCommand::ToggleFocus => Some(Box::new(ToggleTimelineFocus)),
         TimelineCommand::Today | TimelineCommand::Pan(_) => None,
     };
     let keys = action.and_then(|action| {
@@ -636,6 +646,15 @@ pub fn render_releases_panes<V: 'static>(
                     "timeline-today",
                     "Today",
                     TimelineCommand::Today,
+                ))
+                .child(timeline_button(
+                    "timeline-focus",
+                    if state.focus_timeline {
+                        "Show details"
+                    } else {
+                        "Focus timeline"
+                    },
+                    TimelineCommand::ToggleFocus,
                 )),
         );
     let lane_h = 22.0_f32;
@@ -1567,6 +1586,18 @@ pub fn render_releases_panes<V: 'static>(
                 )
                 .into_any_element()
         }
+    };
+
+    // Focus timeline hides the detail pane, and the middle pane takes its width.
+    let detail_pane = if state.focus_timeline {
+        div().into_any_element()
+    } else {
+        div()
+            .debug_selector(|| "releases-detail-pane".to_owned())
+            .h_full()
+            .flex()
+            .child(detail_pane)
+            .into_any_element()
     };
 
     (middle_pane, detail_pane)

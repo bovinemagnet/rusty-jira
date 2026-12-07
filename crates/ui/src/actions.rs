@@ -43,6 +43,7 @@ actions!(
         ShowTodayOnTimeline,
         PanTimelineEarlier,
         PanTimelineLater,
+        ToggleTimelineFocus,
     ]
 );
 
@@ -225,6 +226,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(PanTimelineLater),
             "Releases",
             "Show later dates on a zoomed timeline",
+        ),
+        binding(
+            "secondary-shift-t",
+            Box::new(ToggleTimelineFocus),
+            "Releases",
+            "Give the timeline the Release Detail pane's width, or bring the pane back",
         ),
     ];
     // Windows quits with Alt-F4, which closes the window, and gives Quit no key of its own.
@@ -491,6 +498,7 @@ mod tests {
                     &ZoomToRelease,
                     &PanTimelineEarlier,
                     &PanTimelineLater,
+                    &ToggleTimelineFocus,
                 ]
                 .iter()
                 .any(|action| b.action.partial_eq(*action))
@@ -506,6 +514,7 @@ mod tests {
                 ("secondary-9", "Releases"),
                 ("left", "Releases"),
                 ("right", "Releases"),
+                ("secondary-shift-t", "Releases"),
             ]
         );
     }

@@ -90,6 +90,7 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Fit timeline", || Box::new(FitTimeline)),
             Item("Zoom to release", || Box::new(ZoomToRelease)),
             Item("Show today on timeline", || Box::new(ShowTodayOnTimeline)),
+            Item("Focus timeline", || Box::new(ToggleTimelineFocus)),
         ],
     ),
     (
@@ -485,6 +486,7 @@ mod tests {
                 "Fit timeline",
                 "Zoom to release",
                 "Show today on timeline",
+                "Focus timeline",
             ]
         );
         assert_eq!(

@@ -1468,12 +1468,14 @@ impl WorkspaceView {
                 self.release_zooms
                     .insert(previous, self.releases_state.zoom);
             }
+            let focus_timeline = self.releases_state.focus_timeline;
             self.releases_state = ReleasesState::default();
             self.releases_state.zoom = self
                 .release_zooms
                 .get(&project_key)
                 .copied()
                 .unwrap_or_default();
+            self.releases_state.focus_timeline = focus_timeline;
         }
         self.releases_state.project_key = Some(project_key.clone());
         self.releases_state.project_name = self.project_display_name(&project_key);
@@ -3943,6 +3945,15 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.apply_timeline(TimelineCommand::Pan(Self::TIMELINE_KEY_PAN), cx);
+    }
+
+    fn on_toggle_timeline_focus(
+        &mut self,
+        _: &ToggleTimelineFocus,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_timeline(TimelineCommand::ToggleFocus, cx);
     }
 
     fn on_show_keyboard_shortcuts(
@@ -9024,6 +9035,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_show_today_on_timeline))
             .on_action(cx.listener(Self::on_pan_timeline_earlier))
             .on_action(cx.listener(Self::on_pan_timeline_later))
+            .on_action(cx.listener(Self::on_toggle_timeline_focus))
             .child(self.render_title_bar(&pal, cx))
             .child(
                 div()
@@ -15956,6 +15968,47 @@ mod tests {
         click(&mut demo, "timeline-zoom-in".to_owned());
         click(&mut demo, "timeline-fit".to_owned());
         assert_eq!(timeline_zoom(&mut demo), TimelineZoom::FitAll);
+    }
+
+    /// Focus timeline gives the timeline the Release Detail pane's width, and restores the pane
+    /// when turned off, from its key or its button (#9).
+    #[gpui::test]
+    fn focus_timeline_hides_the_release_detail_and_restores_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        assert!(demo.cx.debug_bounds("releases-detail-pane").is_some());
+        let before = drawn_width(&mut demo, "releases-timeline");
+
+        demo.press("secondary-shift-t");
+        assert!(
+            demo.cx.debug_bounds("releases-detail-pane").is_none(),
+            "detail hidden"
+        );
+        let focused = drawn_width(&mut demo, "releases-timeline");
+        assert!(focused > before + 400.0, "{before} -> {focused}");
+
+        demo.press("secondary-shift-t");
+        assert!(
+            demo.cx.debug_bounds("releases-detail-pane").is_some(),
+            "detail restored"
+        );
+
+        click(&mut demo, "timeline-focus".to_owned());
+        assert!(demo.cx.debug_bounds("releases-detail-pane").is_none());
+        click(&mut demo, "timeline-focus".to_owned());
+        assert!(demo.cx.debug_bounds("releases-detail-pane").is_some());
+    }
+
+    /// Focus timeline stays on when another project's releases are opened.
+    #[gpui::test]
+    fn focus_timeline_carries_over_to_another_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_releases_from_the_sidebar(&mut demo);
+        demo.press("secondary-shift-t");
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("PLAT"), window, cx));
+        wait_for_releases(&mut demo, "PLAT");
+        assert!(demo.cx.debug_bounds("releases-detail-pane").is_none());
     }
 
     #[gpui::test]
