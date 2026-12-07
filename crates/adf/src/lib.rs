@@ -514,7 +514,7 @@ fn project_block(node: &Value) -> RenderBlock {
                 .get("attrs")
                 .and_then(|a| a.get("order"))
                 .and_then(Value::as_u64)
-                .unwrap_or(1) as u32;
+                .map_or(1, |order| u32::try_from(order).unwrap_or(u32::MAX));
             let items = children.iter().map(project_list_item).collect();
             RenderBlock::OrderedList { start, items }
         }
@@ -1250,6 +1250,19 @@ mod fixture_and_robustness_tests {
             }
         );
         assert!(matches!(&inlines[1], RenderInline::Text { link: None, .. }));
+    }
+
+    #[test]
+    fn an_ordered_list_order_beyond_u32_saturates_rather_than_wrapping() {
+        let doc = doc_with(json!([
+            {"type": "orderedList", "attrs": {"order": u64::from(u32::MAX) + 5}, "content": []}
+        ]));
+        let blocks = doc.to_render_blocks();
+        assert!(
+            matches!(&blocks[0], RenderBlock::OrderedList { start: u32::MAX, .. }),
+            "{:?}",
+            blocks[0]
+        );
     }
 
     #[test]

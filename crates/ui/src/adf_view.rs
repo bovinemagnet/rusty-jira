@@ -71,6 +71,13 @@ fn render_unsupported_placeholder(node_type: &str, pal: &Palette) -> AnyElement 
         .into_any_element()
 }
 
+/// The label of the item at `idx` in an ordered list numbered from `start`. Counted in
+/// `u64` so a list starting near `u32::MAX` keeps counting up; saturates rather than wraps.
+fn ordered_list_label(start: u32, idx: usize) -> String {
+    let idx = u64::try_from(idx).unwrap_or(u64::MAX);
+    format!("{}.", u64::from(start).saturating_add(idx))
+}
+
 fn render_block(block: &RenderBlock, pal: &Palette, mono: &SharedString) -> AnyElement {
     match block {
         RenderBlock::Paragraph(inlines) => render_inlines(inlines, false, pal, mono),
@@ -157,7 +164,7 @@ fn render_block(block: &RenderBlock, pal: &Palette, mono: &SharedString) -> AnyE
         RenderBlock::OrderedList { start, items } => {
             let mut col = div().flex().flex_col().gap_1().pl_2();
             for (idx, item) in items.iter().enumerate() {
-                let num = format!("{}.", start + idx as u32);
+                let num = ordered_list_label(*start, idx);
                 let mut item_col = div().flex().flex_col().gap_1().flex_1();
                 for blk in item {
                     item_col = item_col.child(render_block(blk, pal, mono));
@@ -343,4 +350,26 @@ fn render_inlines(
     }
 
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_list_labels_count_up_from_the_start() {
+        assert_eq!(ordered_list_label(1, 0), "1.");
+        assert_eq!(ordered_list_label(4, 2), "6.");
+    }
+
+    #[test]
+    fn an_ordered_list_starting_at_the_largest_order_numbers_on_without_overflow() {
+        assert_eq!(ordered_list_label(u32::MAX, 0), "4294967295.");
+        assert_eq!(ordered_list_label(u32::MAX, 1), "4294967296.");
+        assert_eq!(
+            ordered_list_label(u32::MAX, usize::MAX),
+            format!("{}.", u64::MAX),
+            "an impossible length saturates rather than wrapping"
+        );
+    }
 }
