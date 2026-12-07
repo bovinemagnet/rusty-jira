@@ -2,7 +2,9 @@
 //! (PRD §7.3, ADR-005, and Workspace UI Design Spec §2.1).
 
 use crate::tokens::{Palette, code_text_color};
-use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px,
+};
 use rusty_jira_adf::{AdfDocument, RenderBlock, RenderInline};
 
 /// Renders an optional raw ADF JSON value into GPUI elements, preserving unknown nodes
@@ -251,6 +253,53 @@ fn render_block(block: &RenderBlock, pal: &Palette, mono: &SharedString) -> AnyE
     }
 }
 
+/// A run of text styled by its marks, or `None` for any other inline.
+fn text_span(inline: &RenderInline, pal: &Palette, mono: &SharedString) -> Option<Div> {
+    let RenderInline::Text {
+        text,
+        bold,
+        italic,
+        code,
+        strike,
+        underline,
+        link,
+    } = inline
+    else {
+        return None;
+    };
+    let mut span = div().child(SharedString::from(text.clone()));
+    if *bold {
+        span = span.font_weight(FontWeight::BOLD);
+    }
+    if *italic {
+        span = span.italic();
+    }
+    // Drawn as lines through and under the text, so neither mark rests on colour alone.
+    if *strike {
+        span = span.line_through();
+    }
+    if *underline {
+        span = span.underline();
+    }
+    if *code {
+        span = span
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(pal.bg_hover)
+            .font_family(mono.clone())
+            .text_size(px(12.0))
+            .text_color(code_text_color(pal.dark));
+    }
+    if let Some(href) = link {
+        span = span
+            .text_color(pal.accent)
+            .underline()
+            .child(format!(" ({href})"));
+    }
+    Some(span)
+}
+
 fn render_inlines(
     inlines: &[RenderInline],
     heading: bool,
@@ -270,38 +319,10 @@ fn render_inlines(
 
     for inline in inlines {
         match inline {
-            RenderInline::Text {
-                text,
-                bold,
-                italic,
-                code,
-                link,
-                ..
-            } => {
-                let mut span = div().child(SharedString::from(text.clone()));
-                if *bold {
-                    span = span.font_weight(FontWeight::BOLD);
+            RenderInline::Text { .. } => {
+                if let Some(span) = text_span(inline, pal, mono) {
+                    row = row.child(span);
                 }
-                if *italic {
-                    span = span.italic();
-                }
-                if *code {
-                    span = span
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(pal.bg_hover)
-                        .font_family(mono.clone())
-                        .text_size(px(12.0))
-                        .text_color(code_text_color(pal.dark));
-                }
-                if let Some(href) = link {
-                    span = span
-                        .text_color(pal.accent)
-                        .underline()
-                        .child(format!(" ({href})"));
-                }
-                row = row.child(span);
             }
             RenderInline::Mention { display, .. } => {
                 row = row.child(
@@ -355,6 +376,46 @@ fn render_inlines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marked(strike: bool, underline: bool) -> RenderInline {
+        RenderInline::Text {
+            text: "Retired endpoint".to_owned(),
+            bold: false,
+            italic: false,
+            code: false,
+            strike,
+            underline,
+            link: None,
+        }
+    }
+
+    /// Whether the span for `inline` is drawn struck through and underlined.
+    fn decorations(inline: &RenderInline) -> (bool, bool) {
+        let mono = SharedString::from("Mono");
+        let mut span = text_span(inline, &Palette::light(), &mono).unwrap();
+        let style = span.text_style();
+        (style.strikethrough.is_some(), style.underline.is_some())
+    }
+
+    #[test]
+    fn strike_and_underline_marks_are_drawn_as_lines() {
+        assert_eq!(decorations(&marked(true, true)), (true, true), "both marks");
+        assert_eq!(
+            decorations(&marked(true, false)),
+            (true, false),
+            "strike only"
+        );
+        assert_eq!(
+            decorations(&marked(false, true)),
+            (false, true),
+            "underline only"
+        );
+        assert_eq!(
+            decorations(&marked(false, false)),
+            (false, false),
+            "plain text"
+        );
+    }
 
     #[test]
     fn ordered_list_labels_count_up_from_the_start() {
