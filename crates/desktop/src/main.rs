@@ -14,11 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
 
-fn default_db_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rusty-jira")
-        .join("cache.db")
+/// The cache database's path inside the platform's local data directory, or `None` when
+/// that directory is unknown. The current directory is never used instead: it may be shared
+/// or synced, and the cache holds issue data.
+fn cache_db_path(data_local_dir: Option<PathBuf>) -> Option<PathBuf> {
+    data_local_dir.map(|dir| dir.join("rusty-jira").join("cache.db"))
 }
 
 /// The Wayland app id and X11 `WM_CLASS` of the window, which desktops use to group it and find
@@ -62,7 +62,13 @@ fn main() {
     };
     let tokio_handle = tokio_rt.handle().clone();
 
-    let db_path = default_db_path();
+    let Some(db_path) = cache_db_path(dirs::data_local_dir()) else {
+        error!(
+            "no local data directory was found (on Linux, set HOME or XDG_DATA_HOME); \
+             Rusty Jira will not keep its cache anywhere else"
+        );
+        std::process::exit(1);
+    };
     info!(path = %db_path.display(), "opening SQLite FTS5 cache database");
     let storage = match SqliteStorage::open_file(&db_path) {
         Ok(s) => s,
@@ -138,6 +144,22 @@ mod tests {
             options().app_id.as_deref(),
             Some("io.github.bovinemagnet.RustyJira")
         );
+    }
+
+    /// The cache lives in the app's folder in the local data directory.
+    #[test]
+    fn the_cache_is_kept_in_the_local_data_directory() {
+        assert_eq!(
+            cache_db_path(Some(PathBuf::from("/home/user/.local/share"))),
+            Some(PathBuf::from("/home/user/.local/share/rusty-jira/cache.db"))
+        );
+    }
+
+    /// Without a local data directory there is nowhere private to keep the cache, so there is
+    /// no path: the current directory is never used instead.
+    #[test]
+    fn without_a_local_data_directory_there_is_no_cache_path() {
+        assert_eq!(cache_db_path(None), None);
     }
 
     /// The packaging directory at the repository root.

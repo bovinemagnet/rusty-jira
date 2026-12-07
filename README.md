@@ -35,6 +35,15 @@ cargo fmt --check
 cargo clippy --workspace --all-targets
 ```
 
+## Local data
+
+Rusty Jira keeps a SQLite cache, `cache.db`, in a `rusty-jira` folder in the platform's local data directory (for example `~/.local/share/rusty-jira` on Linux). If that directory cannot be found, the app exits with an error rather than keeping the cache anywhere else. API tokens are never stored there; they live in the operating system's credential store.
+
+- **The cache is not encrypted yet** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)).
+- The default cache policy is `MetadataOnly`: projects and issue details such as summary, status and assignee, without descriptions, comments or custom fields. Choosing `FullSelectedProjects` in Settings stores descriptions, comments and their search index on disk unencrypted. Sites that already had a policy keep it.
+- On Linux and macOS the folder is readable only by your user account (`0700`) and the database files only by you (`0600`).
+- Deleted content is overwritten (`secure_delete`), and temporary tables stay in memory. Signing out, or lowering the cache policy, also rebuilds the database file and empties its write-ahead log, so purged content does not stay on disk.
+
 ## Packaging
 
 The app id `io.github.bovinemagnet.RustyJira` names the window (Wayland app id and X11 `WM_CLASS`) and the files below, so desktops match the window to its entry and icon.

@@ -37,17 +37,30 @@ pub struct RawSearchMatch {
 #[derive(Clone)]
 pub struct SqliteStorage {
     conn: Arc<Mutex<Connection>>,
+    /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
+    file_backed: bool,
 }
 
 impl SqliteStorage {
+    /// Opens (creating if needed) the cache database at `path`. On Unix the directory that
+    /// holds it is made readable only by the user (0700) and the database and its `-wal` and
+    /// `-shm` files only by the user (0600), tightening them if they already exist.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, JiraError> {
-        if let Some(parent) = path.as_ref().parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| JiraError::Storage(format!("create db dir: {e}")))?;
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_private_dir(parent)?;
         }
+        // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
+        create_private_file(path)?;
         let conn = Connection::open(path)
             .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?;
-        Self::initialize(conn, true)
+        let storage = Self::initialize(conn, true)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut companion = path.as_os_str().to_owned();
+            companion.push(suffix);
+            restrict_existing_file(Path::new(&companion))?;
+        }
+        Ok(storage)
     }
 
     pub fn open_in_memory() -> Result<Self, JiraError> {
@@ -56,12 +69,18 @@ impl SqliteStorage {
         Self::initialize(conn, false)
     }
 
-    fn initialize(conn: Connection, enable_wal: bool) -> Result<Self, JiraError> {
+    fn initialize(conn: Connection, file_backed: bool) -> Result<Self, JiraError> {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| JiraError::Storage(format!("enable foreign_keys: {e}")))?;
         conn.pragma_update(None, "busy_timeout", 5000_i64)
             .map_err(|e| JiraError::Storage(format!("set busy_timeout: {e}")))?;
-        if enable_wal {
+        // Deleted content is overwritten with zeros rather than left in free space, and
+        // temporary tables and indexes stay in memory rather than in temporary files.
+        conn.pragma_update(None, "secure_delete", "ON")
+            .map_err(|e| JiraError::Storage(format!("enable secure_delete: {e}")))?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|e| JiraError::Storage(format!("set temp_store: {e}")))?;
+        if file_backed {
             let _ = conn.pragma_update(None, "journal_mode", "WAL");
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         }
@@ -82,6 +101,7 @@ impl SqliteStorage {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            file_backed,
         })
     }
 
@@ -570,6 +590,8 @@ impl SqliteStorage {
 
     /// Replaces the cached comments for an issue when a full comment scan completes,
     /// ensuring deleted server comments are evicted from both `comments` and `search_fts`.
+    /// Under `MetadataOnly` nothing is stored, but comments cached under a fuller policy
+    /// are still evicted.
     pub fn replace_issue_comments(
         &self,
         tenant: &TenantKey,
@@ -579,9 +601,10 @@ impl SqliteStorage {
         project_key: &ProjectKey,
         comments: &[Comment],
     ) -> Result<(), JiraError> {
-        if policy != CachePolicy::FullSelectedProjects {
+        if policy == CachePolicy::Disabled {
             return Ok(());
         }
+        let stores_comments = policy == CachePolicy::FullSelectedProjects;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
@@ -599,8 +622,10 @@ impl SqliteStorage {
         )
         .map_err(|e| JiraError::Storage(e.to_string()))?;
 
-        for c in comments {
-            upsert_comment_tx(&tx, tenant, issue_key, project_key, c)?;
+        if stores_comments {
+            for c in comments {
+                upsert_comment_tx(&tx, tenant, issue_key, project_key, c)?;
+            }
         }
 
         tx.execute(
@@ -626,14 +651,34 @@ impl SqliteStorage {
         project_key: &ProjectKey,
         comment: &Comment,
     ) -> Result<(), JiraError> {
-        if policy != CachePolicy::FullSelectedProjects {
+        if policy == CachePolicy::Disabled {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
-        upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
+        if policy == CachePolicy::FullSelectedProjects {
+            upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
+        } else {
+            // MetadataOnly stores no comments; evict any copy cached under a fuller policy.
+            delete_search_doc_tx(
+                &tx,
+                tenant,
+                comment.issue_id.as_str(),
+                SearchFieldKind::Comment,
+                comment.id.as_str(),
+            )?;
+            tx.execute(
+                "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND comment_id = ?3",
+                params![
+                    tenant.account_id.as_str(),
+                    tenant.site_id.as_str(),
+                    comment.id.as_str()
+                ],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        }
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -1348,8 +1393,80 @@ impl SqliteStorage {
     // Explicit Sign-Out / Cache Purge (FR-15, PRD Section 12)
     // -------------------------------------------------------------------------
 
+    /// Purges the issue content that `MetadataOnly` does not allow (ADR-004) for the
+    /// given tenant in one transaction: descriptions, custom fields, comments and their
+    /// search entries. Projects, issue metadata (key, summary, status, assignee and so
+    /// on), their key and summary index entries, drafts and sync checkpoints remain.
+    ///
+    /// When it removes anything, the purged content is then scrubbed from the database
+    /// files (see [`Self::scrub_purged_content`]). It runs at every start-up for each
+    /// `MetadataOnly` tenant, and then usually removes nothing and rewrites nothing.
+    pub fn purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+        let content_kinds = params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            SearchFieldKind::Description.as_str(),
+            SearchFieldKind::Comment.as_str(),
+        ];
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT doc_id, extracted_text FROM search_documents
+                     WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
+                )
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let docs: Vec<(i64, String)> = stmt
+                .query_map(content_kinds, |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| JiraError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            for (doc_id, text) in docs {
+                tx.execute(
+                    "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+                    params![doc_id, text],
+                )
+                .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
+            }
+        }
+        let mut removed = tx
+            .execute(
+                "DELETE FROM search_documents
+                 WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
+                content_kinds,
+            )
+            .map_err(|e| JiraError::Storage(format!("purge search_documents: {e}")))?;
+        removed += tx
+            .execute(
+                "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(format!("purge comments: {e}")))?;
+        // Only issues that still hold content count as removed.
+        removed += tx
+            .execute(
+                "UPDATE issues SET description_adf_json = NULL, custom_fields_json = '{}'
+                 WHERE account_id = ?1 AND site_id = ?2
+                   AND (description_adf_json IS NOT NULL OR custom_fields_json != '{}')",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(format!("purge issue content: {e}")))?;
+
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
+        if removed > 0 {
+            self.scrub_purged_content(&conn)?;
+        }
+        Ok(())
+    }
+
     /// Purges all cached issues, comments, FTS5 entries, drafts, sync checkpoints,
-    /// and optionally the account/site record itself for the given tenant.
+    /// and optionally the account/site record itself for the given tenant. When it removes
+    /// anything, the purged content is then scrubbed from the database files (see
+    /// [`Self::scrub_purged_content`]).
     pub fn purge_tenant(
         &self,
         tenant: &TenantKey,
@@ -1384,6 +1501,7 @@ impl SqliteStorage {
             }
         }
 
+        let mut removed = 0;
         for table in [
             "search_documents",
             "comments",
@@ -1394,29 +1512,120 @@ impl SqliteStorage {
             "favourite_issues",
             "recent_issues",
         ] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-            )
-            .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
-        }
-
-        if remove_account_record {
-            for table in ["saved_views", "preferences", "accounts_sites"] {
-                tx.execute(
+            removed += tx
+                .execute(
                     &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
                     params![tenant.account_id.as_str(), tenant.site_id.as_str()],
                 )
                 .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
+        }
+
+        if remove_account_record {
+            for table in ["saved_views", "preferences", "accounts_sites"] {
+                removed += tx
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+                        params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                    )
+                    .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
             }
         }
 
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        // Reclaim freed pages / optimize FTS5 structures
-        let _ = conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", []);
+        if removed > 0 {
+            self.scrub_purged_content(&conn)?;
+        }
         Ok(())
     }
+
+    /// Removes committed, purged content from the database files. The FTS5 index is merged
+    /// first, because its `delete` command only records tombstones and the purged terms stay
+    /// in older index segments until a merge. A file database then has its WAL checkpointed
+    /// and truncated, so older page images go, and is rebuilt with `VACUUM`, so no free page
+    /// keeps a copy; a last checkpoint truncates the WAL that `VACUUM` wrote. `secure_delete`
+    /// already zeroes freed space, so this covers what it cannot reach.
+    ///
+    /// `VACUUM` rewrites the whole database, every tenant's rows included (unchanged), so it
+    /// costs time in proportion to the cache's size. Purges are explicit user actions
+    /// (sign-out, lowering the cache policy) or remove content left by an earlier version,
+    /// and run this only when they removed something.
+    fn scrub_purged_content(&self, conn: &Connection) -> Result<(), JiraError> {
+        conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
+            .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
+        if self.file_backed {
+            checkpoint_and_truncate_wal(conn)?;
+            conn.execute_batch("VACUUM")
+                .map_err(|e| JiraError::Storage(format!("vacuum: {e}")))?;
+            checkpoint_and_truncate_wal(conn)?;
+        }
+        Ok(())
+    }
+}
+
+/// Copies every WAL frame into the database and truncates the WAL to zero bytes.
+fn checkpoint_and_truncate_wal(conn: &Connection) -> Result<(), JiraError> {
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(|e| JiraError::Storage(format!("checkpoint WAL: {e}")))?;
+    if busy != 0 {
+        return Err(JiraError::Storage(
+            "checkpoint WAL: the database is busy".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Creates `dir` and any missing parents and, on Unix, makes `dir` readable only by the
+/// user (0700), tightening it if it already existed.
+fn create_private_dir(dir: &Path) -> Result<(), JiraError> {
+    let create_err = |e: std::io::Error| JiraError::Storage(format!("create db dir: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(create_err)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| JiraError::Storage(format!("restrict db dir: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(create_err)?;
+    Ok(())
+}
+
+/// Creates `path` if it does not exist without truncating it and, on Unix, makes it
+/// readable and writable only by the user (0600).
+fn create_private_file(path: &Path) -> Result<(), JiraError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map_err(|e| JiraError::Storage(format!("create db file: {e}")))?;
+    restrict_existing_file(path)
+}
+
+/// On Unix, makes `path` readable and writable only by the user (0600) if it exists.
+fn restrict_existing_file(path: &Path) -> Result<(), JiraError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(JiraError::Storage(format!("restrict db file: {e}")));
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -1430,9 +1639,10 @@ fn upsert_issue_tx(
     issue: &Issue,
 ) -> Result<(), JiraError> {
     // Every full-content fetch requests `description`, so under FullSelectedProjects a
-    // missing description means it was cleared on the server. Other policies withhold it,
-    // so the cached value is left untouched.
-    let stores_description = policy == CachePolicy::FullSelectedProjects;
+    // missing description means it was cleared on the server. Other policies never keep
+    // issue content (ADR-004), so any description or custom fields cached under a fuller
+    // policy are dropped rather than preserved.
+    let stores_content = policy == CachePolicy::FullSelectedProjects;
     let description_json = match policy {
         CachePolicy::FullSelectedProjects => issue
             .description_adf
@@ -1467,8 +1677,12 @@ fn upsert_issue_tx(
         serde_json::to_string(&issue.labels).map_err(|e| JiraError::Storage(e.to_string()))?;
     let fix_versions_json = serde_json::to_string(&issue.fix_versions)
         .map_err(|e| JiraError::Storage(e.to_string()))?;
-    let custom_fields_json = serde_json::to_string(&issue.custom_fields)
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let custom_fields_json = if stores_content {
+        serde_json::to_string(&issue.custom_fields)
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+    } else {
+        "{}".to_owned()
+    };
     let links_json =
         serde_json::to_string(&issue.links).map_err(|e| JiraError::Storage(e.to_string()))?;
     let capabilities_json = serde_json::to_string(&issue.capabilities)
@@ -1493,10 +1707,7 @@ fn upsert_issue_tx(
             project_id = excluded.project_id,
             project_key = excluded.project_key,
             summary = excluded.summary,
-            description_adf_json = CASE WHEN ?28
-                THEN excluded.description_adf_json
-                ELSE COALESCE(excluded.description_adf_json, issues.description_adf_json)
-            END,
+            description_adf_json = excluded.description_adf_json,
             status_id = excluded.status_id,
             status_name = excluded.status_name,
             status_category = excluded.status_category,
@@ -1543,7 +1754,6 @@ fn upsert_issue_tx(
             issue.comment_count as i64,
             capabilities_json,
             fix_versions_json,
-            stores_description,
         ],
     )
     .map_err(|e| JiraError::Storage(format!("upsert issue {}: {e}", issue.key)))?;
@@ -1575,36 +1785,39 @@ fn upsert_issue_tx(
         &issue.summary,
     )?;
 
-    if stores_description {
-        let extracted = issue
+    let extracted = if stores_content {
+        issue
             .description_adf
             .as_ref()
             .and_then(|desc_val| AdfDocument::from_value(desc_val.clone()).ok())
             .map(|doc| doc.extract_plain_text())
-            .unwrap_or_default();
-        if extracted.is_empty() {
-            // The stored description no longer has text; drop any stale index entry.
-            delete_search_doc_tx(
-                tx,
-                tenant,
-                issue.id.as_str(),
-                SearchFieldKind::Description,
-                issue.id.as_str(),
-            )?;
-        } else {
-            upsert_search_doc_tx(
-                tx,
-                tenant,
-                issue.id.as_str(),
-                issue.key.as_str(),
-                issue.project_key.as_str(),
-                SearchFieldKind::Description,
-                issue.id.as_str(),
-                None,
-                &updated_str,
-                &extracted,
-            )?;
-        }
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if extracted.is_empty() {
+        // No description text is stored (cleared on the server or withheld by policy);
+        // drop any stale index entry.
+        delete_search_doc_tx(
+            tx,
+            tenant,
+            issue.id.as_str(),
+            SearchFieldKind::Description,
+            issue.id.as_str(),
+        )?;
+    } else {
+        upsert_search_doc_tx(
+            tx,
+            tenant,
+            issue.id.as_str(),
+            issue.key.as_str(),
+            issue.project_key.as_str(),
+            SearchFieldKind::Description,
+            issue.id.as_str(),
+            None,
+            &updated_str,
+            &extracted,
+        )?;
     }
 
     Ok(())

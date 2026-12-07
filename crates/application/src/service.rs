@@ -83,6 +83,12 @@ impl WorkspaceService {
         let demo_identity = demo_gateway.myself().await?;
         let demo_site = Self::demo_site(&storage);
         storage.upsert_account_site(&demo_site)?;
+        // Content cached before MetadataOnly held to ADR-004 must not outlive an upgrade.
+        for site in storage.list_account_sites()? {
+            if site.cache_config.policy == CachePolicy::MetadataOnly {
+                storage.purge_issue_content(&site.tenant_key())?;
+            }
+        }
 
         let service = Self {
             storage,
@@ -309,7 +315,17 @@ impl WorkspaceService {
             cache_config,
             created_at: Utc::now(),
         };
+        let previous_policy = self
+            .storage
+            .list_account_sites()?
+            .into_iter()
+            .find(|s| s.tenant_key() == tenant)
+            .map(|s| s.cache_config.policy);
         self.storage.upsert_account_site(&site)?;
+        // Reconnecting a cached site with another policy must not keep what it disallows.
+        if previous_policy.is_some_and(|p| p != site.cache_config.policy) {
+            self.purge_content_disallowed_by(&tenant, site.cache_config.policy)?;
+        }
 
         let gateway: Arc<dyn JiraGateway> = Arc::new(client);
         {
@@ -421,10 +437,23 @@ impl WorkspaceService {
             self.storage.upsert_account_site(&s.site)?;
             s.site.tenant_key()
         };
-        if config.policy == CachePolicy::Disabled {
-            self.storage.purge_tenant(&tenant, false)?;
+        self.purge_content_disallowed_by(&tenant, config.policy)
+    }
+
+    /// Purges the cached content that `policy` does not allow (ADR-004): everything for
+    /// `Disabled`; descriptions, custom fields, comments and their search entries for
+    /// `MetadataOnly`; nothing for `FullSelectedProjects`. Idempotent, so it runs whenever
+    /// a tenant's policy is set, which covers every move to a lower policy.
+    fn purge_content_disallowed_by(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+    ) -> Result<(), JiraError> {
+        match policy {
+            CachePolicy::Disabled => self.storage.purge_tenant(tenant, false),
+            CachePolicy::MetadataOnly => self.storage.purge_issue_content(tenant),
+            CachePolicy::FullSelectedProjects => Ok(()),
         }
-        Ok(())
     }
 
     /// Clears OS credentials, local cache, FTS5 index, and drafts for the active site (FR-15).
@@ -1426,6 +1455,7 @@ mod tests {
     #[tokio::test]
     async fn full_mvp_workflow_browse_edit_transition_comment_search_offline() {
         let storage = SqliteStorage::open_in_memory().expect("db");
+        store_full_content_demo_site(&storage);
         let creds = Arc::new(InMemoryCredentialStore::new());
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
@@ -1666,8 +1696,53 @@ mod tests {
         (svc, storage, creds)
     }
 
+    fn full_content_config() -> CacheConfig {
+        CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..CacheConfig::default()
+        }
+    }
+
+    /// Stores the demo site with `FullSelectedProjects` before bootstrap, as an install that
+    /// chose it would have, so the seeded demo caches descriptions, comments and their
+    /// search entries.
+    fn store_full_content_demo_site(storage: &SqliteStorage) {
+        let mut site = WorkspaceService::demo_site(storage);
+        site.cache_config = full_content_config();
+        storage
+            .upsert_account_site(&site)
+            .expect("full-content demo site");
+    }
+
+    /// A demo workspace whose stored cache policy is `FullSelectedProjects`.
+    async fn full_content_demo_service() -> (
+        WorkspaceService,
+        SqliteStorage,
+        Arc<InMemoryCredentialStore>,
+    ) {
+        let storage = SqliteStorage::open_in_memory().expect("db");
+        store_full_content_demo_site(&storage);
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds.clone())
+            .await
+            .expect("bootstrap");
+        (svc, storage, creds)
+    }
+
     async fn connect_live(
         server: &MockServer,
+    ) -> (
+        WorkspaceService,
+        SqliteStorage,
+        Arc<InMemoryCredentialStore>,
+        TenantKey,
+    ) {
+        connect_live_with(server, CacheConfig::default()).await
+    }
+
+    async fn connect_live_with(
+        server: &MockServer,
+        cache_config: CacheConfig,
     ) -> (
         WorkspaceService,
         SqliteStorage,
@@ -1680,7 +1755,7 @@ mod tests {
                 &server.uri(),
                 "dev@example.com",
                 SecretToken::new("test-token"),
-                CacheConfig::default(),
+                cache_config,
             )
             .await
             .expect("connect");
@@ -2555,6 +2630,359 @@ mod tests {
                 other => panic!("a disabled cache must not be listed: {other:?}"),
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Lowering the cache policy purges what it no longer allows (issue #17)
+    // ---------------------------------------------------------------------
+
+    /// Issue content cached for `tenant`: (descriptions, custom field maps, comments,
+    /// description and comment search entries).
+    fn cached_content(storage: &SqliteStorage, tenant: &TenantKey) -> (usize, usize, usize, usize) {
+        let issues = storage
+            .list_issues(tenant, None, None, 10_000, 0)
+            .expect("issues");
+        let comments: usize = issues
+            .iter()
+            .map(|i| {
+                storage
+                    .list_comments(tenant, &i.id)
+                    .expect("comments")
+                    .len()
+            })
+            .sum();
+        // An empty needle matches every search entry of the requested kind.
+        let docs: usize = [SearchFieldKind::Description, SearchFieldKind::Comment]
+            .into_iter()
+            .map(|kind| {
+                let filter = SearchFilter {
+                    field_kind: Some(kind),
+                    ..SearchFilter::default()
+                };
+                storage
+                    .search_literal(tenant, "", &filter, 100_000)
+                    .expect("search entries")
+                    .len()
+            })
+            .sum();
+        (
+            issues
+                .iter()
+                .filter(|i| i.description_adf.is_some())
+                .count(),
+            issues
+                .iter()
+                .filter(|i| !i.custom_fields.is_empty())
+                .count(),
+            comments,
+            docs,
+        )
+    }
+
+    /// Gives the demo tenant a cached custom field and copies one issue with its
+    /// description, custom field and comments into a second tenant.
+    async fn seed_content_in_two_tenants(
+        svc: &WorkspaceService,
+        storage: &SqliteStorage,
+    ) -> TenantKey {
+        let demo = svc.active_tenant().await;
+        let mut issue = storage
+            .get_issue_by_key(&demo, &IssueKey::new("ARCH-124"))
+            .expect("read")
+            .expect("seeded issue");
+        assert!(
+            issue.description_adf.is_some(),
+            "demo issue has a description"
+        );
+        issue
+            .custom_fields
+            .insert("customfield_10050".into(), json!({ "value": "Platform" }));
+        let comments = storage.list_comments(&demo, &issue.id).expect("comments");
+        assert!(!comments.is_empty(), "demo issue has comments");
+        let full = CachePolicy::FullSelectedProjects;
+        storage
+            .upsert_issues(&demo, full, std::slice::from_ref(&issue))
+            .expect("demo custom field");
+
+        let other = live_site_record("https://other.example.net");
+        storage.upsert_account_site(&other).expect("other site");
+        let other = other.tenant_key();
+        storage
+            .upsert_issues(&other, full, std::slice::from_ref(&issue))
+            .expect("other issue");
+        storage
+            .replace_issue_comments(
+                &other,
+                full,
+                &issue.id,
+                &issue.key,
+                &issue.project_key,
+                &comments,
+            )
+            .expect("other comments");
+        other
+    }
+
+    #[tokio::test]
+    async fn downgrading_to_metadata_only_purges_content_but_keeps_metadata() {
+        let (svc, storage, _) = full_content_demo_service().await;
+        let other = seed_content_in_two_tenants(&svc, &storage).await;
+        let demo = svc.active_tenant().await;
+        let before = cached_content(&storage, &demo);
+        assert!(before.0 > 0 && before.1 > 0 && before.2 > 0 && before.3 > 0);
+        let other_before = cached_content(&storage, &other);
+        let issues_before = all_cached(&svc).await;
+        let projects_before = storage.list_projects(&demo).expect("projects");
+
+        svc.update_cache_config(CacheConfig {
+            policy: CachePolicy::MetadataOnly,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("downgrade");
+
+        assert_eq!(
+            cached_content(&storage, &demo),
+            (0, 0, 0, 0),
+            "descriptions, custom fields, comments and their search entries must be purged"
+        );
+        let issues_after = all_cached(&svc).await;
+        assert_eq!(key_set(&issues_after), key_set(&issues_before));
+        let arch_124 = |issues: &[Issue]| {
+            issues
+                .iter()
+                .find(|i| i.key.as_str() == "ARCH-124")
+                .cloned()
+                .expect("ARCH-124 cached")
+        };
+        let (kept, was) = (arch_124(&issues_after), arch_124(&issues_before));
+        assert_eq!(kept.summary, was.summary);
+        assert_eq!(kept.status, was.status);
+        assert_eq!(kept.assignee, was.assignee);
+        assert_eq!(kept.comment_count, was.comment_count);
+        assert_eq!(
+            storage.list_projects(&demo).expect("projects"),
+            projects_before
+        );
+        // Summaries stay searchable.
+        let summary_hits = storage
+            .search_literal(&demo, &was.summary, &SearchFilter::default(), 10)
+            .expect("summary search");
+        assert!(summary_hits.iter().any(|m| m.issue_key == was.key));
+
+        assert_eq!(
+            cached_content(&storage, &other),
+            other_before,
+            "another tenant's content must be untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn keeping_or_raising_the_cache_policy_purges_nothing() {
+        let (svc, storage, _) = full_content_demo_service().await;
+        seed_content_in_two_tenants(&svc, &storage).await;
+        let demo = svc.active_tenant().await;
+        let full_content = cached_content(&storage, &demo);
+
+        // Full -> Full (another setting changes) keeps all content.
+        svc.update_cache_config(CacheConfig {
+            max_age_hours: 1,
+            ..full_content_config()
+        })
+        .await
+        .expect("keep full");
+        assert_eq!(cached_content(&storage, &demo), full_content);
+
+        // MetadataOnly -> Full keeps the metadata that remained.
+        svc.update_cache_config(CacheConfig {
+            policy: CachePolicy::MetadataOnly,
+            ..CacheConfig::default()
+        })
+        .await
+        .expect("downgrade");
+        let metadata = all_cached(&svc).await;
+        let projects = storage.list_projects(&demo).expect("projects");
+        svc.update_cache_config(full_content_config())
+            .await
+            .expect("upgrade");
+        assert_eq!(all_cached(&svc).await, metadata);
+        assert_eq!(storage.list_projects(&demo).expect("projects"), projects);
+    }
+
+    #[tokio::test]
+    async fn reconnecting_with_metadata_only_purges_content_cached_under_full() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live_with(&server, full_content_config()).await;
+        let _ = live_baseline(&svc).await;
+        let issue = storage
+            .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .expect("read")
+            .expect("cached live issue");
+        let mut with_content = issue.clone();
+        with_content.description_adf = Some(AdfDocument::from_plain_text("live body").into_value());
+        with_content
+            .custom_fields
+            .insert("customfield_10050".into(), json!(3));
+        storage
+            .upsert_issues(
+                &tenant,
+                CachePolicy::FullSelectedProjects,
+                std::slice::from_ref(&with_content),
+            )
+            .expect("full content");
+        let before = cached_content(&storage, &tenant);
+        assert!(before.0 > 0 && before.1 > 0 && before.3 > 0);
+
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            CacheConfig {
+                policy: CachePolicy::MetadataOnly,
+                ..CacheConfig::default()
+            },
+        )
+        .await
+        .expect("reconnect");
+
+        assert_eq!(cached_content(&storage, &tenant), (0, 0, 0, 0));
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("read")
+                .is_some(),
+            "issue metadata remains"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnecting_with_disabled_purges_once_and_not_on_every_reconnect() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        let _ = live_baseline(&svc).await;
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("read")
+                .is_some()
+        );
+        let disabled = CacheConfig {
+            policy: CachePolicy::Disabled,
+            ..CacheConfig::default()
+        };
+        let uri = server.uri();
+        let reconnect = || {
+            svc.connect_personal_token(
+                &uri,
+                "dev@example.com",
+                SecretToken::new("test-token"),
+                disabled.clone(),
+            )
+        };
+
+        // Full -> Disabled drops the cached issues.
+        reconnect().await.expect("reconnect disabled");
+        assert!(
+            storage
+                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .expect("read")
+                .is_none(),
+            "lowering the policy to Disabled must purge cached issues"
+        );
+
+        // Reconnecting without a policy change leaves the tenant alone.
+        assert!(
+            svc.toggle_favourite_issue(&IssueKey::new(LIVE_KEY))
+                .await
+                .expect("favourite")
+        );
+        reconnect().await.expect("reconnect again");
+        assert_eq!(
+            storage.list_favourite_issues(&tenant).expect("favourites"),
+            vec![IssueKey::new(LIVE_KEY)],
+            "an unchanged policy must not purge on reconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_demo_keeps_no_issue_content_and_offers_metadata_only_to_new_sites() {
+        // Settings connects a new site with the active site's policy, so a fresh demo
+        // must carry the MetadataOnly default (#16).
+        let (svc, storage, _) = demo_service().await;
+        let snap = svc.connection_snapshot().await;
+        assert!(snap.is_demo);
+        assert_eq!(snap.site.cache_config.policy, CachePolicy::MetadataOnly);
+        assert_eq!(cached_content(&storage, &demo_tenant()), (0, 0, 0, 0));
+        assert!(
+            !storage
+                .list_issues(&demo_tenant(), None, None, 10_000, 0)
+                .expect("issues")
+                .is_empty(),
+            "issue metadata is still cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_only_demo_still_shows_descriptions_and_comments_online() {
+        let (svc, _, _) = demo_service().await;
+        let detail = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("detail");
+        assert!(detail.issue.description_adf.is_some(), "description");
+        assert!(!detail.comments.is_empty(), "comments");
+    }
+
+    #[tokio::test]
+    async fn a_stored_full_content_demo_policy_is_kept_on_bootstrap() {
+        let (svc, storage, _) = full_content_demo_service().await;
+        assert_eq!(
+            svc.connection_snapshot().await.site.cache_config,
+            full_content_config()
+        );
+        let (descriptions, _, comments, docs) = cached_content(&storage, &demo_tenant());
+        assert!(descriptions > 0 && comments > 0 && docs > 0);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_purges_content_left_in_a_metadata_only_tenant() {
+        // Content cached before MetadataOnly kept no issue content must not survive.
+        let (svc, storage, _) = full_content_demo_service().await;
+        let other = seed_content_in_two_tenants(&svc, &storage).await;
+        let mut site = storage
+            .list_account_sites()
+            .expect("sites")
+            .into_iter()
+            .find(|s| s.tenant_key() == other)
+            .expect("other site");
+        site.cache_config.policy = CachePolicy::MetadataOnly;
+        storage
+            .upsert_account_site(&site)
+            .expect("metadata-only site");
+        let demo = svc.active_tenant().await;
+        let demo_before = cached_content(&storage, &demo);
+        assert_ne!(cached_content(&storage, &other), (0, 0, 0, 0));
+
+        let _again =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
+                .await
+                .expect("second bootstrap");
+
+        assert_eq!(cached_content(&storage, &other), (0, 0, 0, 0));
+        assert!(
+            storage
+                .get_issue_by_key(&other, &IssueKey::new("ARCH-124"))
+                .expect("read")
+                .is_some(),
+            "issue metadata remains"
+        );
+        assert_eq!(
+            cached_content(&storage, &demo),
+            demo_before,
+            "a FullSelectedProjects tenant keeps its content"
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -3942,7 +4370,7 @@ mod tests {
     async fn seeded_demo_data_survives_connecting_to_a_live_site() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         let before = demo_content(&storage);
         assert!(!before.projects.is_empty());
         assert!(!before.issues.is_empty());
@@ -4038,7 +4466,7 @@ mod tests {
     async fn demo_edits_survive_switching_within_a_session() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
-        let (svc, storage, _) = demo_service().await;
+        let (svc, storage, _) = full_content_demo_service().await;
         let key = IssueKey::new("ARCH-124");
         let issue = svc.load_issue_detail(&key).await.expect("detail").issue;
         svc.add_comment(&issue, "Demo note that must survive switching")
