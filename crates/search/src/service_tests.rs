@@ -194,10 +194,17 @@ impl JiraGateway for RecordingGateway {
     async fn add_comment(&self, _id: &str, _body: serde_json::Value) -> Result<Comment, JiraError> {
         unused()
     }
-    async fn changelog(&self, _id: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+    async fn changelog(&self, _id: &str) -> Result<IssueHistory, JiraError> {
         unused()
     }
     async fn assignable_users(
+        &self,
+        _key: &ProjectKey,
+        _query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        unused()
+    }
+    async fn search_assignable_users(
         &self,
         _key: &ProjectKey,
         _query: Option<&str>,
