@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
@@ -439,6 +439,72 @@ impl Drop for Armed<'_> {
     }
 }
 
+/// How many writes may wait for the writer thread before a caller waits to queue one.
+const WRITE_QUEUE: usize = 64;
+
+/// Work for the writer thread, run with the writer connection.
+type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// The dedicated thread, `rusty-jira-db-writer`, that runs async writes (ADR-011), one at a
+/// time in the order they were queued.
+///
+/// It runs each job with the writer connection, which it shares with the synchronous write
+/// methods through its mutex until those move to [`SqliteStorage::write`]. Either way one
+/// connection does every write, so writes never interleave or meet `SQLITE_BUSY` from each
+/// other. A job that panics stops the thread; later writes then fail.
+struct Writer {
+    /// The queue's only sender. Dropping it lets the thread finish the queued jobs and stop.
+    jobs: Option<mpsc::Sender<WriteJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    fn start(conn: Arc<Mutex<Connection>>) -> Result<Self, JiraError> {
+        let (jobs, mut queue) = mpsc::channel::<WriteJob>(WRITE_QUEUE);
+        let thread = std::thread::Builder::new()
+            .name("rusty-jira-db-writer".to_owned())
+            .spawn(move || {
+                while let Some(job) = queue.blocking_recv() {
+                    // A poisoned connection stops the writer, as it stops synchronous writes.
+                    let Ok(mut conn) = conn.lock() else {
+                        break;
+                    };
+                    job(&mut conn);
+                }
+            })
+            .map_err(|e| JiraError::Storage(format!("start the database writer: {e}")))?;
+        Ok(Self {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        })
+    }
+
+    /// Queues `job`, waiting without a thread while the queue is full.
+    async fn queue(&self, job: WriteJob) -> Result<(), JiraError> {
+        let jobs = self.jobs.as_ref().ok_or_else(writer_stopped)?;
+        jobs.send(job).await.map_err(|_| writer_stopped())
+    }
+}
+
+impl Drop for Writer {
+    /// Closes the queue and waits for the thread to finish the queued jobs and stop, so the
+    /// writer connection is no longer in use when the storage closes it. A job that drops the
+    /// last handle runs on the thread itself, which then stops once that job ends.
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            // A thread that panicked has stopped all the same.
+            let _ = thread.join();
+        }
+    }
+}
+
+fn writer_stopped() -> JiraError {
+    JiraError::Storage("the database writer has stopped".to_owned())
+}
+
 /// A connection checked out of a [`ReadPool`]. It goes back to the pool when dropped, even
 /// if the read panicked.
 struct PooledReader<'a> {
@@ -473,6 +539,9 @@ pub struct SqliteStorage {
 
 /// What every clone of a [`SqliteStorage`] shares.
 struct StorageInner {
+    /// The thread that runs async writes. Declared first, so that it is stopped and joined
+    /// before the connections close and the instance lock is released.
+    writer: Writer,
     /// The connection that writes, and reads that are part of a write.
     conn: Arc<Mutex<Connection>>,
     /// The read-only connections that reads use.
@@ -530,9 +599,11 @@ impl SqliteStorage {
         let mut conn = location.open_connection()?;
         migrate(&mut conn)?;
         let readers = ReadPool::open(&location)?;
+        let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
             inner: Arc::new(StorageInner {
-                conn: Arc::new(Mutex::new(conn)),
+                writer: Writer::start(Arc::clone(&conn))?,
+                conn,
                 readers,
                 location,
                 _instance_lock: instance_lock,
@@ -597,6 +668,30 @@ impl SqliteStorage {
                 "the read stopped before it finished".to_owned(),
             ))
         })
+    }
+
+    /// Runs `write` on the writer thread, in one `BEGIN IMMEDIATE` transaction that commits
+    /// if it succeeds and rolls back if it fails, without holding an async worker (ADR-011).
+    ///
+    /// Writes run one at a time, in the order they were queued. While the queue is full the
+    /// caller waits, without a thread, to queue this one. Once queued, a write is never
+    /// cancelled: if the returned future is dropped, the write still runs and its result is
+    /// dropped. If the writer thread has stopped, the write fails with
+    /// [`JiraError::Storage`].
+    pub async fn write<T, F>(&self, write: F) -> Result<T, JiraError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, JiraError> + Send + 'static,
+    {
+        let (reply, answer) = oneshot::channel();
+        self.inner
+            .writer
+            .queue(Box::new(move |conn: &mut Connection| {
+                // A caller that has gone no longer wants the result.
+                let _ = reply.send(write_in_transaction(conn, write));
+            }))
+            .await?;
+        answer.await.map_err(|_| writer_stopped())?
     }
 
     // -------------------------------------------------------------------------
@@ -2563,6 +2658,20 @@ fn read_in_transaction<T>(
 
 fn read_err(e: rusqlite::Error) -> JiraError {
     JiraError::Storage(format!("read: {e}"))
+}
+
+/// Runs `write` in one transaction begun with `BEGIN IMMEDIATE` (see [`begin_write`]),
+/// committed if it succeeds and rolled back if it fails.
+fn write_in_transaction<T>(
+    conn: &mut Connection,
+    write: impl FnOnce(&Transaction<'_>) -> Result<T, JiraError>,
+) -> Result<T, JiraError> {
+    let tx = begin_write(conn).map_err(|e| JiraError::Storage(format!("begin write: {e}")))?;
+    // On an error the transaction is dropped, which rolls it back.
+    let out = write(&tx)?;
+    tx.commit()
+        .map_err(|e| JiraError::Storage(format!("commit write: {e}")))?;
+    Ok(out)
 }
 
 /// Begins a transaction that writes with `BEGIN IMMEDIATE` (ADR-011), so it takes the write

@@ -4604,3 +4604,305 @@ fn sync_and_async_reads_share_the_pool_without_deadlock() {
         assert!(!gate.gave_up());
     });
 }
+
+// -----------------------------------------------------------------------------
+// Async writes (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// A file storage with a `write_log` table that test writes append to.
+fn file_storage_with_write_log(dir: &tempfile::TempDir) -> SqliteStorage {
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    storage
+        .lock_conn()
+        .expect("lock")
+        .execute_batch("CREATE TABLE write_log (n INTEGER NOT NULL, part TEXT NOT NULL)")
+        .expect("create write_log");
+    storage
+}
+
+fn log_write(tx: &Transaction<'_>, n: i64, part: &str) -> Result<(), JiraError> {
+    tx.execute(
+        "INSERT INTO write_log (n, part) VALUES (?1, ?2)",
+        params![n, part],
+    )
+    .map(|_| ())
+    .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+fn write_log(storage: &SqliteStorage) -> Vec<(i64, String)> {
+    storage
+        .with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT n, part FROM write_log ORDER BY rowid")
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| JiraError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| JiraError::Storage(e.to_string()))
+        })
+        .expect("read write_log")
+}
+
+/// A write that waits at `gate`, then logs `n`.
+fn gated_write(
+    storage: &SqliteStorage,
+    gate: &Arc<Gate>,
+    n: i64,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), JiraError>>>> {
+    let gate = Arc::clone(gate);
+    let storage = storage.clone();
+    Box::pin(async move {
+        storage
+            .write(move |tx| {
+                gate.pass();
+                log_write(tx, n, "only")
+            })
+            .await
+    })
+}
+
+#[test]
+fn writes_queued_together_run_in_order_each_in_one_transaction_without_busy_errors() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = file_storage_with_write_log(&dir);
+        // Any lock contention between writes would fail at once rather than wait.
+        storage
+            .lock_conn()
+            .expect("lock")
+            .pragma_update(None, "busy_timeout", 0_i64)
+            .expect("no busy timeout");
+        let gate = Gate::new();
+
+        let mut first = gated_write(&storage, &gate, 0);
+        assert!(
+            poll_once(&mut first).await.is_pending(),
+            "a write waits for the writer without holding the runtime's thread"
+        );
+        gate.arrivals(1).await;
+
+        // Queued one after another while the first holds the writer. Write 7 fails half-way.
+        let mut queued = Vec::new();
+        for n in 1..=20_i64 {
+            let mut write = Box::pin(storage.write(move |tx| {
+                log_write(tx, n, "first half")?;
+                if n == 7 {
+                    return Err(JiraError::Storage("write 7 fails".to_owned()));
+                }
+                log_write(tx, n, "second half")?;
+                Ok(n)
+            }));
+            assert!(poll_once(&mut write).await.is_pending(), "write {n} queues");
+            queued.push(write);
+        }
+        let other_task = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
+            .await
+            .expect("the runtime runs other tasks while a write is held");
+        assert_eq!(other_task.expect("task"), 8);
+        // A sync write meanwhile waits for the writer connection rather than failing busy.
+        let sync_write = in_background(&storage, |s| {
+            s.upsert_account_site(&site("acc-sync", "sync.example.net"))
+        });
+
+        gate.open();
+        first.await.expect("first write");
+        for (n, write) in (1..=20_i64).zip(queued) {
+            let result = write.await;
+            if n == 7 {
+                assert!(
+                    matches!(&result, Err(JiraError::Storage(m)) if m == "write 7 fails"),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.expect("queued write"), n);
+            }
+        }
+        sync_write
+            .recv_timeout(HANG_GUARD)
+            .expect("the sync write ends")
+            .expect("the sync write is not refused as busy");
+
+        let mut expected = vec![(0, "only".to_owned())];
+        for n in (1..=20).filter(|n| *n != 7) {
+            expected.push((n, "first half".to_owned()));
+            expected.push((n, "second half".to_owned()));
+        }
+        assert_eq!(
+            write_log(&storage),
+            expected,
+            "the writes ran in the order queued, and the failed one left nothing"
+        );
+        assert!(!gate.gave_up());
+    });
+}
+
+#[test]
+fn a_write_queued_after_a_sign_out_purge_is_refused() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = file_storage_with_write_log(&dir);
+        let t = tenant(&storage, "acc", "site");
+        let gate = Gate::new();
+
+        let mut first = gated_write(&storage, &gate, 0);
+        assert!(poll_once(&mut first).await.is_pending());
+        gate.arrivals(1).await;
+        let purged = t.clone();
+        let mut purge = Box::pin(storage.write(move |tx| {
+            tx.execute(
+                "DELETE FROM accounts_sites WHERE account_id = ?1 AND site_id = ?2",
+                params![purged.account_id.as_str(), purged.site_id.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        }));
+        assert!(poll_once(&mut purge).await.is_pending(), "the purge queues");
+        let late = t.clone();
+        let mut late_write = Box::pin(storage.write(move |tx| {
+            upsert_issue_tx(
+                tx,
+                &late,
+                FULL,
+                &issue("1", "ARCH-1", "ARCH", "Late", Some("late body")),
+            )
+        }));
+        assert!(
+            poll_once(&mut late_write).await.is_pending(),
+            "the late write queues after the purge"
+        );
+
+        gate.open();
+        first.await.expect("first write");
+        assert_eq!(purge.await.expect("purge"), 1);
+        match late_write.await {
+            Err(JiraError::Storage(message)) => {
+                assert!(message.contains("FOREIGN KEY"), "{message}")
+            }
+            other => panic!("the late write must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            count(
+                &storage,
+                "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+                &t
+            ),
+            0
+        );
+        assert!(!gate.gave_up());
+    });
+}
+
+#[test]
+fn dropping_the_last_handle_finishes_queued_writes_and_the_file_reopens_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    let storage = file_storage_with_write_log(&dir);
+    let gate = Gate::new();
+
+    current_thread_runtime(READERS + 1).block_on(async {
+        let mut held = gated_write(&storage, &gate, 1);
+        assert!(poll_once(&mut held).await.is_pending());
+        gate.arrivals(1).await;
+        let mut queued = Box::pin(storage.write(|tx| log_write(tx, 2, "only")));
+        assert!(poll_once(&mut queued).await.is_pending());
+        // The callers go away. Their writes were sent, so they still run.
+        drop(held);
+        drop(queued);
+    });
+
+    let dropping = std::thread::spawn(move || drop(storage));
+    gate.open();
+    dropping.join().expect("drop the storage");
+
+    assert!(
+        !Path::new(&wal).exists(),
+        "every connection was closed before the drop returned"
+    );
+    let reopened = SqliteStorage::open_file(&path).expect("the same file reopens at once");
+    assert_eq!(
+        write_log(&reopened),
+        vec![(1, "only".to_owned()), (2, "only".to_owned())],
+        "the queued writes ran before the drop returned"
+    );
+    assert!(!gate.gave_up());
+}
+
+#[test]
+fn writes_fail_once_the_writer_has_stopped() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        let crashed = storage
+            .write(|_tx| -> Result<(), JiraError> { panic!("a write job crashed") })
+            .await;
+        assert!(matches!(crashed, Err(JiraError::Storage(_))), "{crashed:?}");
+
+        let next = tokio::time::timeout(HANG_GUARD, storage.write(|_tx| Ok(())))
+            .await
+            .expect("a later write is answered");
+        assert!(matches!(next, Err(JiraError::Storage(_))), "{next:?}");
+    });
+}
+
+/// The scrub after a sync purge waits for a running async read too, then scrubs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    let gate = Gate::new();
+    install_hold(&storage, &gate);
+    let read = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.read(held_query).await }
+    });
+    gate.arrivals(1).await;
+
+    let purged = t.clone();
+    let purge = in_background(&storage, move |s| s.purge_tenant(&purged, true));
+    assert!(
+        wait_for_pool(&storage, |s| s.draining),
+        "the purge waits for the running async read before it scrubs"
+    );
+    gate.open();
+    read.await.expect("read task").expect("the read finishes");
+    purge
+        .recv_timeout(HANG_GUARD)
+        .expect("the purge finishes once the read has")
+        .expect("the purge scrubs without a busy error");
+    assert_eq!(doc_count(&storage, &t), 0);
+    assert!(!gate.gave_up());
+}
+
+/// A write job that owns the last handle drops it on the writer thread, which cannot join
+/// itself. The thread finishes the job and stops instead.
+#[test]
+fn a_write_that_drops_the_last_handle_finishes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = file_storage_with_write_log(&dir);
+    let last = storage.clone();
+    let gate = Gate::new();
+    let (dropped, has_dropped) = std::sync::mpsc::channel();
+
+    current_thread_runtime(READERS + 1).block_on(async {
+        let job_gate = Arc::clone(&gate);
+        let mut write = Box::pin(storage.write(move |tx| {
+            job_gate.pass();
+            log_write(tx, 1, "only")?;
+            drop(last);
+            let _ = dropped.send(());
+            Ok(())
+        }));
+        assert!(poll_once(&mut write).await.is_pending());
+        gate.arrivals(1).await;
+    });
+    drop(storage);
+    gate.open();
+
+    has_dropped
+        .recv_timeout(HANG_GUARD)
+        .expect("the job dropped the last handle and went on");
+    // The open waits for the old writer's transaction to commit before it migrates.
+    let reopened = SqliteStorage::open_file(&path).expect("reopen");
+    assert_eq!(write_log(&reopened), vec![(1, "only".to_owned())]);
+}
