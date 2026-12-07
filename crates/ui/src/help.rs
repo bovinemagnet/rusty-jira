@@ -102,12 +102,17 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                  cached issues, comments, drafts and search index.",
             ),
             HelpLine::Text(
-                "Metadata only: projects and issue details such as summary, status and \
-                 assignee, without descriptions or comments.",
+                "Metadata only (the default): projects and issue details such as summary, \
+                 status and assignee, without descriptions or comments.",
             ),
             HelpLine::Text(
-                "Full selected projects (the default): descriptions and comments too, indexed \
-                 for content search.",
+                "Full selected projects: descriptions and comments too, indexed for content \
+                 search. They are stored on this device unencrypted.",
+            ),
+            HelpLine::Text(
+                "The local cache is not encrypted yet. Signing out overwrites what it removes, \
+                 and on Linux and macOS its folder and files can be read only by your user \
+                 account.",
             ),
         ],
     },
@@ -235,6 +240,38 @@ mod tests {
         ] {
             assert!(text.contains(expected), "help should mention {expected:?}");
         }
+    }
+
+    /// The cache is not encrypted yet (#35), so Help names the default and what choosing
+    /// full content means for data on disk (#16).
+    #[test]
+    fn what_is_kept_says_the_cache_is_unencrypted_and_metadata_only_is_the_default() {
+        let kept = HELP_SECTIONS
+            .iter()
+            .find(|s| s.heading == "What is kept on this device")
+            .map(|s| {
+                s.lines
+                    .iter()
+                    .filter_map(|line| match line {
+                        HelpLine::Text(text) => Some(*text),
+                        HelpLine::Link { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let line_for = |policy: &str| {
+            kept.iter()
+                .find(|line| line.starts_with(policy))
+                .copied()
+                .unwrap_or_default()
+        };
+        assert!(line_for("Metadata only").contains("(the default)"));
+        assert!(!line_for("Full selected projects").contains("(the default)"));
+        assert!(line_for("Full selected projects").contains("unencrypted"));
+        assert!(
+            kept.iter().any(|line| line.contains("not encrypted")),
+            "{kept:?}"
+        );
     }
 
     #[test]
