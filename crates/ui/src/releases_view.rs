@@ -144,8 +144,29 @@ pub struct TimelinePlacement {
     /// The real start or release date, as text, of a version that falls outside the drawn range
     /// and is shown at its edge instead.
     pub edge_note: Option<String>,
-    /// Whether the label goes to the left of the bar, because the bar is pinned to the right edge.
-    pub label_left: bool,
+    /// Where the label goes, so that it stays inside the timeline.
+    pub label_side: TimelineLabelSide,
+}
+
+impl TimelinePlacement {
+    /// The bar's label: the version name, followed by the real date when it is outside the range.
+    pub fn label(&self) -> String {
+        match &self.edge_note {
+            Some(note) => format!("{} · {note}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Where a timeline bar's label is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineLabelSide {
+    /// To the right of the bar.
+    After,
+    /// To the left of the bar, which is pinned to the right edge.
+    Before,
+    /// Over the bar, which reaches the right edge from the left half of the timeline.
+    Inside,
 }
 
 /// The most month ticks the timeline draws; longer ranges tick every few months or years.
@@ -226,7 +247,13 @@ pub fn compute_timeline(versions: &[ProjectVersion], today: NaiveDate) -> Timeli
             width_frac: right_frac - left_frac,
             lane: bars.len(),
             edge_note: (!notes.is_empty()).then(|| notes.join(" · ")),
-            label_left: rd > end_bound,
+            label_side: if rd <= end_bound {
+                TimelineLabelSide::After
+            } else if left_frac >= 0.5 {
+                TimelineLabelSide::Before
+            } else {
+                TimelineLabelSide::Inside
+            },
         });
     }
 
@@ -368,20 +395,16 @@ pub fn render_releases_panes<V: 'static>(
     for bar in &timeline.bars {
         let is_sel = selected.is_some_and(|s| s.id == bar.version_id);
         let sc = version_state_colors(bar.state, dark);
-        let bx = bar.left_frac * timeline_width_px;
         let bw = (bar.width_frac * timeline_width_px).max(12.0);
+        let bx = (bar.left_frac * timeline_width_px).min(timeline_width_px - bw);
         let by = bar.lane as f32 * lane_h + 2.0;
         let vid = bar.version_id.clone();
         let select_cb = on_select_version.clone();
-        let label = match &bar.edge_note {
-            Some(note) => format!("{} · {note}", bar.name),
-            None => bar.name.clone(),
-        };
         let label_el = div().absolute().top(px(by));
-        let label_el = if bar.label_left {
-            label_el.right(px(timeline_width_px - bx + 6.0))
-        } else {
-            label_el.left(px(bx + bw + 6.0))
+        let label_el = match bar.label_side {
+            TimelineLabelSide::After => label_el.left(px(bx + bw + 6.0)),
+            TimelineLabelSide::Before => label_el.right(px(timeline_width_px - bx + 6.0)),
+            TimelineLabelSide::Inside => label_el.left(px(bx + 6.0)),
         };
 
         timeline_canvas = timeline_canvas
@@ -411,7 +434,7 @@ pub fn render_releases_panes<V: 'static>(
                     } else {
                         pal.text_secondary
                     })
-                    .child(label),
+                    .child(bar.label()),
             );
     }
 
@@ -1390,14 +1413,42 @@ mod tests {
             1.0,
             "pinned to the right edge",
         );
-        assert!(someday.label_left, "its label stays inside the timeline");
+        assert_eq!(
+            someday.label_side,
+            TimelineLabelSide::Before,
+            "its label stays inside the timeline"
+        );
         let note = someday.edge_note.as_deref().unwrap_or_default();
         assert!(
             note.contains("31 Dec 9999"),
             "real date shown as text: {note:?}"
         );
+        assert_eq!(someday.label(), "Someday · release 31 Dec 9999");
         assert!(bar(&timeline, "A").edge_note.is_none());
+        assert_eq!(bar(&timeline, "A").label(), "A");
         assert!(bar(&timeline, "B").edge_note.is_none());
+    }
+
+    #[test]
+    fn a_bar_spanning_the_timeline_to_someday_keeps_its_label_inside() {
+        let mut versions = normal_versions();
+        versions.push(dated(
+            "Backlog",
+            Some(date(2026, 10, 1)),
+            Some(date(9999, 12, 31)),
+        ));
+        let timeline = compute_timeline(&versions, date(2026, 12, 7));
+
+        let backlog = bar(&timeline, "Backlog");
+        assert_within_canvas(backlog);
+        assert_close(backlog.left_frac, 0.0, "starts at its start date");
+        assert_close(backlog.width_frac, 1.0, "reaches the right edge");
+        assert_eq!(
+            backlog.label_side,
+            TimelineLabelSide::Inside,
+            "neither side of a full-width bar has room for the label"
+        );
+        assert_eq!(backlog.label(), "Backlog · release 31 Dec 9999");
     }
 
     #[test]
@@ -1421,7 +1472,7 @@ mod tests {
         let ancient = bar(&timeline, "Ancient");
         assert_within_canvas(ancient);
         assert_close(ancient.left_frac, 0.0, "pinned to the left edge");
-        assert!(!ancient.label_left);
+        assert_eq!(ancient.label_side, TimelineLabelSide::After);
         let note = ancient.edge_note.as_deref().unwrap_or_default();
         assert!(
             note.contains("1 Jun 1900"),
