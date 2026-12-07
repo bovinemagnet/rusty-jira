@@ -2852,6 +2852,7 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
             id: "unknown".into(),
             name: "Task".into(),
             subtask: false,
+            hierarchy_level: None,
         }),
         priority: priority_json.and_then(|s| serde_json::from_str(&s).ok()),
         assignee: assignee_json.and_then(|s| serde_json::from_str(&s).ok()),
@@ -3003,6 +3004,7 @@ mod tests {
                 id: "10001".into(),
                 name: "Story".into(),
                 subtask: false,
+                hierarchy_level: None,
             },
             priority: Some(Priority {
                 id: "2".into(),
