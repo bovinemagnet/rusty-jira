@@ -7698,6 +7698,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreadable_stored_mcp_settings_are_an_error_not_enabled() {
+        let (svc, storage, _) = demo_service().await;
+        let tenant = svc.connection_snapshot().await.site.tenant_key();
+        storage
+            .save_mcp_settings(&tenant, "{\"enabled\": true, \"endpoint\":")
+            .expect("store damaged settings");
+
+        assert!(matches!(svc.mcp_config().await, Err(JiraError::Storage(_))));
+        assert!(matches!(
+            svc.semantic_search("events", None).await,
+            Err(JiraError::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stored_endpoint_other_than_rovos_is_refused_at_use() {
+        let (svc, storage, _) = demo_service().await;
+        let tenant = svc.connection_snapshot().await.site.tenant_key();
+        let stored = McpConfig {
+            enabled: true,
+            endpoint: "https://mcp.example.com/v2/mcp".into(),
+            ..McpConfig::default()
+        };
+        storage
+            .save_mcp_settings(
+                &tenant,
+                &serde_json::to_string(&stored).expect("settings json"),
+            )
+            .expect("store settings");
+
+        match svc.semantic_search("events", None).await {
+            Err(JiraError::InvalidConfiguration(msg)) => {
+                assert!(msg.contains("documented Rovo MCP endpoint"), "{msg}");
+            }
+            other => panic!("another endpoint must be refused, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn signing_out_withdraws_the_tenants_mcp_opt_in() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
