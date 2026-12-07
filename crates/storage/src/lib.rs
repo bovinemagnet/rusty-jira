@@ -1854,6 +1854,121 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
+    /// [`NOTIFICATIONS_KEPT`].
+    pub fn upsert_notifications(
+        &self,
+        tenant: &TenantKey,
+        notifications: &[IssueNotification],
+    ) -> Result<(), JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
+        for n in notifications {
+            write_notification(&tx, tenant, n)?;
+        }
+        tx.execute(
+            "DELETE FROM notifications WHERE account_id = ?1 AND site_id = ?2 AND issue_key NOT IN (
+                 SELECT issue_key FROM notifications WHERE account_id = ?1 AND site_id = ?2
+                 ORDER BY changed_at DESC LIMIT ?3)",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                NOTIFICATIONS_KEPT as i64
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// The tenant's notifications, newest change first.
+    pub fn notifications(&self, tenant: &TenantKey) -> Result<Vec<IssueNotification>, JiraError> {
+        let conn = self.lock_conn()?;
+        read_notifications(&conn, tenant)
+    }
+
+    /// Marks the notification for `key` read at `read_at`, or unread when `None`.
+    pub fn set_notification_read(
+        &self,
+        tenant: &TenantKey,
+        key: &IssueKey,
+        read_at: Option<DateTime<Utc>>,
+    ) -> Result<(), JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
+        for mut n in read_notifications(&tx, tenant)? {
+            if &n.issue_key == key {
+                n.read_at = read_at;
+                write_notification(&tx, tenant, &n)?;
+            }
+        }
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// Marks every unread notification read at `read_at`.
+    pub fn mark_all_notifications_read(
+        &self,
+        tenant: &TenantKey,
+        read_at: DateTime<Utc>,
+    ) -> Result<(), JiraError> {
+        let mut conn = self.lock_conn()?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
+        for mut n in read_notifications(&tx, tenant)? {
+            if n.is_unread() {
+                n.read_at = Some(read_at);
+                write_notification(&tx, tenant, &n)?;
+            }
+        }
+        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
+    }
+
+    /// How far the tenant's notification checks have got; `None` before the first.
+    pub fn notification_checkpoint(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<Option<NotificationCheckpoint>, JiraError> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT checked_at, seen_through FROM notification_checkpoints
+                 WHERE account_id = ?1 AND site_id = ?2",
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        row.map(|(checked_at, seen_through)| {
+            Ok(NotificationCheckpoint {
+                checked_at: parse_rfc3339(&checked_at)?,
+                seen_through: parse_rfc3339(&seen_through)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Stores how far the tenant's notification checks have got.
+    pub fn save_notification_checkpoint(
+        &self,
+        tenant: &TenantKey,
+        checkpoint: &NotificationCheckpoint,
+    ) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO notification_checkpoints (account_id, site_id, checked_at, seen_through)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, site_id) DO UPDATE SET
+               checked_at = excluded.checked_at,
+               seen_through = excluded.seen_through",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                checkpoint.checked_at.to_rfc3339(),
+                checkpoint.seen_through.to_rfc3339()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn load_preferences(&self, tenant: &TenantKey) -> Result<WorkspacePreferences, JiraError> {
         let conn = self.lock_conn()?;
         let raw: Option<String> = conn
@@ -2146,6 +2261,8 @@ impl SqliteStorage {
             "drafts",
             "favourite_issues",
             "recent_issues",
+            "notifications",
+            "notification_checkpoints",
         ] {
             removed += tx
                 .execute(
@@ -2202,6 +2319,56 @@ impl SqliteStorage {
         }
         Ok(())
     }
+}
+
+/// How many notifications a tenant keeps; older ones are dropped.
+pub const NOTIFICATIONS_KEPT: usize = 200;
+
+fn write_notification(
+    conn: &Connection,
+    tenant: &TenantKey,
+    n: &IssueNotification,
+) -> Result<(), JiraError> {
+    let json = serde_json::to_string(n).map_err(|e| JiraError::Storage(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO notifications (account_id, site_id, issue_key, notification_json, changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(account_id, site_id, issue_key) DO UPDATE SET
+           notification_json = excluded.notification_json,
+           changed_at = excluded.changed_at",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            n.issue_key.as_str(),
+            json,
+            n.changed_at.to_rfc3339()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn read_notifications(
+    conn: &Connection,
+    tenant: &TenantKey,
+) -> Result<Vec<IssueNotification>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT notification_json FROM notifications
+             WHERE account_id = ?1 AND site_id = ?2 ORDER BY changed_at DESC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.iter()
+        .map(|json| serde_json::from_str(json).map_err(|e| JiraError::Storage(e.to_string())))
+        .collect()
 }
 
 /// Begins a transaction that writes with `BEGIN IMMEDIATE` (ADR-011), so it takes the write

@@ -1,6 +1,7 @@
 pub mod connection_check;
 pub mod demo;
 mod keyring_calls;
+pub mod notifications;
 pub mod service;
 
 pub use connection_check::{
