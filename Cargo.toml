@@ -68,6 +68,8 @@ gpui-kit-assets = "=0.9.0"
 rmcp = { version = "3.9.0", default-features = false, features = ["client"] }
 
 # Dev / testing
+# Only to gzip test responses; already built for reqwest's decompression.
+flate2 = "1"
 proptest = "1"
 tempfile = "3"
 wiremock = "0.6"

@@ -332,6 +332,10 @@ pub struct CommentDto {
     pub body: Option<Value>,
     pub created: Option<String>,
     pub updated: Option<String>,
+    /// The comment's REST link, `…/rest/api/3/issue/{issueId}/comment/{commentId}`: the only
+    /// place the comment representation names its issue.
+    #[serde(rename = "self", default)]
+    pub self_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -585,13 +589,9 @@ pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {
         custom_fields,
         links,
         comment_count,
-        capabilities: IssueCapabilities {
-            can_edit: true,
-            can_transition: true,
-            can_comment: true,
-            can_assign: true,
-            editable_fields: Vec::new(),
-        },
+        // Neither the search nor the issue response says what the caller may do, so nothing
+        // is claimed. Edits are checked against editmeta and transitions when they are made.
+        capabilities: IssueCapabilities::default(),
     }
 }
 
@@ -608,11 +608,22 @@ pub fn map_status_dto(dto: StatusDto) -> Status {
     }
 }
 
-pub fn map_comment_dto(issue_id: &IssueId, dto: CommentDto) -> Comment {
+/// Maps a comment read through `issue/{id_or_key}/comment`.
+///
+/// The issue id comes from the comment's own link, or from `id_or_key` when that is already
+/// a numeric id. Otherwise it is left empty: an issue key is never passed off as an id.
+pub fn map_comment_dto(id_or_key: &str, dto: CommentDto) -> Comment {
+    let issue_id = dto
+        .self_url
+        .as_deref()
+        .and_then(issue_id_from_comment_link)
+        .or_else(|| is_numeric_id(id_or_key).then_some(id_or_key))
+        .map(IssueId::new)
+        .unwrap_or_else(|| IssueId::new(""));
     let now = Utc::now();
     Comment {
         id: CommentId::new(dto.id),
-        issue_id: issue_id.clone(),
+        issue_id,
         author: dto
             .author
             .and_then(UserDto::into_user_ref)
@@ -637,6 +648,25 @@ pub fn map_comment_dto(issue_id: &IssueId, dto: CommentDto) -> Comment {
             .unwrap_or(now),
         fetched_at: now,
     }
+}
+
+/// Reads the numeric `{issueId}` from a link ending `/issue/{issueId}/comment/{commentId}`.
+fn issue_id_from_comment_link(link: &str) -> Option<&str> {
+    let path = link.split(['?', '#']).next()?;
+    let mut segments = path.rsplit('/');
+    let _comment_id = segments.next()?;
+    if segments.next()? != "comment" {
+        return None;
+    }
+    let issue_id = segments.next()?;
+    if segments.next()? != "issue" {
+        return None;
+    }
+    is_numeric_id(issue_id).then_some(issue_id)
+}
+
+fn is_numeric_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn parse_issue_links(val: Option<&Value>) -> Vec<IssueLink> {

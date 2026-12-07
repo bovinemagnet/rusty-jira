@@ -1876,9 +1876,11 @@ fn with_patch_applied(baseline: &Issue, patch: &IssuePatch) -> Issue {
 
 /// Rejects patch fields that are absent from `editmeta` (not editable for this user and
 /// issue) or whose values fall outside the field's `allowedValues`. Assignee is exempt:
-/// it is written through `PUT /issue/{key}/assignee`, which needs *Assign Issues* rather
-/// than the edit screen. Allowed values are only enforced where both the metadata and
-/// the patch value yield comparable names, so partial metadata never blocks an edit.
+/// on its own it is written through `PUT /issue/{key}/assignee`, which needs *Assign
+/// Issues* rather than the edit screen, and with other fields it goes in the same edit,
+/// which Jira does not check against the edit screen. Allowed values are only enforced
+/// where both the metadata and the patch value yield comparable names, so partial
+/// metadata never blocks an edit.
 fn validate_against_edit_meta(meta: &EditMeta, patch: &IssuePatch) -> Result<(), JiraError> {
     let mut field_errors = std::collections::BTreeMap::new();
     let mut check = |key: &str, value_names: Option<Vec<&str>>| {

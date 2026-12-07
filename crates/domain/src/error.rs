@@ -44,6 +44,11 @@ pub enum JiraError {
     #[error("Secure connection to Jira failed: {0}")]
     Tls(String),
 
+    /// Jira's answer was larger than the client will read, so it was abandoned part way.
+    /// Repeating the same request would get the same answer, so it is never retried.
+    #[error("Jira's response was larger than the {limit_bytes}-byte limit")]
+    ResponseTooLarge { limit_bytes: u64 },
+
     #[error(
         "Jira may have applied the change, but the outcome is unknown; refresh before retrying: {0}"
     )]
@@ -119,6 +124,10 @@ impl JiraError {
             Self::Tls(msg) => format!(
                 "Could not set up a secure connection to Jira ({msg}). Nothing was sent. Check the site address; a proxy, firewall or sign-in page on this network may be intercepting HTTPS."
             ),
+            Self::ResponseTooLarge { limit_bytes } => format!(
+                "Jira sent more data than this app will read (over {} MiB), so it was not loaded. Repeating the request will not help; try a narrower query.",
+                limit_bytes / (1024 * 1024)
+            ),
             Self::AmbiguousMutation(msg) => format!(
                 "Jira may have applied the change, but the outcome is unknown ({msg}). Refresh the ticket to check whether it was applied before retrying."
             ),
@@ -173,6 +182,7 @@ mod tests {
                 message: "x".into(),
             },
             JiraError::Tls("x".into()),
+            JiraError::ResponseTooLarge { limit_bytes: 1024 },
             JiraError::Conflict {
                 message: "x".into(),
                 fields: Vec::new(),
