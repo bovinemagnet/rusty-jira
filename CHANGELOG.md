@@ -37,6 +37,28 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer overwritten by the editor text. Paragraph-level marks and attributes now count as
   rich content, so such descriptions offer **Append note** instead of **Edit**
   ([#10](https://github.com/bovinemagnet/rusty-jira/issues/10)).
+- Unsaved summary, label and description edits and a typed comment are no longer lost when
+  switching issue tabs: each tab keeps its own until it is saved, submitted or closed, including
+  across the reload after a transition. **Reload Server State** after a save conflict still
+  replaces the conflicting edits but keeps a typed comment. A typed comment now counts as unsaved, so
+  closing its tab asks first, and the comment box no longer claims the draft is kept locally.
+  A tab's unsaved mark is worked out against the loaded issue, so changing a field back to its
+  original value clears it. Switching from **Preview ADF** back to **Append note** keeps the
+  typed note. Hiding the labels editor with **+** now discards its edit instead of saving it
+  unseen with another field
+  ([#13](https://github.com/bovinemagnet/rusty-jira/issues/13)).
+- The result of a save, comment or transition is applied to the issue it was sent for, not to
+  whichever tab is active when it finishes. Switching tabs while a write is in flight no longer
+  switches back, adds the comment to the other issue or clears that tab's typed comment or
+  edits. A tab in the background drops its saved edits or posted comment, so the text is not put
+  back when you return, and a closed tab is not reopened. A save conflict is shown only on its
+  own tab, and stays there across tab switches until **Reload Server State**, a successful
+  **Overwrite Server** or closing the tab; while it is shown, **Save** is refused, so the kept
+  edit is not sent over Jira's change unasked. Errors from a write to an issue that is not on
+  screen name that issue. While a write to an issue is in flight, a second save, comment or
+  transition for that issue is ignored with a notice, from the buttons and from `Ctrl/Cmd+S`,
+  and the **Comment** button shows **Sending…**
+  ([#12](https://github.com/bovinemagnet/rusty-jira/issues/12)).
 - The `MetadataOnly` cache policy now keeps no issue content. Switching to it from
   `FullSelectedProjects`, or reconnecting a site with it, removes cached descriptions, custom
   fields, comments and their search entries in one step, while projects and issue metadata (key,
