@@ -48,6 +48,9 @@ pub struct SyncReport {
     pub comments_synced: usize,
     pub issues_evicted: usize,
     pub completed_at: chrono::DateTime<Utc>,
+    /// True when the page cap stopped the traversal before the end of the project: the
+    /// issues fetched are kept, but the cache does not cover the whole project.
+    pub truncated: bool,
 }
 
 #[derive(Clone)]
@@ -151,8 +154,10 @@ impl SyncCoordinator {
             let overlap_since = wm - Duration::minutes(WATERMARK_OVERLAP_MINS);
             builder = builder.updated_since(overlap_since, sync_started_at);
         }
+        // Oldest first, so a traversal cut off at the page cap has committed every issue up to
+        // the last one it reached, and the next run can resume from there.
         let jql = builder
-            .order_by(SortField::Updated, SortDirection::Desc)
+            .order_by(SortField::Updated, SortDirection::Asc)
             .build();
 
         debug!(
@@ -271,10 +276,13 @@ impl SyncCoordinator {
 
         // Backfill paginated comments if policy allows. Comment coverage is sticky: an
         // incremental run only refreshes updated issues, so it cannot restore comments a
-        // previous run missed. When coverage was left partial, backfill every cached issue.
+        // previous run missed. When coverage was left partial, backfill every cached issue,
+        // unless the page cap cut this run short: it then fetches comments only for the issues
+        // it reached, and the backfill waits for a run that reaches the end.
         let fetch_comments = options.sync_comments && policy == CachePolicy::FullSelectedProjects;
         let prev_comments_complete = prev_state.as_ref().is_some_and(|s| s.comments_complete);
-        let backfill_all_cached = fetch_comments && use_incremental && !prev_comments_complete;
+        let backfill_all_cached =
+            fetch_comments && use_incremental && !prev_comments_complete && !truncated;
         let cached_issues;
         let comment_targets: &[Issue] = if backfill_all_cached {
             cached_issues = self.cached_project_issues(tenant, project_key)?;
@@ -311,16 +319,26 @@ impl SyncCoordinator {
             self.storage.project_index_counts(tenant, project_key)?;
         let completed_at = Utc::now();
         let new_state = if truncated {
-            // The checkpoint advances only after a complete traversal; keep the previous
-            // one so unfetched issues are retried, and surface the gap in coverage.
+            // The traversal ran oldest first, so every issue updated before the newest one it
+            // committed is cached. The checkpoint moves up to that issue, never past it and
+            // never back, so the next run resumes there; the run is not recorded as completed
+            // and the gap shows in coverage.
+            let prev_watermark = prev_state.as_ref().and_then(|s| s.watermark);
+            // A time at or after the start may be a fallback for an unreadable `updated`, not
+            // a position reached, so it is ignored: a lower watermark only costs a re-read.
+            let newest_committed = synced_issues
+                .iter()
+                .map(|i| i.updated_at)
+                .filter(|at| *at < sync_started_at)
+                .max();
             warn!(
                 scope = %scope,
                 pages = pages_fetched,
-                "project sync stopped at the page cap; watermark NOT advanced"
+                "project sync stopped at the page cap; resuming from the last committed issue"
             );
             SyncState {
                 scope: scope.clone(),
-                watermark: prev_state.as_ref().and_then(|s| s.watermark),
+                watermark: prev_watermark.max(newest_committed),
                 last_completed_at: prev_state.as_ref().and_then(|s| s.last_completed_at),
                 indexed_issues,
                 indexed_comments,
@@ -364,6 +382,7 @@ impl SyncCoordinator {
             comments_synced,
             issues_evicted,
             completed_at,
+            truncated,
         })
     }
 

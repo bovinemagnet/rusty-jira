@@ -1834,6 +1834,40 @@ fn query_keys(
         .collect()
 }
 
+#[test]
+fn cached_query_offsets_page_through_ties_without_gaps_or_repeats() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc", "site");
+    // Every issue shares one updated time, so only the tiebreak orders them.
+    let issues: Vec<Issue> = (1..=250)
+        .map(|n| issue(&n.to_string(), &format!("ARCH-{n}"), "ARCH", "paged", None))
+        .collect();
+    upsert(&storage, &t, &issues);
+    let query = CachedIssueQuery {
+        project_key: Some(ProjectKey::new("ARCH")),
+        sort: (SortField::Updated, SortDirection::Desc),
+        ..CachedIssueQuery::default()
+    };
+    let page = |offset| {
+        storage
+            .query_cached_issues(&t, &query, 201, offset)
+            .expect("cached query")
+    };
+
+    let first = page(0);
+    assert_eq!(first.len(), 201, "one row past the page shows more remain");
+    let second = page(200);
+    assert_eq!(second.len(), 50);
+    let mut keys: Vec<String> = first[..200]
+        .iter()
+        .chain(&second)
+        .map(|i| i.key.as_str().to_owned())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 250);
+}
+
 fn all_cached_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     let mut keys: Vec<String> = storage
         .list_issues(t, None, None, 10_000, 0)

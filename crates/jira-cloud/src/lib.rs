@@ -613,11 +613,13 @@ impl JiraGateway for JiraCloudClient {
         Ok(map_comment_dto(&IssueId::new(id_or_key), dto))
     }
 
-    async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+    async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError> {
         let path = format!("issue/{}/changelog", path_segment(id_or_key)?);
-        // Offset pagination (`startAt`/`maxResults`/`isLast`), bounded by page count.
+        // Offset pagination (`startAt`/`maxResults`/`isLast`), bounded by page count. Only a
+        // page Jira marks last makes the history complete.
         let mut entries = Vec::new();
         let mut start_at: usize = 0;
+        let mut complete = false;
         for _ in 0..MAX_COLLECTION_PAGES {
             let query = [
                 ("startAt", start_at.to_string()),
@@ -628,13 +630,16 @@ impl JiraGateway for JiraCloudClient {
                 .await?;
             let received = page.values.len();
             entries.extend(page.values);
-            // A missing `isLast` is treated as final rather than guessed at.
-            if received == 0 || page.is_last.unwrap_or(true) {
+            // A missing `isLast` is treated as final rather than guessed at. An empty page
+            // not marked last ends the read too, but proves nothing.
+            let is_last = page.is_last.unwrap_or(true);
+            if received == 0 || is_last {
+                complete = is_last;
                 break;
             }
             start_at += received;
         }
-        Ok(entries
+        let entries = entries
             .into_iter()
             .map(|e| HistoryEntry {
                 id: e.id,
@@ -654,7 +659,8 @@ impl JiraGateway for JiraCloudClient {
                     })
                     .collect(),
             })
-            .collect())
+            .collect();
+        Ok(IssueHistory { entries, complete })
     }
 
     async fn assignable_users(
@@ -690,6 +696,25 @@ impl JiraGateway for JiraCloudClient {
             }
         }
         Ok(users)
+    }
+
+    async fn search_assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        let mut params = vec![
+            ("project", project_key.as_str().to_owned()),
+            ("startAt", "0".to_owned()),
+            ("maxResults", ASSIGNABLE_USERS_PAGE_SIZE.to_string()),
+        ];
+        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            params.push(("query", q.to_owned()));
+        }
+        let dtos: Vec<UserDto> = self
+            .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
+            .await?;
+        Ok(dtos.into_iter().map(UserRef::from).collect())
     }
 
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
@@ -2415,7 +2440,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .changelog("ARCH-1")
             .await
             .expect("changelog");
-        let ids: Vec<&str> = history.iter().map(|h| h.id.as_str()).collect();
+        let ids: Vec<&str> = history.entries.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "2", "3"]);
         server.verify().await;
     }
@@ -2443,9 +2468,55 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
 
         let client = test_client(&server.uri());
         let looping = client.changelog("LOOP-1").await.expect("bounded");
-        assert_eq!(looping.len(), MAX_COLLECTION_PAGES);
-        assert!(client.changelog("EMPTY-1").await.expect("empty").is_empty());
+        assert_eq!(looping.entries.len(), MAX_COLLECTION_PAGES);
+        assert!(
+            client
+                .changelog("EMPTY-1")
+                .await
+                .expect("empty")
+                .entries
+                .is_empty()
+        );
         assert_eq!(request_count(&server).await, MAX_COLLECTION_PAGES + 1);
+    }
+
+    #[tokio::test]
+    async fn changelog_says_whether_it_reached_the_last_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/DONE-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("1")],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/LOOP-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [changelog_entry("x")],
+                "isLast": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/EMPTY-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [],
+                "isLast": false
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        assert!(client.changelog("DONE-1").await.expect("done").complete);
+        let looping = client.changelog("LOOP-1").await.expect("bounded");
+        assert!(!looping.complete, "the page bound cut it short");
+        let empty = client.changelog("EMPTY-1").await.expect("empty");
+        assert!(
+            !empty.complete,
+            "an empty page not marked last is no proof of the end"
+        );
     }
 
     #[tokio::test]
@@ -2490,6 +2561,41 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             "pages are joined and de-duplicated"
         );
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn assignable_user_search_sends_the_query_and_reads_one_window() {
+        let server = MockServer::start().await;
+        let users: Vec<Value> = (0..50)
+            .map(|n| json!({ "accountId": format!("acc-{n}"), "displayName": format!("Ada {n}") }))
+            .collect();
+        // A full window: the old prefetch would go on to read more.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("project", "ARCH"))
+            .and(query_param("query", "ada"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+
+        let found = test_client(&server.uri())
+            .search_assignable_users(&ProjectKey::new("ARCH"), Some("ada"))
+            .await
+            .expect("users");
+        assert_eq!(found.len(), 50);
+        assert_eq!(
+            request_count(&server).await,
+            1,
+            "one request, not every page"
+        );
     }
 
     #[tokio::test]

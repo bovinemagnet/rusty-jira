@@ -7,5 +7,6 @@ pub use connection_check::{
 };
 pub use demo::DemoJiraGateway;
 pub use service::{
-    ConnectionSnapshot, IssueDetailBundle, RESTORE_TIME_LIMIT, StartupOutcome, WorkspaceService,
+    ConnectionSnapshot, IssueDetailBundle, ProjectIssueSnapshot, RESTORE_TIME_LIMIT,
+    StartupOutcome, WorkspaceService,
 };

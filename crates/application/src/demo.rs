@@ -1536,7 +1536,7 @@ impl JiraGateway for DemoJiraGateway {
         Ok(comment)
     }
 
-    async fn changelog(&self, id_or_key: &str) -> Result<Vec<HistoryEntry>, JiraError> {
+    async fn changelog(&self, id_or_key: &str) -> Result<IssueHistory, JiraError> {
         let g = self
             .state
             .read()
@@ -1544,7 +1544,10 @@ impl JiraGateway for DemoJiraGateway {
         let idx = Self::find_issue_index(&g.issues, id_or_key)
             .ok_or_else(|| JiraError::NotFound(id_or_key.to_owned()))?;
         let iid = g.issues[idx].id.as_str();
-        Ok(g.history.get(iid).cloned().unwrap_or_default())
+        Ok(IssueHistory {
+            entries: g.history.get(iid).cloned().unwrap_or_default(),
+            complete: true,
+        })
     }
 
     async fn assignable_users(
@@ -1563,6 +1566,14 @@ impl JiraGateway for DemoJiraGateway {
             })
             .cloned()
             .collect())
+    }
+
+    async fn search_assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        self.assignable_users(project_key, query).await
     }
 
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
@@ -1895,7 +1906,7 @@ mod tests {
             StatusCategory::Done
         );
         let history = gw.changelog("ARCH-124").await.expect("history");
-        assert!(history.iter().any(|h| {
+        assert!(history.entries.iter().any(|h| {
             h.items
                 .iter()
                 .any(|i| i.field == "status" && i.to_string.as_deref() == Some("Done"))
@@ -1983,6 +1994,7 @@ mod tests {
         let history = gw.changelog("ARCH-124").await.expect("history");
         assert!(
             history
+                .entries
                 .iter()
                 .any(|h| h.items.iter().any(|i| i.field == "priority"))
         );
