@@ -2561,8 +2561,12 @@ mod tests {
         let forbidden = JiraError::Forbidden("revoked".into());
         let keyring = JiraError::Credential("locked".into());
         let not_found = JiraError::NotFound("site".into());
+        let refused_request = JiraError::ClientError {
+            status: 409,
+            message: "conflict".into(),
+        };
 
-        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 13] = [
+        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 14] = [
             (Ok(()), &offline_ok, Live),
             (Ok(()), &disabled, Live),
             (Err(&refused), &offline_ok, OfflineOnCachedSite),
@@ -2576,6 +2580,7 @@ mod tests {
             (Err(&unauthorized), &no_offline, AuthProblem),
             (Err(&keyring), &offline_ok, Demo),
             (Err(&not_found), &offline_ok, Demo),
+            (Err(&refused_request), &offline_ok, Demo),
         ];
         for (verified, config, expected) in cases {
             assert_eq!(

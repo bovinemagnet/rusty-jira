@@ -34,6 +34,11 @@ pub enum JiraError {
         message: String,
     },
 
+    /// Any other 4xx answer: Jira understood the request and refused it, so repeating the same
+    /// request will not help and it is never retried.
+    #[error("Jira refused the request (HTTP {status}): {message}")]
+    ClientError { status: u16, message: String },
+
     #[error(
         "Jira may have applied the change, but the outcome is unknown; refresh before retrying: {0}"
     )]
@@ -103,6 +108,9 @@ impl JiraError {
                 Some(code) => format!("Jira returned HTTP {code}: {message}. Please try again."),
                 None => format!("Network error contacting Jira: {message}."),
             },
+            Self::ClientError { status, message } => format!(
+                "Jira refused the request (HTTP {status}): {message}. Repeating it will not help; refresh and check what was asked."
+            ),
             Self::AmbiguousMutation(msg) => format!(
                 "Jira may have applied the change, but the outcome is unknown ({msg}). Refresh the ticket to check whether it was applied before retrying."
             ),
@@ -152,6 +160,10 @@ mod tests {
             JiraError::Forbidden("x".into()),
             JiraError::NotFound("x".into()),
             JiraError::AmbiguousMutation("x".into()),
+            JiraError::ClientError {
+                status: 409,
+                message: "x".into(),
+            },
             JiraError::Conflict {
                 message: "x".into(),
                 fields: Vec::new(),

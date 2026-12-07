@@ -831,8 +831,15 @@ fn map_http_error(
                 .and_then(|s| parse_retry_after(s, chrono::Utc::now()));
             JiraError::RateLimited { retry_after_secs }
         }
-        s if s.is_server_error() => JiraError::Transient {
-            status: Some(s.as_u16()),
+        // 408 (the server gave up waiting for the request) and 425 (it declined to process a
+        // possibly replayed request) both say the request was not acted on, so a read may be
+        // repeated. Every other 4xx is a refusal that repeating will not change.
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY => JiraError::Transient {
+            status: Some(status.as_u16()),
+            message: msg,
+        },
+        s if s.is_client_error() => JiraError::ClientError {
+            status: s.as_u16(),
             message: msg,
         },
         s => JiraError::Transient {
@@ -1575,6 +1582,93 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             other => panic!("expected NotFound, got {other:?}"),
         }
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn unexpected_client_errors_on_reads_are_sent_once_and_keep_their_message() {
+        for status in [405u16, 409, 410, 413, 415, 422] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/ARCH-1"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "errorMessages": ["The issue is in a state that refuses this"]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let err = test_client(&server.uri())
+                .issue("ARCH-1")
+                .await
+                .expect_err("refused");
+            match &err {
+                JiraError::ClientError {
+                    status: got,
+                    message,
+                } => {
+                    assert_eq!(*got, status);
+                    assert_eq!(message, "The issue is in a state that refuses this");
+                }
+                other => panic!("HTTP {status}: expected ClientError, got {other:?}"),
+            }
+            assert!(!err.is_retryable_read(), "HTTP {status}");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_request_and_not_found_on_reads_are_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessages": ["Error in the JQL Query"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/GONE-1"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let search = client.search(IssueQuery::for_jql("project = ")).await;
+        assert!(
+            matches!(&search, Err(JiraError::Validation { message, .. }) if message == "Error in the JQL Query"),
+            "{search:?}"
+        );
+        let missing = client.issue("GONE-1").await;
+        assert!(
+            matches!(missing, Err(JiraError::NotFound(_))),
+            "{missing:?}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn request_timeout_and_too_early_on_reads_are_retried_as_transient() {
+        for status in [408u16, 425] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/ARCH-1"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(3)
+                .mount(&server)
+                .await;
+
+            let err = test_client(&server.uri())
+                .issue("ARCH-1")
+                .await
+                .expect_err("still failing");
+            assert!(
+                matches!(err, JiraError::Transient { status: Some(s), .. } if s == status),
+                "HTTP {status}: {err:?}"
+            );
+            server.verify().await;
+        }
     }
 
     #[tokio::test]
