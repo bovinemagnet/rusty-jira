@@ -829,7 +829,8 @@ impl JiraGateway for JiraCloudClient {
 /// Largest response body read from Jira, counted after decompression.
 ///
 /// The biggest pages the app asks for are issue searches and comment pages of up to 100
-/// entries with full fields. Jira caps a text field at 32,767 characters, which is about
+/// entries with full fields; sync's membership pages of up to 1,000 issues ask only for
+/// ids, about 100 KiB. Jira caps a text field at 32,767 characters, which is about
 /// 200 KiB as ADF JSON at worst, so even a pathological page is about 20 MiB; a typical one
 /// is well under 1 MiB. 32 MiB leaves headroom while bounding memory to 32 MiB a request, and
 /// to 32 MiB × `max_concurrency` (192 MiB at the default of 6) in all, since the permit is

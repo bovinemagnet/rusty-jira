@@ -107,7 +107,7 @@ impl JiraError {
                 }
             }
             Self::RateLimited { retry_after_secs } => match retry_after_secs {
-                Some(s) => format!("Jira rate limit reached. Retrying in {s}s."),
+                Some(s) => format!("Jira rate limit reached. Try again in {s}s."),
                 None => "Jira rate limit reached. Backing off automatically.".to_owned(),
             },
             Self::Conflict { message, fields } => format!(
@@ -224,7 +224,7 @@ mod tests {
                 retry_after_secs: Some(7)
             }
             .actionable_message(),
-            "Jira rate limit reached. Retrying in 7s."
+            "Jira rate limit reached. Try again in 7s."
         );
         assert!(
             JiraError::RateLimited {

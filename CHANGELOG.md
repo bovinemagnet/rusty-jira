@@ -228,7 +228,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Jira's assign request, which needs only the Assign Issues permission. A `Retry-After` from
   Jira is now waited for with up to a second of random delay added, so clients do not all
   retry at once, and one over 30 seconds is not waited for at all: the read reports the rate
-  limit at once instead of retrying before the time Jira gave. A comment now records its
+  limit at once instead of retrying before the time Jira gave, and says when to try again
+  rather than claiming to be retrying. A comment now records its
   issue's id from Jira's answer, not the issue key, and issues read from Jira no longer claim
   that every action is permitted
   ([#67](https://github.com/bovinemagnet/rusty-jira/issues/67)).
