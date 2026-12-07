@@ -1565,6 +1565,14 @@ impl JiraGateway for DemoJiraGateway {
             .collect())
     }
 
+    async fn search_assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        self.assignable_users(project_key, query).await
+    }
+
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
         let trimmed = jql.trim();
         if trimmed.is_empty() {

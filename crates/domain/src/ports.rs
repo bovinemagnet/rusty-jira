@@ -36,6 +36,14 @@ pub trait JiraGateway: Send + Sync {
         project_key: &ProjectKey,
         query: Option<&str>,
     ) -> Result<Vec<UserRef>, JiraError>;
+    /// One request for the first window of users assignable in `project_key` whose name or
+    /// email matches `query`. Jira filters each window after reading it, so the result may hold
+    /// fewer users than exist; a narrower query finds the rest.
+    async fn search_assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError>;
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError>;
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError>;
 }

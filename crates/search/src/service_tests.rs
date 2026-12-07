@@ -204,6 +204,13 @@ impl JiraGateway for RecordingGateway {
     ) -> Result<Vec<UserRef>, JiraError> {
         unused()
     }
+    async fn search_assignable_users(
+        &self,
+        _key: &ProjectKey,
+        _query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        unused()
+    }
     async fn parse_jql(&self, _jql: &str) -> Result<JqlParseResult, JiraError> {
         unused()
     }

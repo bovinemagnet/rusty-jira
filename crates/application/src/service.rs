@@ -22,6 +22,9 @@ pub struct IssueDetailBundle {
     pub comments: Vec<Comment>,
     pub transitions: Vec<Transition>,
     pub history: Vec<HistoryEntry>,
+    /// The first window of assignable users only (one request, no query), so it may not
+    /// list everyone. Kept until the assignee picker searches with
+    /// [`WorkspaceService::search_assignable_users`] as the user types; empty offline.
     pub assignable_users: Vec<UserRef>,
     pub drafts: Vec<Draft>,
     pub source: DataSource,
@@ -937,12 +940,12 @@ impl WorkspaceService {
             .upsert_issues(&tenant, policy, std::slice::from_ref(&issue))?;
         self.storage.record_recent_issue(&tenant, policy, &issue)?;
 
-        // Fetch comments, transitions, history, and assignable users concurrently
+        // Fetch comments, transitions, history and the first window of assignees concurrently
         let (comments_res, transitions_res, history_res, users_res) = tokio::join!(
             fetch_issue_comments(gateway.as_ref(), key.as_str()),
             gateway.transitions(key.as_str()),
             gateway.changelog(key.as_str()),
-            gateway.assignable_users(&issue.project_key, None),
+            gateway.search_assignable_users(&issue.project_key, None),
         );
 
         let source = self.live_source().await;
@@ -995,6 +998,25 @@ impl WorkspaceService {
             comments_source,
             comments_complete,
         })
+    }
+
+    /// Searches the users assignable in `project_key` whose name or email matches `query`,
+    /// with one request to Jira. The result is the first window Jira filtered, so it may not
+    /// list every match; a longer query narrows it.
+    pub async fn search_assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: &str,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        let (_, _, offline, _, gateway) = self.session_parts().await;
+        if offline {
+            return Err(JiraError::Offline {
+                operation: "search assignable users".into(),
+            });
+        }
+        gateway
+            .search_assignable_users(project_key, Some(query))
+            .await
     }
 
     /// Saves changed fields to Jira with best-effort conflict detection (ADR-008)
@@ -2818,6 +2840,81 @@ mod tests {
             .list_comments(&tenant, &detail.issue.id)
             .expect("cached comments");
         assert_eq!(cached.len(), 150, "a complete traversal replaces the cache");
+    }
+
+    /// Answers every assignable-user search with a full window of 50 users.
+    async fn mount_full_assignee_windows(server: &MockServer) {
+        let users: Vec<Value> = (0..50)
+            .map(|n| json!({ "accountId": format!("acc-{n}"), "displayName": format!("Ada {n}") }))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+            .mount(server)
+            .await;
+    }
+
+    async fn assignee_requests(server: &MockServer) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/user/assignable/search"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn opening_an_issue_reads_at_most_one_window_of_assignees() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_full_assignee_windows(&server).await;
+
+        let detail = svc
+            .load_issue_detail(&IssueKey::new(LIVE_KEY))
+            .await
+            .expect("detail");
+
+        assert_eq!(detail.assignable_users.len(), 50);
+        assert_eq!(assignee_requests(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn assignee_search_sends_the_typed_query_in_one_request() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_full_assignee_windows(&server).await;
+
+        let users = svc
+            .search_assignable_users(&ProjectKey::new("ARCH"), "ada")
+            .await
+            .expect("search");
+
+        assert_eq!(users.len(), 50);
+        let requests = assignee_requests(&server).await;
+        assert_eq!(requests.len(), 1, "no page is fetched up front");
+        let params: Vec<(String, String)> = requests[0]
+            .url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(
+            params.contains(&("query".into(), "ada".into())),
+            "{params:?}"
+        );
+        assert!(
+            params.contains(&("project".into(), "ARCH".into())),
+            "{params:?}"
+        );
+
+        svc.set_offline(true).await;
+        assert!(matches!(
+            svc.search_assignable_users(&ProjectKey::new("ARCH"), "ada")
+                .await,
+            Err(JiraError::Offline { .. })
+        ));
     }
 
     #[tokio::test]

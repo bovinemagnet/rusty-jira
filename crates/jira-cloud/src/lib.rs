@@ -686,6 +686,25 @@ impl JiraGateway for JiraCloudClient {
         Ok(users)
     }
 
+    async fn search_assignable_users(
+        &self,
+        project_key: &ProjectKey,
+        query: Option<&str>,
+    ) -> Result<Vec<UserRef>, JiraError> {
+        let mut params = vec![
+            ("project", project_key.as_str().to_owned()),
+            ("startAt", "0".to_owned()),
+            ("maxResults", ASSIGNABLE_USERS_PAGE_SIZE.to_string()),
+        ];
+        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            params.push(("query", q.to_owned()));
+        }
+        let dtos: Vec<UserDto> = self
+            .send_read::<(), _>(Method::GET, "user/assignable/search", &params, None)
+            .await?;
+        Ok(dtos.into_iter().map(UserRef::from).collect())
+    }
+
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError> {
         let payload = json!({ "queries": [jql] });
         let dto: JqlParseResponseDto = self
@@ -2458,6 +2477,41 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             "pages are joined and de-duplicated"
         );
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn assignable_user_search_sends_the_query_and_reads_one_window() {
+        let server = MockServer::start().await;
+        let users: Vec<Value> = (0..50)
+            .map(|n| json!({ "accountId": format!("acc-{n}"), "displayName": format!("Ada {n}") }))
+            .collect();
+        // A full window: the old prefetch would go on to read more.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("project", "ARCH"))
+            .and(query_param("query", "ada"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+
+        let found = test_client(&server.uri())
+            .search_assignable_users(&ProjectKey::new("ARCH"), Some("ada"))
+            .await
+            .expect("users");
+        assert_eq!(found.len(), 50);
+        assert_eq!(
+            request_count(&server).await,
+            1,
+            "one request, not every page"
+        );
     }
 
     #[tokio::test]

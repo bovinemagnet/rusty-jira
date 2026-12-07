@@ -294,6 +294,13 @@ mod tests {
             ) -> Result<Vec<UserRef>, JiraError> {
                 unimplemented!()
             }
+            async fn search_assignable_users(
+                &self,
+                _: &ProjectKey,
+                _: Option<&str>,
+            ) -> Result<Vec<UserRef>, JiraError> {
+                unimplemented!()
+            }
             async fn parse_jql(&self, _: &str) -> Result<JqlParseResult, JiraError> {
                 unimplemented!()
             }
