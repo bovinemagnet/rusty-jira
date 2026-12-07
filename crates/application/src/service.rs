@@ -31,6 +31,18 @@ pub struct IssueDetailBundle {
     pub comments_complete: bool,
 }
 
+/// Marks a `next_page_token` that continues a list read from the cache: the rest is the
+/// offset of the next cached row. Jira's tokens are opaque, so they never carry it.
+const CACHE_PAGE_TOKEN_PREFIX: &str = "rusty-jira-cache-offset:";
+
+/// Cached issues per page of an offline list.
+const CACHE_PAGE_SIZE: usize = 200;
+
+/// The cache offset a token from an offline list carries, or `None` for any other token.
+fn cache_page_offset(token: &str) -> Option<usize> {
+    token.strip_prefix(CACHE_PAGE_TOKEN_PREFIX)?.parse().ok()
+}
+
 /// Upper bound on comment pages read for one issue detail.
 const MAX_COMMENT_PAGES: usize = 50;
 
@@ -836,15 +848,39 @@ impl WorkspaceService {
                     operation: "load tickets".into(),
                 });
             }
+            // A Jira token cannot be continued from the cache: its position is opaque.
+            let offset = match next_page_token.as_deref() {
+                None => 0,
+                Some(token) => cache_page_offset(token).ok_or_else(|| JiraError::Offline {
+                    operation: "load more tickets from Jira".into(),
+                })?,
+            };
             let query = cached_query(&me)?;
-            let cached = self.storage.query_cached_issues(&tenant, &query, 200, 0)?;
+            // One row past the page tells whether more cached issues match.
+            let mut cached =
+                self.storage
+                    .query_cached_issues(&tenant, &query, CACHE_PAGE_SIZE + 1, offset)?;
+            let is_last = cached.len() <= CACHE_PAGE_SIZE;
+            cached.truncate(CACHE_PAGE_SIZE);
+            let next_offset = offset + cached.len();
             return Ok(IssuePage {
                 issues: cached,
-                next_page_token: None,
-                is_last: true,
+                next_page_token: (!is_last)
+                    .then(|| format!("{CACHE_PAGE_TOKEN_PREFIX}{next_offset}")),
+                is_last,
                 total_approx: None,
                 source: DataSource::LocalCache,
             });
+        }
+        if next_page_token
+            .as_deref()
+            .is_some_and(|t| cache_page_offset(t).is_some())
+        {
+            return Err(JiraError::Internal(
+                "the next page belongs to a list read from the local cache; reload the list \
+                 to continue from Jira"
+                    .into(),
+            ));
         }
 
         let mut query = IssueQuery::for_jql(jql);
@@ -3799,6 +3835,105 @@ mod tests {
 
             assert_eq!(key_set(&page.issues), expected, "{context}");
         }
+    }
+
+    /// Caches `count` issues in project BIG for the demo tenant.
+    async fn cache_big_project(svc: &WorkspaceService, storage: &SqliteStorage, count: usize) {
+        let tenant = svc.active_tenant().await;
+        let template = DemoJiraGateway::seeded()
+            .issue("ARCH-124")
+            .await
+            .expect("demo issue");
+        let cached: Vec<Issue> = (1..=count)
+            .map(|n| {
+                let mut issue = template.clone();
+                issue.key = IssueKey::new(format!("BIG-{n}"));
+                issue.id = IssueId::new(format!("big-{n}"));
+                issue.project_key = ProjectKey::new("BIG");
+                issue
+            })
+            .collect();
+        storage
+            .upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .expect("cache");
+    }
+
+    #[tokio::test]
+    async fn offline_list_pages_the_cache_and_says_when_more_remain() {
+        let (svc, storage, _) = demo_service().await;
+        cache_big_project(&svc, &storage, 250).await;
+        svc.set_offline(true).await;
+        let big = ProjectKey::new("BIG");
+        let sort = (SortField::Key, SortDirection::Asc);
+
+        let first = svc
+            .load_project_issues(&big, None, false, sort, None)
+            .await
+            .expect("first page");
+        assert_eq!(first.issues.len(), 200);
+        assert!(!first.is_last, "50 more matching issues are cached");
+        let token = first.next_page_token.clone().expect("a token for the rest");
+
+        let second = svc
+            .load_project_issues(&big, None, false, sort, Some(token))
+            .await
+            .expect("second page");
+        assert_eq!(second.issues.len(), 50);
+        assert!(second.is_last);
+        assert_eq!(second.next_page_token, None);
+        assert_eq!(second.source, DataSource::LocalCache);
+
+        let all = key_set(first.issues.iter().chain(&second.issues));
+        assert_eq!(all.len(), 250);
+        assert_eq!(
+            all,
+            key_set(
+                &all_cached(&svc)
+                    .await
+                    .into_iter()
+                    .filter(|i| i.project_key == big)
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_list_refuses_a_jira_token_rather_than_restarting() {
+        let (svc, storage, _) = demo_service().await;
+        cache_big_project(&svc, &storage, 3).await;
+        svc.set_offline(true).await;
+        let res = svc
+            .load_project_issues(
+                &ProjectKey::new("BIG"),
+                None,
+                false,
+                (SortField::Key, SortDirection::Asc),
+                Some("opaque-jira-token".into()),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(JiraError::Offline { .. })),
+            "a Jira page cannot be continued from the cache: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cache_token_is_never_sent_to_jira() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        let before = request_count(&server).await;
+        let res = svc
+            .load_project_issues(
+                &ProjectKey::new("ARCH"),
+                None,
+                false,
+                (SortField::Key, SortDirection::Asc),
+                Some(format!("{CACHE_PAGE_TOKEN_PREFIX}200")),
+            )
+            .await;
+        assert!(res.is_err(), "a cached page cannot be continued from Jira");
+        assert_eq!(request_count(&server).await, before);
     }
 
     #[tokio::test]
