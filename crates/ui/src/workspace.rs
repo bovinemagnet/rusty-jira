@@ -258,6 +258,8 @@ pub struct WorkspaceView {
     tokio: TokioHandle,
     focus_handle: FocusHandle,
     list_focus_handle: FocusHandle,
+    /// The inspector pane, where focus goes when an inline edit is cancelled with escape.
+    inspector_focus_handle: FocusHandle,
     tree_focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
 
@@ -665,6 +667,7 @@ impl WorkspaceView {
             tokio,
             focus_handle,
             list_focus_handle: cx.focus_handle(),
+            inspector_focus_handle: cx.focus_handle(),
             tree_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             connection: None,
@@ -2059,17 +2062,61 @@ impl WorkspaceView {
     /// is never saved unseen with another field.
     fn toggle_labels_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_labels = !self.editing_labels;
-        if !self.editing_labels
-            && let Some(labels) = self
-                .active_detail
-                .as_ref()
-                .map(|d| d.issue.labels.join(", "))
+        if self.editing_labels {
+            window.focus(&self.labels_input.focus_handle(cx), cx);
+        } else if let Some(labels) = self
+            .active_detail
+            .as_ref()
+            .map(|d| d.issue.labels.join(", "))
         {
             self.labels_input
                 .update(cx, |s, cx| s.set_value(labels, window, cx));
         }
         self.refresh_inputs_dirty(cx);
         cx.notify();
+    }
+
+    /// Opens the summary editor with focus in its field.
+    fn start_summary_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_summary = true;
+        window.focus(&self.summary_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Shows the description editor, with focus in it, or its preview. Leaving the editor
+    /// keeps what was typed, so returning to it shows the text again.
+    fn toggle_description_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_description = !self.editing_description;
+        if self.editing_description {
+            window.focus(&self.description_input.focus_handle(cx), cx);
+        }
+        self.refresh_inputs_dirty(cx);
+        cx.notify();
+    }
+
+    /// Cancels the inline edit whose field has focus, for escape, and says whether there was
+    /// one. The summary and labels go back to the loaded values; the description editor goes
+    /// back to its preview and keeps its text, as Preview does, so a longer text is not lost to
+    /// one key. Focus moves to the inspector, which stays in the workspace's key context.
+    fn cancel_focused_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let has_focus = |handle: FocusHandle| handle.is_focused(window);
+        if self.editing_summary && has_focus(self.summary_input.focus_handle(cx)) {
+            self.editing_summary = false;
+            if let Some(summary) = self.active_detail.as_ref().map(|d| d.issue.summary.clone()) {
+                self.summary_input
+                    .update(cx, |s, cx| s.set_value(summary, window, cx));
+            }
+        } else if self.editing_labels && has_focus(self.labels_input.focus_handle(cx)) {
+            self.toggle_labels_editor(window, cx);
+        } else if self.editing_description && has_focus(self.description_input.focus_handle(cx)) {
+            self.editing_description = false;
+        } else {
+            return false;
+        }
+        self.refresh_inputs_dirty(cx);
+        window.focus(&self.inspector_focus_handle, cx);
+        cx.notify();
+        true
     }
 
     fn save_active_edits(
@@ -3694,6 +3741,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The field passes escape on after handling it; one escape does one thing.
+        if self.cancel_focused_inline_edit(window, cx) {
+            return;
+        }
         if self.overlay != ActiveOverlay::None {
             // Focus was inside the overlay, which is no longer rendered; without this the
             // `Workspace` shortcuts stop working until something is clicked.
@@ -6138,6 +6189,7 @@ impl WorkspaceView {
             .is_none_or(|d| d.is_plain_editable());
 
         div()
+            .track_focus(&self.inspector_focus_handle)
             .w(px(560.0))
             .min_w(px(560.0))
             .h_full()
@@ -6324,14 +6376,14 @@ impl WorkspaceView {
                             } else {
                                 div()
                                     .id("summary-heading")
+                                    .debug_selector(|| "summary-heading".to_owned())
                                     .cursor_pointer()
                                     .text_size(px(21.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_strong)
                                     .child(issue.summary.clone())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editing_summary = true;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_summary_edit(window, cx);
                                     }))
                                     .into_any_element()
                             }),
@@ -6637,14 +6689,11 @@ impl WorkspaceView {
                                             })
                                             // A note starts empty (see `description_editor_text`),
                                             // so previewing and returning keeps what was typed.
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if is_offline {
                                                     return;
                                                 }
-                                                this.editing_description =
-                                                    !this.editing_description;
-                                                this.refresh_inputs_dirty(cx);
-                                                cx.notify();
+                                                this.toggle_description_editor(window, cx);
                                             })),
                                     ),
                             )
@@ -13030,6 +13079,140 @@ mod tests {
         let (toast, busy, _) = save_outcome(&mut demo);
         assert_eq!(toast.as_deref(), Some("No unsaved changes."));
         assert_eq!(busy, None, "the hidden label is never submitted");
+    }
+
+    /// Whether keyboard focus is in the inspector itself, rather than in one of its fields.
+    fn inspector_focused(demo: &mut DemoWorkspace) -> bool {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|window, cx| view.read(cx).inspector_focus_handle.is_focused(window))
+    }
+
+    /// Cancels the inline edit with escape, then checks that only the edit was cancelled: a
+    /// message already shown stays, focus stays in the inspector and the workspace shortcuts
+    /// still work.
+    fn escape_cancels_only_the_edit(demo: &mut DemoWorkspace, key: &IssueKey) {
+        demo.press("escape");
+        assert!(
+            inspector_focused(demo),
+            "escape keeps focus in the inspector"
+        );
+        assert!(!tab_dirty(demo, key), "the cancelled edit is not unsaved");
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()).as_deref(),
+            Some("Kept"),
+            "the escape that cancels the edit does nothing else"
+        );
+        let (toast, busy, _) = save_outcome(demo);
+        assert_eq!(toast.as_deref(), Some("No unsaved changes."));
+        assert_eq!(busy, None, "the cancelled edit is never submitted");
+        demo.press("secondary-k");
+        assert_eq!(
+            demo.read(|view| view.overlay),
+            ActiveOverlay::QuickLookup,
+            "workspace shortcuts work after the edit is cancelled"
+        );
+    }
+
+    #[gpui::test]
+    fn a_summary_edit_takes_focus_and_escape_cancels_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.summary_input.clone());
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+
+        click(&mut demo, "summary-heading".to_owned());
+        assert!(demo.read(|view| view.editing_summary));
+        assert!(
+            focused(&mut demo, |view| view.summary_input.clone()),
+            "the summary field takes focus when the edit starts"
+        );
+        demo.cx.simulate_input(" changed");
+        demo.cx.run_until_parked();
+        assert!(tab_dirty(&mut demo, &a));
+
+        demo.press("escape");
+        assert!(
+            !demo.read(|view| view.editing_summary),
+            "escape ends the edit"
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.summary_input.clone()),
+            original,
+            "escape discards what was typed"
+        );
+        // A second escape would clear the banner; only the first one is checked here.
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+        click(&mut demo, "summary-heading".to_owned());
+        demo.cx.simulate_input(" again");
+        demo.cx.run_until_parked();
+        escape_cancels_only_the_edit(&mut demo, &a);
+    }
+
+    #[gpui::test]
+    fn a_labels_edit_takes_focus_and_escape_cancels_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        let (a, _) = two_issue_keys(&mut demo);
+        let original = input_text(&mut demo, |view| view.labels_input.clone());
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+
+        click(&mut demo, "edit-labels-btn".to_owned());
+        assert!(
+            focused(&mut demo, |view| view.labels_input.clone()),
+            "the labels field takes focus when the edit starts"
+        );
+        demo.cx.simulate_input(", escaped-label");
+        demo.cx.run_until_parked();
+
+        escape_cancels_only_the_edit(&mut demo, &a);
+        assert!(
+            !demo.read(|view| view.editing_labels),
+            "escape ends the edit"
+        );
+        assert_eq!(
+            input_text(&mut demo, |view| view.labels_input.clone()),
+            original
+        );
+    }
+
+    #[gpui::test]
+    fn escape_in_the_description_editor_returns_to_the_preview_keeping_the_text(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        update_and_redraw(&mut demo, |view| view.toast_banner = Some("Kept".into()));
+
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        let input = demo.read(|view| view.description_input.clone());
+        assert!(
+            demo.cx
+                .update(|window, cx| input.focus_handle(cx).is_focused(window)),
+            "the description field takes focus when the edit starts"
+        );
+        demo.cx.simulate_input("Typed note");
+        demo.cx.run_until_parked();
+        let typed = description_text(&mut demo);
+
+        demo.press("escape");
+        assert!(
+            !demo.read(|view| view.editing_description),
+            "escape leaves the editor"
+        );
+        assert!(
+            inspector_focused(&mut demo),
+            "escape keeps focus in the inspector"
+        );
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()).as_deref(),
+            Some("Kept")
+        );
+        click(&mut demo, "toggle-desc-edit".to_owned());
+        assert_eq!(
+            description_text(&mut demo),
+            typed,
+            "a longer text is not lost to one key: returning to the editor shows it again"
+        );
     }
 
     #[gpui::test]
