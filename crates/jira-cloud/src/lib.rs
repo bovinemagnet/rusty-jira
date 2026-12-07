@@ -2661,6 +2661,41 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     }
 
     #[test]
+    fn issue_mapping_reads_the_issue_types_hierarchy_level() {
+        let typed = |issuetype: serde_json::Value| {
+            let dto: IssueDto = serde_json::from_value(json!({
+                "id": "1",
+                "key": "ARCH-1",
+                "fields": { "issuetype": issuetype }
+            }))
+            .expect("dto");
+            map_issue_dto(&SiteId::new("s"), dto).issue_type
+        };
+
+        let epica = typed(json!({
+            "id": "10000", "name": "Épica", "subtask": false, "hierarchyLevel": 1
+        }));
+        assert_eq!(epica.name, "Épica");
+        assert_eq!(epica.hierarchy_level, Some(1));
+        assert!(epica.is_epic());
+
+        let subtask = typed(json!({
+            "id": "10003", "name": "Subtarea", "subtask": true, "hierarchyLevel": -1
+        }));
+        assert_eq!(subtask.hierarchy_level, Some(-1));
+
+        // Missing, null, fractional or out-of-range levels are left unknown.
+        for level in [json!(null), json!(1.5), json!("1"), json!(i64::MAX)] {
+            let odd = typed(json!({ "id": "10000", "name": "Epic", "hierarchyLevel": level }));
+            assert_eq!(odd.hierarchy_level, None, "{level}");
+        }
+        assert_eq!(
+            typed(json!({ "id": "10000", "name": "Epic" })).hierarchy_level,
+            None
+        );
+    }
+
+    #[test]
     fn issue_mapping_reads_full_payload() {
         let dto: IssueDto = serde_json::from_value(json!({
             "id": "10001",

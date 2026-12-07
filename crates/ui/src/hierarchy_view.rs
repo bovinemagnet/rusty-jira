@@ -259,8 +259,9 @@ fn matches_tree_filter(issue: &Issue, filter_q: &str) -> bool {
         || issue.summary.to_lowercase().contains(filter_q)
 }
 
+/// Whether `issue` is an epic, by its type's hierarchy level (see [`IssueType::is_epic`]).
 pub fn is_epic(issue: &Issue) -> bool {
-    issue.issue_type.name.eq_ignore_ascii_case("epic")
+    issue.issue_type.is_epic()
 }
 
 pub fn collect_epics(issues: &[Issue]) -> Vec<&Issue> {
@@ -1636,6 +1637,7 @@ mod tests {
                 id: type_name.to_owned(),
                 name: type_name.to_owned(),
                 subtask: type_name == "Sub-task",
+                hierarchy_level: None,
             },
             priority: None,
             assignee: None,
@@ -1670,6 +1672,39 @@ mod tests {
         };
         state.seed_defaults();
         state
+    }
+
+    /// `issue`, with the hierarchy level Jira gives its type.
+    fn levelled(key: &str, type_name: &str, level: i32, parent: Option<&str>) -> Issue {
+        let mut issue = issue(key, type_name, parent);
+        issue.issue_type.hierarchy_level = Some(level);
+        issue.issue_type.subtask = level < 0;
+        issue
+    }
+
+    #[test]
+    fn epics_are_found_by_hierarchy_level_not_by_name() {
+        let mut state = HierarchyState {
+            issues: vec![
+                levelled("ES-1", "Épica", 1, None),
+                levelled("ES-2", "Historia", 0, Some("ES-1")),
+                levelled("ES-3", "Subtarea", -1, Some("ES-2")),
+                // A standard type that happens to be called Epic.
+                levelled("ES-4", "Epic", 0, None),
+            ],
+            ..HierarchyState::default()
+        };
+        state.seed_defaults();
+
+        let epics: Vec<&str> = collect_epics(&state.issues)
+            .iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(epics, vec!["ES-1"]);
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ES-1")));
+        assert_eq!(state.reveal(&IssueKey::new("ES-3")), Reveal::InEpic);
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ES-1")));
+        assert_eq!(state.reveal(&IssueKey::new("ES-4")), Reveal::NoEpic);
     }
 
     #[test]

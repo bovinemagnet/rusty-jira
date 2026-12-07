@@ -279,6 +279,7 @@ impl DemoJiraGateway {
             id: name.to_lowercase(),
             name: name.to_owned(),
             subtask,
+            hierarchy_level: Some(demo_hierarchy_level(name, subtask)),
         };
         let prio = |name: &str| {
             Some(Priority {
@@ -1625,6 +1626,7 @@ impl JiraGateway for DemoJiraGateway {
             },
             issue_type: IssueType {
                 id: "10002".into(),
+                hierarchy_level: Some(demo_hierarchy_level(&request.issue_type_name, false)),
                 name: request.issue_type_name,
                 subtask: false,
             },
@@ -1655,6 +1657,18 @@ impl JiraGateway for DemoJiraGateway {
         };
         g.issues.insert(0, issue.clone());
         Ok(issue)
+    }
+}
+
+/// The hierarchy level Jira gives the demo's issue types: 1 for epics, -1 for sub-tasks and
+/// 0 for the rest.
+fn demo_hierarchy_level(type_name: &str, subtask: bool) -> i32 {
+    if subtask {
+        -1
+    } else if type_name.eq_ignore_ascii_case("epic") {
+        1
+    } else {
+        0
     }
 }
 
@@ -1825,6 +1839,39 @@ mod tests {
             gw.edit_meta("ARCH-99999").await,
             Err(JiraError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn issue_types_carry_jiras_hierarchy_levels() {
+        let gw = DemoJiraGateway::seeded();
+        let all = gw
+            .search(all_issues_query("project = ARCH"))
+            .await
+            .expect("issues");
+        assert!(!all.issues.is_empty());
+        for issue in &all.issues {
+            let t = &issue.issue_type;
+            let expected = match t.name.as_str() {
+                "Epic" => 1,
+                _ if t.subtask => -1,
+                _ => 0,
+            };
+            assert_eq!(t.hierarchy_level, Some(expected), "{}", issue.key);
+        }
+
+        let created = gw
+            .create_issue(CreateIssueRequest {
+                project_key: ProjectKey::new("ARCH"),
+                issue_type_name: "Epic".into(),
+                summary: "Synthetic epic".into(),
+                description_adf: None,
+                priority_name: None,
+                labels: Vec::new(),
+                fields: BTreeMap::new(),
+            })
+            .await
+            .expect("created");
+        assert_eq!(created.issue_type.hierarchy_level, Some(1));
     }
 
     #[tokio::test]

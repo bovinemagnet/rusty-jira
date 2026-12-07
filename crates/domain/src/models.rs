@@ -149,6 +149,23 @@ pub struct IssueType {
     pub id: String,
     pub name: String,
     pub subtask: bool,
+    /// Jira's `hierarchyLevel` for the type: `-1` for sub-tasks, `0` for standard types and
+    /// `1` for epics. `None` when Jira did not send it, or the issue was cached before it was
+    /// recorded.
+    #[serde(default)]
+    pub hierarchy_level: Option<i32>,
+}
+
+impl IssueType {
+    /// Whether this is an epic type: hierarchy level 1, whatever the type is called. Only
+    /// without a level (an issue cached before levels were recorded) is the English name
+    /// "Epic" taken instead, so such a cache still shows its epics offline.
+    pub fn is_epic(&self) -> bool {
+        match self.hierarchy_level {
+            Some(level) => level == 1,
+            None => self.name.eq_ignore_ascii_case("epic"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,6 +825,7 @@ mod tests {
                 id: "10001".into(),
                 name: "Story".into(),
                 subtask: false,
+                hierarchy_level: Some(0),
             },
             priority: Some(Priority {
                 id: "2".into(),
@@ -1174,5 +1192,42 @@ mod tests {
         assert!(prefs.open_tab_keys.is_empty());
         assert!(prefs.active_tab_key.is_none());
         assert!(prefs.selected_project_key.is_none());
+    }
+
+    fn issue_type(name: &str, hierarchy_level: Option<i32>) -> IssueType {
+        IssueType {
+            id: "10000".into(),
+            name: name.into(),
+            subtask: false,
+            hierarchy_level,
+        }
+    }
+
+    #[test]
+    fn an_issue_type_at_hierarchy_level_one_is_an_epic_whatever_its_name() {
+        assert!(issue_type("Épica", Some(1)).is_epic());
+        assert!(
+            !issue_type("Epic", Some(0)).is_epic(),
+            "a standard type named Epic"
+        );
+        assert!(
+            !issue_type("Initiative", Some(2)).is_epic(),
+            "above the epic level"
+        );
+        assert!(!issue_type("Sub-task", Some(-1)).is_epic());
+    }
+
+    #[test]
+    fn an_issue_type_without_a_hierarchy_level_is_an_epic_by_name() {
+        assert!(issue_type("Epic", None).is_epic());
+        assert!(issue_type("epic", None).is_epic());
+        assert!(!issue_type("Épica", None).is_epic());
+    }
+
+    #[test]
+    fn an_issue_type_stored_before_hierarchy_levels_still_parses() {
+        let stored = r#"{"id":"10000","name":"Epic","subtask":false}"#;
+        let parsed: IssueType = serde_json::from_str(stored).expect("old issue type parses");
+        assert_eq!(parsed, issue_type("Epic", None));
     }
 }

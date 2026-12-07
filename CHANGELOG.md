@@ -236,6 +236,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   expands that project's first epic instead of keeping the previous project's, and Releases
   selects that project's release, shows its unarchived releases and hides its done issues.
   Reloading the project already shown keeps its selection.
+- Hierarchy finds epics by the hierarchy level Jira gives their issue type, not by the English
+  name "Epic", so sites in other languages, or with renamed types, get a hierarchy
+  ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). A type at level 1 is an epic
+  whatever it is called. Issues cached before this change have no level stored, and are taken
+  as epics by the name "Epic" until they are next read from Jira.
 
 ### Security
 
