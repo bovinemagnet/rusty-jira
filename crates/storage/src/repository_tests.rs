@@ -3863,3 +3863,32 @@ fn a_failed_migration_leaves_no_partial_schema() {
         .expect("rows");
     assert_eq!(tables, ["schema_migrations"]);
 }
+
+/// A write transaction takes the database's write lock when it begins (`BEGIN IMMEDIATE`),
+/// not at its first write, so one that reads before it writes cannot find another connection
+/// has written in between (ADR-011).
+#[test]
+fn a_write_transaction_holds_the_write_lock_from_its_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let mut writer = storage.location.open_connection().expect("writer");
+    let other = storage.location.open_connection().expect("other");
+    other
+        .pragma_update(None, "busy_timeout", 0_i64)
+        .expect("do not wait for locks");
+
+    let tx = begin_write(&mut writer).expect("begin");
+    let refused = other
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect_err("the write lock is held before any statement runs");
+    assert_eq!(
+        refused.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy),
+        "{refused}"
+    );
+
+    drop(tx);
+    other
+        .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+        .expect("the lock is released when the transaction ends");
+}

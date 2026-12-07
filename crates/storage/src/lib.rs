@@ -8,7 +8,7 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use std::collections::{BTreeMap, HashSet};
@@ -446,9 +446,7 @@ impl SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         for p in projects {
             tx.execute(
@@ -546,9 +544,7 @@ impl SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
         let mut dropped_stale = false;
         for issue in issues {
             dropped_stale |= upsert_issue_tx(&tx, tenant, policy, issue)?;
@@ -830,9 +826,7 @@ impl SqliteStorage {
         live_issue_ids: &HashSet<IssueId>,
     ) -> Result<usize, JiraError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let mut evicted = 0usize;
         for (id, key) in project_issues_tx(&tx, tenant, project_key.as_str())? {
@@ -865,9 +859,7 @@ impl SqliteStorage {
         let listed_ids: HashSet<&str> = listed.iter().map(|p| p.id.as_str()).collect();
         let listed_keys: HashSet<&str> = listed.iter().map(|p| p.key.as_str()).collect();
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let cached: Vec<(String, String)> = {
             let mut stmt = tx
@@ -1004,9 +996,7 @@ impl SqliteStorage {
         }
         let stores_comments = policy == CachePolicy::FullSelectedProjects;
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         // Remove stale comment search docs first
         delete_comment_search_docs_for_issue_tx(&tx, tenant, issue_id.as_str())?;
@@ -1053,9 +1043,7 @@ impl SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
         if policy == CachePolicy::FullSelectedProjects {
             upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
         } else {
@@ -2054,9 +2042,7 @@ impl SqliteStorage {
     /// `MetadataOnly` tenant, and then usually removes nothing and rewrites nothing.
     pub fn purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let content_kinds = params![
             tenant.account_id.as_str(),
@@ -2124,9 +2110,7 @@ impl SqliteStorage {
         remove_account_record: bool,
     ) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
         // Delete FTS5 entries matching tenant's search_documents first
         {
@@ -2220,13 +2204,19 @@ impl SqliteStorage {
     }
 }
 
+/// Begins a transaction that writes with `BEGIN IMMEDIATE` (ADR-011), so it takes the write
+/// lock, waiting up to the busy timeout, before its first statement. A transaction that read
+/// first and then tried to take the lock could find another connection had written since its
+/// snapshot, and fail with `SQLITE_BUSY` without waiting.
+fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 /// Brings the schema up to date in one transaction (ADR-011): the embedded migration, run
 /// idempotently (which also verifies FTS5 support), the columns added since, and its record.
 /// If any step fails, none is kept.
 fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
+    let tx = begin_write(conn).map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
     tx.execute_batch(MIGRATION_0001)
         .map_err(|e| JiraError::Storage(format!("apply migration 0001: {e}")))?;
     // Columns added after the first release, for databases created before them.
