@@ -255,7 +255,6 @@ mod tests {
 
     /// A keyring item that describes itself with its entry key, as the Linux secret-service
     /// backend's credentials do in `Debug`.
-    #[derive(Debug)]
     struct DescribedItem {
         username: String,
     }
@@ -274,7 +273,7 @@ mod tests {
             self
         }
         fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Debug::fmt(self, f)
+            write!(f, "DescribedItem {{ username: {:?} }}", self.username)
         }
     }
 
