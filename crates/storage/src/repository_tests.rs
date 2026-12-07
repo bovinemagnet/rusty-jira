@@ -2688,6 +2688,13 @@ fn preferences_default_until_saved() {
         },
         notifications: rusty_jira_domain::NotificationSettings {
             check_interval_secs: 120,
+            desktop_alerts: Some(true),
+            alert_kinds: rusty_jira_domain::AlertKinds {
+                commented: false,
+                ..rusty_jira_domain::AlertKinds::default()
+            },
+            alert_content: rusty_jira_domain::AlertContent::KeyOnly,
+            pause: rusty_jira_domain::NotificationPause::UntilResumed,
         },
     };
     storage.save_preferences(&t, &prefs).expect("save");

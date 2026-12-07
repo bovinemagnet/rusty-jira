@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 mod notification_checks;
-pub use notification_checks::NotificationCheck;
 use notification_checks::NotificationMemory;
+pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
 
 #[derive(Debug, Clone)]
 pub struct IssueDetailBundle {
@@ -8393,14 +8393,12 @@ mod tests {
         mount_live_handshake(&server).await;
         let (svc, storage, _, tenant) = connect_live(&server).await;
 
-        let first = svc.check_notifications().await.expect("first check");
+        let first = svc.check_notifications().await;
         assert_eq!(
-            first,
-            NotificationCheck::Checked {
-                new: 0,
-                complete: true
-            }
+            first.result.expect("first check"),
+            NotificationCheck::Checked { complete: true }
         );
+        assert!(first.activity.is_empty());
         assert!(
             storage
                 .notification_checkpoint(&tenant)
@@ -8411,13 +8409,28 @@ mod tests {
         let now = Utc::now();
         mount_watch_search(&server, &["ARCH-7"], now).await;
         mount_activity(&server, "ARCH-7", "bo", now).await;
-        let second = svc.check_notifications().await.expect("second check");
+        let second = svc.check_notifications().await;
         assert_eq!(
-            second,
-            NotificationCheck::Checked {
-                new: 1,
-                complete: true
-            }
+            second.result.expect("second check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        let found: Vec<_> = second
+            .activity
+            .iter()
+            .map(|a| (a.notification.issue_key.clone(), a.kinds.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![(
+                IssueKey::new("ARCH-7"),
+                [
+                    NotificationKind::Assigned,
+                    NotificationKind::Mentioned,
+                    NotificationKind::Commented
+                ]
+                .into_iter()
+                .collect()
+            )]
         );
         let listed = svc.notifications().await.expect("listed");
         assert_eq!(listed.len(), 1);
@@ -8438,15 +8451,76 @@ mod tests {
         svc.mark_notification_read(&IssueKey::new("ARCH-7"), true)
             .await
             .expect("read");
-        let third = svc.check_notifications().await.expect("third check");
+        let third = svc.check_notifications().await;
         assert_eq!(
-            third,
-            NotificationCheck::Checked {
-                new: 0,
-                complete: true
-            }
+            third.result.expect("third check"),
+            NotificationCheck::Checked { complete: true }
         );
+        assert!(third.activity.is_empty());
         assert!(!svc.notifications().await.expect("listed")[0].is_unread());
+    }
+
+    /// A check reports only what it found itself: an unread notification gathers every kind,
+    /// but the activity names just the new ones, so an alert says what is new.
+    #[tokio::test]
+    async fn a_check_reports_only_the_kinds_it_found() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let earlier = Utc::now() - chrono::Duration::seconds(30);
+        mount_watch_search(&server, &["ARCH-7"], earlier).await;
+        mount_activity(&server, "ARCH-7", "bo", earlier).await;
+        svc.check_notifications()
+            .await
+            .result
+            .expect("second check");
+
+        server.reset().await;
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7"], now).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-7/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{
+                    "id": "2",
+                    "author": { "accountId": "bo", "displayName": "Someone" },
+                    "created": jira_time(now),
+                    "items": [{ "field": "status", "from": "1", "to": "3",
+                                "fromString": "To Do", "toString": "In Progress" }]
+                }],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-7/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [], "startAt": 0, "total": 0, "maxResults": 20
+            })))
+            .mount(&server)
+            .await;
+
+        let third = svc.check_notifications().await;
+        third.result.expect("third check");
+        assert_eq!(third.activity.len(), 1);
+        let activity = &third.activity[0];
+        assert_eq!(
+            activity.kinds,
+            [NotificationKind::StatusChanged].into_iter().collect()
+        );
+        assert!(
+            activity
+                .notification
+                .kinds
+                .contains(&NotificationKind::Commented)
+        );
+        assert!(
+            activity
+                .notification
+                .kinds
+                .contains(&NotificationKind::StatusChanged)
+        );
     }
 
     /// The watch search asks only for the fields a check needs, so it never replaces cached
@@ -8456,9 +8530,9 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
-        svc.check_notifications().await.expect("baseline");
+        svc.check_notifications().await.result.expect("baseline");
         mount_watch_search(&server, &[], Utc::now()).await;
-        svc.check_notifications().await.expect("check");
+        svc.check_notifications().await.result.expect("check");
 
         let requests = server.received_requests().await.unwrap_or_default();
         let watch = requests
@@ -8485,17 +8559,16 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
-        svc.check_notifications().await.expect("baseline");
+        svc.check_notifications().await.result.expect("baseline");
         let now = Utc::now();
         mount_watch_search(&server, &["ARCH-7"], now).await;
         mount_activity(&server, "ARCH-7", LIVE_ACCOUNT, now).await;
+        let own = svc.check_notifications().await;
         assert_eq!(
-            svc.check_notifications().await.expect("check"),
-            NotificationCheck::Checked {
-                new: 0,
-                complete: true
-            }
+            own.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
         );
+        assert!(own.activity.is_empty());
         assert!(svc.notifications().await.expect("listed").is_empty());
     }
 
@@ -8507,7 +8580,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, storage, _, tenant) = connect_live(&server).await;
-        svc.check_notifications().await.expect("baseline");
+        svc.check_notifications().await.result.expect("baseline");
         let before = storage.notification_checkpoint(&tenant).expect("cp");
 
         let now = Utc::now();
@@ -8524,8 +8597,17 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = svc.check_notifications().await.expect_err("rate limited");
+        let report = svc.check_notifications().await;
+        let err = report.result.expect_err("rate limited");
         assert!(matches!(err, JiraError::RateLimited { .. }), "{err:?}");
+        // What was found before the rate limit is reported, so it can still raise an alert:
+        // the next check will not find it again.
+        let reported: Vec<_> = report
+            .activity
+            .iter()
+            .map(|a| a.notification.issue_key.clone())
+            .collect();
+        assert_eq!(reported, vec![IssueKey::new("ARCH-8")]);
         let keys: Vec<IssueKey> = svc
             .notifications()
             .await
@@ -8546,11 +8628,11 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, storage, _, tenant) = connect_live_with(&server, CachePolicy::Disabled).await;
-        svc.check_notifications().await.expect("baseline");
+        svc.check_notifications().await.result.expect("baseline");
         let now = Utc::now();
         mount_watch_search(&server, &["ARCH-7"], now).await;
         mount_activity(&server, "ARCH-7", "bo", now).await;
-        svc.check_notifications().await.expect("check");
+        svc.check_notifications().await.result.expect("check");
 
         assert_eq!(svc.notifications().await.expect("listed").len(), 1);
         assert!(storage.notifications(&tenant).expect("stored").is_empty());
@@ -8563,7 +8645,7 @@ mod tests {
     async fn checks_skip_offline_and_the_demo_shows_synthetic_notifications() {
         let (svc, _, _) = demo_service().await;
         assert_eq!(
-            svc.check_notifications().await.expect("demo"),
+            svc.check_notifications().await.result.expect("demo"),
             NotificationCheck::Skipped
         );
         let demo = svc.notifications().await.expect("demo notifications");
@@ -8584,7 +8666,7 @@ mod tests {
         svc.set_offline(true).await;
         let before = request_count(&server).await;
         assert_eq!(
-            svc.check_notifications().await.expect("offline"),
+            svc.check_notifications().await.result.expect("offline"),
             NotificationCheck::Skipped
         );
         assert_eq!(request_count(&server).await, before);

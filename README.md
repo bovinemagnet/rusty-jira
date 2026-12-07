@@ -134,6 +134,14 @@ The bell in the rail counts the unread notifications: what others changed on iss
 
 Rusty Jira checks Jira in the background, every minute by default; Settings › Notifications offers 30 seconds to 5 minutes. A quiet site costs one search a minute, plus two or three requests for each issue that changed. The first check on a site only marks where checking starts, so no old activity appears, and after 24 hours without a complete check (the device asleep, say), older activity is not reported. After a failure or a rate limit, checks back off, and the panel says so. There are no checks offline, and the demo workspace has a few synthetic notifications instead. See [ADR-012](docs/adr/ADR-012-notifications-by-polling.md).
 
+New activity can also raise a **desktop notification**, which opens the issue when clicked. They are off until you turn them on: the first time a Jira site loads, a bar under the title bar asks once, and Settings › Notifications changes the answer. Settings also chooses:
+
+- **Notify me about:** assigned (and unassigned), mentions, comments, status changes and other updates. The panel lists every kind either way.
+- **Show in notifications:** the issue key only, the key and summary (the default), or also who made the change. Desktop notifications can appear on a locked screen, so this is a privacy choice. A notification that also covers a kind you left out shows neither the detail nor who made the change.
+- **Pause notifications:** for an hour, until 08:00, or until resumed. While paused, Rusty Jira does not check Jira or show desktop notifications, and the bell is struck through. Resuming catches up on up to 24 hours.
+
+On macOS, desktop notifications only work when Rusty Jira runs from an app bundle (`Rusty Jira.app`); the release's bare binary cannot show them, and Settings says so.
+
 ### Releases
 
 The Releases screen lists a project's versions beside a timeline that fills its pane, with the selected release's issues in the Release Detail pane. The timeline opens fitted to every release. Its header names the zoom level and the dates shown, and has Zoom out, Zoom in, Fit all, Today and Focus timeline buttons; the same commands are in the View menu. With the mouse, `Ctrl/Cmd` and the scroll wheel zoom around the pointer, scrolling or dragging a zoomed timeline pans it, double-clicking a bar zooms to its release, and right-clicking a bar or row offers Zoom to release. While zoomed, the list shows only the releases with dates in view and says how many are hidden. Each project keeps its zoom until the app quits.

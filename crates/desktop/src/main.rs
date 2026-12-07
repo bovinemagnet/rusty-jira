@@ -23,9 +23,7 @@ fn cache_db_path(data_local_dir: Option<PathBuf>) -> Option<PathBuf> {
     data_local_dir.map(|dir| dir.join("rusty-jira").join("cache.db"))
 }
 
-/// The Wayland app id and X11 `WM_CLASS` of the window, which desktops use to group it and find
-/// its desktop entry.
-const APP_ID: &str = "io.github.bovinemagnet.RustyJira";
+use rusty_jira_ui::APP_ID;
 
 /// The options the workspace window opens with. It keeps the platform's title bar and window
 /// controls (server-side decorations on Linux), titled with the app's name; the workspace draws
@@ -216,6 +214,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed);
     app.run(move |cx| {
         gpui_component::init(cx);
+        rusty_jira_ui::set_app_identity(cx);
         register_keybindings(cx);
         set_app_menus(cx);
         install_themes(cx);

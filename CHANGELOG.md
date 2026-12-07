@@ -46,6 +46,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   read or unread, chips filter by kind, and Mark all as read clears the badge. Rusty Jira checks
   Jira in the background every minute by default (Settings › Notifications: 30 seconds to 5
   minutes) and backs off after failures and rate limits.
+- **Desktop notifications** for new activity, which open the issue when clicked
+  ([#32](https://github.com/bovinemagnet/rusty-jira/issues/32), ADR-012). They are off until
+  turned on: a bar asks once when a Jira site first loads. Settings › Notifications chooses which
+  kinds raise one, whether they show the issue key only, the key and summary, or also who made the
+  change, and pauses notifications for an hour, until 08:00 or until resumed, which stops
+  checks too. On macOS they need Rusty Jira to run from an app bundle.
 
 ### Changed
 
@@ -58,6 +64,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)).
 
 ### Fixed
+
+- Settings no longer runs off the top and bottom of a short window: it fits the window, and its
+  sections scroll between the title and the sign-out row.
 
 - Only one copy of Rusty Jira can use a data directory at a time. A second copy started while
   another is running no longer opens the cache database, where the two could fail each other's

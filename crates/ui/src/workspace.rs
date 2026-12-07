@@ -13,6 +13,7 @@ use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
+use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
 use crate::notification_schedule::{CheckOutcome, CheckSchedule};
 use crate::pane_layout::{self, Pane, Row, Screen};
 use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
@@ -22,7 +23,7 @@ use crate::transition_prompt::{
     FieldInput, PromptField, TransitionPlan, blocked_message, plan_transition, transition_fields,
 };
 use crate::verify::VerifyOutcome;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
@@ -40,7 +41,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
-    ConnectionSnapshot, IssueDetailBundle, NotificationCheck, StartupOutcome, WorkspaceService,
+    CheckReport, ConnectionSnapshot, IssueDetailBundle, NewActivity, StartupOutcome,
+    WorkspaceService,
 };
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
@@ -318,6 +320,14 @@ pub struct WorkspaceView {
     notification_status: Option<String>,
     /// The background loop that checks for notifications; replaced on a site change.
     notification_loop: Option<Task<()>>,
+    /// Whether the platform can show desktop alerts at all (not on macOS outside an app
+    /// bundle).
+    desktop_alerts_available: bool,
+    /// The tags (issue keys) of the desktop alerts posted for this site, withdrawn on leaving
+    /// it.
+    alerted_tags: HashSet<String>,
+    /// Whether the bar asking about desktop alerts shows: once, on a live site's first load.
+    desktop_alert_prompt: bool,
     /// Whether a pane divider is being dragged, so the release that ends it saves the widths.
     pane_drag_active: bool,
     /// The project most recently shown as a list, Releases or Hierarchy, which the rail's
@@ -510,6 +520,9 @@ pub struct WorkspaceView {
     /// How many notification check loops have started.
     #[cfg(test)]
     notification_loops_started: usize,
+    /// How many notification checks have been sent.
+    #[cfg(test)]
+    notification_checks_sent: usize,
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
@@ -741,6 +754,12 @@ impl WorkspaceView {
             notification_schedule: CheckSchedule::default(),
             notification_status: None,
             notification_loop: None,
+            desktop_alerts_available: desktop_alerts_available(
+                cfg!(target_os = "macos"),
+                std::env::current_exe().ok().as_deref(),
+            ),
+            alerted_tags: HashSet::new(),
+            desktop_alert_prompt: false,
             pane_drag_active: false,
             last_project_key: None,
             expanded_projects: HashSet::new(),
@@ -867,6 +886,8 @@ impl WorkspaceView {
             #[cfg(test)]
             notification_loops_started: 0,
             #[cfg(test)]
+            notification_checks_sent: 0,
+            #[cfg(test)]
             stale_restores_dropped: 0,
             #[cfg(test)]
             project_screen_gate: None,
@@ -880,6 +901,21 @@ impl WorkspaceView {
             local_saves_fail: false,
         };
 
+        // Clicking a desktop alert opens its issue and brings the window forward.
+        let weak = cx.entity().downgrade();
+        let window_handle = window.window_handle();
+        cx.on_system_notification_response(move |response, cx| {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.open_alerted_issue(&response.tag, window, cx);
+                });
+                window.activate_window();
+            });
+            cx.activate(true);
+        });
         view.bootstrap_load(None, window, cx);
         view.restore_saved_site(window, cx);
         // The `Workspace` key context only receives shortcuts while focus is inside it, so take
@@ -1003,18 +1039,33 @@ impl WorkspaceView {
         self.notification_loop = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let svc = service.clone();
-                let Ok(handle) = this.update(cx, |this, _| {
-                    this.run_tokio(async move {
+                let Ok(next) = this.update(cx, |this, _| {
+                    // A paused tick checks nothing and leaves any back-off as it is.
+                    if this.notifications_paused() {
+                        return Err(this.notification_settings.check_interval());
+                    }
+                    #[cfg(test)]
+                    {
+                        this.notification_checks_sent += 1;
+                    }
+                    Ok(this.run_tokio(async move {
                         let checked = svc.check_notifications().await;
                         let listed = svc.notifications().await;
                         (checked, listed)
-                    })
+                    }))
                 }) else {
                     return;
                 };
+                let handle = match next {
+                    Ok(handle) => handle,
+                    Err(wait) => {
+                        cx.background_executor().timer(wait).await;
+                        continue;
+                    }
+                };
                 let joined = handle.await;
                 let Ok(delay) = this.update(cx, |this, cx| {
-                    let delay = this.apply_notification_check(joined);
+                    let delay = this.apply_notification_check(joined, cx);
                     cx.notify();
                     delay
                 }) else {
@@ -1030,9 +1081,10 @@ impl WorkspaceView {
     fn apply_notification_check(
         &mut self,
         joined: Result<CheckedNotifications, tokio::task::JoinError>,
+        cx: &mut App,
     ) -> Duration {
         let interval = self.notification_settings.check_interval();
-        let (checked, listed) = match joined {
+        let (report, listed) = match joined {
             Ok(output) => output,
             Err(error) => {
                 // Not `task_output`: that would raise a banner on every failing check and
@@ -1054,6 +1106,9 @@ impl WorkspaceView {
             self.notifications = listed;
             self.clamp_notification_selection();
         }
+        // What a failed check kept is alerted too: the next check will not find it again.
+        self.post_desktop_alerts(&report.activity, cx);
+        let checked = report.result;
         let outcome = match &checked {
             Ok(_) => CheckOutcome::Done,
             Err(JiraError::RateLimited { retry_after_secs }) => CheckOutcome::RateLimited {
@@ -1071,6 +1126,73 @@ impl WorkspaceView {
             )
         });
         delay
+    }
+
+    /// Posts a desktop alert for each issue in `found` that the settings allow, if alerts can
+    /// be shown here. The settings are read now, so a pause made during the check holds.
+    fn post_desktop_alerts(&mut self, found: &[NewActivity], cx: &mut App) {
+        if !self.desktop_alerts_available {
+            return;
+        }
+        for alert in desktop_alerts(found, &self.notification_settings, Utc::now()) {
+            self.alerted_tags.insert(alert.tag.clone());
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: alert.tag.into(),
+                title: alert.title.into(),
+                body: alert.body.into(),
+                actions: Vec::new(),
+            });
+        }
+    }
+
+    /// Opens the issue a clicked desktop alert names, if it is one of this site's
+    /// notifications; an alert left from another site opens nothing.
+    fn open_alerted_issue(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, summary)) = self
+            .notifications
+            .iter()
+            .find(|n| n.issue_key.as_str() == tag)
+            .map(|n| (n.issue_key.clone(), n.summary.clone()))
+        else {
+            return;
+        };
+        self.open_notification(key, summary, window, cx);
+    }
+
+    /// Whether checks and desktop alerts are paused now.
+    fn notifications_paused(&self) -> bool {
+        self.notification_settings.pause.is_paused(Utc::now())
+    }
+
+    /// Shows the bar asking about desktop alerts the first time a live site loads, if they
+    /// can be shown here. Asking counts as an answer of off, so the bar shows only once and
+    /// ignoring it leaves them off.
+    fn ask_about_desktop_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let live = self
+            .connection
+            .as_ref()
+            .is_some_and(|c| !c.is_demo && !c.offline);
+        if live
+            && self.desktop_alerts_available
+            && self.notification_settings.desktop_alerts.is_none()
+        {
+            self.desktop_alert_prompt = true;
+            self.update_notification_settings(|s| s.desktop_alerts = Some(false), window, cx);
+        }
+    }
+
+    /// Answers the desktop alerts bar: `on` turns them on; otherwise they stay off.
+    fn answer_desktop_alert_prompt(
+        &mut self,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.desktop_alert_prompt = false;
+        if on {
+            self.update_notification_settings(|s| s.desktop_alerts = Some(true), window, cx);
+        }
+        cx.notify();
     }
 
     /// How many notifications are unread.
@@ -1239,9 +1361,15 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Sets how often notifications are checked, from the next check on, and stores it.
-    fn set_check_interval(&mut self, secs: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.notification_settings.check_interval_secs = secs;
+    /// Changes the Settings › Notifications options with `edit`, from now on, and stores
+    /// them. A new interval applies from the next check.
+    fn update_notification_settings(
+        &mut self,
+        edit: impl FnOnce(&mut NotificationSettings),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        edit(&mut self.notification_settings);
         let settings = self.notification_settings;
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
@@ -1505,8 +1633,13 @@ impl WorkspaceView {
         self.release_menu = None;
         self.pane_widths = PaneWidths::default();
         self.layout = LayoutSettings::default();
-        // The checks belong to the site left; the next site's start once it has loaded.
+        // The checks belong to the site left; the next site's start once it has loaded. Its
+        // desktop alerts are withdrawn, so none shows its issues or opens one on the next site.
         self.notification_loop = None;
+        for tag in self.alerted_tags.drain() {
+            cx.dismiss_system_notification(&tag);
+        }
+        self.desktop_alert_prompt = false;
         self.notifications.clear();
         self.notification_selected = 0;
         self.notification_filter = None;
@@ -1660,6 +1793,7 @@ impl WorkspaceView {
                 this.layout = prefs.layout;
                 this.notification_settings = prefs.notifications;
                 this.start_notification_checks(window, cx);
+                this.ask_about_desktop_alerts(window, cx);
                 this.pane_widths = if prefs.layout.remember_pane_widths {
                     prefs.pane_widths
                 } else {
@@ -5328,6 +5462,7 @@ impl WorkspaceView {
     /// says the count too, so it is not told by colour alone.
     fn render_bell(&self, lit: bool, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let unread = self.unread_notifications();
+        let paused = self.notifications_paused();
         let badge = (unread > 0).then(|| {
             div()
                 .debug_selector(|| "notifications-badge".to_owned())
@@ -5355,8 +5490,12 @@ impl WorkspaceView {
             .relative()
             .child(rail_btn(
                 "rail-notifications",
-                StrokeIcon::Bell,
-                bell_label(unread),
+                if paused {
+                    StrokeIcon::BellOff
+                } else {
+                    StrokeIcon::Bell
+                },
+                bell_label(unread, paused),
                 lit,
                 pal,
                 cx.listener(|this, _, window, cx| {
@@ -8975,6 +9114,9 @@ impl WorkspaceView {
                 div()
                     .debug_selector(|| "settings-dialog".to_owned())
                     .w(px(580.0))
+                    // Never taller than the window: the sections scroll between the title and
+                    // the sign-out row.
+                    .max_h(gpui::relative(0.92))
                     .p_5()
                     .rounded(px(12.0))
                     .bg(pal.bg_input)
@@ -9008,6 +9150,16 @@ impl WorkspaceView {
                                     .child(kbd_cap("Esc", pal, &mono)),
                             ),
                     )
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .debug_selector(|| "settings-body".to_owned())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
                     .child(
                         div()
                             .flex()
@@ -9185,7 +9337,7 @@ impl WorkspaceView {
                                 pal,
                                 cx,
                             )),
-                    )
+                    ))
                     .child(
                         div()
                             .pt_3()
@@ -9216,21 +9368,175 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// The Settings › Notifications options: how often to check Jira.
+    /// The Settings › Notifications options, each applied and stored as soon as it is clicked:
+    /// desktop alerts, what they are for and what they show, pausing, and how often to check.
     fn render_notification_settings(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.notification_settings.check_interval().as_secs();
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
+        let settings = self.notification_settings;
+        let row = |label: &'static str| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(150.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.text_secondary)
+                        .child(label),
+                )
+        };
+        let chip = |selector: &'static str,
+                    label: &str,
+                    active: bool,
+                    edit: fn(&mut NotificationSettings),
+                    cx: &mut Context<Self>| {
+            div()
+                .debug_selector(move || selector.to_owned())
+                .child(filter_chip(
+                    selector,
+                    label,
+                    active,
+                    pal,
+                    cx.listener(move |this, _, window, cx| {
+                        this.update_notification_settings(edit, window, cx);
+                    }),
+                ))
+        };
+
+        let desktop = if self.desktop_alerts_available {
+            row("Desktop notifications")
+                .child(chip(
+                    "set-desktop-alerts-on",
+                    "On",
+                    settings.desktop_alerts_on(),
+                    |s| s.desktop_alerts = Some(true),
+                    cx,
+                ))
+                .child(chip(
+                    "set-desktop-alerts-off",
+                    "Off",
+                    !settings.desktop_alerts_on(),
+                    |s| s.desktop_alerts = Some(false),
+                    cx,
+                ))
+        } else {
+            row("Desktop notifications").child(
+                div()
+                    .debug_selector(|| "desktop-alerts-unavailable".to_owned())
+                    .text_size(px(12.0))
+                    .text_color(pal.text_muted)
+                    .child("Not available: on macOS, Rusty Jira must be run from its app bundle."),
+            )
+        };
+
+        let kinds = settings.alert_kinds;
+        let about = row("Notify me about")
+            .child(chip(
+                "toggle-alert-assigned",
+                "Assigned",
+                kinds.assigned,
+                |s| s.alert_kinds.assigned = !s.alert_kinds.assigned,
+                cx,
+            ))
+            .child(chip(
+                "toggle-alert-mentioned",
+                "Mentions",
+                kinds.mentioned,
+                |s| s.alert_kinds.mentioned = !s.alert_kinds.mentioned,
+                cx,
+            ))
+            .child(chip(
+                "toggle-alert-commented",
+                "Comments",
+                kinds.commented,
+                |s| s.alert_kinds.commented = !s.alert_kinds.commented,
+                cx,
+            ))
+            .child(chip(
+                "toggle-alert-status",
+                "Status changes",
+                kinds.status_changed,
+                |s| s.alert_kinds.status_changed = !s.alert_kinds.status_changed,
+                cx,
+            ))
+            .child(chip(
+                "toggle-alert-updated",
+                "Other updates",
+                kinds.updated,
+                |s| s.alert_kinds.updated = !s.alert_kinds.updated,
+                cx,
+            ));
+
+        let content = settings.alert_content;
+        let show = row("Show in notifications")
+            .child(chip(
+                "set-alert-content-key-only",
+                "Issue key only",
+                content == AlertContent::KeyOnly,
+                |s| s.alert_content = AlertContent::KeyOnly,
+                cx,
+            ))
+            .child(chip(
+                "set-alert-content-summary",
+                "Key and summary",
+                content == AlertContent::KeyAndSummary,
+                |s| s.alert_content = AlertContent::KeyAndSummary,
+                cx,
+            ))
+            .child(chip(
+                "set-alert-content-actor",
+                "Key, summary and who",
+                content == AlertContent::KeySummaryAndActor,
+                |s| s.alert_content = AlertContent::KeySummaryAndActor,
+                cx,
+            ));
+
+        let pause = settings.pause;
+        let paused = pause.is_paused(Utc::now());
+        let mut pausing = row("Pause notifications")
+            .child(chip(
+                "set-pause-off",
+                "Off",
+                !paused,
+                |s| s.pause = NotificationPause::Off,
+                cx,
+            ))
+            .child(chip(
+                "set-pause-hour",
+                "For 1 hour",
+                false,
+                |s| {
+                    s.pause = NotificationPause::Until(Utc::now() + chrono::Duration::hours(1));
+                },
+                cx,
+            ))
+            .child(chip(
+                "set-pause-morning",
+                "Until 08:00",
+                false,
+                |s| s.pause = NotificationPause::Until(next_morning(chrono::Local::now())),
+                cx,
+            ))
+            .child(chip(
+                "set-pause-resumed",
+                "Until resumed",
+                pause == NotificationPause::UntilResumed,
+                |s| s.pause = NotificationPause::UntilResumed,
+                cx,
+            ));
+        if let Some(until) = pause_label(pause, Utc::now()) {
+            pausing = pausing.child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(pal.text_secondary)
-                    .child("Check every"),
+                    .text_color(pal.warning_text)
+                    .child(until),
             );
+        }
+
+        let current = settings.check_interval().as_secs();
+        let mut every = row("Check every");
         for (secs, label) in [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")] {
             let selector: &'static str = match secs {
                 30 => "set-check-interval-30",
@@ -9238,21 +9544,98 @@ impl WorkspaceView {
                 120 => "set-check-interval-120",
                 _ => "set-check-interval-300",
             };
-            row = row.child(
-                div()
-                    .debug_selector(move || selector.to_owned())
-                    .child(filter_chip(
-                        selector,
-                        label,
-                        u64::from(secs) == current,
-                        pal,
-                        cx.listener(move |this, _, window, cx| {
-                            this.set_check_interval(secs, window, cx);
-                        }),
-                    )),
-            );
+            every = every.child(div().debug_selector(move || selector.to_owned()).child(
+                filter_chip(
+                    selector,
+                    label,
+                    u64::from(secs) == current,
+                    pal,
+                    cx.listener(move |this, _, window, cx| {
+                        this.update_notification_settings(
+                            |s| s.check_interval_secs = secs,
+                            window,
+                            cx,
+                        );
+                    }),
+                ),
+            ));
         }
-        row.into_any_element()
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(desktop)
+            .child(about)
+            .child(show)
+            .child(pausing)
+            .child(every)
+            .into_any_element()
+    }
+
+    /// The bar asking, once, whether to show desktop alerts. It is not a dialog: the
+    /// workspace stays usable, and leaving it unanswered leaves them off.
+    fn render_desktop_alert_prompt(
+        &self,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.desktop_alert_prompt {
+            return None;
+        }
+        Some(
+            div()
+                .debug_selector(|| "desktop-alert-prompt".to_owned())
+                .w_full()
+                .flex_none()
+                .px_3()
+                .py(px(6.0))
+                .bg(pal.info_bg)
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .text_color(pal.info_text)
+                        .child("Show desktop notifications for issues you're involved in?"),
+                )
+                .child(
+                    Button::new("desktop-alert-prompt-turn-on")
+                        .debug_selector(|| "desktop-alert-prompt-turn-on".to_owned())
+                        .small()
+                        .primary()
+                        .label("Turn on")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.answer_desktop_alert_prompt(true, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("desktop-alert-prompt-not-now")
+                        .debug_selector(|| "desktop-alert-prompt-not-now".to_owned())
+                        .small()
+                        .label("Not now")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.answer_desktop_alert_prompt(false, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("desktop-alert-prompt-close")
+                        .debug_selector(|| "desktop-alert-prompt-close".to_owned())
+                        .small()
+                        .ghost()
+                        .label("×")
+                        .tooltip("Close: desktop notifications stay off")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.answer_desktop_alert_prompt(false, window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The notifications panel: what others changed on the user's issues, newest first, with
@@ -9469,6 +9852,32 @@ impl WorkspaceView {
                                     )
                                     .child(kbd_cap("Esc", pal, &mono)),
                             ),
+                    )
+                    .children(
+                        pause_label(self.notification_settings.pause, now).map(|until| {
+                            div()
+                                .debug_selector(|| "notifications-paused".to_owned())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.0))
+                                .text_color(pal.warning_text)
+                                .child(format!("{until}. No checks or desktop notifications."))
+                                .child(
+                                    Button::new("notifications-resume")
+                                        .debug_selector(|| "notifications-resume".to_owned())
+                                        .small()
+                                        .label("Resume")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.update_notification_settings(
+                                                |s| s.pause = NotificationPause::Off,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }),
                     )
                     .children(self.notification_status.clone().map(|status| {
                         div()
@@ -10205,6 +10614,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_toggle_notification_read))
             .on_action(cx.listener(Self::on_mark_all_notifications_read))
             .child(self.render_title_bar(&pal, cx))
+            .children(self.render_desktop_alert_prompt(&pal, cx))
             .child(
                 div()
                     .flex_1()
@@ -10558,18 +10968,34 @@ struct RailHighlight {
 }
 
 /// A notification check's result, and the notifications listed after it.
-type CheckedNotifications = (
-    Result<NotificationCheck, JiraError>,
-    Result<Vec<IssueNotification>, JiraError>,
-);
+type CheckedNotifications = (CheckReport, Result<Vec<IssueNotification>, JiraError>);
 
-/// The bell's accessible name and tooltip, with the unread count in words.
-fn bell_label(unread: usize) -> String {
-    if unread == 0 {
-        "Notifications".to_owned()
+/// The bell's accessible name and tooltip, with the unread count and any pause in words.
+fn bell_label(unread: usize, paused: bool) -> String {
+    let name = if paused {
+        "Notifications paused"
     } else {
-        format!("Notifications, {unread} unread")
+        "Notifications"
+    };
+    if unread == 0 {
+        name.to_owned()
+    } else {
+        format!("{name}, {unread} unread")
     }
+}
+
+/// What a pause in force at `now` says: until when, in local time, or until resumed.
+fn pause_label(pause: NotificationPause, now: DateTime<Utc>) -> Option<String> {
+    if !pause.is_paused(now) {
+        return None;
+    }
+    Some(match pause {
+        NotificationPause::Until(until) => format!(
+            "Paused until {}",
+            until.with_timezone(&chrono::Local).format("%a %H:%M")
+        ),
+        _ => "Paused until resumed".to_owned(),
+    })
 }
 
 /// A wait in words, for the panel: seconds under two minutes, then minutes.
@@ -10858,6 +11284,7 @@ mod tests {
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
     use gpui_component::{Root, Theme, ThemeMode};
+    use rusty_jira_application::NotificationCheck;
     use rusty_jira_credentials::InMemoryCredentialStore;
     use rusty_jira_storage::SqliteStorage;
     use std::time::Duration;
@@ -10898,13 +11325,19 @@ mod tests {
             gpui_component::init(cx);
             crate::appearance::install_themes(cx);
             cx.set_reduce_motion(true);
+            crate::set_app_identity(cx);
             register_keybindings(cx);
             crate::menus::set_app_menus(cx);
         });
 
         let mut view = None;
         let window = cx.open_window(size(px(1440.0), px(900.0)), |window, cx| {
-            let workspace = cx.new(|cx| WorkspaceView::new(service, tokio, window, cx));
+            let workspace = cx.new(|cx| {
+                let mut view = WorkspaceView::new(service, tokio, window, cx);
+                // The test binary is no app bundle, so on macOS it would offer no alerts.
+                view.desktop_alerts_available = true;
+                view
+            });
             view = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });
@@ -11214,6 +11647,7 @@ mod tests {
     /// Clicks the centre of the element tagged with `selector` by `debug_selector`.
     fn click(demo: &mut DemoWorkspace, selector: String) {
         let selector: &'static str = selector.leak();
+        scroll_into_view(demo, selector);
         let bounds = demo
             .cx
             .debug_bounds(selector)
@@ -11221,6 +11655,56 @@ mod tests {
         demo.cx
             .simulate_click(bounds.center(), gpui::Modifiers::none());
         demo.cx.run_until_parked();
+    }
+
+    /// Scrolls the Settings sections with the mouse wheel, as a user would, until `selector`
+    /// is in view. Does nothing outside Settings or for what is already in view.
+    fn scroll_into_view(demo: &mut DemoWorkspace, selector: &'static str) {
+        for _ in 0..10 {
+            let (Some(area), Some(target)) = (
+                demo.cx.debug_bounds("settings-body"),
+                demo.cx.debug_bounds(selector),
+            ) else {
+                return;
+            };
+            let below = target.bottom() - area.bottom();
+            let above = area.top() - target.top();
+            let delta = if below > px(0.0) {
+                -(below + px(8.0))
+            } else if above > px(0.0) {
+                above + px(8.0)
+            } else {
+                return;
+            };
+            demo.cx.simulate_event(gpui::ScrollEvent {
+                position: area.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), delta)),
+                ..Default::default()
+            });
+            demo.cx.run_until_parked();
+        }
+    }
+
+    /// Settings never runs off the window: its title and the sign-out row stay in view and the
+    /// sections between them scroll.
+    #[gpui::test]
+    fn settings_fits_the_window_and_its_sections_scroll(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-,");
+        let dialog = demo.cx.debug_bounds("settings-dialog").expect("settings");
+        assert!(
+            dialog.top() >= px(0.0) && dialog.bottom() <= px(900.0),
+            "{dialog:?}"
+        );
+        for selector in ["close-settings", "purge-signout"] {
+            let bounds = demo.cx.debug_bounds(selector).expect("drawn");
+            assert!(dialog.top() <= bounds.top() && bounds.bottom() <= dialog.bottom());
+        }
+        click(&mut demo, "set-check-interval-120".to_owned());
+        stored_preferences_when(&mut demo, "the interval, reached by scrolling", |prefs| {
+            prefs.notifications.check_interval_secs == 120
+        });
     }
 
     #[gpui::test]
@@ -18229,8 +18713,8 @@ mod tests {
         wait_for_notifications(&mut demo);
         assert!(demo.cx.debug_bounds("rail-notifications").is_some());
         assert_eq!(badge_text(&mut demo).as_deref(), Some("3"));
-        assert_eq!(bell_label(3), "Notifications, 3 unread");
-        assert_eq!(bell_label(0), "Notifications");
+        assert_eq!(bell_label(3, false), "Notifications, 3 unread");
+        assert_eq!(bell_label(0, false), "Notifications");
     }
 
     /// The panel opens from its key or the bell, lists the newest first, marks the unread,
@@ -18334,6 +18818,396 @@ mod tests {
         assert_eq!(badge_text(&mut demo), None);
     }
 
+    /// A check's result as the check loop receives it, with the notifications listed after it.
+    fn checked(
+        result: Result<NotificationCheck, JiraError>,
+        activity: Vec<NewActivity>,
+    ) -> CheckedNotifications {
+        (CheckReport { activity, result }, Ok(Vec::new()))
+    }
+
+    fn rate_limited() -> Result<NotificationCheck, JiraError> {
+        Err(JiraError::RateLimited {
+            retry_after_secs: Some(600),
+        })
+    }
+
+    /// New activity on the demo's notification for `key`, as a check would report it.
+    fn demo_activity(demo: &mut DemoWorkspace, key: &str) -> NewActivity {
+        let notification = demo
+            .read(|view| {
+                view.notifications
+                    .iter()
+                    .find(|n| n.issue_key.as_str() == key)
+                    .cloned()
+            })
+            .expect("a demo notification");
+        NewActivity {
+            kinds: notification.kinds.clone(),
+            notification,
+        }
+    }
+
+    /// Applies a complete check that found `activity`, as the check loop does, keeping the
+    /// listed notifications as they are.
+    fn apply_found(demo: &mut DemoWorkspace, activity: Vec<NewActivity>) {
+        let listed = demo.read(|view| view.notifications.clone());
+        let report = CheckReport {
+            activity,
+            result: Ok(NotificationCheck::Checked { complete: true }),
+        };
+        demo.update_in(|view, _, cx| view.apply_notification_check(Ok((report, Ok(listed))), cx));
+    }
+
+    fn set_notification_settings(
+        demo: &mut DemoWorkspace,
+        edit: impl FnOnce(&mut NotificationSettings),
+    ) {
+        demo.update(|view| edit(&mut view.notification_settings));
+    }
+
+    /// With desktop alerts on, each issue with new activity raises an alert tagged with its
+    /// key, and clicking the alert opens the issue and marks it read.
+    #[gpui::test]
+    fn a_desktop_alert_opens_its_issue_when_clicked(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+        let found = demo_activity(&mut demo, "ARCH-124");
+        apply_found(&mut demo, vec![found]);
+
+        let shown = demo.cx.shown_system_notifications();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].tag.as_ref(), "ARCH-124");
+        assert_eq!(
+            shown[0].title.as_ref(),
+            "ARCH-124: Design event integration for the order lifecycle"
+        );
+
+        demo.cx
+            .simulate_system_notification_response(gpui::SystemNotificationResponse {
+                tag: "ARCH-124".into(),
+                action_id: None,
+            });
+        demo.cx.run_until_parked();
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("ARCH-124"))
+        );
+        assert!(!unread_keys(&mut demo).contains(&"ARCH-124".to_owned()));
+    }
+
+    /// A check stopped by a rate limit still alerts what it kept, and says it is delayed.
+    #[gpui::test]
+    fn a_failed_check_still_alerts_what_it_kept(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+        let found = demo_activity(&mut demo, "ARCH-124");
+        let limited = checked(rate_limited(), vec![found]);
+        demo.update_in(|view, _, cx| view.apply_notification_check(Ok(limited), cx));
+        assert_eq!(demo.cx.shown_system_notifications().len(), 1);
+        assert!(demo.read(|view| view.notification_status.is_some()));
+    }
+
+    /// No alerts while desktop alerts are off, not yet asked about, paused, or the kind is
+    /// not ticked; the panel still lists the activity.
+    #[gpui::test]
+    fn desktop_alerts_follow_the_settings(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let found = demo_activity(&mut demo, "ARCH-116");
+
+        apply_found(&mut demo, vec![found.clone()]);
+        set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(false));
+        apply_found(&mut demo, vec![found.clone()]);
+        set_notification_settings(&mut demo, |s| {
+            s.desktop_alerts = Some(true);
+            s.pause = NotificationPause::UntilResumed;
+        });
+        apply_found(&mut demo, vec![found.clone()]);
+        set_notification_settings(&mut demo, |s| {
+            s.pause = NotificationPause::Off;
+            s.alert_kinds.status_changed = false;
+        });
+        apply_found(&mut demo, vec![found.clone()]);
+        assert!(demo.cx.shown_system_notifications().is_empty());
+
+        set_notification_settings(&mut demo, |s| s.alert_kinds.status_changed = true);
+        apply_found(&mut demo, vec![found]);
+        assert_eq!(demo.cx.shown_system_notifications().len(), 1);
+    }
+
+    /// Clicking an alert for an issue the workspace no longer lists, as after a site change,
+    /// opens nothing.
+    #[gpui::test]
+    fn an_alert_from_another_site_opens_nothing(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let before = demo.read(|view| view.active_tab_key.clone());
+        demo.cx
+            .simulate_system_notification_response(gpui::SystemNotificationResponse {
+                tag: "OTHER-1".into(),
+                action_id: None,
+            });
+        demo.cx.run_until_parked();
+        assert_eq!(demo.read(|view| view.active_tab_key.clone()), before);
+    }
+
+    /// While paused, checks stop and the bell says so; resuming starts them again on the next
+    /// tick.
+    #[gpui::test]
+    fn pausing_stops_checks_and_the_bell_says_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-,");
+        click(&mut demo, "set-pause-resumed".to_owned());
+        stored_preferences_when(&mut demo, "the pause", |prefs| {
+            prefs.notifications.pause == NotificationPause::UntilResumed
+        });
+        assert_eq!(bell_label(3, true), "Notifications paused, 3 unread");
+        assert_eq!(bell_label(0, true), "Notifications paused");
+
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.mark_all_notifications_read())
+            .expect("read elsewhere");
+        let sent = demo.read(|view| view.notification_checks_sent);
+        demo.cx.executor().advance_clock(Duration::from_secs(180));
+        demo.cx.run_until_parked();
+        assert_eq!(
+            demo.read(|view| view.notification_checks_sent),
+            sent,
+            "no check while paused"
+        );
+        assert_eq!(unread_keys(&mut demo).len(), 3);
+
+        demo.press("escape");
+        demo.press("secondary-shift-n");
+        assert!(demo.cx.debug_bounds("notifications-paused").is_some());
+        click(&mut demo, "notifications-resume".to_owned());
+        demo.cx.executor().advance_clock(Duration::from_secs(60));
+        demo.run_until("a check after resuming", |view| {
+            view.unread_notifications() == 0
+        });
+        assert!(demo.cx.debug_bounds("notifications-paused").is_none());
+    }
+
+    /// The Settings › Notifications options are stored as they are clicked: desktop alerts,
+    /// the kinds, what alerts show and a pause until 08:00.
+    #[gpui::test]
+    fn the_notification_settings_are_stored(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-,");
+        click(&mut demo, "set-desktop-alerts-on".to_owned());
+        click(&mut demo, "toggle-alert-commented".to_owned());
+        click(&mut demo, "set-alert-content-key-only".to_owned());
+        click(&mut demo, "set-pause-morning".to_owned());
+        let prefs = stored_preferences_when(&mut demo, "the notification settings", |prefs| {
+            prefs.notifications.desktop_alerts == Some(true)
+                && !prefs.notifications.alert_kinds.commented
+                && prefs.notifications.alert_content == AlertContent::KeyOnly
+                && matches!(prefs.notifications.pause, NotificationPause::Until(_))
+        });
+        let NotificationPause::Until(until) = prefs.notifications.pause else {
+            unreachable!("matched above");
+        };
+        assert!(until > Utc::now());
+        assert!(
+            prefs.notifications.alert_kinds.mentioned,
+            "only the one kind"
+        );
+
+        click(&mut demo, "set-pause-off".to_owned());
+        stored_preferences_when(&mut demo, "resumed", |prefs| {
+            prefs.notifications.pause == NotificationPause::Off
+        });
+    }
+
+    /// Where desktop alerts cannot be shown, as on macOS outside an app bundle, none is
+    /// posted and Settings says why.
+    #[gpui::test]
+    fn where_alerts_cannot_show_none_is_posted_or_asked_about(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+        let found = demo_activity(&mut demo, "ARCH-116");
+        demo.update(|view| view.desktop_alerts_available = false);
+        apply_found(&mut demo, vec![found.clone()]);
+        assert!(demo.cx.shown_system_notifications().is_empty());
+        demo.press("secondary-,");
+        assert!(demo.cx.debug_bounds("desktop-alerts-unavailable").is_some());
+        assert!(demo.cx.debug_bounds("set-desktop-alerts-on").is_none());
+
+        demo.update(|view| view.desktop_alerts_available = true);
+        apply_found(&mut demo, vec![found]);
+        assert_eq!(demo.cx.shown_system_notifications().len(), 1);
+    }
+
+    /// The demo workspace never asks about desktop alerts.
+    #[gpui::test]
+    fn the_demo_never_asks_about_desktop_alerts(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        assert!(!demo.read(|view| view.desktop_alert_prompt));
+        assert!(demo.cx.debug_bounds("desktop-alert-prompt").is_none());
+    }
+
+    fn wait_for_live_site(demo: &mut DemoWorkspace) {
+        demo.run_until("the saved site to load", |view| {
+            view.connection
+                .as_ref()
+                .is_some_and(|c| !c.is_demo && !c.offline)
+                && view.busy_label.is_none()
+                && view.issues.iter().any(|i| i.key.as_str() == LIVE_ISSUE)
+        });
+    }
+
+    /// The first time a live site loads, a bar asks about desktop alerts, once: asking leaves
+    /// them off, so ignoring it keeps them off. Turn on turns them on.
+    #[gpui::test]
+    fn the_first_live_load_asks_once_and_turn_on_enables_alerts(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_live_site(&mut demo);
+        assert!(demo.read(|view| view.desktop_alert_prompt));
+        assert!(demo.cx.debug_bounds("desktop-alert-prompt").is_some());
+        stored_preferences_when(&mut demo, "asked, so off", |prefs| {
+            prefs.notifications.desktop_alerts == Some(false)
+        });
+
+        click(&mut demo, "desktop-alert-prompt-turn-on".to_owned());
+        assert!(demo.cx.debug_bounds("desktop-alert-prompt").is_none());
+        assert!(demo.read(|view| view.notification_settings.desktop_alerts_on()));
+        stored_preferences_when(&mut demo, "turned on", |prefs| {
+            prefs.notifications.desktop_alerts == Some(true)
+        });
+
+        demo.update_in(|view, window, cx| {
+            view.leave_site(window, cx);
+            view.bootstrap_load(None, window, cx);
+        });
+        wait_for_live_site(&mut demo);
+        demo.cx.run_until_parked();
+        assert!(!demo.read(|view| view.desktop_alert_prompt), "asked once");
+    }
+
+    /// A live site asks about desktop alerts only where they can be shown, and not while
+    /// offline on its cache; neither uses up the one asking.
+    #[gpui::test]
+    fn a_site_asks_only_online_and_where_alerts_can_show(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_live_site(&mut demo);
+        let unasked = |view: &mut WorkspaceView| {
+            view.desktop_alert_prompt = false;
+            view.notification_settings.desktop_alerts = None;
+        };
+        let ask = |demo: &mut DemoWorkspace| {
+            demo.update_in(|view, window, cx| view.ask_about_desktop_alerts(window, cx));
+            demo.read(|view| {
+                (
+                    view.desktop_alert_prompt,
+                    view.notification_settings.desktop_alerts,
+                )
+            })
+        };
+
+        demo.update(|view| {
+            unasked(view);
+            view.desktop_alerts_available = false;
+        });
+        assert_eq!(ask(&mut demo), (false, None), "alerts cannot show");
+
+        demo.update(|view| {
+            view.desktop_alerts_available = true;
+            if let Some(connection) = view.connection.as_mut() {
+                connection.offline = true;
+            }
+        });
+        assert_eq!(ask(&mut demo), (false, None), "offline");
+
+        demo.update(|view| {
+            if let Some(connection) = view.connection.as_mut() {
+                connection.offline = false;
+            }
+        });
+        assert_eq!(
+            ask(&mut demo),
+            (true, Some(false)),
+            "online, where alerts show"
+        );
+    }
+
+    /// Leaving a site withdraws its desktop alerts, so none still shows its issues.
+    #[gpui::test]
+    fn leaving_a_site_withdraws_its_desktop_alerts(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+        let found = demo_activity(&mut demo, "ARCH-124");
+        apply_found(&mut demo, vec![found]);
+        assert_eq!(demo.cx.shown_system_notifications().len(), 1);
+
+        demo.update_in(|view, window, cx| view.leave_site(window, cx));
+        let dismissed: Vec<String> = demo
+            .cx
+            .dismissed_system_notifications()
+            .iter()
+            .map(|tag| tag.to_string())
+            .collect();
+        assert_eq!(dismissed, vec!["ARCH-124"]);
+    }
+
+    /// Closing the bar leaves desktop alerts off, as Not now does.
+    #[gpui::test]
+    fn closing_the_bar_leaves_desktop_alerts_off(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_live_site(&mut demo);
+        click(&mut demo, "desktop-alert-prompt-close".to_owned());
+        assert!(demo.cx.debug_bounds("desktop-alert-prompt").is_none());
+        assert_eq!(
+            demo.read(|view| view.notification_settings.desktop_alerts),
+            Some(false)
+        );
+    }
+
+    /// Not now closes the bar and leaves desktop alerts off, and loading the site again does
+    /// not ask again.
+    #[gpui::test]
+    fn not_now_leaves_desktop_alerts_off(cx: &mut TestAppContext) {
+        let (mut demo, _jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        wait_for_live_site(&mut demo);
+        click(&mut demo, "desktop-alert-prompt-not-now".to_owned());
+        assert!(demo.cx.debug_bounds("desktop-alert-prompt").is_none());
+        assert!(!demo.read(|view| view.notification_settings.desktop_alerts_on()));
+
+        demo.update_in(|view, window, cx| {
+            view.leave_site(window, cx);
+            view.bootstrap_load(None, window, cx);
+        });
+        wait_for_live_site(&mut demo);
+        demo.cx.run_until_parked();
+        assert!(!demo.read(|view| view.desktop_alert_prompt));
+        let prefs = stored_preferences_when(&mut demo, "off", |_| true);
+        assert_eq!(prefs.notifications.desktop_alerts, Some(false));
+    }
+
     /// A rate-limited check waits at least as long as Jira asks, says so in the panel rather
     /// than as an error banner, and the next good check clears it and returns to the interval.
     #[gpui::test]
@@ -18341,13 +19215,8 @@ mod tests {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_notifications(&mut demo);
         demo.update(|view| view.busy_label = Some("Loading tickets…".into()));
-        let limited: CheckedNotifications = (
-            Err(JiraError::RateLimited {
-                retry_after_secs: Some(600),
-            }),
-            Ok(Vec::new()),
-        );
-        let delay = demo.update(|view| view.apply_notification_check(Ok(limited)));
+        let limited = checked(rate_limited(), Vec::new());
+        let delay = demo.update_in(|view, _, cx| view.apply_notification_check(Ok(limited), cx));
         assert!(delay >= Duration::from_secs(600), "{delay:?}");
         demo.read(|view| {
             assert!(view.notification_status.is_some());
@@ -18360,8 +19229,8 @@ mod tests {
         demo.press("secondary-shift-n");
         assert!(demo.cx.debug_bounds("notifications-status").is_some());
 
-        let done: CheckedNotifications = (Ok(NotificationCheck::Skipped), Ok(Vec::new()));
-        let delay = demo.update(|view| view.apply_notification_check(Ok(done)));
+        let done = checked(Ok(NotificationCheck::Skipped), Vec::new());
+        let delay = demo.update_in(|view, _, cx| view.apply_notification_check(Ok(done), cx));
         assert_eq!(delay, Duration::from_secs(60));
         assert_eq!(demo.read(|view| view.notification_status.clone()), None);
     }
@@ -18376,9 +19245,9 @@ mod tests {
         let joined = demo.runtime.block_on(demo.runtime.spawn(async {
             panic!("a check task failed");
             #[allow(unreachable_code)]
-            (Ok(NotificationCheck::Skipped), Ok(Vec::new()))
+            checked(Ok(NotificationCheck::Skipped), Vec::new())
         }));
-        let delay = demo.update(|view| view.apply_notification_check(joined));
+        let delay = demo.update_in(|view, _, cx| view.apply_notification_check(joined, cx));
         assert_eq!(delay, Duration::from_secs(120));
         demo.read(|view| {
             assert!(view.notification_status.is_some());
@@ -18393,13 +19262,8 @@ mod tests {
     fn reloading_the_site_keeps_the_check_back_off(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_notifications(&mut demo);
-        let limited: CheckedNotifications = (
-            Err(JiraError::RateLimited {
-                retry_after_secs: Some(600),
-            }),
-            Ok(Vec::new()),
-        );
-        demo.update(|view| view.apply_notification_check(Ok(limited)));
+        let limited = checked(rate_limited(), Vec::new());
+        demo.update_in(|view, _, cx| view.apply_notification_check(Ok(limited), cx));
         let started = demo.read(|view| view.notification_loops_started);
         assert_eq!(started, 1);
         // The report is recorded once the reload's result has been applied.
