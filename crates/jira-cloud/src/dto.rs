@@ -344,6 +344,8 @@ pub struct ChangelogPageDto {
     #[serde(default, deserialize_with = "null_as_default")]
     pub values: Vec<ChangelogEntryDto>,
     pub is_last: Option<bool>,
+    /// How many entries the issue's changelog holds in all.
+    pub total: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,6 +365,12 @@ pub struct ChangelogItemDto {
     pub field: String,
     pub from_string: Option<String>,
     pub to_string: Option<String>,
+    /// The old value's ID, such as the previous assignee's account ID.
+    #[serde(default, deserialize_with = "lenient")]
+    pub from: Option<String>,
+    /// The new value's ID, such as the new assignee's account ID.
+    #[serde(default, deserialize_with = "lenient")]
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,6 +625,29 @@ pub fn map_status_dto(dto: StatusDto) -> Status {
 ///
 /// The issue id comes from the comment's own link, or from `id_or_key` when that is already
 /// a numeric id. Otherwise it is left empty: an issue key is never passed off as an id.
+/// A changelog entry from Jira, made at `created_at`.
+pub fn map_history_entry(
+    e: ChangelogEntryDto,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> HistoryEntry {
+    HistoryEntry {
+        id: e.id,
+        author: e.author.and_then(UserDto::into_user_ref),
+        created_at,
+        items: e
+            .items
+            .into_iter()
+            .map(|i| HistoryItem {
+                field: i.field,
+                from_string: i.from_string,
+                to_string: i.to_string,
+                from: i.from,
+                to: i.to,
+            })
+            .collect(),
+    }
+}
+
 pub fn map_comment_dto(id_or_key: &str, dto: CommentDto) -> Comment {
     let issue_id = dto
         .self_url

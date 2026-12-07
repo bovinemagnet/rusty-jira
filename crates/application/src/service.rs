@@ -7428,6 +7428,7 @@ mod tests {
                 ..PaneWidths::default()
             },
             layout: rusty_jira_domain::LayoutSettings::default(),
+            notifications: rusty_jira_domain::NotificationSettings::default(),
         }
     }
 

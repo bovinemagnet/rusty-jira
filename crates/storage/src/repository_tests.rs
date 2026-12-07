@@ -2686,6 +2686,9 @@ fn preferences_default_until_saved() {
             remember_pane_widths: false,
             collapse_past_minimum: true,
         },
+        notifications: rusty_jira_domain::NotificationSettings {
+            check_interval_secs: 120,
+        },
     };
     storage.save_preferences(&t, &prefs).expect("save");
     assert_eq!(storage.load_preferences(&t).expect("load"), prefs);

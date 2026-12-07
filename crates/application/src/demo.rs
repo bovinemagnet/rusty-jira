@@ -989,6 +989,8 @@ impl DemoJiraGateway {
                         field: "status".into(),
                         from_string: Some("To Do".into()),
                         to_string: Some("In Progress".into()),
+                        from: None,
+                        to: None,
                     }],
                 },
                 HistoryEntry {
@@ -999,6 +1001,8 @@ impl DemoJiraGateway {
                         field: "priority".into(),
                         from_string: Some("Medium".into()),
                         to_string: Some("High".into()),
+                        from: None,
+                        to: None,
                     }],
                 },
             ],
@@ -1245,6 +1249,8 @@ impl JiraGateway for DemoJiraGateway {
                 field: "summary".into(),
                 from_string: Some(issue.summary.clone()),
                 to_string: Some(summary.clone()),
+                from: None,
+                to: None,
             });
             issue.summary = summary;
         }
@@ -1254,6 +1260,8 @@ impl JiraGateway for DemoJiraGateway {
                 field: "description".into(),
                 from_string: None,
                 to_string: Some("Updated description".into()),
+                from: None,
+                to: None,
             });
         }
         if let Some(prio) = patch.priority_name {
@@ -1267,6 +1275,8 @@ impl JiraGateway for DemoJiraGateway {
                 field: "priority".into(),
                 from_string: old,
                 to_string: Some(prio),
+                from: None,
+                to: None,
             });
         }
         if let Some(labels) = patch.labels {
@@ -1280,6 +1290,8 @@ impl JiraGateway for DemoJiraGateway {
                 field: "assignee".into(),
                 from_string: old,
                 to_string: issue.assignee.as_ref().map(|a| a.display_name.clone()),
+                from: None,
+                to: None,
             });
         }
         for (k, v) in patch.custom_fields {
@@ -1469,6 +1481,8 @@ impl JiraGateway for DemoJiraGateway {
                     field: "status".into(),
                     from_string: Some(old_status),
                     to_string: Some(target.to_status.name),
+                    from: None,
+                    to: None,
                 }],
             });
         Ok(())

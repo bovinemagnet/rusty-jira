@@ -232,6 +232,28 @@ impl AdfDocument {
         buf.trim().to_owned()
     }
 
+    /// The account IDs of the users mentioned anywhere in the document, in document order.
+    pub fn mentioned_account_ids(&self) -> Vec<String> {
+        fn walk(node: &Value, out: &mut Vec<String>) {
+            if node.get("type").and_then(Value::as_str) == Some("mention")
+                && let Some(id) = node
+                    .get("attrs")
+                    .and_then(|a| a.get("id"))
+                    .and_then(Value::as_str)
+            {
+                out.push(id.to_owned());
+            }
+            if let Some(children) = node.get("content").and_then(Value::as_array) {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        walk(&self.raw, &mut ids);
+        ids
+    }
+
     /// Projects the ADF JSON into a safe rendering model for GPUI UI components.
     pub fn to_render_blocks(&self) -> Vec<RenderBlock> {
         let Some(content) = self.raw.get("content").and_then(Value::as_array) else {
@@ -779,6 +801,30 @@ mod tests {
         assert!(
             matches!(&inlines[1], RenderInline::Text { link: Some(u), .. } if u.starts_with("https://"))
         );
+    }
+
+    /// Every user mentioned anywhere in a document, by account ID, nested in tables and lists
+    /// too; a mention node without an ID is skipped.
+    #[test]
+    fn lists_the_account_ids_mentioned_in_a_document() {
+        let raw = json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                { "type": "paragraph", "content": [
+                    { "type": "mention", "attrs": { "id": "acc-1", "text": "@Alice" } },
+                    { "type": "text", "text": " and " },
+                    { "type": "mention", "attrs": { "text": "@nobody" } }
+                ]},
+                { "type": "bulletList", "content": [{ "type": "listItem", "content": [
+                    { "type": "paragraph", "content": [
+                        { "type": "mention", "attrs": { "id": "acc-2", "text": "@Bo" } }
+                    ]}
+                ]}]}
+            ]
+        });
+        let doc = AdfDocument::from_value(raw).expect("valid ADF");
+        assert_eq!(doc.mentioned_account_ids(), vec!["acc-1", "acc-2"]);
     }
 
     #[test]
