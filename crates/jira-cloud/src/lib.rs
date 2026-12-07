@@ -537,6 +537,8 @@ impl JiraGateway for JiraCloudClient {
         if patch.is_empty() {
             return Ok(());
         }
+        // A system field passed as a custom field would overwrite the typed value below.
+        patch.check_custom_field_keys()?;
 
         let mut fields = Map::new();
         if let Some(summary) = patch.summary {
@@ -2956,6 +2958,46 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             )
             .await
             .expect("update ok");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_update_naming_a_system_field_as_a_custom_field_sends_nothing() {
+        let server = MockServer::start().await;
+        for endpoint in [
+            "/rest/api/3/issue/ARCH-1",
+            "/rest/api/3/issue/ARCH-1/assignee",
+        ] {
+            Mock::given(method("PUT"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let client = test_client(&server.uri());
+        for patch in [
+            // Would overwrite the typed summary in the request body.
+            IssuePatch {
+                summary: Some("Typed".into()),
+                custom_fields: BTreeMap::from([("summary".into(), json!("Overwritten"))]),
+                ..Default::default()
+            },
+            // Would change the assignee through the edit, not the assign endpoint.
+            IssuePatch {
+                custom_fields: BTreeMap::from([(
+                    "assignee".into(),
+                    json!({ "accountId": "acc-7" }),
+                )]),
+                ..Default::default()
+            },
+        ] {
+            let result = client.update("ARCH-1", patch).await;
+            assert!(
+                matches!(result, Err(JiraError::Validation { .. })),
+                "{result:?}"
+            );
+        }
         server.verify().await;
     }
 
