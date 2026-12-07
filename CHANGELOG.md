@@ -215,6 +215,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   resync removes the project on screen, the workspace moves to the first project left, or My
   Work, and says why
   ([#22](https://github.com/bovinemagnet/rusty-jira/issues/22)).
+- A version dated far in the future or past, such as 9999-12-31 for "someday", no longer makes
+  the Releases timeline draw one tick for every month in between (about 95,000 for 9999). The
+  timeline covers today and the dates within ten years of it. A version outside that range is
+  drawn at the edge, with its real start or release date written next to its name. The timeline
+  draws at most 36 ticks: every month up to three years, then every few months, labelled with the
+  year, or every few years. Versions without a release date no longer take a lane, so the dated
+  versions' bars sit in consecutive rows inside the timeline. Dates at the very limits of the
+  calendar no longer crash the view
+  ([#30](https://github.com/bovinemagnet/rusty-jira/issues/30)).
 - A cache policy or saved view that could not be stored is no longer shown as saved
   ([#28](https://github.com/bovinemagnet/rusty-jira/issues/28)). Settings shows a picked policy,
   and the next connection uses it, only once it has been stored; if storing fails, the error is
