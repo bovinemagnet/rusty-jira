@@ -354,8 +354,9 @@ const REDACTED_CREDENTIAL: &str = "[REDACTED_CREDENTIAL]";
 /// A credential is a `Basic` or `Bearer` scheme followed by spaces or tabs and a token (the
 /// scheme matched case-insensitively, as HTTP auth schemes are), an Atlassian API token
 /// (`ATATT3x…`), or a JSON Web Token (`eyJ…` with at least two dot-separated parts). After
-/// `Basic`, a word in lower-case letters only is prose ("Basic authentication is…"), never
-/// base64 credentials, so it is left alone.
+/// `Basic`, a word in lower-case letters, or capitalised, is prose ("Basic authentication
+/// is…"), not base64 credentials, so it is left alone. After `Bearer` any word counts as a
+/// token, so prose such as "Bearer token has expired" is hidden too.
 pub fn redact_sensitive_text(input: &str) -> String {
     let text = input.as_bytes();
     // Every match starts at an ASCII byte, which is always a `char` boundary.
@@ -374,7 +375,8 @@ fn credential_starts_at(text: &[u8], i: usize) -> bool {
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
                 .count();
-            base64 > 0 && token[..base64].iter().any(|b| !b.is_ascii_lowercase())
+            // A word, capitalised or not, is prose; base64 mixes cases, digits and symbols.
+            base64 > 0 && token[1..base64].iter().any(|b| !b.is_ascii_lowercase())
         })
         || scheme_credential(text, i, b"bearer", |token| !token.is_empty())
 }
@@ -752,10 +754,17 @@ mod tests {
         for clean in [
             "Basic authentication with passwords is deprecated. See the deprecation notice.",
             "Use basic auth or an API token.",
+            "Basic Authentication has been disabled on this instance.",
             "The key eyJ is not a token.",
         ] {
             assert_eq!(redact_sensitive_text(clean), clean);
         }
+        // Any word after "Bearer" is treated as a token ("BEARER abc" must be hidden), so
+        // prose like this is over-redacted: hiding too much is the safe side.
+        assert_eq!(
+            redact_sensitive_text("Bearer token has expired"),
+            "[REDACTED_CREDENTIAL]"
+        );
     }
 
     #[test]
