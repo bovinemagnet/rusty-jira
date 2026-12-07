@@ -28,6 +28,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that Jira confirmed is reported as successful even if re-reading the issue or updating the
   local cache fails afterwards, and a confirmed comment's draft is cleared so it is not posted
   twice ([#11](https://github.com/bovinemagnet/rusty-jira/issues/11)).
+- Saving a description no longer flattens it into one paragraph or drops paragraph formatting.
+  Saving unchanged text sends no description change, and an edit rewrites only the paragraphs
+  whose text changed, leaving every other node, mark and attribute exactly as it was. Text added
+  at the end becomes new paragraphs. Edits that cannot be applied without rewriting the
+  description's structure, such as removing or inserting lines or changing formatted text, are
+  refused with an error and the draft is kept. A description that cannot be read as ADF is no
+  longer overwritten by the editor text. Paragraph-level marks and attributes now count as
+  rich content, so such descriptions offer **Append note** instead of **Edit**
+  ([#10](https://github.com/bovinemagnet/rusty-jira/issues/10)).
 
 ## [0.0.1] - 2026-12-07
 
