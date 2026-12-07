@@ -98,6 +98,11 @@ impl SqliteStorage {
             "ALTER TABLE sync_state ADD COLUMN last_reconciled_at TEXT",
             [],
         );
+        // And for last_used_at.
+        let _ = conn.execute(
+            "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
+            [],
+        );
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
             params![Utc::now().to_rfc3339()],
@@ -151,11 +156,50 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// Records that the site `tenant` was signed in to at `at`, so startup restores the most
+    /// recently used site ([`Self::sites_by_last_use`]).
+    pub fn mark_site_used(&self, tenant: &TenantKey, at: DateTime<Utc>) -> Result<(), JiraError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE accounts_sites SET last_used_at = ?3 WHERE account_id = ?1 AND site_id = ?2",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("mark site used: {e}")))?;
+        Ok(())
+    }
+
+    /// The stored sites, the most recently used first. A site never marked used (one stored
+    /// before last use was recorded) counts from when it was created.
+    pub fn sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
+        let mut sites = self.read_account_sites()?;
+        // Stable, so sites used at the same moment keep their creation order.
+        sites.sort_by(|(a, a_used), (b, b_used)| {
+            b_used
+                .unwrap_or(b.created_at)
+                .cmp(&a_used.unwrap_or(a.created_at))
+        });
+        Ok(sites.into_iter().map(|(site, _)| site).collect())
+    }
+
+    /// The stored sites, oldest created first.
     pub fn list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
+        Ok(self
+            .read_account_sites()?
+            .into_iter()
+            .map(|(site, _)| site)
+            .collect())
+    }
+
+    /// The stored sites, oldest created first, each with when it was last used, if recorded.
+    fn read_account_sites(&self) -> Result<Vec<(AccountSite, Option<DateTime<Utc>>)>, JiraError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at
+                "SELECT account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at, last_used_at
                  FROM accounts_sites ORDER BY created_at ASC",
             )
             .map_err(|e| JiraError::Storage(e.to_string()))?;
@@ -173,29 +217,34 @@ impl SqliteStorage {
                     auth_json,
                     cache_json,
                     created_str,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             })
             .map_err(|e| JiraError::Storage(e.to_string()))?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (acc, site, name, url, cloud_id, auth_json, cache_json, created_str) =
+            let (acc, site, name, url, cloud_id, auth_json, cache_json, created_str, used_str) =
                 row.map_err(|e| JiraError::Storage(e.to_string()))?;
             let auth_mode: AuthMode =
                 serde_json::from_str(&auth_json).map_err(|e| JiraError::Storage(e.to_string()))?;
             let cache_config: CacheConfig =
                 serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
             let created_at = parse_rfc3339(&created_str);
-            out.push(AccountSite {
-                account_id: AccountId::new(acc),
-                site_id: SiteId::new(site),
-                display_name: name,
-                base_url: url,
-                cloud_id,
-                auth_mode,
-                cache_config,
-                created_at,
-            });
+            let last_used_at = used_str.as_deref().map(parse_rfc3339);
+            out.push((
+                AccountSite {
+                    account_id: AccountId::new(acc),
+                    site_id: SiteId::new(site),
+                    display_name: name,
+                    base_url: url,
+                    cloud_id,
+                    auth_mode,
+                    cache_config,
+                    created_at,
+                },
+                last_used_at,
+            ));
         }
         Ok(out)
     }

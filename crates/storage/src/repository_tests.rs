@@ -2619,6 +2619,102 @@ fn account_site_upsert_updates_in_place() {
     assert_eq!(storage.list_account_sites().expect("list"), vec![s]);
 }
 
+/// The site record `site(acc, site_id)` created at `created`.
+fn site_created(acc: &str, site_id: &str, created: &str) -> AccountSite {
+    AccountSite {
+        created_at: ts(created),
+        ..site(acc, site_id)
+    }
+}
+
+fn site_ids(sites: &[AccountSite]) -> Vec<&str> {
+    sites.iter().map(|s| s.site_id.as_str()).collect()
+}
+
+#[test]
+fn sites_are_listed_most_recently_used_first() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let oldest = site_created("acc", "oldest", "2026-01-01T00:00:00Z");
+    let never_used = site_created("acc", "never-used", "2026-01-02T00:00:00Z");
+    let newest = site_created("acc", "newest", "2026-01-03T00:00:00Z");
+    for s in [&oldest, &never_used, &newest] {
+        storage.upsert_account_site(s).expect("register site");
+    }
+    storage
+        .mark_site_used(&newest.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .expect("mark used");
+    storage
+        .mark_site_used(&oldest.tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .expect("mark used");
+
+    // A site never used counts from when it was created.
+    assert_eq!(
+        site_ids(&storage.sites_by_last_use().expect("list")),
+        ["oldest", "newest", "never-used"]
+    );
+    // The full listing keeps its order.
+    assert_eq!(
+        site_ids(&storage.list_account_sites().expect("list")),
+        ["oldest", "never-used", "newest"]
+    );
+}
+
+#[test]
+fn updating_a_site_keeps_when_it_was_last_used() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let used = site_created("acc", "used", "2026-01-01T00:00:00Z");
+    let other = site_created("acc", "other", "2026-01-02T00:00:00Z");
+    for s in [&used, &other] {
+        storage.upsert_account_site(s).expect("register site");
+    }
+    storage
+        .mark_site_used(&used.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .expect("mark used");
+
+    let mut changed = used.clone();
+    changed.cache_config.policy = CachePolicy::FullSelectedProjects;
+    storage.upsert_account_site(&changed).expect("update");
+
+    assert_eq!(
+        site_ids(&storage.sites_by_last_use().expect("list")),
+        ["used", "other"]
+    );
+}
+
+#[test]
+fn reopening_a_database_from_before_last_use_times_adds_the_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    {
+        let storage = SqliteStorage::open_file(&path).expect("first open");
+        storage
+            .upsert_account_site(&site_created("acc", "a", "2026-01-01T00:00:00Z"))
+            .expect("register site");
+        storage
+            .upsert_account_site(&site_created("acc", "b", "2026-01-02T00:00:00Z"))
+            .expect("register site");
+        // Recreate the table as an older version of the schema had it.
+        storage
+            .lock_conn()
+            .expect("lock")
+            .execute_batch("ALTER TABLE accounts_sites DROP COLUMN last_used_at")
+            .expect("drop column");
+    }
+
+    let storage = SqliteStorage::open_file(&path).expect("second open");
+    assert_eq!(
+        site_ids(&storage.sites_by_last_use().expect("list")),
+        ["b", "a"]
+    );
+    storage
+        .mark_site_used(&site("acc", "a").tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .expect("mark used");
+    assert_eq!(
+        site_ids(&storage.sites_by_last_use().expect("list")),
+        ["a", "b"]
+    );
+}
+
 #[test]
 fn fts_integrity_helper_detects_orphaned_index_rows() {
     let storage = SqliteStorage::open_in_memory().expect("open");
