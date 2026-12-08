@@ -109,7 +109,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+Shift+R` | Full resync of the active project: list projects again, re-read every issue and drop what Jira no longer has |
 | `Ctrl/Cmd+,` | Open Settings |
 | `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |
-| `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link); right-click opens it too |
+| `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link), or on Hierarchy for the selected node (New child issue… or Add sub-issue…, Open); right-click opens it too |
 | `Ctrl/Cmd+=` / `Ctrl/Cmd+-` | On Releases: zoom the timeline in or out (Year, Quarter, Month) |
 | `Ctrl/Cmd+0` | On Releases: fit the timeline to every release |
 | `Ctrl/Cmd+9` | On Releases: zoom the timeline to the selected release |
@@ -133,6 +133,8 @@ Settings › Layout changes how the panes behave:
 ### New issues
 
 Right-click a project in the sidebar and choose **New issue…**, or press `Ctrl/Cmd+N` for the project on screen. The form offers the project's issue types except sub-tasks, and asks for the summary and description, plus the priority and labels when the type has them. It also asks for any other required field it can set; a required field it cannot set yet, such as a user picker, is named instead. Missing fields, and Jira's own field errors, are shown against the fields. The new issue opens in a tab.
+
+In Hierarchy, right-click an epic and choose **New child issue…**, or a story or task and choose **Add sub-issue…** (or press `Shift+F10` on the selected node). The form shows the parent and offers only the types Jira allows one level down: standard types under an epic, sub-tasks under a standard issue. The new issue is selected under its parent, and stays there while Jira's search catches up.
 
 `Esc` closes the form and keeps what you typed as that project's draft, which the form shows next time. Offline, or without permission to create issues in the project, the form says why nothing can be created. If Jira does not answer whether it created the issue, Rusty Jira does not send it again: it looks for the issue among your recent ones in the project, and if it is not there yet, says so and keeps the draft. See [ADR-013](docs/adr/ADR-013-creating-issues.md).
 

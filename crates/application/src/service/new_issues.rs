@@ -99,15 +99,17 @@ impl WorkspaceService {
         Ok(created)
     }
 
-    /// The new issue kept as `project`'s draft, if any.
+    /// The new issue kept as a draft in `project`, under `parent` or at the top of the
+    /// project, if any.
     pub async fn new_issue_draft(
         &self,
         project: &ProjectKey,
+        parent: Option<&IssueKey>,
     ) -> Result<Option<CreateIssueRequest>, JiraError> {
         let tenant = self.active_tenant().await;
         let drafts = self
             .storage
-            .list_drafts_for_issue(tenant, new_issue_draft_id(project))
+            .list_drafts_for_issue(tenant, new_issue_draft_id(project, parent))
             .await?;
         Ok(drafts
             .into_iter()
@@ -115,7 +117,8 @@ impl WorkspaceService {
             .and_then(|d| serde_json::from_str(&d.payload_json).ok()))
     }
 
-    /// Keeps `request` as its project's draft, replacing any earlier one, unless `session`
+    /// Keeps `request` as the draft for its project and parent, replacing any earlier one,
+    /// unless `session`
     /// and `site_id` are no longer the active ones. Nothing is kept under the `Disabled`
     /// cache policy.
     pub async fn save_new_issue_draft(
@@ -132,11 +135,16 @@ impl WorkspaceService {
             .await
     }
 
-    /// Discards `project`'s new issue draft.
-    pub async fn discard_new_issue_draft(&self, project: &ProjectKey) -> Result<(), JiraError> {
+    /// Discards the new issue draft in `project` under `parent`, or at the top of the project.
+    pub async fn discard_new_issue_draft(
+        &self,
+        project: &ProjectKey,
+        parent: Option<&IssueKey>,
+    ) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
+        let id = new_issue_draft_id(project, parent);
         self.storage
-            .delete_draft(tenant, DraftId::new(new_issue_draft_id(project).as_str()))
+            .delete_draft(tenant, DraftId::new(id.as_str()))
             .await
     }
 
@@ -175,17 +183,29 @@ impl WorkspaceService {
     }
 }
 
-/// The id a project's new issue draft is stored under, in place of an issue's.
-fn new_issue_draft_id(project: &ProjectKey) -> IssueId {
-    IssueId::new(format!("new-issue:{}", project.as_str()))
+/// The id a new issue draft is stored under, in place of an issue's: one for the top of each
+/// project, and one under each parent. It is never a real issue's id, so it cannot meet that
+/// issue's edit or comment drafts.
+fn new_issue_draft_id(project: &ProjectKey, parent: Option<&IssueKey>) -> IssueId {
+    match parent {
+        None => IssueId::new(format!("new-issue:{}", project.as_str())),
+        Some(parent) => IssueId::new(format!(
+            "new-issue:{}:{}",
+            project.as_str(),
+            parent.as_str()
+        )),
+    }
 }
 
 fn new_issue_draft(request: &CreateIssueRequest) -> Result<Draft, JiraError> {
-    let id = new_issue_draft_id(&request.project_key);
+    let id = new_issue_draft_id(&request.project_key, request.parent_key.as_ref());
     Ok(Draft {
         id: DraftId::new(id.as_str()),
         issue_id: id,
-        issue_key: IssueKey::new(request.project_key.as_str()),
+        issue_key: request
+            .parent_key
+            .clone()
+            .unwrap_or_else(|| IssueKey::new(request.project_key.as_str())),
         kind: DraftKind::NewIssue,
         payload_json: serde_json::to_string(request)
             .map_err(|e| JiraError::Storage(e.to_string()))?,
@@ -194,7 +214,7 @@ fn new_issue_draft(request: &CreateIssueRequest) -> Result<Draft, JiraError> {
 }
 
 /// The issue `request` created, if a search for the user's issues created in its project in
-/// the last few minutes finds one with the same summary and type, created no earlier than it
+/// the last few minutes finds one with the same summary, type and parent, created no earlier than it
 /// was sent at `sent_at` (less [`RECONCILE_CLOCK_SKEW`]). Search lags behind creation, so
 /// finding none says nothing either way.
 async fn created_recently(
@@ -224,6 +244,7 @@ async fn created_recently(
         };
         issue.summary == request.summary
             && same_type
+            && issue.parent_key == request.parent_key
             && issue.created_at >= sent_at - RECONCILE_CLOCK_SKEW
     })
 }

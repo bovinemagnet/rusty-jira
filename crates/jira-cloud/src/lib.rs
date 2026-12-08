@@ -962,6 +962,9 @@ impl JiraGateway for JiraCloudClient {
             None => json!({ "name": request.issue_type_name }),
         };
         fields.insert("issuetype".into(), issue_type);
+        if let Some(parent) = &request.parent_key {
+            fields.insert("parent".into(), json!({ "key": parent.as_str() }));
+        }
         fields.insert("summary".into(), Value::String(request.summary));
         if let Some(desc) = request.description_adf {
             fields.insert("description".into(), desc);
@@ -2293,6 +2296,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 project_key: ProjectKey::new("ARCH"),
                 issue_type_name: "Task".into(),
                 issue_type_id: None,
+                parent_key: None,
                 summary: "Created".into(),
                 description_adf: None,
                 priority_name: None,
@@ -2350,6 +2354,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "Task".into(),
             issue_type_id: None,
+            parent_key: None,
             summary: "Created".into(),
             description_adf: None,
             priority_name: None,
@@ -2617,6 +2622,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         let request = CreateIssueRequest {
             issue_type_name: "Bug".into(),
             issue_type_id: Some("10004".into()),
+            parent_key: None,
             ..create_request()
         };
         let created = test_client(&server.uri())
@@ -3377,6 +3383,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "Task".into(),
             issue_type_id: None,
+            parent_key: None,
             summary: "Created".into(),
             description_adf: None,
             priority_name: None,
@@ -3535,12 +3542,52 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .await;
         let request = CreateIssueRequest {
             issue_type_id: Some("10001".into()),
+            parent_key: None,
             ..create_request()
         };
         test_client(&server.uri())
             .create_issue(request)
             .await
             .expect("create ok");
+        server.verify().await;
+    }
+
+    /// A child issue names its parent by key, and keeps it even when the created issue
+    /// cannot be read back, so it still sits under its parent.
+    #[tokio::test]
+    async fn a_child_issue_is_created_under_its_parent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(json!({
+                "fields": {
+                    "project": { "key": "ARCH" },
+                    "issuetype": { "id": "10003" },
+                    "parent": { "key": "ARCH-1" },
+                    "summary": "Created"
+                }
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "9", "key": "ARCH-9" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-9"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let request = CreateIssueRequest {
+            issue_type_id: Some("10003".into()),
+            parent_key: Some(IssueKey::new("ARCH-1")),
+            ..create_request()
+        };
+        let issue = test_client(&server.uri())
+            .create_issue(request)
+            .await
+            .expect("create ok");
+        assert_eq!(issue.parent_key, Some(IssueKey::new("ARCH-1")));
         server.verify().await;
     }
 
@@ -3602,6 +3649,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 project_key: ProjectKey::new("ARCH"),
                 issue_type_name: "Task".into(),
                 issue_type_id: None,
+                parent_key: None,
                 summary: "Created".into(),
                 description_adf: None,
                 priority_name: None,

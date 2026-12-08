@@ -4158,7 +4158,9 @@ mod tests {
 
         assert_eq!(created.summary, "Created while busy");
         assert_eq!(
-            svc.new_issue_draft(&arch()).await.expect("read the draft"),
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
             None
         );
     }
@@ -4217,7 +4219,9 @@ mod tests {
         assert!(kinds.contains(&DraftKind::IssueEdit), "{kinds:?}");
         assert!(kinds.contains(&DraftKind::Comment), "{kinds:?}");
         assert_eq!(
-            svc.new_issue_draft(&arch()).await.expect("read the draft"),
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
             Some(request)
         );
     }
@@ -4237,19 +4241,21 @@ mod tests {
         .expect("keep the draft");
         let kept = waits_for_held_storage(
             HeldStorage::readers(&storage).await,
-            Box::pin(svc.new_issue_draft(&arch())),
+            Box::pin(svc.new_issue_draft(&arch(), None)),
         )
         .await
         .expect("read the draft");
         assert_eq!(kept, Some(request));
         waits_for_held_storage(
             HeldStorage::writer(&storage).await,
-            Box::pin(svc.discard_new_issue_draft(&arch())),
+            Box::pin(svc.discard_new_issue_draft(&arch(), None)),
         )
         .await
         .expect("discard the draft");
         assert_eq!(
-            svc.new_issue_draft(&arch()).await.expect("read the draft"),
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
             None
         );
     }
@@ -4287,7 +4293,9 @@ mod tests {
         queued_writes_done(&storage).await;
 
         assert_eq!(
-            svc.new_issue_draft(&arch()).await.expect("read the draft"),
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
             Some(request)
         );
         let drafts = svc
@@ -4989,6 +4997,7 @@ mod tests {
                     project_key: ProjectKey::new("ARCH"),
                     issue_type_name: "Task".into(),
                     issue_type_id: None,
+                    parent_key: None,
                     summary: "Offline".into(),
                     description_adf: None,
                     priority_name: None,
@@ -8244,6 +8253,7 @@ mod tests {
                     project_key: ProjectKey::new("ARCH"),
                     issue_type_name: "Task".into(),
                     issue_type_id: None,
+                    parent_key: None,
                     summary: "Live ticket".into(),
                     description_adf: None,
                     priority_name: None,
@@ -8266,6 +8276,7 @@ mod tests {
             project_key: ProjectKey::new(project),
             issue_type_name: String::new(),
             issue_type_id: Some(type_id.into()),
+            parent_key: None,
             summary: summary.into(),
             description_adf: None,
             priority_name: None,
@@ -8364,7 +8375,10 @@ mod tests {
         let (svc, _, _) = full_content_demo_service().await;
         let site = site_id(&svc).await;
         let arch = ProjectKey::new("ARCH");
-        assert_eq!(svc.new_issue_draft(&arch).await.expect("none yet"), None);
+        assert_eq!(
+            svc.new_issue_draft(&arch, None).await.expect("none yet"),
+            None
+        );
         svc.set_offline(true).await;
         let request = new_issue("ARCH", "story", "Typed on the train");
         let result = svc
@@ -8375,11 +8389,11 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(
-            svc.new_issue_draft(&arch).await.expect("draft"),
+            svc.new_issue_draft(&arch, None).await.expect("draft"),
             Some(request.clone())
         );
         assert_eq!(
-            svc.new_issue_draft(&ProjectKey::new("PLAT"))
+            svc.new_issue_draft(&ProjectKey::new("PLAT"), None)
                 .await
                 .expect("other project"),
             None,
@@ -8391,7 +8405,7 @@ mod tests {
             .await
             .expect("created once online");
         assert_eq!(
-            svc.new_issue_draft(&arch).await.expect("read"),
+            svc.new_issue_draft(&arch, None).await.expect("read"),
             None,
             "a created issue's draft is removed"
         );
@@ -8406,9 +8420,14 @@ mod tests {
                 .is_err(),
             "a draft from an earlier session is not kept"
         );
-        assert_eq!(svc.new_issue_draft(&arch).await.expect("read"), Some(typed));
-        svc.discard_new_issue_draft(&arch).await.expect("discard");
-        assert_eq!(svc.new_issue_draft(&arch).await.expect("read"), None);
+        assert_eq!(
+            svc.new_issue_draft(&arch, None).await.expect("read"),
+            Some(typed)
+        );
+        svc.discard_new_issue_draft(&arch, None)
+            .await
+            .expect("discard");
+        assert_eq!(svc.new_issue_draft(&arch, None).await.expect("read"), None);
     }
 
     /// The draft is kept before anything else is asked of Jira, so it survives a failure to
@@ -8422,7 +8441,7 @@ mod tests {
             .await;
         assert!(matches!(result, Err(JiraError::NotFound(_))), "{result:?}");
         assert_eq!(
-            svc.new_issue_draft(&ProjectKey::new("ARCH"))
+            svc.new_issue_draft(&ProjectKey::new("ARCH"), None)
                 .await
                 .expect("draft"),
             Some(request)
@@ -8468,6 +8487,99 @@ mod tests {
         })
     }
 
+    /// A child issue's draft is kept apart from its project's, and from another parent's, so
+    /// neither shows in the other's form, and discarding one leaves the others.
+    #[tokio::test]
+    async fn a_child_issues_draft_is_kept_apart_from_its_projects() {
+        let (svc, _, _) = full_content_demo_service().await;
+        let site = site_id(&svc).await;
+        let arch = ProjectKey::new("ARCH");
+        let epic = IssueKey::new("ARCH-125");
+        let story = IssueKey::new("ARCH-124");
+        let top = new_issue("ARCH", "story", "At the top");
+        let child = CreateIssueRequest {
+            parent_key: Some(epic.clone()),
+            ..new_issue("ARCH", "story", "Under the epic")
+        };
+        for request in [&top, &child] {
+            svc.save_new_issue_draft(session(&svc).await, &site, request)
+                .await
+                .expect("kept");
+        }
+        assert_eq!(
+            svc.new_issue_draft(&arch, None).await.expect("read"),
+            Some(top.clone())
+        );
+        assert_eq!(
+            svc.new_issue_draft(&arch, Some(&epic)).await.expect("read"),
+            Some(child)
+        );
+        assert_eq!(
+            svc.new_issue_draft(&arch, Some(&story))
+                .await
+                .expect("read"),
+            None
+        );
+
+        svc.discard_new_issue_draft(&arch, Some(&epic))
+            .await
+            .expect("discarded");
+        assert_eq!(
+            svc.new_issue_draft(&arch, Some(&epic)).await.expect("read"),
+            None
+        );
+        assert_eq!(
+            svc.new_issue_draft(&arch, None).await.expect("read"),
+            Some(top)
+        );
+    }
+
+    /// An issue found by the search with the same parent is taken for a child issue Jira
+    /// did not confirm.
+    #[tokio::test]
+    async fn an_ambiguous_child_create_finds_the_child_jira_created() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let mut child = reconciled_issue_json("Created once", "10");
+        child["fields"]["parent"] = json!({ "key": "ARCH-1" });
+        mount_ambiguous_create(&server, child).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_create_fields(&server).await;
+
+        let request = CreateIssueRequest {
+            parent_key: Some(IssueKey::new("ARCH-1")),
+            ..new_issue("ARCH", "10", "Created once")
+        };
+        let created = svc
+            .create_issue(session(&svc).await, &site_id(&svc).await, request)
+            .await
+            .expect("the child Jira created is found");
+        assert_eq!(created.parent_key, Some(IssueKey::new("ARCH-1")));
+    }
+
+    /// An issue found by the search is not taken for a child issue unless it has the same
+    /// parent.
+    #[tokio::test]
+    async fn an_ambiguous_child_create_needs_the_same_parent() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_ambiguous_create(&server, reconciled_issue_json("Created once", "10")).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_create_fields(&server).await;
+
+        let request = CreateIssueRequest {
+            parent_key: Some(IssueKey::new("ARCH-1")),
+            ..new_issue("ARCH", "10", "Created once")
+        };
+        let result = svc
+            .create_issue(session(&svc).await, &site_id(&svc).await, request)
+            .await;
+        assert!(
+            matches!(result, Err(JiraError::AmbiguousMutation(_))),
+            "{result:?}"
+        );
+    }
+
     /// When Jira does not say whether it created the issue, the create is not sent again: a
     /// search for the user's recent issues in the project finds the one it did create.
     #[tokio::test]
@@ -8509,7 +8621,7 @@ mod tests {
         };
         assert!(message.contains("ARCH"), "{message}");
         assert_eq!(
-            svc.new_issue_draft(&ProjectKey::new("ARCH"))
+            svc.new_issue_draft(&ProjectKey::new("ARCH"), None)
                 .await
                 .expect("draft"),
             Some(request)
