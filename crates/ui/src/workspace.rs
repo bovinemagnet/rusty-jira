@@ -15943,6 +15943,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_in_hierarchy_reveals_an_issue_opened_while_it_still_loads(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let shown = demo.read(|view| view.active_detail.as_ref().map(|d| d.issue.key.clone()));
+        assert_ne!(shown, Some(IssueKey::new("ARCH-118")));
+
+        // Before the new issue's detail arrives, the inspector still holds the one before.
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(IssueKey::new("ARCH-118"), None, window, cx);
+            view.on_open_in_hierarchy(&OpenInHierarchy, window, cx);
+        });
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-118"))
+        );
+    }
+
+    #[gpui::test]
     fn open_in_hierarchy_with_no_issue_open_reveals_the_selected_row(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);

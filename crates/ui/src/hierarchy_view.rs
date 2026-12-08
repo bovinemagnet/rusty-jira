@@ -2372,6 +2372,14 @@ mod tests {
         state.expand_other_project = true;
         state.step_selection("", true);
         assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-30")));
+
+        // Left and Right on one of its rows leave the tree as it is.
+        let rows = state.shown_row_keys("");
+        state.collapse_selected();
+        assert_eq!(state.shown_row_keys(""), rows);
+        state.expand_selected();
+        assert_eq!(state.shown_row_keys(""), rows);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-30")));
     }
 
     #[test]
