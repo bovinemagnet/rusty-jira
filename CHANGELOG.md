@@ -21,6 +21,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   right-click a tree row or graph card, or press `Shift+F10` or the Menu key on the selected
   node. Only the types one hierarchy level down are offered, the parent is sent with the issue,
   and the new issue is selected under its parent. Drafts are kept per parent.
+- **The sidebar's projects from the keyboard** (`Ctrl/Cmd+Shift+E`, Go › Projects,
+  [#107](https://github.com/bovinemagnet/rusty-jira/issues/107)): `Up`/`Down` move between
+  projects, `Enter` opens one, `Shift+F10` or the Menu key opens its menu (New issue…), and `Esc`
+  gives focus back. A hidden sidebar is shown first.
 - **Command palette** (`Ctrl/Cmd+Shift+P`, View › Command palette…, ADR-014): lists every menu
   command with its shortcut, narrowed by the words typed. `Up`/`Down` choose and `Enter` runs the
   command from where focus was, so New issue and the rest are reachable by name

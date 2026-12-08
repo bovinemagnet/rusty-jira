@@ -108,6 +108,7 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Quick lookup", || Box::new(OpenQuickLookup)),
             Item("Content search", || Box::new(OpenContentSearch)),
             Item("Local filter", || Box::new(FocusLocalFilter)),
+            Item("Projects", || Box::new(FocusProjects)),
             Item("Notifications", || Box::new(OpenNotifications)),
             Item("Mark all notifications read", || {
                 Box::new(MarkAllNotificationsRead)
@@ -529,6 +530,7 @@ mod tests {
                 "Quick lookup",
                 "Content search",
                 "Local filter",
+                "Projects",
                 "Notifications",
                 "Mark all notifications read",
                 "-",

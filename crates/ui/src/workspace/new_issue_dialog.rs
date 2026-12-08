@@ -118,18 +118,18 @@ pub(super) struct ProjectMenu {
 }
 
 impl WorkspaceView {
-    /// Opens `project`'s context menu with its top-left corner at `position`. Its New issue
-    /// item is disabled offline, or once Jira has said the user cannot create issues there,
-    /// and says which.
+    /// Opens `project`'s context menu with its top-left corner at `position`; closing it gives
+    /// focus to `return_focus`. Its New issue item is disabled offline, or once Jira has said
+    /// the user cannot create issues there, and says which.
     pub(super) fn open_project_menu(
         &mut self,
         project: ProjectKey,
         position: gpui::Point<gpui::Pixels>,
+        return_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = cx.entity().downgrade();
-        let workspace_focus = self.focus_handle.clone();
         let (label, enabled) = new_issue_menu_item(
             self.writes_offline(),
             self.create_permission.get(&project).copied(),
@@ -138,7 +138,7 @@ impl WorkspaceView {
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let view = view.clone();
             let project = for_item.clone();
-            menu.action_context(workspace_focus).item(
+            menu.action_context(return_focus).item(
                 PopupMenuItem::new(label)
                     .disabled(!enabled)
                     .on_click(move |_, window, cx| {
