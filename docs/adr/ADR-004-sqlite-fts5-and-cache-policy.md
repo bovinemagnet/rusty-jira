@@ -41,3 +41,10 @@ These rules apply the policy consistently ([#18](https://github.com/bovinemagnet
 - A 401 or 403 from Jira is always reported. The cache never replaces it.
 - A sync under `Disabled` keeps no checkpoint. Raising the policy resets the tenant's checkpoints, so the next sync of each project is a full scan that fetches what the higher policy keeps.
 - Freshness comes from stored times. Overall coverage is as fresh as the least recently synced project, and comments count as complete only under `FullSelectedProjects` when every cached project has had a successful sync that fetched all its comments.
+
+## Decision update: the hierarchy's issues from other projects are not cached (2026-12-08)
+
+The parents and children a hierarchy loads from other projects ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124), see ADR-002) are not written to the cache:
+
+- They are read with only the fields the tree needs. An upsert replaces every column, so writing them would blank the description, custom fields and comment counts that a full read cached under `FullSelectedProjects`, and would record a read that the other project's sync did not make.
+- Offline, when the policy allows cached reads, they come only from the cache: issues of other projects that their own sync or another read cached. Parents not cached are named as `not cached`, never fetched, and the note gives the age of the oldest cached one.
