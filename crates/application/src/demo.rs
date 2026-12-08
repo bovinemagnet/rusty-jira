@@ -354,6 +354,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-121"),
                     target_summary: "Canonical data model for shipments".into(),
                     target_status: Some("In Progress".into()),
+                    link_type_id: None,
+                    direction: None,
                 },
                 IssueLink {
                     id: "lnk-2".into(),
@@ -361,6 +363,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("INT-42"),
                     target_summary: "Implement Kafka consumer idempotency store".into(),
                     target_status: Some("To Do".into()),
+                    link_type_id: None,
+                    direction: None,
                 },
                 IssueLink {
                     id: "lnk-3".into(),
@@ -368,6 +372,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-118"),
                     target_summary: "PostgreSQL 17 upgrade review".into(),
                     target_status: Some("In Review".into()),
+                    link_type_id: None,
+                    direction: None,
                 },
             ],
         );
@@ -399,6 +405,8 @@ impl DemoJiraGateway {
                 target_key: IssueKey::new("ARCH-126"),
                 target_summary: "Consumer lag alerts".into(),
                 target_status: Some("In Progress".into()),
+                link_type_id: None,
+                direction: None,
             }],
         );
         arch_119.comment_count = 1;
@@ -487,6 +495,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-124"),
                     target_summary: "Design event integration for the order lifecycle".into(),
                     target_status: Some("In Progress".into()),
+                    link_type_id: None,
+                    direction: None,
                 }],
             ),
             arch_119,
@@ -512,6 +522,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-119"),
                     target_summary: "Deadlock in outbox relay under load".into(),
                     target_status: Some("To Do".into()),
+                    link_type_id: None,
+                    direction: None,
                 }],
             ),
             mk(
@@ -700,6 +712,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-110"),
                     target_summary: "Schema registry compatibility checks".into(),
                     target_status: Some("To Do".into()),
+                    link_type_id: None,
+                    direction: None,
                 }],
             ),
             mk(
@@ -724,6 +738,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-131"),
                     target_summary: "Subgraph ownership map".into(),
                     target_status: Some("To Do".into()),
+                    link_type_id: None,
+                    direction: None,
                 }],
             ),
             mk(
@@ -897,6 +913,8 @@ impl DemoJiraGateway {
                     target_key: IssueKey::new("ARCH-124"),
                     target_summary: "Design event integration for the order lifecycle".into(),
                     target_status: Some("In Progress".into()),
+                    link_type_id: None,
+                    direction: None,
                 }],
             ),
         ];
@@ -1741,6 +1759,83 @@ impl JiraGateway for DemoJiraGateway {
         self.require_project(project)?;
         Ok(true)
     }
+
+    async fn link_types(&self) -> Result<Vec<IssueLinkType>, JiraError> {
+        Ok(demo_link_types())
+    }
+
+    async fn link_issues(&self, link: &NewIssueLink) -> Result<(), JiraError> {
+        if link.issue_key == link.other_key {
+            return Err(JiraError::Validation {
+                message: "An issue cannot be linked to itself".into(),
+                field_errors: BTreeMap::new(),
+            });
+        }
+        let link_type = demo_link_types()
+            .into_iter()
+            .find(|t| t.id == link.link_type.id)
+            .ok_or_else(|| JiraError::NotFound(format!("link type {}", link.link_type.id)))?;
+        let mut g = self
+            .state
+            .write()
+            .map_err(|_| JiraError::Internal("demo lock".into()))?;
+        let position = |key: &IssueKey| g.issues.iter().position(|i| &i.key == key);
+        let (Some(at), Some(other_at)) = (position(&link.issue_key), position(&link.other_key))
+        else {
+            return Err(JiraError::NotFound(format!(
+                "the link from {} to {}",
+                link.issue_key, link.other_key
+            )));
+        };
+        // Jira reports a link asked for again as made, and keeps one.
+        if link.found_in(&g.issues[at].links) == LinkFound::AsAsked {
+            return Ok(());
+        }
+        let back = match link.direction {
+            LinkDirection::Outward => LinkDirection::Inward,
+            LinkDirection::Inward => LinkDirection::Outward,
+        };
+        let id = format!("lnk-{}-{}-{}", link_type.id, link.issue_key, link.other_key);
+        let listed = |to: &Issue, direction| IssueLink {
+            id: id.clone(),
+            relation: match direction {
+                LinkDirection::Outward => link_type.outward.clone(),
+                LinkDirection::Inward => link_type.inward.clone(),
+            },
+            target_key: to.key.clone(),
+            target_summary: to.summary.clone(),
+            target_status: Some(to.status.name.clone()),
+            link_type_id: Some(link_type.id.clone()),
+            direction: Some(direction),
+        };
+        let here = listed(&g.issues[other_at], link.direction);
+        let there = listed(&g.issues[at], back);
+        g.issues[at].links.push(here);
+        g.issues[other_at].links.push(there);
+        Ok(())
+    }
+
+    async fn can_link_issues(&self, project: &ProjectKey) -> Result<bool, JiraError> {
+        self.require_project(project)?;
+        Ok(true)
+    }
+}
+
+/// The link types the demo site offers.
+fn demo_link_types() -> Vec<IssueLinkType> {
+    [
+        ("10000", "Blocks", "is blocked by", "blocks"),
+        ("10001", "Duplicate", "is duplicated by", "duplicates"),
+        ("10003", "Relates", "relates to", "relates to"),
+    ]
+    .into_iter()
+    .map(|(id, name, inward, outward)| IssueLinkType {
+        id: id.into(),
+        name: name.into(),
+        inward: inward.into(),
+        outward: outward.into(),
+    })
+    .collect()
 }
 
 impl DemoJiraGateway {
@@ -2475,6 +2570,76 @@ mod tests {
                 "{type_id} under {parent:?}: {result:?}"
             );
         }
+    }
+
+    /// A link shows on both issues, reading each way from each, once however often it is
+    /// asked for. Linking an issue to itself, an unknown issue or an unknown type is refused.
+    #[tokio::test]
+    async fn a_link_shows_on_both_issues() {
+        let gw = DemoJiraGateway::seeded();
+        let types = gw.link_types().await.expect("types");
+        let blocks = types
+            .iter()
+            .find(|t| t.name == "Blocks")
+            .cloned()
+            .expect("Blocks");
+        assert!(
+            types.iter().any(|t| t.is_symmetric()),
+            "Relates reads both ways"
+        );
+        let link = NewIssueLink {
+            issue_key: IssueKey::new("ARCH-126"),
+            link_type: blocks.clone(),
+            direction: LinkDirection::Inward,
+            other_key: IssueKey::new("ARCH-112"),
+        };
+        gw.link_issues(&link).await.expect("linked");
+        gw.link_issues(&link).await.expect("asked again");
+
+        let issue = gw.issue("ARCH-126").await.expect("issue");
+        assert_eq!(link.found_in(&issue.links), LinkFound::AsAsked);
+        let made: Vec<_> = issue
+            .links
+            .iter()
+            .filter(|l| l.target_key.as_str() == "ARCH-112")
+            .collect();
+        assert_eq!(made.len(), 1, "made once");
+        assert_eq!(made[0].relation, "is blocked by");
+        let other = gw.issue("ARCH-112").await.expect("other");
+        let back = other
+            .links
+            .iter()
+            .find(|l| l.target_key.as_str() == "ARCH-126")
+            .expect("shown on the other issue");
+        assert_eq!(
+            (back.relation.as_str(), back.direction),
+            ("blocks", Some(LinkDirection::Outward))
+        );
+
+        for bad in [
+            NewIssueLink {
+                other_key: IssueKey::new("ARCH-126"),
+                ..link.clone()
+            },
+            NewIssueLink {
+                other_key: IssueKey::new("ARCH-999"),
+                ..link.clone()
+            },
+            NewIssueLink {
+                link_type: IssueLinkType {
+                    id: "nope".into(),
+                    ..blocks
+                },
+                ..link
+            },
+        ] {
+            assert!(gw.link_issues(&bad).await.is_err(), "{bad:?}");
+        }
+        assert!(
+            gw.can_link_issues(&ProjectKey::new("ARCH"))
+                .await
+                .expect("permission")
+        );
     }
 
     #[tokio::test]

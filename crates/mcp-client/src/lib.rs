@@ -479,6 +479,15 @@ mod tests {
         async fn can_create_issues(&self, _: &ProjectKey) -> Result<bool, JiraError> {
             unimplemented!()
         }
+        async fn link_types(&self) -> Result<Vec<IssueLinkType>, JiraError> {
+            unimplemented!()
+        }
+        async fn link_issues(&self, _: &NewIssueLink) -> Result<(), JiraError> {
+            unimplemented!()
+        }
+        async fn can_link_issues(&self, _: &ProjectKey) -> Result<bool, JiraError> {
+            unimplemented!()
+        }
     }
 
     fn summary_proposal(site: &str) -> ProposedMutation {

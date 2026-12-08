@@ -10,6 +10,6 @@ pub use connection_check::{
 pub use demo::DemoJiraGateway;
 pub use rusty_jira_sync::SyncReport;
 pub use service::{
-    CheckReport, ConnectionSnapshot, IssueDetailBundle, NewActivity, NotificationCheck,
+    CheckReport, ConnectionSnapshot, IssueDetailBundle, LinkResult, NewActivity, NotificationCheck,
     ProjectIssueSnapshot, RESTORE_TIME_LIMIT, StartupOutcome, WorkspaceService,
 };

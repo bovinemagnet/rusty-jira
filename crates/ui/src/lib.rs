@@ -5,6 +5,7 @@ pub mod appearance;
 pub mod help;
 pub mod hierarchy_view;
 pub mod icons;
+pub mod link_issue;
 pub mod menus;
 pub mod new_issue;
 pub mod notification_alerts;
