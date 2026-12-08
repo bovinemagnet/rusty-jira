@@ -3762,6 +3762,7 @@ fn every_connection_to_a_file_database_gets_the_same_settings() {
     assert_connection_settings(&storage.lock_conn().expect("lock"), true);
 
     let second = storage
+        .inner
         .location
         .open_connection()
         .expect("second connection");
@@ -3774,6 +3775,7 @@ fn every_connection_to_a_memory_database_gets_the_same_settings() {
     assert_connection_settings(&storage.lock_conn().expect("lock"), false);
 
     let second = storage
+        .inner
         .location
         .open_connection()
         .expect("second connection");
@@ -3793,6 +3795,7 @@ fn connections_to_a_memory_database_see_each_others_committed_writes() {
     );
 
     let second = storage
+        .inner
         .location
         .open_connection()
         .expect("second connection");
@@ -3891,8 +3894,8 @@ fn a_failed_migration_leaves_no_partial_schema() {
 fn a_write_transaction_holds_the_write_lock_from_its_start() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
-    let mut writer = storage.location.open_connection().expect("writer");
-    let other = storage.location.open_connection().expect("other");
+    let mut writer = storage.inner.location.open_connection().expect("writer");
+    let other = storage.inner.location.open_connection().expect("other");
     other
         .pragma_update(None, "busy_timeout", 0_i64)
         .expect("do not wait for locks");
@@ -4040,4 +4043,1083 @@ fn only_the_newest_notifications_are_kept() {
         Some("ARCH-5"),
         "the oldest five are dropped"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Read pool (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// How long a test waits for something that must happen before it fails. It only turns a
+/// hang into a failure; no test passes because the wait ran out.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A pooled read held open, after its first statement, until it is released.
+struct HeldRead {
+    release: std::sync::mpsc::Sender<()>,
+    reader: std::thread::JoinHandle<Result<(), JiraError>>,
+}
+
+impl HeldRead {
+    /// Ends the read and waits for its connection to go back to the pool.
+    fn finish(self) {
+        let _ = self.release.send(());
+        self.reader
+            .join()
+            .expect("the held read's thread")
+            .expect("the held read");
+    }
+}
+
+/// Starts a read on another thread and returns once it has a connection and has run a
+/// statement, so that it holds a snapshot of the database until it is released.
+fn hold_read(storage: &SqliteStorage) -> HeldRead {
+    let (entered, has_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let storage = storage.clone();
+    let reader = std::thread::spawn(move || {
+        storage.with_reader(|conn| {
+            let _: i64 = conn
+                .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            let _ = entered.send(());
+            let _ = released.recv();
+            Ok(())
+        })
+    });
+    has_entered
+        .recv_timeout(HANG_GUARD)
+        .expect("the held read gets a connection while the others run");
+    HeldRead { release, reader }
+}
+
+/// Runs `work` on another thread and returns a receiver for its result.
+fn in_background<T: Send + 'static>(
+    storage: &SqliteStorage,
+    work: impl FnOnce(&SqliteStorage) -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (done, result) = std::sync::mpsc::channel();
+    let storage = storage.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(work(&storage));
+    });
+    result
+}
+
+/// How many pooled readers are free.
+fn idle_readers(storage: &SqliteStorage) -> usize {
+    storage
+        .inner
+        .readers
+        .state
+        .lock()
+        .expect("read pool state")
+        .idle
+        .len()
+}
+
+#[test]
+fn a_slow_read_does_not_block_a_concurrent_read() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+    let slow = hold_read(&storage);
+
+    let sites = in_background(&storage, |s| s.list_account_sites())
+        .recv_timeout(HANG_GUARD)
+        .expect("a second read completes while the first is still running")
+        .expect("list sites");
+    assert_eq!(sites.len(), 1);
+
+    slow.finish();
+}
+
+#[test]
+fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+    let mut held: Vec<HeldRead> = (0..4).map(|_| hold_read(&storage)).collect();
+    assert_eq!(idle_readers(&storage), 0, "the four reads use every reader");
+
+    let fifth = in_background(&storage, |s| s.list_account_sites());
+    assert!(
+        wait_for_pool(&storage, |s| s.waiting == 1),
+        "the fifth read waits while four are running"
+    );
+    if let Some(one) = held.pop() {
+        one.finish();
+    }
+    let sites = fifth
+        .recv_timeout(HANG_GUARD)
+        .expect("the fifth read runs once a reader is free")
+        .expect("list sites");
+    assert_eq!(sites.len(), 1);
+
+    for read in held {
+        read.finish();
+    }
+    assert_eq!(
+        idle_readers(&storage),
+        4,
+        "the fifth read used a pooled reader, not a connection of its own"
+    );
+}
+
+#[test]
+fn a_pooled_read_cannot_write() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+
+    let refused = storage
+        .with_reader(|conn| Ok(conn.execute("DELETE FROM accounts_sites", [])))
+        .expect("the read itself runs")
+        .expect_err("a reader is query-only");
+    assert_eq!(
+        refused.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly),
+        "{refused}"
+    );
+    assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+}
+
+/// A read that runs several statements, such as `index_coverage` or `search_page`, sees the
+/// database as it was at its first statement, even when a write commits part-way through.
+#[test]
+fn a_read_of_several_statements_sees_one_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "First", None)]);
+    let count_issues = |conn: &Connection| -> Result<i64, JiraError> {
+        conn.query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+            .map_err(|e| JiraError::Storage(e.to_string()))
+    };
+
+    let (before, after) = storage
+        .with_reader(|conn| {
+            let before = count_issues(conn)?;
+            upsert(
+                &storage,
+                &t,
+                &[issue("2", "ARCH-2", "ARCH", "Second", None)],
+            );
+            Ok((before, count_issues(conn)?))
+        })
+        .expect("read");
+    assert_eq!((before, after), (1, 1), "the read kept its first snapshot");
+
+    let next = storage.with_reader(count_issues).expect("next read");
+    assert_eq!(next, 2, "the next read sees the committed write");
+}
+
+/// Waits, without polling, until the read pool's state satisfies `ready`. Returns `false` if
+/// it never does.
+fn wait_for_pool(storage: &SqliteStorage, ready: impl Fn(&ReadPoolState) -> bool) -> bool {
+    let state = storage.inner.readers.lock();
+    let (_state, waited) = storage
+        .inner
+        .readers
+        .changed
+        .wait_timeout_while(state, HANG_GUARD, |s| !ready(s))
+        .unwrap_or_else(PoisonError::into_inner);
+    !waited.timed_out()
+}
+
+/// A file storage holding one issue with a description, and its tenant.
+fn purgeable_file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, TenantKey) {
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", "Purged", Some("secret body"))],
+    );
+    (storage, t)
+}
+
+/// The scrub after a purge checkpoints the WAL, which a read holding a snapshot from before
+/// the purge would make fail as busy. A purge that starts during a read waits for it, then
+/// scrubs.
+#[test]
+fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    let held = hold_read(&storage);
+
+    let purged_tenant = t.clone();
+    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    assert!(
+        wait_for_pool(&storage, |s| s.draining),
+        "the purge waits for the running read before it scrubs"
+    );
+    assert!(
+        purge.try_recv().is_err(),
+        "the purge has not finished while the read runs"
+    );
+
+    held.finish();
+    purge
+        .recv_timeout(HANG_GUARD)
+        .expect("the purge finishes once the read has")
+        .expect("the purge scrubs without a busy error once the read has finished");
+    assert_eq!(doc_count(&storage, &t), 0);
+    assert!(
+        !storage.inner.readers.lock().draining,
+        "reads may run again"
+    );
+}
+
+/// While a scrub drains the pool, a read that starts waits until the scrub has ended.
+#[test]
+fn no_read_starts_while_a_scrub_drains_the_pool() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    let held = hold_read(&storage);
+    let purged_tenant = t.clone();
+    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    assert!(
+        wait_for_pool(&storage, |s| s.draining),
+        "the purge waits for the running read"
+    );
+
+    // Three readers are idle, but the new read must not take one.
+    let new_read = in_background(&storage, |s| {
+        s.with_reader(|conn| {
+            let draining = s.inner.readers.lock().draining;
+            let sites: i64 = conn
+                .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            Ok((draining, sites))
+        })
+    });
+    assert!(
+        wait_for_pool(&storage, |s| s.waiting == 1),
+        "a read that starts while the pool drains waits"
+    );
+
+    held.finish();
+    purge
+        .recv_timeout(HANG_GUARD)
+        .expect("the purge finishes")
+        .expect("the purge scrubs");
+    let (draining, sites) = new_read
+        .recv_timeout(HANG_GUARD)
+        .expect("the waiting read runs after the scrub")
+        .expect("the waiting read");
+    assert!(!draining, "the waiting read ran only after the scrub ended");
+    assert_eq!(sites, 0, "and saw the purge");
+}
+
+/// A scrub that fails still lets reads run again.
+#[test]
+fn reads_still_run_after_a_scrub_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    // A connection outside the pool holds a snapshot from before the purge, so the scrub's
+    // WAL checkpoint fails at once rather than after the busy timeout.
+    let outside = storage.inner.location.open_connection().expect("outside");
+    outside.execute_batch("BEGIN").expect("begin");
+    let _: i64 = outside
+        .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+        .expect("take a snapshot");
+    storage
+        .lock_conn()
+        .expect("lock")
+        .pragma_update(None, "busy_timeout", 0_i64)
+        .expect("do not wait for the outside reader");
+
+    match storage.purge_tenant(&t, true) {
+        Err(JiraError::Storage(message)) => assert!(message.contains("busy"), "{message}"),
+        other => panic!("expected the scrub to fail as busy, got {other:?}"),
+    }
+
+    let sites = in_background(&storage, |s| s.list_account_sites())
+        .recv_timeout(HANG_GUARD)
+        .expect("a read runs after the failed scrub")
+        .expect("list sites");
+    assert!(sites.is_empty(), "the purge itself was committed");
+    assert!(!storage.inner.readers.lock().draining);
+}
+
+#[test]
+fn pooled_readers_get_the_connection_settings_and_are_query_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open file");
+    let memory = SqliteStorage::open_in_memory().expect("open memory");
+    for (storage, is_file) in [(&file, true), (&memory, false)] {
+        storage
+            .with_reader(|conn| {
+                assert_connection_settings(conn, is_file);
+                assert_eq!(connection_pragma(conn, "query_only"), "1", "query_only");
+                Ok(())
+            })
+            .expect("read");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Async reads (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// A point that work waits at until the test opens it, counting the arrivals.
+struct Gate {
+    state: Mutex<GateState>,
+    /// Signalled when work arrives or the gate opens.
+    changed: Condvar,
+    /// How many have arrived, for async waits.
+    arrivals: tokio::sync::watch::Sender<usize>,
+    /// Set if work stopped waiting because the test never opened the gate.
+    gave_up: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct GateState {
+    open: bool,
+    arrived: usize,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            arrivals: tokio::sync::watch::Sender::new(0),
+            gave_up: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Arrives at the gate and waits until it opens, or gives up after the hang guard.
+    fn pass(&self) {
+        let mut state = self.state.lock().expect("gate");
+        state.arrived += 1;
+        self.arrivals.send_replace(state.arrived);
+        self.changed.notify_all();
+        let (_state, waited) = self
+            .changed
+            .wait_timeout_while(state, HANG_GUARD, |s| !s.open)
+            .expect("gate");
+        if waited.timed_out() {
+            self.gave_up
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn open(&self) {
+        self.state.lock().expect("gate").open = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits on this thread until `count` have arrived.
+    fn wait_for_arrivals(&self, count: usize) {
+        let state = self.state.lock().expect("gate");
+        let (_state, waited) = self
+            .changed
+            .wait_timeout_while(state, HANG_GUARD, |s| s.arrived < count)
+            .expect("gate");
+        assert!(!waited.timed_out(), "{count} arrive at the gate");
+    }
+
+    /// Waits, without holding the thread, until `count` have arrived.
+    async fn arrivals(&self, count: usize) {
+        let mut arrivals = self.arrivals.subscribe();
+        tokio::time::timeout(HANG_GUARD, arrivals.wait_for(|n| *n >= count))
+            .await
+            .expect("work arrives at the gate")
+            .expect("gate");
+    }
+
+    fn gave_up(&self) -> bool {
+        self.gave_up.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A query that stops at the gate on its first row and has work left once the gate opens,
+/// so an interrupt sent while it waits stops it. SQLite does not check for an interrupt
+/// inside a function, only between steps of the query.
+const HELD_QUERY: &str =
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+     SELECT SUM(rj_test_hold(i)) FROM n";
+
+/// Gives every pooled reader, which must all be idle, the `rj_test_hold` function that
+/// [`HELD_QUERY`] stops at.
+fn install_hold(storage: &SqliteStorage, gate: &Arc<Gate>) {
+    let state = storage.inner.readers.lock();
+    assert_eq!(state.idle.len(), READERS, "every reader is idle");
+    for conn in &state.idle {
+        let gate = Arc::clone(gate);
+        conn.create_scalar_function("rj_test_hold", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            let row: i64 = ctx.get(0)?;
+            if row == 1 {
+                gate.pass();
+            }
+            Ok(row)
+        })
+        .expect("install rj_test_hold");
+    }
+}
+
+fn held_query(conn: &Connection) -> Result<i64, JiraError> {
+    conn.query_row(HELD_QUERY, [], |r| r.get(0))
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+fn count_sites(conn: &Connection) -> Result<i64, JiraError> {
+    conn.query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Polls `future` once.
+async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx)))
+        .await
+}
+
+/// A runtime on one thread, so a task that held that thread would stop every other.
+fn current_thread_runtime(blocking_threads: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(blocking_threads)
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+#[test]
+fn an_async_read_waits_for_a_free_reader_without_holding_a_thread() {
+    // One blocking thread more than there are readers.
+    current_thread_runtime(READERS + 1).block_on(async {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        tenant(&storage, "acc", "site");
+        let gate = Gate::new();
+        install_hold(&storage, &gate);
+        let held: Vec<_> = (0..READERS)
+            .map(|_| {
+                let storage = storage.clone();
+                tokio::spawn(async move { storage.read(held_query).await })
+            })
+            .collect();
+        gate.arrivals(READERS).await;
+
+        let mut fifth = Box::pin(storage.read(count_sites));
+        assert!(
+            poll_once(&mut fifth).await.is_pending(),
+            "the fifth read waits while four are running"
+        );
+        let other_blocking = tokio::time::timeout(HANG_GUARD, tokio::task::spawn_blocking(|| 7))
+            .await
+            .expect("the waiting read leaves a blocking thread free");
+        assert_eq!(other_blocking.expect("blocking task"), 7);
+        assert_eq!(
+            storage.inner.readers.lock().waiting,
+            0,
+            "the waiting read has no thread parked waiting for a reader"
+        );
+        assert_eq!(storage.inner.readers.permits.available_permits(), 0);
+        let other_task = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
+            .await
+            .expect("the runtime runs other tasks while four reads are held");
+        assert_eq!(other_task.expect("task"), 8);
+
+        gate.open();
+        for read in held {
+            read.await.expect("held read task").expect("held read");
+        }
+        let sites = tokio::time::timeout(HANG_GUARD, fifth)
+            .await
+            .expect("the fifth read runs once a reader is free")
+            .expect("fifth read");
+        assert_eq!(sites, 1);
+        assert!(!gate.gave_up());
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_running_async_read_interrupts_it_and_the_next_read_on_its_connection_runs() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+    let gate = Gate::new();
+    install_hold(&storage, &gate);
+    // Three readers are busy, so the dropped read and the next one share the fourth.
+    let others: Vec<HeldRead> = (0..READERS - 1).map(|_| hold_read(&storage)).collect();
+
+    let (outcome, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn({
+        let storage = storage.clone();
+        async move {
+            storage
+                .read(move |conn| {
+                    let held = conn.query_row(HELD_QUERY, [], |r| r.get::<_, i64>(0));
+                    let _ =
+                        outcome.send(held.as_ref().map(|_| ()).map_err(|e| e.sqlite_error_code()));
+                    held.map_err(|e| JiraError::Storage(e.to_string()))
+                })
+                .await
+        }
+    });
+    gate.arrivals(1).await;
+    running.abort();
+    assert!(running.await.is_err_and(|e| e.is_cancelled()));
+    assert_eq!(
+        storage.inner.readers.permits.available_permits(),
+        READERS - 1,
+        "the dropped read keeps its permit until its statement has stopped"
+    );
+    gate.open();
+
+    let held = tokio::time::timeout(HANG_GUARD, outcomes.recv())
+        .await
+        .expect("the dropped read's statement ends")
+        .expect("outcome");
+    assert_eq!(
+        held,
+        Err(Some(rusqlite::ErrorCode::OperationInterrupted)),
+        "dropping the read interrupted its running statement"
+    );
+    assert!(
+        wait_for_pool(&storage, |s| s.idle.len() == 1),
+        "the dropped read's connection goes back to the pool"
+    );
+    let sites = tokio::time::timeout(HANG_GUARD, storage.read(count_sites))
+        .await
+        .expect("the next read runs")
+        .expect("the next read on that connection is not interrupted");
+    assert_eq!(sites, 1);
+    for other in others {
+        other.finish();
+    }
+}
+
+#[test]
+fn an_interrupted_read_reports_cancelled_and_returns_its_connection() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    tenant(&storage, "acc", "site");
+    let gate = Gate::new();
+    install_hold(&storage, &gate);
+    let slot = Arc::new(Mutex::new(ReadCancel::default()));
+    let interrupt = InterruptOnDrop(Arc::clone(&slot));
+
+    let read = in_background(&storage, move |s| {
+        s.inner.readers.run_cancellable(&slot, held_query)
+    });
+    gate.wait_for_arrivals(1);
+    drop(interrupt);
+    gate.open();
+
+    let result = read.recv_timeout(HANG_GUARD).expect("the read ends");
+    assert!(
+        matches!(result, Err(JiraError::Cancelled)),
+        "expected Cancelled, got {result:?}"
+    );
+    assert_eq!(idle_readers(&storage), READERS);
+    assert_eq!(
+        storage.with_reader(count_sites).expect("next read"),
+        1,
+        "the connection is usable again"
+    );
+}
+
+#[test]
+fn a_read_whose_caller_went_before_it_started_runs_no_statement() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let slot = Arc::new(Mutex::new(ReadCancel::default()));
+    drop(InterruptOnDrop(Arc::clone(&slot)));
+
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let result = storage.inner.readers.run_cancellable(&slot, |_conn| {
+        ran.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(matches!(result, Err(JiraError::Cancelled)), "{result:?}");
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(idle_readers(&storage), READERS);
+}
+
+/// A read whose job has finished, but whose future is dropped before it sees the result,
+/// must not interrupt the next read on its connection.
+#[test]
+fn a_read_dropped_after_it_finished_does_not_interrupt_the_next_read_on_its_connection() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        tenant(&storage, "acc", "site");
+        let gate = Gate::new();
+        install_hold(&storage, &gate);
+        // Three readers are busy, so both reads below use the fourth.
+        let others: Vec<HeldRead> = (0..READERS - 1).map(|_| hold_read(&storage)).collect();
+
+        let (ran, mut has_run) = tokio::sync::mpsc::unbounded_channel();
+        let finished = tokio::spawn({
+            let storage = storage.clone();
+            async move {
+                storage
+                    .read(move |conn| {
+                        let _ = ran.send(());
+                        count_sites(conn)
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(HANG_GUARD, has_run.recv())
+            .await
+            .expect("the first read runs")
+            .expect("ran");
+        // From here this thread is held until the first read's future is dropped, so the
+        // future never sees that its read has finished.
+        assert!(
+            wait_for_pool(&storage, |s| s.idle.len() == 1),
+            "the first read's connection goes back to the pool"
+        );
+        let next = in_background(&storage, |s| s.with_reader(held_query));
+        gate.wait_for_arrivals(1);
+        finished.abort();
+        assert!(
+            finished.await.is_err_and(|e| e.is_cancelled()),
+            "the first read's future was dropped without seeing its result"
+        );
+        gate.open();
+
+        let next = next
+            .recv_timeout(HANG_GUARD)
+            .expect("the next read ends")
+            .expect("the next read is not interrupted");
+        assert!(next > 0);
+        for other in others {
+            other.finish();
+        }
+    });
+}
+
+#[test]
+fn sync_and_async_reads_share_the_pool_without_deadlock() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        tenant(&storage, "acc", "site");
+        let gate = Gate::new();
+        install_hold(&storage, &gate);
+
+        // Four async reads hold every reader. A sync read on the runtime's own thread waits
+        // for one, and gets it while that thread is blocked.
+        let held: Vec<_> = (0..READERS)
+            .map(|_| {
+                let storage = storage.clone();
+                tokio::spawn(async move { storage.read(held_query).await })
+            })
+            .collect();
+        gate.arrivals(READERS).await;
+        let opener = {
+            let storage = storage.clone();
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let waiting = wait_for_pool(&storage, |s| s.waiting == 1);
+                gate.open();
+                waiting
+            })
+        };
+        assert_eq!(
+            storage.with_reader(count_sites).expect("sync read"),
+            1,
+            "a sync read gets a reader an async read gave back"
+        );
+        assert!(opener.join().expect("opener"), "the sync read waited");
+        for read in held {
+            read.await.expect("held read task").expect("held read");
+        }
+
+        // Four sync reads hold every reader. An async read waits for one without holding
+        // the runtime's thread.
+        let mut sync_held: Vec<HeldRead> = (0..READERS).map(|_| hold_read(&storage)).collect();
+        let waiting_read = tokio::spawn({
+            let storage = storage.clone();
+            async move { storage.read(count_sites).await }
+        });
+        let other_task = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
+            .await
+            .expect("the runtime runs other tasks while the async read waits");
+        assert_eq!(other_task.expect("task"), 8);
+        if let Some(one) = sync_held.pop() {
+            one.finish();
+        }
+        let sites = tokio::time::timeout(HANG_GUARD, waiting_read)
+            .await
+            .expect("the async read gets a reader a sync read gave back")
+            .expect("task")
+            .expect("async read");
+        assert_eq!(sites, 1);
+        for read in sync_held {
+            read.finish();
+        }
+        assert_eq!(idle_readers(&storage), READERS);
+        assert!(!gate.gave_up());
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Async writes (ADR-011)
+// -----------------------------------------------------------------------------
+
+/// A file storage with a `write_log` table that test writes append to.
+fn file_storage_with_write_log(dir: &tempfile::TempDir) -> SqliteStorage {
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    storage
+        .lock_conn()
+        .expect("lock")
+        .execute_batch("CREATE TABLE write_log (n INTEGER NOT NULL, part TEXT NOT NULL)")
+        .expect("create write_log");
+    storage
+}
+
+fn log_write(tx: &Transaction<'_>, n: i64, part: &str) -> Result<(), JiraError> {
+    tx.execute(
+        "INSERT INTO write_log (n, part) VALUES (?1, ?2)",
+        params![n, part],
+    )
+    .map(|_| ())
+    .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+fn write_log(storage: &SqliteStorage) -> Vec<(i64, String)> {
+    storage
+        .with_reader(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT n, part FROM write_log ORDER BY rowid")
+                .map_err(|e| JiraError::Storage(e.to_string()))?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| JiraError::Storage(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| JiraError::Storage(e.to_string()))
+        })
+        .expect("read write_log")
+}
+
+/// A write that waits at `gate`, then logs `n`.
+fn gated_write(
+    storage: &SqliteStorage,
+    gate: &Arc<Gate>,
+    n: i64,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), JiraError>>>> {
+    let gate = Arc::clone(gate);
+    let storage = storage.clone();
+    Box::pin(async move {
+        storage
+            .write(move |tx| {
+                gate.pass();
+                log_write(tx, n, "only")
+            })
+            .await
+    })
+}
+
+#[test]
+fn writes_queued_together_run_in_order_each_in_one_transaction_without_busy_errors() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = file_storage_with_write_log(&dir);
+        // Any lock contention between writes would fail at once rather than wait.
+        storage
+            .lock_conn()
+            .expect("lock")
+            .pragma_update(None, "busy_timeout", 0_i64)
+            .expect("no busy timeout");
+        let gate = Gate::new();
+
+        let mut first = gated_write(&storage, &gate, 0);
+        assert!(
+            poll_once(&mut first).await.is_pending(),
+            "a write waits for the writer without holding the runtime's thread"
+        );
+        gate.arrivals(1).await;
+
+        // Queued one after another while the first holds the writer. Write 7 fails half-way.
+        let mut queued = Vec::new();
+        for n in 1..=20_i64 {
+            let mut write = Box::pin(storage.write(move |tx| {
+                log_write(tx, n, "first half")?;
+                if n == 7 {
+                    return Err(JiraError::Storage("write 7 fails".to_owned()));
+                }
+                log_write(tx, n, "second half")?;
+                Ok(n)
+            }));
+            assert!(poll_once(&mut write).await.is_pending(), "write {n} queues");
+            queued.push(write);
+        }
+        let other_task = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
+            .await
+            .expect("the runtime runs other tasks while a write is held");
+        assert_eq!(other_task.expect("task"), 8);
+        // A sync write meanwhile waits for the writer connection rather than failing busy.
+        let sync_write = in_background(&storage, |s| {
+            s.upsert_account_site(&site("acc-sync", "sync.example.net"))
+        });
+
+        gate.open();
+        first.await.expect("first write");
+        for (n, write) in (1..=20_i64).zip(queued) {
+            let result = write.await;
+            if n == 7 {
+                assert!(
+                    matches!(&result, Err(JiraError::Storage(m)) if m == "write 7 fails"),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.expect("queued write"), n);
+            }
+        }
+        sync_write
+            .recv_timeout(HANG_GUARD)
+            .expect("the sync write ends")
+            .expect("the sync write is not refused as busy");
+
+        let mut expected = vec![(0, "only".to_owned())];
+        for n in (1..=20).filter(|n| *n != 7) {
+            expected.push((n, "first half".to_owned()));
+            expected.push((n, "second half".to_owned()));
+        }
+        assert_eq!(
+            write_log(&storage),
+            expected,
+            "the writes ran in the order queued, and the failed one left nothing"
+        );
+        assert!(!gate.gave_up());
+    });
+}
+
+#[test]
+fn a_write_queued_after_a_sign_out_purge_is_refused() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = file_storage_with_write_log(&dir);
+        let t = tenant(&storage, "acc", "site");
+        let gate = Gate::new();
+
+        let mut first = gated_write(&storage, &gate, 0);
+        assert!(poll_once(&mut first).await.is_pending());
+        gate.arrivals(1).await;
+        let purged = t.clone();
+        let mut purge = Box::pin(storage.write(move |tx| {
+            tx.execute(
+                "DELETE FROM accounts_sites WHERE account_id = ?1 AND site_id = ?2",
+                params![purged.account_id.as_str(), purged.site_id.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        }));
+        assert!(poll_once(&mut purge).await.is_pending(), "the purge queues");
+        let late = t.clone();
+        let mut late_write = Box::pin(storage.write(move |tx| {
+            upsert_issue_tx(
+                tx,
+                &late,
+                FULL,
+                &issue("1", "ARCH-1", "ARCH", "Late", Some("late body")),
+            )
+        }));
+        assert!(
+            poll_once(&mut late_write).await.is_pending(),
+            "the late write queues after the purge"
+        );
+
+        gate.open();
+        first.await.expect("first write");
+        assert_eq!(purge.await.expect("purge"), 1);
+        match late_write.await {
+            Err(JiraError::Storage(message)) => {
+                assert!(message.contains("FOREIGN KEY"), "{message}")
+            }
+            other => panic!("the late write must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            count(
+                &storage,
+                "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+                &t
+            ),
+            0
+        );
+        assert!(!gate.gave_up());
+    });
+}
+
+#[test]
+fn dropping_the_last_handle_finishes_queued_writes_and_the_file_reopens_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    let storage = file_storage_with_write_log(&dir);
+    let gate = Gate::new();
+
+    current_thread_runtime(READERS + 1).block_on(async {
+        let mut held = gated_write(&storage, &gate, 1);
+        assert!(poll_once(&mut held).await.is_pending());
+        gate.arrivals(1).await;
+        let mut queued = Box::pin(storage.write(|tx| log_write(tx, 2, "only")));
+        assert!(poll_once(&mut queued).await.is_pending());
+        // The callers go away. Their writes were sent, so they still run.
+        drop(held);
+        drop(queued);
+    });
+
+    let dropping = std::thread::spawn(move || drop(storage));
+    gate.open();
+    dropping.join().expect("drop the storage");
+
+    assert!(
+        !Path::new(&wal).exists(),
+        "every connection was closed before the drop returned"
+    );
+    let reopened = SqliteStorage::open_file(&path).expect("the same file reopens at once");
+    assert_eq!(
+        write_log(&reopened),
+        vec![(1, "only".to_owned()), (2, "only".to_owned())],
+        "the queued writes ran before the drop returned"
+    );
+    assert!(!gate.gave_up());
+}
+
+#[test]
+fn writes_fail_once_the_writer_has_stopped() {
+    current_thread_runtime(READERS + 1).block_on(async {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        let crashed = storage
+            .write(|_tx| -> Result<(), JiraError> { panic!("a write job crashed") })
+            .await;
+        assert!(matches!(crashed, Err(JiraError::Storage(_))), "{crashed:?}");
+
+        // Spawned, as the UI spawns storage calls, so its future must be `Send`.
+        let next = tokio::spawn({
+            let storage = storage.clone();
+            async move { storage.write(|_tx| Ok(())).await }
+        });
+        let next = tokio::time::timeout(HANG_GUARD, next)
+            .await
+            .expect("a later write is answered")
+            .expect("write task");
+        assert!(matches!(next, Err(JiraError::Storage(_))), "{next:?}");
+    });
+}
+
+#[test]
+fn dropping_the_writer_waits_for_its_thread_to_stop() {
+    let conn = Arc::new(Mutex::new(
+        Connection::open_in_memory().expect("connection"),
+    ));
+    let writer = Writer::start(Arc::clone(&conn)).expect("start the writer");
+    drop(writer);
+    assert_eq!(
+        Arc::strong_count(&conn),
+        1,
+        "the thread had stopped and let go of the connection when the drop returned"
+    );
+}
+
+/// A dropped read that is still stopping holds the storage open, instance lock included,
+/// until it ends; it is never cut short.
+#[test]
+fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("open");
+    tenant(&storage, "acc", "site");
+    let gate = Gate::new();
+    install_hold(&storage, &gate);
+    let runtime = current_thread_runtime(READERS + 1);
+    runtime.block_on(async {
+        let running = tokio::spawn({
+            let storage = storage.clone();
+            async move { storage.read(held_query).await }
+        });
+        gate.arrivals(1).await;
+        running.abort();
+        assert!(running.await.is_err_and(|e| e.is_cancelled()));
+    });
+
+    drop(storage);
+    assert!(
+        matches!(
+            SqliteStorage::open_file(&path),
+            Err(JiraError::AlreadyRunning { .. })
+        ),
+        "the read that is still stopping holds the storage open"
+    );
+    gate.open();
+    // Dropping the runtime waits for its blocking jobs, the stopping read among them.
+    drop(runtime);
+    SqliteStorage::open_file(&path).expect("the file reopens once the read has ended");
+    assert!(!gate.gave_up());
+}
+
+/// The scrub after a sync purge waits for a running async read too, then scrubs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t) = purgeable_file_storage(&dir);
+    let gate = Gate::new();
+    install_hold(&storage, &gate);
+    let read = tokio::spawn({
+        let storage = storage.clone();
+        async move { storage.read(held_query).await }
+    });
+    gate.arrivals(1).await;
+
+    let purged = t.clone();
+    let purge = in_background(&storage, move |s| s.purge_tenant(&purged, true));
+    assert!(
+        wait_for_pool(&storage, |s| s.draining),
+        "the purge waits for the running async read before it scrubs"
+    );
+    gate.open();
+    read.await.expect("read task").expect("the read finishes");
+    purge
+        .recv_timeout(HANG_GUARD)
+        .expect("the purge finishes once the read has")
+        .expect("the purge scrubs without a busy error");
+    assert_eq!(doc_count(&storage, &t), 0);
+    assert!(!gate.gave_up());
+}
+
+/// A write job that owns the last handle drops it on the writer thread, which cannot join
+/// itself. The thread finishes the job and stops instead.
+#[test]
+fn a_write_that_drops_the_last_handle_finishes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = file_storage_with_write_log(&dir);
+    let last = storage.clone();
+    let gate = Gate::new();
+    let (dropped, has_dropped) = std::sync::mpsc::channel();
+
+    current_thread_runtime(READERS + 1).block_on(async {
+        let job_gate = Arc::clone(&gate);
+        let mut write = Box::pin(storage.write(move |tx| {
+            job_gate.pass();
+            log_write(tx, 1, "only")?;
+            drop(last);
+            let _ = dropped.send(());
+            Ok(())
+        }));
+        assert!(poll_once(&mut write).await.is_pending());
+        gate.arrivals(1).await;
+    });
+    drop(storage);
+    gate.open();
+
+    has_dropped
+        .recv_timeout(HANG_GUARD)
+        .expect("the job dropped the last handle and went on");
+    // The open waits for the old writer's transaction to commit before it migrates.
+    let reopened = SqliteStorage::open_file(&path).expect("reopen");
+    assert_eq!(write_log(&reopened), vec![(1, "only".to_owned())]);
+}
+
+#[test]
+fn notification_reads_do_not_wait_for_the_writer() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let key = tenant(&storage, "acc", "site");
+    let writer = storage.lock_conn().expect("hold the writer");
+
+    let (notifications, checkpoint) = in_background(&storage, move |s| {
+        (s.notifications(&key), s.notification_checkpoint(&key))
+    })
+    .recv_timeout(HANG_GUARD)
+    .expect("notification reads finish while the writer is held");
+    drop(writer);
+
+    assert!(notifications.expect("notifications").is_empty());
+    assert!(checkpoint.expect("checkpoint").is_none());
 }
