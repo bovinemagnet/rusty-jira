@@ -23,6 +23,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod connection_graph;
+pub use connection_graph::*;
+
 #[derive(Debug, Clone, Default)]
 pub struct HierarchyState {
     pub project_key: Option<ProjectKey>,
