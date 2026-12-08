@@ -23,11 +23,13 @@ mod favourites;
 mod links;
 mod new_issues;
 mod notification_checks;
+mod open_tabs;
 mod relatives;
 pub use favourites::{FavouriteIssues, FavouriteUnavailable};
 pub use links::LinkResult;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
+pub use open_tabs::SavedTabs;
 pub use relatives::{
     CrossProjectRelatives, KEYS_PER_SEARCH, MAX_OTHER_PROJECT_CHILDREN, MAX_OTHER_PROJECT_PARENTS,
     MAX_RELATIVE_SEARCHES, MissingParent, ProjectHierarchy, RELATIVE_FIELDS, RELATIVES_TIME_LIMIT,
@@ -2558,6 +2560,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     mod favourites_tests;
+    mod open_tabs_tests;
     mod relatives_tests;
 
     const LIVE_ACCOUNT: &str = "acc-live";

@@ -13,6 +13,7 @@ pub mod menus;
 pub mod new_issue;
 pub mod notification_alerts;
 pub mod notification_schedule;
+pub mod open_tabs;
 pub mod pane_layout;
 pub mod releases_view;
 pub mod timeline_zoom;

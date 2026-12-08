@@ -83,6 +83,8 @@ actions!(
         SortByPriority,
         SortByAssignee,
         SortByUpdated,
+        CloseAllTabs,
+        FocusTabs,
     ]
 );
 
@@ -319,6 +321,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(FocusProjects),
             "Workspace",
             "Focus the sidebar's projects: Up / Down move, Enter opens, Shift+F10 opens the menu",
+        ),
+        binding(
+            "secondary-shift-w",
+            Box::new(CloseAllTabs),
+            "Workspace",
+            "Close all issue tabs, asking first about any with unsaved edits",
         ),
         binding(
             "secondary-shift-p",

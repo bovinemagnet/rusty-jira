@@ -9,6 +9,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Reopen the last session's issue tabs, and close several at once**
+  ([#55](https://github.com/bovinemagnet/rusty-jira/issues/55)): the tabs open when the app
+  closes come back on the next start, in order and with the same tab active, for each site and
+  account. Only the active tab's issue loads at start; the others load when first chosen. Up to
+  20 tabs are kept. Tabs whose issues are gone are dropped with one notice. A tab's context menu,
+  opened by right-clicking it or with `Shift+F10` after Go › Tabs, closes it, the other tabs, those
+  to its left or right, or all of them; View › Close all tabs and `Ctrl/Cmd+Shift+W` close all.
+  Tabs with unsaved edits are closed only after one question that names them all.
 - **Sort the issue list by its column headings** ([#4](https://github.com/bovinemagnet/rusty-jira/issues/4)):
   choose a heading to sort a project's issue list or My Work by key, type, summary, status,
   priority, assignee or updated, and choose it again to reverse it. The sorted heading shows ▲ or

@@ -65,6 +65,7 @@ mod link_issue_dialog;
 mod list_headings;
 mod new_issue_dialog;
 mod sidebar_projects;
+mod tabs;
 use command_palette_dialog::PaletteState;
 use hierarchy_menu::HierarchyMenu;
 use link_issue_dialog::LinkIssueForm;
@@ -211,6 +212,9 @@ struct OpenIssueTab {
     /// longer shows it to this account). The tab stays only to keep unsaved text; nothing is
     /// sent for it.
     unavailable: bool,
+    /// Reopened from the last session and not loaded since (#55). If its first load finds the
+    /// issue gone, the tab is dropped quietly rather than reported.
+    reopened: bool,
 }
 
 /// An open tab's unsaved inspector state, kept while the shared inputs show another issue and
@@ -506,6 +510,19 @@ pub struct WorkspaceView {
     project_menu: Option<ProjectMenu>,
     /// Focus for the sidebar's projects, given by [`FocusProjects`].
     projects_focus: FocusHandle,
+    /// Focus for the issue tab strip, given by [`FocusTabs`] (#55).
+    tabs_focus: FocusHandle,
+    /// The context menu open on an issue tab.
+    tab_menu: Option<tabs::TabMenu>,
+    /// A close of several tabs waiting for its confirmation.
+    close_tabs_prompt: Option<tabs::CloseTabsPrompt>,
+    /// The tabs last stored for the site; `None` until its saved tabs have been put back, so
+    /// nothing is stored over them before then.
+    stored_tabs: Option<tabs::StoredTabs>,
+    /// The latest write of the open tabs, which the next one waits for.
+    tabs_write: Option<tokio::task::JoinHandle<()>>,
+    /// Set while the saved tabs are read at start-up, until a tab is opened.
+    awaiting_saved_tabs: bool,
     /// The project highlighted while the sidebar's projects have focus.
     project_cursor: Option<ProjectKey>,
     /// Where each project's name was last drawn, for a menu opened from the keyboard.
@@ -583,6 +600,9 @@ pub struct WorkspaceView {
     /// How many times the local filter has been applied to the loaded issues.
     #[cfg(test)]
     filter_recomputes: std::cell::Cell<usize>,
+    /// The issues whose details the workspace has asked for, in order.
+    #[cfg(test)]
+    detail_loads: Vec<IssueKey>,
     /// When set, every write waits for a permit from it before calling the service, so a test
     /// decides when a write's result arrives.
     #[cfg(test)]
@@ -933,6 +953,12 @@ impl WorkspaceView {
             hierarchy_menu: None,
             hierarchy_created: Vec::new(),
             projects_focus: cx.focus_handle(),
+            tabs_focus: cx.focus_handle(),
+            tab_menu: None,
+            close_tabs_prompt: None,
+            stored_tabs: None,
+            tabs_write: None,
+            awaiting_saved_tabs: false,
             project_cursor: None,
             project_header_bounds: Rc::new(RefCell::new(HashMap::new())),
             palette: None,
@@ -980,6 +1006,8 @@ impl WorkspaceView {
             _subscriptions: subscriptions,
             #[cfg(test)]
             filter_recomputes: std::cell::Cell::new(0),
+            #[cfg(test)]
+            detail_loads: Vec::new(),
             #[cfg(test)]
             write_gate: None,
             #[cfg(test)]
@@ -1709,6 +1737,12 @@ impl WorkspaceView {
         self.active_detail = None;
         self.inputs_issue = None;
         self.close_tab_warning = None;
+        self.close_tabs_prompt = None;
+        self.tab_menu = None;
+        // The next site's tabs are put back from its own preferences; until then none are
+        // stored, and writes already sent are left to their session check.
+        self.stored_tabs = None;
+        self.awaiting_saved_tabs = false;
         self.conflict_state = None;
         self.pending_transition = None;
         self.open_dropdown = ActiveDropdown::None;
@@ -1927,6 +1961,8 @@ impl WorkspaceView {
                 apply_theme_preference(prefs.theme, Some(window), cx);
                 this.busy_label = None;
 
+                // Before the list loads, which opens its first issue only when no tab is.
+                this.reopen_saved_tabs(&prefs, window, cx);
                 this.stored_last_view = prefs.last_view.clone();
                 // Otherwise the first favourite or project, or My Work when none is listed, as
                 // the sidebar lists favourites first. With none listed,
@@ -2616,7 +2652,20 @@ impl WorkspaceView {
                 self.load_active_view(None, window, cx);
             }
         }
+        self.show_issue_tab(key, summary_hint, window, cx);
+    }
 
+    /// Makes `key`'s tab active, adding it if it is not open, and loads its issue, without
+    /// changing the screen: reopening or closing tabs on Hierarchy or Releases stays there.
+    fn show_issue_tab(
+        &mut self,
+        key: IssueKey,
+        summary_hint: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A tab chosen while the saved tabs are read wins over the saved active one (#55).
+        self.awaiting_saved_tabs = false;
         if !self.open_tabs.iter().any(|t| t.key == key) {
             self.open_tabs.push(OpenIssueTab {
                 key: key.clone(),
@@ -2625,6 +2674,7 @@ impl WorkspaceView {
                 draft: None,
                 conflict: None,
                 unavailable: false,
+                reopened: false,
             });
         }
         // Keep the unsaved inspector state of the issue being left (or reloaded) on its tab
@@ -2645,6 +2695,7 @@ impl WorkspaceView {
         self.conflict_state = self.tab_mut(&key).and_then(|tab| tab.conflict.take());
         self.pending_transition = None;
         self.close_tab_warning = None;
+        self.store_open_tabs();
 
         // Jira no longer has this tab's issue, so it is not read again: the inspector shows the
         // unsaved text kept for it instead, and nothing can be sent for it.
@@ -2663,9 +2714,12 @@ impl WorkspaceView {
         let req_gen = self.detail_generation.bump();
         self.busy_label = Some(format!("Loading {key}…"));
         cx.notify();
+        #[cfg(test)]
+        self.detail_loads.push(key.clone());
 
         let svc = self.service.clone();
         let key_for_task = key.clone();
+        let loading = key.clone();
         let handle = self.run_tokio(async move {
             let detail = svc.load_issue_detail(&key_for_task).await;
             let recents = svc.list_recent_issues(15).await.unwrap_or_default();
@@ -2689,6 +2743,7 @@ impl WorkspaceView {
                         let key = bundle.issue.key.clone();
                         if let Some(tab) = this.open_tabs.iter_mut().find(|t| t.key == key) {
                             tab.summary = bundle.issue.summary.clone();
+                            tab.reopened = false;
                         }
                         this.populate_inspector_inputs(&bundle, window, cx);
                         this.active_detail = Some(bundle);
@@ -2696,7 +2751,7 @@ impl WorkspaceView {
                         this.inputs_issue = Some(key.clone());
                         this.refresh_tab_dirty(&key, cx);
                     }
-                    Err(e) => this.record_error(e.actionable_message()),
+                    Err(e) => this.tab_load_failed(loading, e, window, cx),
                 }
                 cx.notify();
             });
@@ -4146,6 +4201,7 @@ impl WorkspaceView {
                 self.inputs_issue = None;
             }
         }
+        self.store_open_tabs();
         cx.notify();
     }
 
@@ -4351,6 +4407,10 @@ impl WorkspaceView {
     /// Opens the selected row's context menu from the keyboard, just below the row, or on
     /// Hierarchy, the selected node's.
     fn on_open_row_menu(&mut self, _: &OpenRowMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs_have_focus(window) {
+            self.open_active_tab_menu(window, cx);
+            return;
+        }
         if self.projects_have_focus(window) {
             self.open_project_menu_at_cursor(window, cx);
             return;
@@ -7134,7 +7194,12 @@ impl WorkspaceView {
     // Screen 1 Right: Issue Inspector (§2.1)
     // -------------------------------------------------------------------------
 
-    fn render_inspector_pane(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_inspector_pane(
+        &self,
+        pal: &Palette,
+        tabs_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono = mono_font(cx);
         let dark = pal.dark;
         let now = Utc::now();
@@ -7150,12 +7215,24 @@ impl WorkspaceView {
             .bg(pal.bg_tab_bar)
             .border_b_1()
             .border_color(pal.border)
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_focus(&self.tabs_focus);
 
         for tab in &self.open_tabs {
             let is_active = self.active_tab_key.as_ref() == Some(&tab.key);
             let open_key = tab.key.clone();
             let close_key = tab.key.clone();
+            let menu_key = tab.key.clone();
+            let selector_key = tab.key.clone();
+            // The active tab is the focused one while the strip has focus.
+            let focused = tabs_focused && is_active;
+            let focused_key = tab.key.clone();
+            // A menu opened from the keyboard sits under its tab.
+            let keyboard_menu = self
+                .tab_menu
+                .as_ref()
+                .filter(|menu| menu.key == tab.key && menu.position.is_none())
+                .map(|menu| menu.menu.clone());
 
             tab_strip = tab_strip.child(
                 div()
@@ -7172,10 +7249,41 @@ impl WorkspaceView {
                         pal.bg_tab_bar
                     })
                     .when(is_active, |el| el.border_t_2().border_color(pal.accent))
+                    .when(focused, |el| {
+                        el.debug_selector(move || format!("tab-focused-{focused_key}"))
+                            .border_b_2()
+                            .border_color(pal.accent)
+                    })
+                    .when_some(keyboard_menu, |el, menu| {
+                        el.child(
+                            deferred(
+                                anchored()
+                                    .offset(gpui::point(px(0.0), px(36.0)))
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(menu),
+                            )
+                            .with_priority(1),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("tab-open-{}", tab.key)))
+                            .debug_selector(move || format!("tab-open-{selector_key}"))
                             .cursor_pointer()
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_tab_menu(
+                                            menu_key.clone(),
+                                            Some(event.position),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            )
                             .flex()
                             .flex_row()
                             .items_center()
@@ -7999,6 +8107,7 @@ impl WorkspaceView {
                         ),
                 )
             })
+            .children(self.render_close_tabs_prompt(pal, cx))
             .child(
                 div()
                     .id("inspector-body-scroll")
@@ -11109,6 +11218,14 @@ impl Render for WorkspaceView {
             });
         }
         if self.overlay != ActiveOverlay::None
+            && let Some(tab_menu) = self.tab_menu.take()
+            && tab_menu.menu.focus_handle(cx).is_focused(window)
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
+        if self.overlay != ActiveOverlay::None
             && let Some(project_menu) = self.project_menu.take()
             && project_menu.menu.focus_handle(cx).is_focused(window)
         {
@@ -11291,7 +11408,7 @@ impl Render for WorkspaceView {
             }
             _ => (
                 self.render_issue_list_pane(&pal, cx),
-                self.render_inspector_pane(&pal, cx),
+                self.render_inspector_pane(&pal, self.tabs_focus.is_focused(window), cx),
             ),
         };
         // The side pane is the tree, on the left, on Hierarchy, and on the right elsewhere.
@@ -11360,6 +11477,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_full_resync))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_row_menu))
+            .on_action(cx.listener(Self::on_focus_tabs))
+            .on_action(cx.listener(Self::on_close_all_tabs))
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
             .on_action(cx.listener(Self::on_focus_projects))
@@ -11427,6 +11546,19 @@ impl Render for WorkspaceView {
                         .position(row_menu.position)
                         .snap_to_window_with_margin(px(8.0))
                         .child(row_menu.menu.clone()),
+                )
+                .with_priority(1),
+            );
+        }
+        if let Some(tab_menu) = &self.tab_menu
+            && let Some(position) = tab_menu.position
+        {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(position)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(tab_menu.menu.clone()),
                 )
                 .with_priority(1),
             );
@@ -12113,6 +12245,9 @@ fn render_highlighted_snippet(snippet: &str, pal: &Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The issue tabs kept between sessions, and closing several at once (#55).
+    mod tabs_tests;
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
     use gpui_component::{Root, Theme, ThemeMode};
@@ -14459,6 +14594,7 @@ mod tests {
                 draft: None,
                 conflict: None,
                 unavailable: false,
+                reopened: false,
             });
         });
     }

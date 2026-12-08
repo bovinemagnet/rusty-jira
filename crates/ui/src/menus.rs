@@ -92,6 +92,8 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Narrow side pane", || Box::new(NarrowSidePane)),
             Item("Reset layout", || Box::new(ResetLayout)),
             Separator,
+            Item("Close all tabs", || Box::new(CloseAllTabs)),
+            Separator,
             Item("Light theme", || Box::new(UseLightTheme)),
             Item("Dark theme", || Box::new(UseDarkTheme)),
             Item("Follow system appearance", || Box::new(FollowSystemTheme)),
@@ -122,6 +124,7 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Content search", || Box::new(OpenContentSearch)),
             Item("Local filter", || Box::new(FocusLocalFilter)),
             Item("Projects", || Box::new(FocusProjects)),
+            Item("Tabs", || Box::new(FocusTabs)),
             Item("Notifications", || Box::new(OpenNotifications)),
             Item("Mark all notifications read", || {
                 Box::new(MarkAllNotificationsRead)
@@ -539,6 +542,8 @@ mod tests {
                 "Narrow side pane",
                 "Reset layout",
                 "-",
+                "Close all tabs",
+                "-",
                 "Light theme",
                 "Dark theme",
                 "Follow system appearance",
@@ -569,6 +574,7 @@ mod tests {
                 "Content search",
                 "Local filter",
                 "Projects",
+                "Tabs",
                 "Notifications",
                 "Mark all notifications read",
                 "-",
