@@ -1914,14 +1914,15 @@ impl WorkspaceView {
                 this.busy_label = None;
 
                 this.stored_last_view = prefs.last_view.clone();
-                // Otherwise the first project, or My Work when none is listed.
+                // Otherwise the first project, or My Work when none is listed. With none listed,
+                // as when the listing failed, the last view may still be there, so it is kept.
                 if !this.reopen_last_view(&prefs, window, cx) {
                     match this.projects.first().cloned() {
                         Some(first_proj) => {
                             this.expanded_projects.insert(first_proj.key.clone());
                             this.select_project(first_proj.key, ProjectPreset::All, window, cx);
                         }
-                        None => this.select_my_work(window, cx),
+                        None => this.show_my_work(window, cx),
                     }
                 }
                 if let Some(message) = projects_error {
@@ -2184,8 +2185,14 @@ impl WorkspaceView {
     }
 
     fn select_my_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_view = ActiveView::MyWork;
+        self.show_my_work(window, cx);
         self.remember_view();
+    }
+
+    /// Lists My Work without storing it as the last view, as start-up does when it has no
+    /// project to fall back on.
+    fn show_my_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = ActiveView::MyWork;
         self.jql_input.update(cx, |s, cx| {
             s.set_value(
                 "assignee = currentUser() AND resolution IS EMPTY ORDER BY updated DESC",
@@ -13126,6 +13133,80 @@ mod tests {
             },
         );
         assert_eq!(restarted.read(|view| view.error_banner.clone()), None);
+    }
+
+    /// A start-up whose project listing fails opens My Work, but keeps the stored last view:
+    /// the failure says nothing about whether that view is gone, so the next start reopens it
+    /// (#6).
+    #[gpui::test]
+    fn a_failed_project_listing_at_start_keeps_the_last_view(cx: &mut TestAppContext) {
+        let hierarchy = project_view("PLAT", ProjectScreen::Hierarchy);
+        let stored = hierarchy.clone();
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, move |prefs| {
+            prefs.last_view = Some(stored);
+        });
+        wait_for_start_on(&mut demo, ActiveView::Hierarchy(ProjectKey::new("PLAT")));
+        allow_offline_reads(&mut demo, false);
+        go_offline(&mut demo);
+
+        demo.update_in(|view, window, cx| view.bootstrap_load(None, window, cx));
+        demo.run_until("the failed listing", |view| {
+            view.projects_error.is_some()
+                && view.busy_label.is_none()
+                && view.active_view == ActiveView::MyWork
+        });
+
+        // A save made after the failed start lands after any save the start made.
+        let density = demo.read(|view| view.density);
+        demo.update_in(|view, window, cx| view.toggle_density(window, cx));
+        let stored = stored_preferences_when(&mut demo, "the later save", |prefs| {
+            prefs.density != density
+        });
+        assert_eq!(stored.last_view, Some(hierarchy));
+    }
+
+    /// The demo workspace and a connected site each reopen their own last view when switched
+    /// back to (#6).
+    #[gpui::test]
+    fn each_site_reopens_its_own_last_view(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.select_project(
+                ProjectKey::new("PLAT"),
+                ProjectPreset::InProgress,
+                window,
+                cx,
+            )
+        });
+        stored_last_view(&mut demo, project_view("PLAT", ProjectScreen::InProgress));
+
+        let server = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &server);
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        stored_last_view(&mut demo, project_view("ARCH", ProjectScreen::Hierarchy));
+
+        demo.cx.dispatch_action(UseDemoWorkspace);
+        demo.run_until("the demo's last view", |view| {
+            view.connection.as_ref().is_some_and(|c| c.is_demo)
+                && view.busy_label.is_none()
+                && view.active_view
+                    == ActiveView::Project {
+                        key: ProjectKey::new("PLAT"),
+                        preset: ProjectPreset::InProgress,
+                    }
+        });
+
+        // Not `connect_from_settings`, which waits for an issue list the Hierarchy does not load.
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+        demo.update_in(|view, window, cx| view.connect_jira_from_settings(window, cx));
+        demo.run_until("the live site's last view", |view| {
+            view.connection.as_ref().is_some_and(|c| !c.is_demo)
+                && view.busy_label.is_none()
+                && view.active_view == ActiveView::Hierarchy(ProjectKey::new("ARCH"))
+        });
     }
 
     /// A last view whose project is no longer listed falls back to the first project with no
