@@ -534,7 +534,9 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
     let t = &a1.tenant;
 
-    storage.purge_tenant(t, false).expect("purge cache");
+    storage
+        .blocking_purge_tenant(t, false)
+        .expect("purge cache");
     for table in [
         "issues",
         "comments",
@@ -570,7 +572,9 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     );
     assert_fts_consistent(&storage);
 
-    storage.purge_tenant(t, true).expect("purge account");
+    storage
+        .blocking_purge_tenant(t, true)
+        .expect("purge account");
     assert!(
         storage
             .blocking_list_saved_views(t)
@@ -940,7 +944,9 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
     }
     let t = &a1.tenant;
 
-    storage.purge_issue_content(t).expect("purge content");
+    storage
+        .blocking_purge_issue_content(t)
+        .expect("purge content");
 
     let stored = storage
         .blocking_get_issue_by_key(t, &IssueKey::new("ARCH-1"))
@@ -3032,7 +3038,9 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
     }
 
     // A cache purge, as when the cache policy is lowered to Disabled, is not a sign-out.
-    storage.purge_tenant(&a, false).expect("purge cache");
+    storage
+        .blocking_purge_tenant(&a, false)
+        .expect("purge cache");
     assert!(
         storage
             .blocking_load_mcp_settings(&a)
@@ -3040,7 +3048,9 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
             .is_some()
     );
 
-    storage.purge_tenant(&a, true).expect("purge account");
+    storage
+        .blocking_purge_tenant(&a, true)
+        .expect("purge account");
     assert_eq!(storage.blocking_load_mcp_settings(&a).expect("load"), None);
     assert!(
         storage
@@ -3381,7 +3391,7 @@ fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
     let (storage, t, files) = file_db_with_sentinel(dir.path());
     let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
 
-    storage.purge_tenant(&t, true).expect("purge");
+    storage.blocking_purge_tenant(&t, true).expect("purge");
 
     // Read while the database is open: closing it would checkpoint and delete the WAL.
     for f in &files {
@@ -3403,7 +3413,9 @@ fn purging_issue_content_leaves_no_trace_in_the_database_files() {
     let (storage, t, files) = file_db_with_sentinel(dir.path());
     let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
 
-    storage.purge_issue_content(&t).expect("purge content");
+    storage
+        .blocking_purge_issue_content(&t)
+        .expect("purge content");
 
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
@@ -3786,7 +3798,7 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
         .execute_batch("DROP TABLE search_fts")
         .expect("drop index");
 
-    let result = storage.purge_tenant(&t, false);
+    let result = storage.blocking_purge_tenant(&t, false);
 
     assert!(
         matches!(&result, Err(JiraError::Storage(m)) if m.contains("optimise")),
@@ -4674,7 +4686,7 @@ fn notifications_and_their_checkpoint_are_kept_per_tenant_and_purged() {
         Some(checkpoint)
     );
 
-    storage.purge_tenant(&a, false).expect("purge");
+    storage.blocking_purge_tenant(&a, false).expect("purge");
     assert!(storage.blocking_notifications(&a).expect("a").is_empty());
     assert_eq!(
         storage.blocking_notification_checkpoint(&a).expect("a"),
@@ -4909,7 +4921,9 @@ fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
     let held = hold_read(&storage);
 
     let purged_tenant = t.clone();
-    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    let purge = in_background(&storage, move |s| {
+        s.blocking_purge_tenant(&purged_tenant, true)
+    });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running read before it scrubs"
@@ -4938,7 +4952,9 @@ fn no_read_starts_while_a_scrub_drains_the_pool() {
     let (storage, t) = purgeable_file_storage(&dir);
     let held = hold_read(&storage);
     let purged_tenant = t.clone();
-    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    let purge = in_background(&storage, move |s| {
+        s.blocking_purge_tenant(&purged_tenant, true)
+    });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running read"
@@ -4990,7 +5006,7 @@ fn reads_still_run_after_a_scrub_fails() {
         .pragma_update(None, "busy_timeout", 0_i64)
         .expect("do not wait for the outside reader");
 
-    match storage.purge_tenant(&t, true) {
+    match storage.blocking_purge_tenant(&t, true) {
         Err(JiraError::Storage(message)) => assert!(message.contains("busy"), "{message}"),
         other => panic!("expected the scrub to fail as busy, got {other:?}"),
     }
@@ -5722,7 +5738,7 @@ async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
     gate.arrivals(1).await;
 
     let purged = t.clone();
-    let purge = in_background(&storage, move |s| s.purge_tenant(&purged, true));
+    let purge = in_background(&storage, move |s| s.blocking_purge_tenant(&purged, true));
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running async read before it scrubs"

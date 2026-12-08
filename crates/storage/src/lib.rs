@@ -1968,7 +1968,7 @@ impl SqliteStorage {
     /// When it removes anything, the purged content is then scrubbed from the database
     /// files (see [`Self::scrub_purged_content`]). It runs at every start-up for each
     /// `MetadataOnly` tenant, and then usually removes nothing and rewrites nothing.
-    pub fn purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
+    pub fn blocking_purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
 
@@ -2032,7 +2032,7 @@ impl SqliteStorage {
     /// and optionally the account/site record itself for the given tenant. When it removes
     /// anything, the purged content is then scrubbed from the database files (see
     /// [`Self::scrub_purged_content`]).
-    pub fn purge_tenant(
+    pub fn blocking_purge_tenant(
         &self,
         tenant: &TenantKey,
         remove_account_record: bool,
@@ -4972,7 +4972,7 @@ mod tests {
         assert!(after_delete.is_empty());
 
         // Purge tenant 1 leaves tenant 2 intact
-        storage.purge_tenant(&t1, false).expect("purge t1");
+        storage.blocking_purge_tenant(&t1, false).expect("purge t1");
         assert!(
             storage
                 .blocking_list_issues(&t1, None, None, 10, 0)

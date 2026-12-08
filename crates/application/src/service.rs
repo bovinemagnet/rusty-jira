@@ -212,7 +212,7 @@ impl WorkspaceService {
         // Content cached before MetadataOnly held to ADR-004 must not outlive an upgrade.
         for site in &sites {
             if site.cache_config.policy == CachePolicy::MetadataOnly {
-                storage.purge_issue_content(&site.tenant_key())?;
+                storage.blocking_purge_issue_content(&site.tenant_key())?;
             }
         }
         let site_to_restore = sites.into_iter().find(|s| s.auth_mode != AuthMode::Demo);
@@ -737,8 +737,8 @@ impl WorkspaceService {
         policy: CachePolicy,
     ) -> Result<(), JiraError> {
         match policy {
-            CachePolicy::Disabled => self.storage.purge_tenant(tenant, false),
-            CachePolicy::MetadataOnly => self.storage.purge_issue_content(tenant),
+            CachePolicy::Disabled => self.storage.blocking_purge_tenant(tenant, false),
+            CachePolicy::MetadataOnly => self.storage.blocking_purge_issue_content(tenant),
             CachePolicy::FullSelectedProjects => Ok(()),
         }
     }
@@ -761,7 +761,7 @@ impl WorkspaceService {
         } else {
             self.switch_to_demo().await.map(|_| ())
         };
-        let purged = self.storage.purge_tenant(&tenant, !is_demo);
+        let purged = self.storage.blocking_purge_tenant(&tenant, !is_demo);
         let forgotten = self.credentials.purge_tenant(tenant).await.map_err(|e| {
             JiraError::Credential(format!(
                 "local data was deleted, but the stored API token may remain in the OS \
