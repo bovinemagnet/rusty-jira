@@ -2242,6 +2242,17 @@ impl WorkspaceView {
                 "{key}'s parent {via} is under {parent}, which is in another project; both are \
                  listed under Parent in another project."
             )),
+            Reveal::ParentNotLoaded { parent, via: None } => Some(format!(
+                "{key}'s parent {parent} was not loaded, so its epic is not known; it is listed \
+                 under No epic."
+            )),
+            Reveal::ParentNotLoaded {
+                parent,
+                via: Some(via),
+            } => Some(format!(
+                "{key}'s parent {via} is under {parent}, which was not loaded, so its epic is not \
+                 known; it is listed under No epic."
+            )),
             Reveal::NotLoaded => Some(format!(
                 "{key} is not among the issues loaded for the {project_key} hierarchy."
             )),
@@ -23158,6 +23169,65 @@ mod tests {
             !rendered(&mut demo, "tr-other-project-ALPHA-3"),
             "its heading closes the group"
         );
+    }
+
+    /// Connects to a live site whose project ALPHA's hierarchy search answers `issues`.
+    fn connect_to_alpha_with(
+        demo: &mut DemoWorkspace,
+        issues: Vec<serde_json::Value>,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = mock_live_site(demo, LiveSite::default());
+        connect_from_settings(demo, &server);
+        demo.runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .and(body_string_contains("project = \\\"ALPHA\\\""))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "issues": issues, "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+        server
+    }
+
+    #[gpui::test]
+    fn revealing_an_issue_whose_parent_was_not_loaded_says_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // ALPHA-3's parent, ALPHA-9, is in this project but was not among the issues read.
+        let _server = connect_to_alpha_with(
+            &mut demo,
+            vec![
+                hierarchy_issue_json("ALPHA-1", "61001", "ALPHA", "Epic", None),
+                hierarchy_issue_json("ALPHA-3", "61003", "ALPHA", "Story", Some("ALPHA-9")),
+            ],
+        );
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ALPHA"),
+                Some(IssueKey::new("ALPHA-3")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        demo.cx.run_until_parked();
+
+        let toast = demo
+            .read(|view| view.toast_banner.clone())
+            .expect("a status message says where the issue is");
+        assert!(
+            toast.contains("ALPHA-3") && toast.contains("ALPHA-9") && toast.contains("not loaded"),
+            "{toast}"
+        );
+        assert!(!toast.contains("has no epic"), "{toast}");
+        assert!(rendered(&mut demo, "tr-orphan-ALPHA-3"));
     }
 
     #[gpui::test]

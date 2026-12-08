@@ -65,6 +65,13 @@ pub enum Reveal {
         parent: IssueKey,
         via: Option<IssueKey>,
     },
+    /// The issue has no epic among the loaded issues because `parent`, an issue in this
+    /// project, was not loaded, as when the load was cut off: directly, or `via` its own
+    /// parent. It is listed in the "No epic" group.
+    ParentNotLoaded {
+        parent: IssueKey,
+        via: Option<IssueKey>,
+    },
     /// The issue is not among the issues loaded for the hierarchy.
     NotLoaded,
 }
@@ -135,10 +142,17 @@ impl HierarchyState {
                 Reveal::InEpic
             }
             None => {
+                let outcome = match self.unloaded_parent(key) {
+                    Some(parent) => Reveal::ParentNotLoaded {
+                        parent: parent.clone(),
+                        via: issue.parent_key.clone().filter(|p| p != parent),
+                    },
+                    None => Reveal::NoEpic,
+                };
                 self.expand_no_epic = true;
                 // Any epic drawn before is not this issue's.
                 self.selected_epic_key = None;
-                Reveal::NoEpic
+                outcome
             }
         };
         self.selected_node_key = Some(key.clone());
@@ -160,6 +174,11 @@ impl HierarchyState {
                  drawn here."
             ));
         }
+        if let Some(parent) = self.unloaded_parent(key) {
+            return Some(format!(
+                "{key} is under {parent}, which was not loaded, so its epic is not drawn."
+            ));
+        }
         let at = *self.index.by_key.get(key)?;
         self.index
             .no_epic
@@ -176,6 +195,13 @@ impl HierarchyState {
             .iter()
             .find(|(member, _)| *member == at)
             .map(|(_, parent)| parent)
+    }
+
+    /// The issue in this project that loaded `key` sits under, directly or through its parent,
+    /// that was not loaded, when `key` is in the "No epic" group because of it.
+    pub fn unloaded_parent(&self, key: &IssueKey) -> Option<&IssueKey> {
+        let at = self.index.by_key.get(key)?;
+        self.index.unloaded_parent.get(at)
     }
 
     /// Call before the graph pane is resized, as by hiding or showing the sidebar. A pane wide
@@ -276,13 +302,19 @@ impl HierarchyState {
     }
 
     /// The "No epic" group for the tree filter `filter`, or `None` when it has no rows to show.
-    /// A filter keeps only the issues it matches, and opens the group as it opens the epics.
+    /// A filter keeps only the issues it matches, by their key, summary or the parent named on
+    /// their row, and opens the group as it opens the epics.
     pub fn no_epic_group(&self, filter: &str) -> Option<NoEpicGroup<'_>> {
         let filter_q = filter.trim().to_lowercase();
         let issues: Vec<&Issue> = self
             .at(&self.index.no_epic)
             .into_iter()
-            .filter(|i| matches_tree_filter(i, &filter_q))
+            .filter(|i| {
+                matches_tree_filter(i, &filter_q)
+                    || self
+                        .unloaded_parent(&i.key)
+                        .is_some_and(|parent| key_matches(parent, &filter_q))
+            })
             .collect();
         (!issues.is_empty()).then_some(NoEpicGroup {
             issues,
@@ -291,8 +323,8 @@ impl HierarchyState {
     }
 
     /// The "Parent in another project" group for the tree filter `filter`, or `None` when it
-    /// has no rows to show. A filter keeps only the issues it matches, and opens the group as
-    /// it opens the epics.
+    /// has no rows to show. A filter keeps only the issues it matches, by their key, summary or
+    /// the parent named on their row, and opens the group as it opens the epics.
     pub fn other_project_group(&self, filter: &str) -> Option<OtherProjectGroup<'_>> {
         let filter_q = filter.trim().to_lowercase();
         let issues: Vec<(&Issue, &IssueKey)> = self
@@ -300,7 +332,9 @@ impl HierarchyState {
             .other_project
             .iter()
             .map(|(at, parent)| (&self.issues[*at], parent))
-            .filter(|(i, _)| matches_tree_filter(i, &filter_q))
+            .filter(|(i, parent)| {
+                matches_tree_filter(i, &filter_q) || key_matches(parent, &filter_q)
+            })
             .collect();
         (!issues.is_empty()).then_some(OtherProjectGroup {
             issues,
@@ -468,6 +502,10 @@ struct HierarchyIndex {
     /// another project, or their parent is such an issue. A parent in this project that was
     /// not loaded, as when the load was cut off, is not taken to be elsewhere.
     other_project: Vec<(usize, IssueKey)>,
+    /// For the issues in `no_epic` that are there because an issue in this project above
+    /// them was not loaded (their parent, or their parent's parent), that issue's key, by the
+    /// issue's position.
+    unloaded_parent: HashMap<usize, IssueKey>,
 }
 
 impl HierarchyIndex {
@@ -502,8 +540,17 @@ impl HierarchyIndex {
                 })
                 .cloned()
         };
+        // The parent of `issue` when it was not loaded.
+        let unloaded = |issue: &Issue| {
+            issue
+                .parent_key
+                .as_ref()
+                .filter(|p| !index.by_key.contains_key(*p))
+                .cloned()
+        };
         let mut no_epic = Vec::new();
         let mut other_project = Vec::new();
+        let mut unloaded_parent = HashMap::new();
         for (at, issue) in issues.iter().enumerate() {
             if is_epic(issue) || under_epic(issue) {
                 continue;
@@ -518,10 +565,14 @@ impl HierarchyIndex {
                 other_project.push((at, elsewhere));
             } else if !parent.is_some_and(under_epic) {
                 no_epic.push(at);
+                if let Some(missing) = unloaded(issue).or_else(|| parent.and_then(unloaded)) {
+                    unloaded_parent.insert(at, missing);
+                }
             }
         }
         index.no_epic = no_epic;
         index.other_project = other_project;
+        index.unloaded_parent = unloaded_parent;
         index
     }
 }
@@ -625,9 +676,12 @@ pub fn visible_grid_dots(
 
 /// Whether `issue` is shown for the lower-cased tree filter `filter_q`: by key or summary.
 fn matches_tree_filter(issue: &Issue, filter_q: &str) -> bool {
-    filter_q.is_empty()
-        || issue.key.as_str().to_lowercase().contains(filter_q)
-        || issue.summary.to_lowercase().contains(filter_q)
+    key_matches(&issue.key, filter_q) || issue.summary.to_lowercase().contains(filter_q)
+}
+
+/// Whether `key` matches the lower-cased tree filter `filter_q`.
+fn key_matches(key: &IssueKey, filter_q: &str) -> bool {
+    filter_q.is_empty() || key.as_str().to_lowercase().contains(filter_q)
 }
 
 /// Whether `issue` is an epic, by its type's hierarchy level (see [`IssueType::is_epic`]).
@@ -983,13 +1037,21 @@ pub fn render_hierarchy_panes<V: 'static>(
             TreeRow::NoEpic { issue } => {
                 let ik = issue.key.clone();
                 let sel_cb = on_select_node.clone();
+                // Said in words, so a cut-off load is not taken for an issue without an epic.
+                let note = state.unloaded_parent(&issue.key).map(|parent| {
+                    if issue.parent_key.as_ref() == Some(parent) {
+                        format!("parent {parent} not loaded")
+                    } else {
+                        format!("under {parent}, not loaded")
+                    }
+                });
                 tree_row(
                     SharedString::from(format!("tr-orphan-{}", issue.key)),
                     2,
                     issue,
                     is_selected(&issue.key),
                     None,
-                    None,
+                    note,
                     pal,
                     dark,
                     &mono,
@@ -2415,7 +2477,60 @@ mod tests {
                 via: Some(IssueKey::new("ARCH-30")),
             }
         );
-        assert_eq!(state.reveal(&IssueKey::new("ARCH-40")), Reveal::NoEpic);
+        assert!(matches!(
+            state.reveal(&IssueKey::new("ARCH-40")),
+            Reveal::ParentNotLoaded { .. }
+        ));
+    }
+
+    #[test]
+    fn a_parent_in_this_project_that_was_not_loaded_is_named_not_called_no_epic() {
+        let mut state = state_with_parents_elsewhere();
+
+        let outcome = state.reveal(&IssueKey::new("ARCH-40"));
+
+        assert_eq!(
+            outcome,
+            Reveal::ParentNotLoaded {
+                parent: IssueKey::new("ARCH-999"),
+                via: None,
+            }
+        );
+        assert!(state.expand_no_epic, "it is still listed under No epic");
+        assert_eq!(state.selected_epic_key, None);
+        assert_eq!(
+            state.unloaded_parent(&IssueKey::new("ARCH-40")),
+            Some(&IssueKey::new("ARCH-999"))
+        );
+        let note = state.graph_note().expect("the graph says why");
+        assert!(
+            note.contains("ARCH-999") && note.contains("not loaded"),
+            "{note}"
+        );
+        assert!(!note.contains("has no epic"), "{note}");
+
+        assert_eq!(state.reveal(&IssueKey::new("ARCH-20")), Reveal::NoEpic);
+        assert_eq!(state.unloaded_parent(&IssueKey::new("ARCH-20")), None);
+    }
+
+    #[test]
+    fn the_tree_filter_matches_the_parent_key_shown_on_group_rows() {
+        let state = state_with_parents_elsewhere();
+
+        assert_eq!(
+            state.shown_row_keys("plat-5"),
+            keys(&["ARCH-30", "ARCH-31"]),
+            "both rows show PLAT-5"
+        );
+        assert_eq!(
+            state.other_project_group("plat-5").map(|g| g.issues.len()),
+            Some(2)
+        );
+        assert_eq!(
+            state.shown_row_keys("arch-999"),
+            keys(&["ARCH-40"]),
+            "the row shows its parent that was not loaded"
+        );
     }
 
     #[test]
