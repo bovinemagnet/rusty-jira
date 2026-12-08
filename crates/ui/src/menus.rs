@@ -73,6 +73,11 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Submit comment", || Box::new(SubmitComment)),
             Separator,
             Item("Copy issue link", || Box::new(CopyIssueLink)),
+            Separator,
+            Item("Add or remove favourite", || Box::new(ToggleFavouriteIssue)),
+            Item("Remove favourites Jira no longer has", || {
+                Box::new(RemoveUnavailableFavourites)
+            }),
         ],
     ),
     (
@@ -504,7 +509,15 @@ mod tests {
         assert_eq!(menu("File"), file);
         assert_eq!(
             menu("Edit"),
-            ["Save edit", "Submit comment", "-", "Copy issue link"]
+            [
+                "Save edit",
+                "Submit comment",
+                "-",
+                "Copy issue link",
+                "-",
+                "Add or remove favourite",
+                "Remove favourites Jira no longer has"
+            ]
         );
         assert_eq!(
             menu("View"),

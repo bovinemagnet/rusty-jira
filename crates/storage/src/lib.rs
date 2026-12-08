@@ -1319,6 +1319,18 @@ impl SqliteStorage {
             .await
     }
 
+    /// Marks the tenant's issue `key` favourite, or not, whatever it was: setting it twice
+    /// leaves it as set once.
+    pub async fn set_favourite_issue(
+        &self,
+        tenant: TenantKey,
+        key: IssueKey,
+        favourite: bool,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_favourite_issue(tx, &tenant, &key, favourite))
+            .await
+    }
+
     /// The tenant's favourite issue keys, the latest marked first.
     pub async fn list_favourite_issues(
         &self,
@@ -3124,6 +3136,39 @@ fn write_favourite_toggled(
 }
 
 /// The tenant's favourite issue keys, the latest marked first.
+/// Marks the tenant's issue `key` favourite, or not. Marking a favourite again keeps the time
+/// it was first marked.
+fn write_favourite_issue(
+    conn: &Connection,
+    tenant: &TenantKey,
+    key: &IssueKey,
+    favourite: bool,
+) -> Result<(), JiraError> {
+    let ids = params![
+        tenant.account_id.as_str(),
+        tenant.site_id.as_str(),
+        key.as_str()
+    ];
+    if favourite {
+        conn.execute(
+            "INSERT OR IGNORE INTO favourite_issues (account_id, site_id, issue_key, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                key.as_str(),
+                Utc::now().to_rfc3339()
+            ],
+        )
+    } else {
+        conn.execute(
+            "DELETE FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
+            ids,
+        )
+    }
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
 fn read_favourite_issues(
     conn: &Connection,
     tenant: &TenantKey,

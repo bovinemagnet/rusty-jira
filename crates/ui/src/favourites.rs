@@ -1,11 +1,35 @@
-//! Favourite projects (#3): the rules behind the sidebar's Favourites section and the project
-//! menu's favourite item, kept apart from GPUI so they can be unit-tested.
+//! Favourites (#3): the rules behind the sidebar's Favourites section, the project and issue
+//! menus' favourite items and the favourites My Work › Favourites cannot list, kept apart from
+//! GPUI so they can be unit-tested.
 //!
 //! A project is listed under Favourites when it is the app's own favourite, kept on this
 //! device, or starred in Jira. Jira's REST API can read a star but not change it, so the menu
-//! changes only the app's favourite and says where a Jira star is changed.
+//! changes only the app's favourite and says where a Jira star is changed. Jira has no issue
+//! favourites, so those are the app's alone.
 
+use rusty_jira_application::FavouriteUnavailable;
 use rusty_jira_domain::Project;
+
+/// The label of the issue menu's favourite item.
+pub fn issue_favourite_item(is_favourite: bool) -> &'static str {
+    if is_favourite {
+        "Remove from favourites"
+    } else {
+        "Add to favourites"
+    }
+}
+
+/// What My Work › Favourites says about a favourite it cannot list.
+pub fn unavailable_favourite_text(why: FavouriteUnavailable) -> &'static str {
+    match why {
+        FavouriteUnavailable::NotReturned => {
+            "Jira did not return it: it may have been deleted or moved, or you can no longer see it."
+        }
+        FavouriteUnavailable::NotRead => {
+            "Not cached on this device, and it could not be read from Jira."
+        }
+    }
+}
 
 /// What the project menu says about favourites for a project: the label of the item that
 /// adds or removes the app's own favourite, and, for a project starred in Jira, a note shown
@@ -67,6 +91,18 @@ mod tests {
             project_favourite_items(&project("A", true, true)),
             ("Remove from favourites", jira_note)
         );
+    }
+
+    #[test]
+    fn the_issue_menu_adds_or_removes_a_favourite() {
+        assert_eq!(issue_favourite_item(false), "Add to favourites");
+        assert_eq!(issue_favourite_item(true), "Remove from favourites");
+    }
+
+    #[test]
+    fn an_unavailable_favourite_says_why() {
+        assert!(unavailable_favourite_text(FavouriteUnavailable::NotReturned).contains("deleted"));
+        assert!(unavailable_favourite_text(FavouriteUnavailable::NotRead).contains("Not cached"));
     }
 
     #[test]

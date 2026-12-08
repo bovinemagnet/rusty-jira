@@ -19,10 +19,12 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod favourites;
 mod links;
 mod new_issues;
 mod notification_checks;
 mod relatives;
+pub use favourites::{FavouriteIssues, FavouriteUnavailable};
 pub use links::LinkResult;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
@@ -355,6 +357,13 @@ impl WorkspaceService {
                         },
                     )
                     .await;
+            }
+            // Favourite issues (#3) are seeded with the saved views, when the demo is first
+            // set up, so removing them is kept.
+            for key in ["ARCH-119", "PLAT-77"].map(IssueKey::new) {
+                self.storage
+                    .set_favourite_issue(tenant.clone(), key, true)
+                    .await?;
             }
         }
         Ok(())
@@ -864,12 +873,18 @@ impl WorkspaceService {
 
     /// Makes `project_key` one of the app's favourites, or not, and says whether it was stored:
     /// a project not stored on this device, as under the `Disabled` cache policy, keeps none.
+    ///
+    /// A `session` from before the site changed is refused with [`JiraError::WrongSite`], so
+    /// the favourite is not kept for the site now active.
     pub async fn toggle_project_favourite(
         &self,
+        session: Generation,
         project_key: &ProjectKey,
         favourite: bool,
     ) -> Result<bool, JiraError> {
-        let tenant = self.active_tenant().await;
+        let tenant = self
+            .local_write_tenant(session, project_key.as_str())
+            .await?;
         self.storage
             .set_project_favourite(tenant, project_key.clone(), favourite)
             .await
@@ -1793,10 +1808,18 @@ impl WorkspaceService {
         self.storage.list_recent_issues(tenant, limit).await
     }
 
-    pub async fn toggle_favourite_issue(&self, key: &IssueKey) -> Result<bool, JiraError> {
-        let tenant = self.active_tenant().await;
+    /// Makes `key` one of the app's favourites, or not, whatever it was, so a repeated request
+    /// does not undo itself. Favourites are kept on this device only, so this works offline. A
+    /// `session` from before the site changed is refused with [`JiraError::WrongSite`].
+    pub async fn set_issue_favourite(
+        &self,
+        session: Generation,
+        key: &IssueKey,
+        favourite: bool,
+    ) -> Result<(), JiraError> {
+        let tenant = self.local_write_tenant(session, key.as_str()).await?;
         self.storage
-            .toggle_favourite_issue(tenant, key.clone())
+            .set_favourite_issue(tenant, key.clone(), favourite)
             .await
     }
 
@@ -1818,6 +1841,19 @@ impl WorkspaceService {
     /// a failed search keeps the cached issues, labelled cached, unless Jira rejected the
     /// sign-in or access, or nothing was cached.
     pub async fn load_issues_by_keys(&self, keys: &[IssueKey]) -> Result<IssuePage, JiraError> {
+        match self.read_keyed_issues(keys).await? {
+            (page, KeyedLookup::Failed(e)) if page.issues.is_empty() => Err(e),
+            (page, _) => Ok(page),
+        }
+    }
+
+    /// [`Self::load_issues_by_keys`], saying what became of the keys not cached: a failed
+    /// search is returned with the cached issues rather than as an error, unless Jira rejected
+    /// the sign-in or access.
+    async fn read_keyed_issues(
+        &self,
+        keys: &[IssueKey],
+    ) -> Result<(IssuePage, KeyedLookup), JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         let keys = &keys[..keys.len().min(KEYED_LIST_LIMIT)];
         if offline && !cached_reads_allowed(policy, allow_offline, true) {
@@ -1844,6 +1880,7 @@ impl WorkspaceService {
             .collect();
 
         let mut fetched = 0;
+        let mut lookup = KeyedLookup::NotAsked;
         if !offline && !missing.is_empty() {
             let list = missing
                 .iter()
@@ -1865,10 +1902,12 @@ impl WorkspaceService {
                         .await?;
                     fetched = issues.len();
                     found.extend(issues.into_iter().map(|issue| (wanted(&issue.key), issue)));
+                    lookup = KeyedLookup::Answered;
                 }
-                Err(e) if is_rejected_access(&e) || cached == 0 => return Err(e),
+                Err(e) if is_rejected_access(&e) => return Err(e),
                 Err(e) => {
                     warn!(error = %e, missing = missing.len(), "listing the cached issues only");
+                    lookup = KeyedLookup::Failed(e);
                 }
             }
         }
@@ -1882,13 +1921,32 @@ impl WorkspaceService {
             .iter()
             .filter_map(|k| found.remove(&wanted(k)))
             .collect();
-        Ok(IssuePage {
+        let page = IssuePage {
             issues,
             next_page_token: None,
             is_last: true,
             total_approx: None,
             source,
-        })
+        };
+        Ok((page, lookup))
+    }
+
+    /// The active tenant, for a change kept on this device only, such as a favourite: refused
+    /// with [`JiraError::WrongSite`] naming `subject` when `session` is from before the site
+    /// changed.
+    async fn local_write_tenant(
+        &self,
+        session: Generation,
+        subject: &str,
+    ) -> Result<TenantKey, JiraError> {
+        let s = self.session.read().await;
+        if Generation(s.site_changes) != session {
+            warn!(subject, "refused a favourite set before the site changed");
+            return Err(JiraError::WrongSite {
+                issue_key: subject.to_owned(),
+            });
+        }
+        Ok(s.site.tenant_key())
     }
 
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, JiraError> {
@@ -2066,6 +2124,17 @@ impl WorkspaceService {
 /// The most issues a Recent or Favourites list reads, so its cache query and its one search
 /// for the issues not cached stay bounded.
 pub(crate) const KEYED_LIST_LIMIT: usize = 100;
+
+/// What became of the keys a keyed list did not find in the cache.
+#[derive(Debug)]
+enum KeyedLookup {
+    /// Jira was not asked: every key was cached, or the workspace is offline.
+    NotAsked,
+    /// Jira answered the search; a key it left out it no longer has or shows.
+    Answered,
+    /// The search failed, so a key not cached could not be read.
+    Failed(JiraError),
+}
 
 /// The one rule for answering a read from the local cache (ADR-004). `Disabled` keeps no
 /// cache. When Jira cannot answer (the session is offline, or a live read failed) the cache
@@ -2488,6 +2557,7 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    mod favourites_tests;
     mod relatives_tests;
 
     const LIVE_ACCOUNT: &str = "acc-live";
@@ -3938,11 +4008,15 @@ mod tests {
     async fn marking_a_project_favourite_waits_for_a_held_write_without_holding_the_thread() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (svc, storage) = file_demo_service(&dir).await;
+        let now = session(&svc).await;
         let held = HeldStorage::writer(&storage).await;
 
-        waits_for_held_storage(held, Box::pin(svc.toggle_project_favourite(&arch(), true)))
-            .await
-            .expect("mark the project favourite");
+        waits_for_held_storage(
+            held,
+            Box::pin(svc.toggle_project_favourite(now, &arch(), true)),
+        )
+        .await
+        .expect("mark the project favourite");
         svc.set_offline(true).await;
         let projects = svc.list_projects().await.expect("projects");
         assert!(projects.iter().any(|p| p.key == arch() && p.is_favourite));
@@ -4077,18 +4151,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (svc, storage) = file_demo_service(&dir).await;
         let key = IssueKey::new("ARCH-124");
+        let now = session(&svc).await;
 
         let held = HeldStorage::writer(&storage).await;
-        let favourite = waits_for_held_storage(held, Box::pin(svc.toggle_favourite_issue(&key)))
+        waits_for_held_storage(held, Box::pin(svc.set_issue_favourite(now, &key, true)))
             .await
             .expect("mark the issue favourite");
-        assert!(favourite);
 
         let held = HeldStorage::readers(&storage).await;
         let favourites = waits_for_held_storage(held, Box::pin(svc.list_favourite_issues()))
             .await
             .expect("favourite issues");
-        assert_eq!(favourites, vec![key]);
+        assert_eq!(
+            favourites.first(),
+            Some(&key),
+            "marked last, so listed first"
+        );
     }
 
     #[tokio::test]
@@ -7116,11 +7194,9 @@ mod tests {
         );
 
         // Reconnecting without a policy change leaves the tenant alone.
-        assert!(
-            svc.toggle_favourite_issue(&IssueKey::new(LIVE_KEY))
-                .await
-                .expect("favourite")
-        );
+        svc.set_issue_favourite(session(&svc).await, &IssueKey::new(LIVE_KEY), true)
+            .await
+            .expect("favourite");
         reconnect().await.expect("reconnect again");
         assert_eq!(
             storage
@@ -9733,7 +9809,7 @@ mod tests {
         )
         .await
         .expect("save view");
-        svc.toggle_project_favourite(&ProjectKey::new("INT"), true)
+        svc.toggle_project_favourite(session(svc).await, &ProjectKey::new("INT"), true)
             .await
             .expect("favourite project");
         let arch_124 = svc
@@ -9741,11 +9817,9 @@ mod tests {
             .await
             .expect("detail records a recent issue")
             .issue;
-        assert!(
-            svc.toggle_favourite_issue(&IssueKey::new("ARCH-124"))
-                .await
-                .expect("favourite issue")
-        );
+        svc.set_issue_favourite(session(svc).await, &IssueKey::new("ARCH-124"), true)
+            .await
+            .expect("favourite issue");
         svc.set_offline(true).await;
         assert!(matches!(
             svc.add_comment(
@@ -9825,7 +9899,11 @@ mod tests {
         let before = demo_user_state(&storage).await;
         assert_eq!(before.saved_view_names.len(), 4);
         assert!(before.favourite_projects.contains(&"INT".to_owned()));
-        assert_eq!(before.favourite_issues, vec![IssueKey::new("ARCH-124")]);
+        // ARCH-124 marked by the test, ahead of the demo's own favourites.
+        assert_eq!(
+            before.favourite_issues,
+            ["ARCH-124", "PLAT-77", "ARCH-119"].map(IssueKey::new)
+        );
         assert!(before.recent_issues.contains(&IssueKey::new("ARCH-124")));
         assert_eq!(before.drafts.len(), 1);
         assert_eq!(before.preferences, custom_preferences());

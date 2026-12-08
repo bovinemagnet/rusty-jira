@@ -6937,3 +6937,51 @@ async fn cached_children_are_the_other_projects_issues_under_the_given_parents()
         .expect("read");
     assert!(none.is_empty());
 }
+
+#[tokio::test]
+async fn an_issue_favourite_is_set_to_a_state_rather_than_toggled() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc-a", "site-1").await;
+    let other = tenant(&storage, "acc-a", "site-2").await;
+    let key = IssueKey::new("ARCH-9");
+    let favourites = |t: &TenantKey| storage.list_favourite_issues(t.clone());
+
+    for _ in 0..2 {
+        storage
+            .set_favourite_issue(t.clone(), key.clone(), true)
+            .await
+            .expect("favourite");
+    }
+    assert_eq!(
+        favourites(&t).await.expect("list"),
+        std::slice::from_ref(&key)
+    );
+    assert!(favourites(&other).await.expect("list").is_empty());
+
+    // Marking it again keeps when it was first marked, so its place in the list.
+    let later = IssueKey::new("ARCH-10");
+    storage
+        .set_favourite_issue(t.clone(), later.clone(), true)
+        .await
+        .expect("favourite another");
+    storage
+        .set_favourite_issue(t.clone(), key.clone(), true)
+        .await
+        .expect("favourite again");
+    assert_eq!(
+        favourites(&t).await.expect("list"),
+        [later.clone(), key.clone()]
+    );
+    storage
+        .set_favourite_issue(t.clone(), later, false)
+        .await
+        .expect("unfavourite another");
+
+    for _ in 0..2 {
+        storage
+            .set_favourite_issue(t.clone(), key.clone(), false)
+            .await
+            .expect("unfavourite");
+    }
+    assert!(favourites(&t).await.expect("list").is_empty());
+}
