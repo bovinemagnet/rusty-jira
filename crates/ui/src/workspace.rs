@@ -1919,10 +1919,17 @@ impl WorkspaceView {
                 this.busy_label = None;
 
                 this.stored_last_view = prefs.last_view.clone();
-                // Otherwise the first project, or My Work when none is listed. With none listed,
+                // Otherwise the first favourite or project, or My Work when none is listed, as
+                // the sidebar lists favourites first. With none listed,
                 // as when the listing failed, the last view may still be there, so it is kept.
                 if !this.reopen_last_view(&prefs, window, cx) {
-                    match this.projects.first().cloned() {
+                    let first = this
+                        .projects
+                        .iter()
+                        .find(|p| p.is_listed_favourite())
+                        .or(this.projects.first())
+                        .cloned();
+                    match first {
                         Some(first_proj) => {
                             this.expanded_projects.insert(first_proj.key.clone());
                             this.select_project(first_proj.key, ProjectPreset::All, window, cx);
@@ -3762,10 +3769,12 @@ impl WorkspaceView {
         let handle = self.run_tokio(async move {
             // A complete listing removes from this device the projects Jira no longer lists,
             // the active one included; only the stored projects are returned.
+            // A Refresh reads the list too, for Jira's stars and new projects, but removes
+            // nothing (#3).
             let listing = if full {
                 Some(svc.list_projects_with_source().await)
             } else {
-                None
+                Some(svc.refresh_project_list().await)
             };
             let project_gone = listed_before
                 && matches!(
@@ -6069,6 +6078,96 @@ impl WorkspaceView {
                 )),
         );
 
+        // FAVOURITES (#3): the app's own favourite projects and those starred in Jira, which
+        // also keep their place under PROJECTS. A row opens its project's issues; its menu is
+        // the project's.
+        let favourites = crate::favourites::favourite_projects(&self.projects);
+        if !favourites.is_empty() {
+            let mut fav_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(caption_label("FAVOURITES", pal));
+            for proj in favourites {
+                let row_id = format!("fav-proj-{}", proj.key);
+                let jira_id = format!("fav-proj-jira-{}", proj.key);
+                let (open_key, menu_key) = (proj.key.clone(), proj.key.clone());
+                let active = matches!(
+                    &self.active_view,
+                    ActiveView::Project { key, .. } if key == &proj.key
+                );
+                fav_col = fav_col.child(
+                    div()
+                        .id(SharedString::from(row_id.clone()))
+                        .debug_selector(move || row_id.clone())
+                        .h(px(30.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if active {
+                            pal.bg_selected
+                        } else {
+                            pal.bg_chrome
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.expanded_projects.insert(open_key.clone());
+                            this.select_project(open_key.clone(), ProjectPreset::All, window, cx);
+                        }))
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let workspace_focus = this.focus_handle.clone();
+                                this.open_project_menu(
+                                    menu_key.clone(),
+                                    event.position,
+                                    workspace_focus,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(stroke_icon(StrokeIcon::Star, 13.0, pal.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .text_color(pal.text_primary)
+                                .child(proj.name.clone()),
+                        )
+                        // Said in words, not only by colour: a star Jira holds, which the app
+                        // cannot change.
+                        .when(proj.starred_in_jira, |el| {
+                            el.child(
+                                div()
+                                    .debug_selector(move || jira_id.clone())
+                                    .px(px(5.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(10.0))
+                                    .text_color(pal.text_muted)
+                                    .child("Jira"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(11.0))
+                                .text_color(pal.text_caption)
+                                .child(proj.key.as_str().to_owned()),
+                        ),
+                );
+            }
+            sidebar = sidebar.child(fav_col);
+        }
+
         // PROJECTS (§2.1: coloured initial tile, name, mono key; expanded shows All, In progress, Open bugs, Releases, Hierarchy)
         // The projects' keyboard focus sits on their heading, not around them, so clicking a
         // project or one of its screens leaves focus where it was.
@@ -6207,6 +6306,9 @@ impl WorkspaceView {
                             .text_color(pal.text_primary)
                             .child(proj.name.clone()),
                     )
+                    .when(proj.is_listed_favourite(), |el| {
+                        el.child(stroke_icon(StrokeIcon::Star, 11.0, pal.accent))
+                    })
                     .child(
                         div()
                             .font_family(mono.clone())
@@ -14487,6 +14589,181 @@ mod tests {
         demo.cx.run_until_parked();
     }
 
+    // ---------------------------------------------------------------------
+    // Favourite projects (#3)
+    // ---------------------------------------------------------------------
+
+    /// The projects listed under the sidebar's Favourites, as drawn.
+    fn favourites_drawn(demo: &mut DemoWorkspace) -> Vec<&'static str> {
+        ["ARCH", "INT", "PLAT"]
+            .into_iter()
+            .filter(|key| {
+                demo.cx
+                    .debug_bounds(format!("fav-proj-{key}").leak())
+                    .is_some()
+            })
+            .collect()
+    }
+
+    /// Right-clicking a project offers to add it to the app's favourites, which lists it
+    /// under Favourites once stored, and then to remove it again (#3).
+    #[gpui::test]
+    fn a_project_is_added_to_and_removed_from_favourites_from_its_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert_eq!(favourites_drawn(&mut demo), ["ARCH", "PLAT"]);
+
+        right_click_project(&mut demo, "INT");
+        demo.press("down down enter");
+        demo.run_until("INT to be a favourite", |view| {
+            view.project_menu.is_none()
+                && view
+                    .projects
+                    .iter()
+                    .any(|p| p.key.as_str() == "INT" && p.is_favourite)
+        });
+        assert_eq!(favourites_drawn(&mut demo), ["ARCH", "INT", "PLAT"]);
+        let service = demo.read(|view| view.service.clone());
+        let stored = demo
+            .runtime
+            .block_on(service.list_projects_with_source())
+            .expect("projects")
+            .0;
+        assert!(
+            stored
+                .iter()
+                .any(|p| p.key.as_str() == "INT" && p.is_favourite)
+        );
+
+        right_click_project(&mut demo, "INT");
+        demo.press("down down enter");
+        demo.run_until("INT to be a favourite no longer", |view| {
+            view.projects
+                .iter()
+                .any(|p| p.key.as_str() == "INT" && !p.is_favourite)
+        });
+        assert_eq!(favourites_drawn(&mut demo), ["ARCH", "PLAT"]);
+    }
+
+    /// The favourite item works from the keyboard too, through the sidebar's projects and
+    /// their menu (#3).
+    #[gpui::test]
+    fn a_project_favourite_is_set_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-shift-e");
+        assert_eq!(
+            demo.read(|view| view.project_cursor.clone()),
+            Some(ProjectKey::new("ARCH"))
+        );
+
+        // The projects are listed by name: Architecture, Integration, Platform.
+        demo.press("down shift-f10 down down enter");
+        demo.run_until("INT to be a favourite", |view| {
+            view.projects
+                .iter()
+                .any(|p| p.key.as_str() == "INT" && p.is_favourite)
+        });
+    }
+
+    /// A project starred in Jira is listed under Favourites, marked as Jira's, apart from the
+    /// app's own favourites; a project under Favourites opens from there (#3).
+    #[gpui::test]
+    fn favourites_list_jira_stars_and_open_their_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            rendered(&mut demo, "fav-proj-jira-ARCH"),
+            "ARCH is starred in Jira"
+        );
+        assert!(
+            !rendered(&mut demo, "fav-proj-jira-PLAT"),
+            "PLAT is the app's own"
+        );
+
+        click(&mut demo, "fav-proj-PLAT".to_owned());
+        demo.read(|view| {
+            assert_eq!(
+                view.active_view,
+                ActiveView::Project {
+                    key: ProjectKey::new("PLAT"),
+                    preset: ProjectPreset::All,
+                }
+            );
+            assert!(view.expanded_projects.contains(&ProjectKey::new("PLAT")));
+        });
+    }
+
+    /// Refresh reads the project list again, so a project starred in Jira since start-up is
+    /// listed under Favourites (#3).
+    #[gpui::test]
+    fn refresh_picks_up_a_project_starred_in_jira(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &server);
+        assert!(!rendered(&mut demo, "fav-proj-ARCH"));
+
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "values": [{
+                        "id": "10001", "key": "ARCH", "name": "Architecture", "favourite": true
+                    }],
+                    "isLast": true
+                })))
+                .with_priority(1)
+                .mount(&server),
+        );
+        demo.press("secondary-r");
+        demo.run_until("the Jira star", |view| {
+            view.projects
+                .iter()
+                .any(|p| p.key.as_str() == "ARCH" && p.starred_in_jira)
+        });
+        assert!(rendered(&mut demo, "fav-proj-jira-ARCH"));
+    }
+
+    /// With no last view to reopen, start-up opens the first favourite, as the sidebar lists
+    /// favourites first, rather than the first project by name (#3).
+    #[gpui::test]
+    fn start_up_opens_the_first_favourite(cx: &mut TestAppContext) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        demo.runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/project/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "values": [
+                        { "id": "10001", "key": "ARCH", "name": "Architecture" },
+                        { "id": "10002", "key": "BETA", "name": "Beta", "favourite": true }
+                    ],
+                    "isLast": true
+                })))
+                .with_priority(1)
+                .mount(&server),
+        );
+
+        connect_from_settings(&mut demo, &server);
+
+        demo.read(|view| {
+            assert_eq!(view.projects[0].key.as_str(), "ARCH", "listed by name");
+            assert_eq!(
+                view.active_view,
+                ActiveView::Project {
+                    key: ProjectKey::new("BETA"),
+                    preset: ProjectPreset::All,
+                }
+            );
+        });
+    }
+
     /// The project the New issue form is open for, if it is open.
     fn new_issue_project(demo: &mut DemoWorkspace) -> Option<ProjectKey> {
         demo.read(|view| {
@@ -15516,10 +15793,13 @@ mod tests {
 
         demo.press("secondary-shift-e");
         demo.press("down enter");
-        wait_for_workspace_loaded(&mut demo);
-        assert!(
-            matches!(demo.read(|view| view.active_view.clone()), ActiveView::Project { key, preset: ProjectPreset::All } if key == projects[1])
-        );
+        // The second project by name may list fewer than two issues, so this waits for it to
+        // open rather than for a full list.
+        let second = projects[1].clone();
+        demo.run_until("the second project to open", move |view| {
+            view.busy_label.is_none()
+                && matches!(&view.active_view, ActiveView::Project { key, preset: ProjectPreset::All } if key == &second)
+        });
         assert!(!projects_focused(&mut demo));
         demo.update_in(|view, window, _| {
             assert!(

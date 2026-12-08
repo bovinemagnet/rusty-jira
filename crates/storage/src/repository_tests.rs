@@ -395,6 +395,7 @@ async fn seed_tenant(
                 style: None,
                 avatar_url: None,
                 is_favourite: false,
+                starred_in_jira: false,
             }],
         )
         .await
@@ -1241,6 +1242,7 @@ async fn disabled_policy_skips_projects_drafts_and_recents() {
                 style: None,
                 avatar_url: None,
                 is_favourite: false,
+                starred_in_jira: false,
             }],
         )
         .await
@@ -1397,6 +1399,7 @@ fn project_record(key: &str) -> Project {
         style: None,
         avatar_url: None,
         is_favourite: false,
+        starred_in_jira: false,
     }
 }
 
@@ -3057,6 +3060,7 @@ async fn project_favourite_survives_metadata_refresh() {
         style: None,
         avatar_url: None,
         is_favourite: false,
+        starred_in_jira: false,
     };
     storage
         .upsert_projects(
@@ -3086,9 +3090,153 @@ async fn project_favourite_survives_metadata_refresh() {
         .expect("refresh");
     let listed = storage.list_projects(t.clone()).await.expect("list");
     assert_eq!(listed.len(), 2);
-    assert_eq!(listed[0].key.as_str(), "OPS");
-    assert!(listed[0].is_favourite);
-    assert_eq!(listed[0].name, "Operations (renamed)");
+    let ops = listed
+        .iter()
+        .find(|p| p.key.as_str() == "OPS")
+        .expect("OPS");
+    assert!(ops.is_favourite);
+    assert_eq!(ops.name, "Operations (renamed)");
+}
+
+/// Jira's star is kept apart from the app's own favourite: each listing from Jira replaces
+/// it, while the app's favourite stays as the user set it. Projects are listed by name, as
+/// favourites have a sidebar section of their own (#3).
+#[tokio::test]
+async fn the_jira_star_is_refreshed_apart_from_the_local_favourite() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    let project = |id: &str, key: &str, name: &str, starred: bool| Project {
+        id: ProjectId::new(id),
+        key: ProjectKey::new(key),
+        name: name.into(),
+        project_type_key: None,
+        style: None,
+        avatar_url: None,
+        is_favourite: false,
+        starred_in_jira: starred,
+    };
+    let listed = |storage: SqliteStorage, t: TenantKey| async move {
+        storage
+            .list_projects(t)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|p| (p.key.as_str().to_owned(), p.is_favourite, p.starred_in_jira))
+            .collect::<Vec<_>>()
+    };
+    storage
+        .upsert_projects(
+            t.clone(),
+            FULL,
+            vec![
+                project("2", "OPS", "Operations", false),
+                project("1", "ZED", "Zebra", true),
+                project("3", "ARCH", "Architecture", false),
+            ],
+        )
+        .await
+        .expect("projects");
+    storage
+        .set_project_favourite(t.clone(), ProjectKey::new("OPS"), true)
+        .await
+        .expect("favourite");
+    assert_eq!(
+        listed(storage.clone(), t.clone()).await,
+        vec![
+            ("ARCH".to_owned(), false, false),
+            ("OPS".to_owned(), true, false),
+            ("ZED".to_owned(), false, true),
+        ]
+    );
+
+    // Starred and unstarred in Jira meanwhile.
+    storage
+        .upsert_projects(
+            t.clone(),
+            FULL,
+            vec![
+                project("2", "OPS", "Operations", true),
+                project("1", "ZED", "Zebra", false),
+                project("3", "ARCH", "Architecture", false),
+            ],
+        )
+        .await
+        .expect("refresh");
+    assert_eq!(
+        listed(storage.clone(), t.clone()).await,
+        vec![
+            ("ARCH".to_owned(), false, false),
+            ("OPS".to_owned(), true, true),
+            ("ZED".to_owned(), false, false),
+        ]
+    );
+
+    assert!(
+        storage
+            .set_project_favourite(t.clone(), ProjectKey::new("OPS"), false)
+            .await
+            .expect("unfavourite"),
+        "a stored project's favourite is stored"
+    );
+    assert!(
+        !storage
+            .set_project_favourite(t.clone(), ProjectKey::new("GONE"), true)
+            .await
+            .expect("favourite an unstored project"),
+        "a project not stored, as under Disabled, keeps no favourite, and says so"
+    );
+    assert_eq!(
+        listed(storage.clone(), t.clone()).await[1],
+        ("OPS".to_owned(), false, true),
+        "removing the app's favourite leaves Jira's star"
+    );
+}
+
+/// A cache created before Jira's star was kept gains its column on open, and then stores it
+/// (#3).
+#[tokio::test]
+async fn an_older_cache_gains_the_jira_star_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("open raw");
+        conn.execute_batch(
+            "CREATE TABLE projects (
+                account_id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                project_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                project_type_key TEXT,
+                style TEXT,
+                avatar_url TEXT,
+                is_favourite INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, site_id, project_id)
+            );",
+        )
+        .expect("old projects table");
+    }
+    let storage = SqliteStorage::open_file(&path).expect("open the older cache");
+    let t = tenant(&storage, "acc", "site").await;
+    storage
+        .upsert_projects(
+            t.clone(),
+            FULL,
+            vec![Project {
+                id: ProjectId::new("1"),
+                key: ProjectKey::new("ARCH"),
+                name: "Architecture".into(),
+                project_type_key: None,
+                style: None,
+                avatar_url: None,
+                is_favourite: false,
+                starred_in_jira: true,
+            }],
+        )
+        .await
+        .expect("projects");
+    assert!(storage.list_projects(t).await.expect("list")[0].starred_in_jira);
 }
 
 #[tokio::test]
@@ -4638,6 +4786,7 @@ async fn a_failed_fts_optimise_on_purge_is_reported() {
                 style: None,
                 avatar_url: None,
                 is_favourite: false,
+                starred_in_jira: false,
             }],
         )
         .await

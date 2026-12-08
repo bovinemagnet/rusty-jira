@@ -143,7 +143,9 @@ impl From<ProjectDto> for Project {
             project_type_key: dto.project_type_key,
             style: dto.style,
             avatar_url: dto.avatar_urls.and_then(|m| m.get("48x48").cloned()),
-            is_favourite: dto.favourite,
+            // A listing never sets the app's own favourite.
+            is_favourite: false,
+            starred_in_jira: dto.favourite,
         }
     }
 }

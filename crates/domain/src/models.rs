@@ -99,7 +99,20 @@ pub struct Project {
     pub project_type_key: Option<String>,
     pub style: Option<String>,
     pub avatar_url: Option<String>,
+    /// The app's own favourite, kept on this device and never sent to Jira (#3).
     pub is_favourite: bool,
+    /// Whether the user starred the project in Jira, as of the last listing. Jira's REST API
+    /// can read the star but not change it.
+    #[serde(default)]
+    pub starred_in_jira: bool,
+}
+
+impl Project {
+    /// Whether the project is a favourite here or starred in Jira, so listed in the sidebar's
+    /// Favourites.
+    pub fn is_listed_favourite(&self) -> bool {
+        self.is_favourite || self.starred_in_jira
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
