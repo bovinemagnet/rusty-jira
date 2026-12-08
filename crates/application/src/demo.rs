@@ -917,6 +917,70 @@ impl DemoJiraGateway {
                     direction: None,
                 }],
             ),
+            // Across projects (#124): an ARCH story under a PLAT epic, and a PLAT task under
+            // an ARCH epic. Updated long ago, so they come last in lists by update time.
+            mk(
+                "20005",
+                "PLAT-5",
+                "10002",
+                "PLAT",
+                "Shared database platform",
+                "Run every team's PostgreSQL behind one pooled, monitored platform.",
+                status_prog(),
+                itype("Epic", false),
+                prio("Medium"),
+                Some(sam.clone()),
+                Some(sam.clone()),
+                &["postgres", "platform"],
+                &[],
+                None,
+                9_000,
+                Vec::new(),
+            ),
+            mk(
+                "10150",
+                "ARCH-150",
+                "10001",
+                "ARCH",
+                "Move the outbox relay onto the shared connection pooler",
+                "Point the relay at the platform pooler and drop the relay's own pool.",
+                status_todo(),
+                itype("Story", false),
+                prio("Medium"),
+                Some(mei.clone()),
+                Some(sam.clone()),
+                &["outbox", "postgres"],
+                &[],
+                Some("PLAT-5"),
+                9_100,
+                vec![IssueLink {
+                    id: "lnk-7".into(),
+                    relation: "relates to".into(),
+                    target_key: IssueKey::new("PLAT-77"),
+                    target_summary: "Connection pool exhaustion during failover".into(),
+                    target_status: Some("In Progress".into()),
+                    link_type_id: None,
+                    direction: None,
+                }],
+            ),
+            mk(
+                "20012",
+                "PLAT-12",
+                "10002",
+                "PLAT",
+                "Provision the order events topic on the shared cluster",
+                "Create the topic with the partition count and retention the order event platform needs.",
+                status_todo(),
+                itype("Task", false),
+                prio("Medium"),
+                Some(sam.clone()),
+                Some(priya.clone()),
+                &["kafka", "platform"],
+                &[],
+                Some("ARCH-125"),
+                9_200,
+                Vec::new(),
+            ),
         ];
 
         let mut comments = BTreeMap::new();
@@ -1124,6 +1188,22 @@ impl JiraGateway for DemoJiraGateway {
                     && !issue.project_key.as_str().eq_ignore_ascii_case(&proj)
                 {
                     return false;
+                }
+                if let Some(proj) = extract_clause_value(&jql_lower, "project !=")
+                    && issue.project_key.as_str().eq_ignore_ascii_case(&proj)
+                {
+                    return false;
+                }
+                if let Some(keys) = extract_clause_list(&jql_lower, "key in (")
+                    && !keys.contains(&issue.key.as_str().to_lowercase())
+                {
+                    return false;
+                }
+                if let Some(parents) = extract_clause_list(&jql_lower, "parent in (") {
+                    let parent = issue.parent_key.as_ref().map(|p| p.as_str().to_lowercase());
+                    if !parent.is_some_and(|p| parents.contains(&p)) {
+                        return false;
+                    }
                 }
                 if jql_lower.contains("assignee = currentuser()") {
                     let is_me = issue
@@ -1930,6 +2010,21 @@ fn extract_clause_value(jql_lower: &str, prefix: &str) -> Option<String> {
     }
 }
 
+/// The values of a list clause such as `key in (` in lower-cased JQL, quoted or bare, up to
+/// its closing bracket.
+fn extract_clause_list(jql_lower: &str, prefix: &str) -> Option<Vec<String>> {
+    let idx = jql_lower.find(prefix)?;
+    let rest = &jql_lower[idx + prefix.len()..];
+    let end = rest.find(')')?;
+    Some(
+        rest[..end]
+            .split(',')
+            .map(|v| v.trim().trim_matches('"').to_owned())
+            .filter(|v| !v.is_empty())
+            .collect(),
+    )
+}
+
 /// A required transition field whose allowed values are the `(id, name)` pairs in `options`.
 fn required_choice(key: &str, name: &str, options: &[(&str, &str)]) -> FieldMeta {
     FieldMeta {
@@ -2126,6 +2221,55 @@ mod tests {
             .await
             .expect("none");
         assert!(none.issues.is_empty() && none.is_last);
+    }
+
+    #[tokio::test]
+    async fn search_finds_issues_by_key_and_by_parent_outside_a_project() {
+        let gw = DemoJiraGateway::seeded();
+        let keys = |page: IssuePage| -> BTreeSet<String> {
+            page.issues
+                .into_iter()
+                .map(|i| i.key.as_str().to_owned())
+                .collect()
+        };
+
+        let by_key = gw
+            .search(all_issues_query(
+                "key in (\"PLAT-5\", \"ARCH-125\", \"NOPE-1\") ORDER BY updated DESC, key ASC",
+            ))
+            .await
+            .expect("by key");
+        assert_eq!(
+            keys(by_key),
+            BTreeSet::from(["ARCH-125".to_owned(), "PLAT-5".to_owned()]),
+            "an unknown key is left out"
+        );
+
+        let children = gw
+            .search(all_issues_query(
+                "parent in (\"ARCH-125\", \"ARCH-116\") AND project != \"ARCH\" ORDER BY key ASC",
+            ))
+            .await
+            .expect("children");
+        assert_eq!(keys(children), BTreeSet::from(["PLAT-12".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn the_demo_has_a_parent_and_a_child_in_another_project() {
+        let gw = DemoJiraGateway::seeded();
+        let arch_150 = gw.issue("ARCH-150").await.expect("ARCH-150");
+        assert_eq!(arch_150.parent_key, Some(IssueKey::new("PLAT-5")));
+        let plat_5 = gw.issue("PLAT-5").await.expect("PLAT-5");
+        assert!(plat_5.issue_type.is_epic());
+        let plat_12 = gw.issue("PLAT-12").await.expect("PLAT-12");
+        assert_eq!(plat_12.parent_key, Some(IssueKey::new("ARCH-125")));
+        assert!(
+            arch_150
+                .links
+                .iter()
+                .any(|l| l.relation == "relates to" && l.target_key.as_str() == "PLAT-77"),
+            "a link of a type other than blocks"
+        );
     }
 
     #[tokio::test]
