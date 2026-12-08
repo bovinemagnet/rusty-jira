@@ -2217,7 +2217,8 @@ impl WorkspaceView {
     }
 
     /// Selects `key` in the loaded hierarchy, clearing the tree filter so its row is shown, and
-    /// says so in the status bar when it has no epic or is not among the loaded issues.
+    /// says so in the status bar when it has no epic, sits under an issue in another project,
+    /// or is not among the loaded issues.
     fn reveal_in_hierarchy(
         &mut self,
         key: &IssueKey,
@@ -2230,6 +2231,17 @@ impl WorkspaceView {
         self.toast_banner = match self.hierarchy_state.reveal(key) {
             Reveal::InEpic => None,
             Reveal::NoEpic => Some(format!("{key} has no epic; it is listed under No epic.")),
+            Reveal::ParentInOtherProject { parent, via: None } => Some(format!(
+                "{key}'s parent {parent} is in another project; it is listed under Parent in \
+                 another project."
+            )),
+            Reveal::ParentInOtherProject {
+                parent,
+                via: Some(via),
+            } => Some(format!(
+                "{key}'s parent {via} is under {parent}, which is in another project; both are \
+                 listed under Parent in another project."
+            )),
             Reveal::NotLoaded => Some(format!(
                 "{key} is not among the issues loaded for the {project_key} hierarchy."
             )),
@@ -10749,6 +10761,11 @@ impl Render for WorkspaceView {
                     },
                     |this, _, cx| {
                         this.hierarchy_state.expand_no_epic = !this.hierarchy_state.expand_no_epic;
+                        cx.notify();
+                    },
+                    |this, _, cx| {
+                        this.hierarchy_state.expand_other_project =
+                            !this.hierarchy_state.expand_other_project;
                         cx.notify();
                     },
                     |this, _, cx| {
@@ -22954,6 +22971,79 @@ mod tests {
             }
         });
         server
+    }
+
+    #[gpui::test]
+    fn revealing_an_issue_whose_parent_is_in_another_project_names_that_parent(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&mut demo, LiveSite::default());
+        connect_from_settings(&mut demo, &server);
+        demo.runtime.block_on(async {
+            // ALPHA-3's parent, PLAT-5, is in a project whose issues the hierarchy does not load.
+            let issues = serde_json::json!({
+                "issues": [
+                    hierarchy_issue_json("ALPHA-1", "61001", "ALPHA", "Epic", None),
+                    hierarchy_issue_json("ALPHA-2", "61002", "ALPHA", "Story", Some("ALPHA-1")),
+                    hierarchy_issue_json("ALPHA-3", "61003", "ALPHA", "Story", Some("PLAT-5")),
+                ],
+                "isLast": true
+            });
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .and(body_string_contains("ALPHA"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(issues))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ALPHA"),
+                Some(IssueKey::new("ALPHA-3")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        demo.cx.run_until_parked();
+
+        let (selected, toast, error) = demo.read(|view| {
+            (
+                view.hierarchy_state.selected_node_key.clone(),
+                view.toast_banner.clone(),
+                view.error_banner.clone(),
+            )
+        });
+        assert_eq!(selected, Some(IssueKey::new("ALPHA-3")));
+        assert_eq!(error, None);
+        let toast = toast.expect("a status message should say where the issue is");
+        assert!(
+            toast.contains("ALPHA-3")
+                && toast.contains("PLAT-5")
+                && toast.contains("another project"),
+            "{toast}"
+        );
+        assert!(!toast.contains("no epic"), "{toast}");
+        assert!(rendered(&mut demo, "tr-other-project-ALPHA-3"));
+        assert!(!rendered(&mut demo, "tr-orphan-ALPHA-3"));
+        assert!(
+            !rendered(&mut demo, "g-epic-ALPHA-1"),
+            "ALPHA-1 is not ALPHA-3's epic"
+        );
+        assert!(rendered(&mut demo, "hierarchy-graph-note"));
+
+        click(&mut demo, "tr-other-project-toggle".to_owned());
+        assert!(!demo.read(|view| view.hierarchy_state.expand_other_project));
+        assert!(
+            !rendered(&mut demo, "tr-other-project-ALPHA-3"),
+            "its heading closes the group"
+        );
     }
 
     #[gpui::test]

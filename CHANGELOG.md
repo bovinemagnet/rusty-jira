@@ -100,6 +100,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   graph pane, where it looked as though that epic were the issue's. The pane says the issue has
   no epic, above the issue's details and **Open in tab**, until an epic is selected; a refresh
   keeps the issue selected ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
+- The Hierarchy no longer says an issue has no epic when its parent is in another project. Such
+  issues, and the sub-tasks under them, are listed in a **Parent in another project** group, after
+  the epics and before **No epic**, each naming the parent's key. Revealing one says that its
+  parent is in another project, and the graph pane says so instead of drawing another epic. The
+  hierarchy still loads only the project's own issues, so the parent itself is not shown; a
+  parent in the same project that was not loaded is still listed under **No epic**
+  ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
 - Settings no longer runs off the top and bottom of a short window: it fits the window, and its
   sections scroll between the title and the sign-out row.
 
