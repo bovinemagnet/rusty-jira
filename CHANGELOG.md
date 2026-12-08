@@ -95,6 +95,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Lowering the cache policy now holds for work already running. A sync, list load, notification
+  check or saved edit that started under the old policy could store descriptions, custom fields
+  and comments again after the purge, or anything at all under **Disabled**. Each of its writes
+  now keeps to the site's current policy. The purge after sign-out or a lowered policy also runs
+  after the cache writes already waiting, so none of those can put purged content back
+  ([#90](https://github.com/bovinemagnet/rusty-jira/issues/90), ADR-011).
+
 - Settings no longer runs off the top and bottom of a short window: it fits the window, and its
   sections scroll between the title and the sign-out row.
 

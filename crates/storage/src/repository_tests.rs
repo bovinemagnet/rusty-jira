@@ -17,7 +17,12 @@ fn site(acc: &str, site_id: &str) -> AccountSite {
         base_url: "https://example.atlassian.net".into(),
         cloud_id: None,
         auth_mode: AuthMode::Demo,
-        cache_config: CacheConfig::default(),
+        // Writes keep to the site's stored policy (see `policy_in_force`), and most tests
+        // cache full content.
+        cache_config: CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..CacheConfig::default()
+        },
         created_at: ts("2026-01-01T00:00:00Z"),
     }
 }
@@ -534,7 +539,9 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
     let t = &a1.tenant;
 
-    storage.purge_tenant(t, false).expect("purge cache");
+    storage
+        .blocking_purge_tenant(t, false)
+        .expect("purge cache");
     for table in [
         "issues",
         "comments",
@@ -570,7 +577,9 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     );
     assert_fts_consistent(&storage);
 
-    storage.purge_tenant(t, true).expect("purge account");
+    storage
+        .blocking_purge_tenant(t, true)
+        .expect("purge account");
     assert!(
         storage
             .blocking_list_saved_views(t)
@@ -940,7 +949,9 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
     }
     let t = &a1.tenant;
 
-    storage.purge_issue_content(t).expect("purge content");
+    storage
+        .blocking_purge_issue_content(t)
+        .expect("purge content");
 
     let stored = storage
         .blocking_get_issue_by_key(t, &IssueKey::new("ARCH-1"))
@@ -3032,7 +3043,9 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
     }
 
     // A cache purge, as when the cache policy is lowered to Disabled, is not a sign-out.
-    storage.purge_tenant(&a, false).expect("purge cache");
+    storage
+        .blocking_purge_tenant(&a, false)
+        .expect("purge cache");
     assert!(
         storage
             .blocking_load_mcp_settings(&a)
@@ -3040,7 +3053,9 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
             .is_some()
     );
 
-    storage.purge_tenant(&a, true).expect("purge account");
+    storage
+        .blocking_purge_tenant(&a, true)
+        .expect("purge account");
     assert_eq!(storage.blocking_load_mcp_settings(&a).expect("load"), None);
     assert!(
         storage
@@ -3133,7 +3148,7 @@ async fn updating_a_site_keeps_when_it_was_last_used() {
         .expect("mark used");
 
     let mut changed = used.clone();
-    changed.cache_config.policy = CachePolicy::FullSelectedProjects;
+    changed.cache_config.policy = CachePolicy::MetadataOnly;
     storage
         .blocking_upsert_account_site(&changed)
         .expect("update");
@@ -3381,7 +3396,7 @@ fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
     let (storage, t, files) = file_db_with_sentinel(dir.path());
     let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
 
-    storage.purge_tenant(&t, true).expect("purge");
+    storage.blocking_purge_tenant(&t, true).expect("purge");
 
     // Read while the database is open: closing it would checkpoint and delete the WAL.
     for f in &files {
@@ -3403,7 +3418,9 @@ fn purging_issue_content_leaves_no_trace_in_the_database_files() {
     let (storage, t, files) = file_db_with_sentinel(dir.path());
     let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
 
-    storage.purge_issue_content(&t).expect("purge content");
+    storage
+        .blocking_purge_issue_content(&t)
+        .expect("purge content");
 
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
@@ -3485,7 +3502,8 @@ async fn an_async_upsert_dropping_a_stale_key_holder_leaves_no_trace_in_the_data
 }
 
 /// Once its write has committed, an async upsert that dropped a stale key holder scrubs
-/// even if its caller has gone, as when the UI aborts a superseded list load (#16).
+/// even if its caller has gone without being polled again, as when the UI aborts a
+/// superseded list load (#16).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3507,20 +3525,17 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     });
     gate.arrivals(1).await;
 
-    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
-    let upsert = tokio::spawn({
-        let storage = storage.clone();
-        let t = t.clone();
-        async move {
-            storage
-                .upsert_issues(
-                    t,
-                    FULL,
-                    vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
-                )
-                .await
-        }
-    });
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped. The upsert is
+    // polled only here, so once it is dropped nothing it would do next can run.
+    let mut upsert = Box::pin(storage.upsert_issues(
+        t.clone(),
+        FULL,
+        vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
+    ));
+    assert!(
+        poll_once(&mut upsert).await.is_pending(),
+        "the upsert waits for its write"
+    );
     // Seen from outside the pool, the new holder means the upsert's write has committed.
     let outside = Connection::open(dir.path().join("cache.db")).expect("outside connection");
     tokio::time::timeout(HANG_GUARD, async {
@@ -3541,11 +3556,8 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     .await
     .expect("the upsert commits");
     drop(outside);
-    upsert.abort();
-    assert!(
-        upsert.await.is_err_and(|e| e.is_cancelled()),
-        "the caller goes before the scrub has run"
-    );
+    // The caller goes before the scrub has run, as the read still holds it up.
+    drop(upsert);
 
     gate.open();
     read.await.expect("read task").expect("held read");
@@ -3739,6 +3751,388 @@ async fn async_evictions_leave_no_trace_in_the_database_files() {
     drop(storage);
 }
 
+/// Which async purge a test runs.
+#[derive(Clone, Copy, Debug)]
+enum AsyncPurge {
+    /// `purge_tenant`, removing the site's record too, as a sign-out does.
+    Tenant,
+    /// `purge_issue_content`, as lowering the policy to `MetadataOnly` does.
+    IssueContent,
+}
+
+impl AsyncPurge {
+    const ALL: [Self; 2] = [Self::Tenant, Self::IssueContent];
+
+    fn run(
+        self,
+        storage: &SqliteStorage,
+        t: &TenantKey,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), JiraError>>>> {
+        let storage = storage.clone();
+        let t = t.clone();
+        match self {
+            Self::Tenant => Box::pin(async move { storage.purge_tenant(t, true).await }),
+            Self::IssueContent => Box::pin(async move { storage.purge_issue_content(t).await }),
+        }
+    }
+
+    /// A count, read outside the pool, that is 1 once the purge has committed.
+    fn committed(self) -> &'static str {
+        match self {
+            Self::Tenant => "SELECT COUNT(*) = 0 FROM issues",
+            Self::IssueContent => "SELECT COUNT(*) = 0 FROM comments",
+        }
+    }
+
+    /// Asserts that nothing of `t`'s cached content is left in the tables or the index.
+    fn assert_no_content_left(self, storage: &SqliteStorage, t: &TenantKey) {
+        let comments = count(
+            storage,
+            "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2",
+            t,
+        );
+        assert_eq!(comments, 0, "{self:?} left comments");
+        let content_docs = count(
+            storage,
+            "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2
+             AND source_type IN ('description', 'comment')",
+            t,
+        );
+        assert_eq!(content_docs, 0, "{self:?} left content in the index");
+        let descriptions = count(
+            storage,
+            "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2
+             AND description_adf_json IS NOT NULL",
+            t,
+        );
+        assert_eq!(descriptions, 0, "{self:?} left descriptions");
+        if let Self::Tenant = self {
+            assert_eq!(doc_count(storage, t), 0, "{self:?} left index entries");
+            let issues = count(
+                storage,
+                "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+                t,
+            );
+            assert_eq!(issues, 0, "{self:?} left issues");
+        }
+        assert_fts_consistent(storage);
+    }
+}
+
+/// The async purges purge and scrub as the blocking ones do.
+#[tokio::test]
+async fn async_purges_leave_no_trace_in_the_database_files() {
+    for purge in AsyncPurge::ALL {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, t, files) = file_db_with_sentinel(dir.path());
+        purge.run(&storage, &t).await.expect("purge");
+        for f in &files {
+            assert!(
+                !file_contains_sentinel(f),
+                "{purge:?}: {} still holds it",
+                f.display()
+            );
+        }
+        purge.assert_no_content_left(&storage, &t);
+        drop(storage);
+    }
+}
+
+/// Once its write has committed, an async purge scrubs even if its caller has gone without
+/// being polled again, as when a sign-out or a cache settings change is dropped (#16).
+#[tokio::test]
+async fn an_async_purge_whose_caller_goes_after_it_commits_still_scrubs() {
+    for purge in AsyncPurge::ALL {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, t, files) = file_db_with_sentinel(dir.path());
+        let purging = purge.run(&storage, &t);
+        assert_an_eviction_scrubs_after_its_caller_goes(
+            dir.path(),
+            storage,
+            files,
+            purge.committed(),
+            async move { purging.await.map(|()| 1) },
+        )
+        .await;
+    }
+}
+
+/// An async purge queued behind writes that cache content for its tenant runs after them,
+/// so that content is purged with the rest and scrubbed from the database files: no write
+/// queued before the purge can commit after it (ADR-011).
+#[test]
+fn an_async_purge_runs_after_the_writes_queued_before_it() {
+    for purge in AsyncPurge::ALL {
+        current_thread_runtime(READERS + 1).block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("cache.db");
+            let storage = SqliteStorage::open_file(&path).expect("open");
+            let t = tenant(&storage, "acc", "site");
+            let gate = Gate::new();
+            let held_gate = Arc::clone(&gate);
+            let mut held = Box::pin(storage.write(move |_| {
+                held_gate.pass();
+                Ok(())
+            }));
+            assert!(poll_once(&mut held).await.is_pending());
+            gate.arrivals(1).await;
+
+            let i = issue(
+                "1",
+                "ARCH-1",
+                "ARCH",
+                "Harmless summary",
+                Some(&format!("Confidential {SENTINEL} rollout")),
+            );
+            let mut caching = Box::pin(storage.upsert_issues(t.clone(), FULL, vec![i.clone()]));
+            assert!(
+                poll_once(&mut caching).await.is_pending(),
+                "the issue queues"
+            );
+            let mut commenting = Box::pin(storage.replace_issue_comments(
+                t.clone(),
+                FULL,
+                i.id.clone(),
+                i.key.clone(),
+                i.project_key.clone(),
+                vec![comment(
+                    "c-1",
+                    "1",
+                    &format!("Private {SENTINEL} remark"),
+                    "Alice",
+                    "2026-02-02T00:00:00Z",
+                )],
+            ));
+            assert!(
+                poll_once(&mut commenting).await.is_pending(),
+                "the comments queue"
+            );
+            let mut purging = purge.run(&storage, &t);
+            assert!(
+                poll_once(&mut purging).await.is_pending(),
+                "the purge queues behind them"
+            );
+
+            gate.open();
+            held.await.expect("held write");
+            caching.await.expect("the issue is cached");
+            commenting.await.expect("the comments are cached");
+            purging.await.expect("purge");
+
+            purge.assert_no_content_left(&storage, &t);
+            for f in [path.clone(), dir.path().join("cache.db-wal")] {
+                assert!(
+                    !file_contains_sentinel(&f),
+                    "{purge:?}: {} still holds it",
+                    f.display()
+                );
+            }
+            assert!(!gate.gave_up());
+            drop(storage);
+        });
+    }
+}
+
+/// Stores `lowered` as the policy of the site [`file_db_with_sentinel`] made, as lowering
+/// the policy in the cache settings does before it purges.
+async fn lower_policy(storage: &SqliteStorage, lowered: CachePolicy) {
+    let mut lowered_site = site("acc", "site");
+    lowered_site.cache_config.policy = lowered;
+    storage
+        .upsert_account_site(lowered_site)
+        .await
+        .expect("store the lower policy");
+}
+
+/// A sync, list load or comment that started under a fuller policy and is still running when
+/// the user lowers the policy queues its writes after the purge, with the policy it started
+/// with. They must not bring back what the lower policy does not allow (ADR-004).
+#[tokio::test]
+async fn a_write_queued_after_lowering_to_metadata_only_stores_no_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    lower_policy(&storage, CachePolicy::MetadataOnly).await;
+    storage
+        .purge_issue_content(t.clone())
+        .await
+        .expect("purge content");
+
+    // Started under `FullSelectedProjects`, so they still carry it.
+    let mut late = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Harmless summary",
+        Some(&format!("Late {SENTINEL} description")),
+    );
+    late.custom_fields.insert(
+        "customfield_1".into(),
+        serde_json::json!(format!("late {SENTINEL}")),
+    );
+    storage
+        .upsert_issues(t.clone(), FULL, vec![late.clone()])
+        .await
+        .expect("late issue");
+    storage
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            late.id.clone(),
+            late.key.clone(),
+            late.project_key.clone(),
+            vec![comment(
+                "c-1",
+                "1",
+                &format!("Late {SENTINEL} remark"),
+                "Alice",
+                "2026-02-03T00:00:00Z",
+            )],
+        )
+        .await
+        .expect("late comments");
+    storage
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            late.key.clone(),
+            late.project_key.clone(),
+            comment(
+                "c-2",
+                "1",
+                &format!("Late {SENTINEL} reply"),
+                "Bo",
+                "2026-02-04T00:00:00Z",
+            ),
+        )
+        .await
+        .expect("late comment");
+
+    AsyncPurge::IssueContent.assert_no_content_left(&storage, &t);
+    let custom_fields = count(
+        &storage,
+        "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2
+         AND custom_fields_json != '{}'",
+        &t,
+    );
+    assert_eq!(custom_fields, 0, "custom fields came back");
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+            &t
+        ),
+        1,
+        "the issue's metadata is still cached"
+    );
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} holds it", f.display());
+    }
+    drop(storage);
+}
+
+/// As [`a_write_queued_after_lowering_to_metadata_only_stores_no_content`], for a lowering
+/// to `Disabled`, which keeps nothing of the site's issues on disk.
+#[tokio::test]
+async fn a_write_queued_after_lowering_to_disabled_stores_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    lower_policy(&storage, CachePolicy::Disabled).await;
+    storage
+        .purge_tenant(t.clone(), false)
+        .await
+        .expect("purge the cache");
+
+    // Started under `FullSelectedProjects`, so they still carry it.
+    let late = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        &format!("Late {SENTINEL} summary"),
+        Some(&format!("Late {SENTINEL} description")),
+    );
+    storage
+        .upsert_projects(t.clone(), FULL, vec![project_record("ARCH")])
+        .await
+        .expect("late projects");
+    storage
+        .upsert_issues(t.clone(), FULL, vec![late.clone()])
+        .await
+        .expect("late issue");
+    storage
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            late.id.clone(),
+            late.key.clone(),
+            late.project_key.clone(),
+            vec![comment(
+                "c-1",
+                "1",
+                &format!("Late {SENTINEL} remark"),
+                "Alice",
+                "2026-02-03T00:00:00Z",
+            )],
+        )
+        .await
+        .expect("late comments");
+    storage
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            late.key.clone(),
+            late.project_key.clone(),
+            comment(
+                "c-2",
+                "1",
+                &format!("Late {SENTINEL} reply"),
+                "Bo",
+                "2026-02-04T00:00:00Z",
+            ),
+        )
+        .await
+        .expect("late comment");
+    storage
+        .record_recent_issue(t.clone(), FULL, late.clone())
+        .await
+        .expect("late recent issue");
+    storage
+        .save_draft(
+            t.clone(),
+            FULL,
+            draft_for(&late, &format!("late {SENTINEL} draft")),
+        )
+        .await
+        .expect("late draft");
+    let mut noticed = notification("ARCH-1", 1);
+    noticed.summary = format!("Late {SENTINEL} summary");
+    storage
+        .upsert_notifications(t.clone(), vec![noticed])
+        .await
+        .expect("late notification");
+
+    for table in [
+        "issues",
+        "search_documents",
+        "comments",
+        "projects",
+        "recent_issues",
+        "drafts",
+        "notifications",
+    ] {
+        let rows = count(
+            &storage,
+            &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+            &t,
+        );
+        assert_eq!(rows, 0, "{table} came back");
+    }
+    assert_fts_consistent(&storage);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} holds it", f.display());
+    }
+    drop(storage);
+}
+
 #[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3786,7 +4180,7 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
         .execute_batch("DROP TABLE search_fts")
         .expect("drop index");
 
-    let result = storage.purge_tenant(&t, false);
+    let result = storage.blocking_purge_tenant(&t, false);
 
     assert!(
         matches!(&result, Err(JiraError::Storage(m)) if m.contains("optimise")),
@@ -4674,7 +5068,7 @@ fn notifications_and_their_checkpoint_are_kept_per_tenant_and_purged() {
         Some(checkpoint)
     );
 
-    storage.purge_tenant(&a, false).expect("purge");
+    storage.blocking_purge_tenant(&a, false).expect("purge");
     assert!(storage.blocking_notifications(&a).expect("a").is_empty());
     assert_eq!(
         storage.blocking_notification_checkpoint(&a).expect("a"),
@@ -4909,7 +5303,9 @@ fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
     let held = hold_read(&storage);
 
     let purged_tenant = t.clone();
-    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    let purge = in_background(&storage, move |s| {
+        s.blocking_purge_tenant(&purged_tenant, true)
+    });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running read before it scrubs"
@@ -4938,7 +5334,9 @@ fn no_read_starts_while_a_scrub_drains_the_pool() {
     let (storage, t) = purgeable_file_storage(&dir);
     let held = hold_read(&storage);
     let purged_tenant = t.clone();
-    let purge = in_background(&storage, move |s| s.purge_tenant(&purged_tenant, true));
+    let purge = in_background(&storage, move |s| {
+        s.blocking_purge_tenant(&purged_tenant, true)
+    });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running read"
@@ -4990,7 +5388,7 @@ fn reads_still_run_after_a_scrub_fails() {
         .pragma_update(None, "busy_timeout", 0_i64)
         .expect("do not wait for the outside reader");
 
-    match storage.purge_tenant(&t, true) {
+    match storage.blocking_purge_tenant(&t, true) {
         Err(JiraError::Storage(message)) => assert!(message.contains("busy"), "{message}"),
         other => panic!("expected the scrub to fail as busy, got {other:?}"),
     }
@@ -5722,7 +6120,7 @@ async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
     gate.arrivals(1).await;
 
     let purged = t.clone();
-    let purge = in_background(&storage, move |s| s.purge_tenant(&purged, true));
+    let purge = in_background(&storage, move |s| s.blocking_purge_tenant(&purged, true));
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running async read before it scrubs"

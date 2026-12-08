@@ -212,7 +212,7 @@ impl WorkspaceService {
         // Content cached before MetadataOnly held to ADR-004 must not outlive an upgrade.
         for site in &sites {
             if site.cache_config.policy == CachePolicy::MetadataOnly {
-                storage.purge_issue_content(&site.tenant_key())?;
+                storage.purge_issue_content(site.tenant_key()).await?;
             }
         }
         let site_to_restore = sites.into_iter().find(|s| s.auth_mode != AuthMode::Demo);
@@ -583,7 +583,8 @@ impl WorkspaceService {
         if let Some(previous) = previous_policy
             && previous != site.cache_config.policy
         {
-            self.purge_content_disallowed_by(&tenant, site.cache_config.policy)?;
+            self.purge_content_disallowed_by(&tenant, site.cache_config.policy)
+                .await?;
             self.reset_checkpoints_if_raised(&tenant, previous, site.cache_config.policy)
                 .await?;
         }
@@ -707,7 +708,8 @@ impl WorkspaceService {
             self.storage.upsert_account_site(s.site.clone()).await?;
             (s.site.tenant_key(), previous_policy)
         };
-        self.purge_content_disallowed_by(&tenant, config.policy)?;
+        self.purge_content_disallowed_by(&tenant, config.policy)
+            .await?;
         self.reset_checkpoints_if_raised(&tenant, previous_policy, config.policy)
             .await
     }
@@ -731,14 +733,14 @@ impl WorkspaceService {
     /// `Disabled`; descriptions, custom fields, comments and their search entries for
     /// `MetadataOnly`; nothing for `FullSelectedProjects`. Idempotent, so it runs whenever
     /// a tenant's policy is set, which covers every move to a lower policy.
-    fn purge_content_disallowed_by(
+    async fn purge_content_disallowed_by(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
     ) -> Result<(), JiraError> {
         match policy {
-            CachePolicy::Disabled => self.storage.purge_tenant(tenant, false),
-            CachePolicy::MetadataOnly => self.storage.purge_issue_content(tenant),
+            CachePolicy::Disabled => self.storage.purge_tenant(tenant.clone(), false).await,
+            CachePolicy::MetadataOnly => self.storage.purge_issue_content(tenant.clone()).await,
             CachePolicy::FullSelectedProjects => Ok(()),
         }
     }
@@ -761,7 +763,7 @@ impl WorkspaceService {
         } else {
             self.switch_to_demo().await.map(|_| ())
         };
-        let purged = self.storage.purge_tenant(&tenant, !is_demo);
+        let purged = self.storage.purge_tenant(tenant.clone(), !is_demo).await;
         let forgotten = self.credentials.purge_tenant(tenant).await.map_err(|e| {
             JiraError::Credential(format!(
                 "local data was deleted, but the stored API token may remain in the OS \
@@ -4502,6 +4504,123 @@ mod tests {
         assert_eq!(state.watermark, None, "the next sync is a full scan");
     }
 
+    // ---------------------------------------------------------------------
+    // Purge and sign-out calls wait for storage without holding a thread (ADR-011)
+    // ---------------------------------------------------------------------
+
+    /// The demo workspace, with `FullSelectedProjects` stored for it, on a temporary-file
+    /// database, so its seed caches comments and descriptions.
+    async fn file_full_content_demo_service(
+        dir: &tempfile::TempDir,
+    ) -> (WorkspaceService, SqliteStorage) {
+        let (storage, _) = file_storage(dir);
+        store_full_content_demo_site(&storage).await;
+        let svc =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
+                .await
+                .expect("bootstrap");
+        (svc, storage)
+    }
+
+    /// Counts the rows of `table`, through a pooled read.
+    async fn rows_in(storage: &SqliteStorage, table: &'static str) -> i64 {
+        storage
+            .read(move |conn| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .map_err(|e| JiraError::Storage(e.to_string()))
+            })
+            .await
+            .expect("count rows")
+    }
+
+    #[tokio::test]
+    async fn lowering_the_cache_policy_purges_waiting_for_each_held_write() {
+        for lowered in [CachePolicy::MetadataOnly, CachePolicy::Disabled] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (svc, storage) = file_full_content_demo_service(&dir).await;
+            assert!(
+                rows_in(&storage, "comments").await > 0,
+                "the seed caches comments"
+            );
+            let config = CacheConfig {
+                policy: lowered,
+                ..svc.connection_snapshot().await.site.cache_config
+            };
+            let mut lowering = Box::pin(svc.update_cache_config(config));
+
+            // Storing the site's settings.
+            passes_held_storage(HeldStorage::writer(&storage).await, &mut lowering).await;
+            // Purging what the lower policy does not allow.
+            waits_for_held_storage(HeldStorage::writer(&storage).await, lowering)
+                .await
+                .expect("lower the cache policy");
+
+            assert_eq!(rows_in(&storage, "comments").await, 0, "{lowered:?}");
+            let issues = rows_in(&storage, "issues").await;
+            match lowered {
+                CachePolicy::Disabled => assert_eq!(issues, 0, "nothing is kept"),
+                _ => assert!(issues > 0, "issue metadata is kept"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_out_purges_waiting_for_a_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_full_content_demo_service(&dir).await;
+        assert!(
+            rows_in(&storage, "comments").await > 0,
+            "the seed caches comments"
+        );
+        let mut signing_out = Box::pin(svc.sign_out_and_purge());
+
+        // Purging the demo site's cache; the keyring purge and the reseed follow.
+        passes_held_storage(HeldStorage::writer(&storage).await, &mut signing_out).await;
+        tokio::time::timeout(HANG_GUARD, signing_out)
+            .await
+            .expect("the sign-out finishes once the writer is released")
+            .expect("sign out");
+
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert!(
+            rows_in(&storage, "issues").await > 0,
+            "the demo is reseeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_up_purges_metadata_only_sites_waiting_for_each_held_storage_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, _) = file_storage(&dir);
+        let mut booting = Box::pin(WorkspaceService::bootstrap(
+            storage.clone(),
+            Arc::new(InMemoryCredentialStore::new()),
+        ));
+
+        // Reading the stored sites for the demo's settings, then storing the demo site.
+        passes_held_storage(HeldStorage::readers(&storage).await, &mut booting).await;
+        let writer = HeldStorage::writer(&storage).await;
+        read_ended(&storage, &mut booting).await.release().await;
+        passes_held_storage(writer, &mut booting).await;
+        // The demo site is stored, and its answer is waiting for the call, before the call
+        // is polled again.
+        queued_writes_done(&storage).await;
+        // Reading the sites by last use. The writer is held before that read ends, so the
+        // call cannot reach its purge before it is held.
+        passes_held_storage(HeldStorage::readers(&storage).await, &mut booting).await;
+        let writer = HeldStorage::writer(&storage).await;
+        read_ended(&storage, &mut booting).await.release().await;
+        // Purging the content `MetadataOnly` does not allow from the demo site, whose
+        // default policy it is.
+        passes_held_storage(writer, &mut booting).await;
+        let svc = tokio::time::timeout(HANG_GUARD, booting)
+            .await
+            .expect("start-up finishes once the writer is released")
+            .expect("bootstrap");
+
+        assert!(svc.connection_snapshot().await.is_demo);
+    }
+
     #[tokio::test]
     async fn issues_missing_from_the_cache_wait_for_each_held_read_without_holding_the_thread() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6604,7 +6723,9 @@ mod tests {
             .blocking_upsert_issues(&demo, full, std::slice::from_ref(&issue))
             .expect("demo custom field");
 
-        let other = live_site_record("https://other.example.net");
+        let mut other = live_site_record("https://other.example.net");
+        // The content below was cached under this policy.
+        other.cache_config = full_content_config();
         storage
             .blocking_upsert_account_site(&other)
             .expect("other site");
