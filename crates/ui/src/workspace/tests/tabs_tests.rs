@@ -437,6 +437,11 @@ fn the_keyboard_opens_the_active_tabs_menu(cx: &mut TestAppContext) {
     );
     assert!(rendered(&mut demo, "tab-focused-ARCH-118"));
 
+    // Esc leaves the strip, as it leaves the sidebar's projects.
+    demo.press("escape");
+    assert!(!rendered(&mut demo, "tab-focused-ARCH-118"));
+    demo.cx.dispatch_action(FocusTabs);
+
     demo.press("shift-f10");
     assert_eq!(
         demo.read(|view| view.tab_menu.as_ref().map(|m| m.key.clone())),
@@ -476,4 +481,37 @@ fn tabs_reopened_on_hierarchy_leave_it_on_screen(cx: &mut TestAppContext) {
         demo.read(|view| view.active_view.clone()),
         ActiveView::Hierarchy(ProjectKey::new("ARCH"))
     );
+}
+
+/// Clicking a tab focuses the tab strip; once another screen replaces it, the shortcuts still
+/// work.
+#[gpui::test]
+fn shortcuts_work_after_leaving_a_clicked_tab_for_hierarchy(cx: &mut TestAppContext) {
+    let mut demo = four_tabs(cx);
+    click(&mut demo, "tab-open-ARCH-110".to_owned());
+    demo.update_in(|view, window, cx| {
+        view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx);
+    });
+    demo.run_until("Hierarchy to show", |view| {
+        matches!(view.active_view, ActiveView::Hierarchy(_)) && view.busy_label.is_none()
+    });
+
+    assert_shortcuts_work(&mut demo, "a tab was clicked before Hierarchy opened");
+}
+
+/// Go › Tabs does nothing where the tab strip is not shown, so focus is not lost there.
+#[gpui::test]
+fn focusing_tabs_on_hierarchy_keeps_the_shortcuts_working(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+        prefs.last_view = Some(project_view("ARCH", ProjectScreen::Hierarchy));
+        prefs.open_tab_keys = keys(&["ARCH-110", "ARCH-118"]);
+        prefs.active_tab_key = Some(IssueKey::new("ARCH-118"));
+    });
+    demo.run_until("the reopened tab to load on Hierarchy", |view| {
+        view.busy_label.is_none() && view.active_detail.is_some()
+    });
+
+    demo.cx.dispatch_action(FocusTabs);
+
+    assert_shortcuts_work(&mut demo, "Go › Tabs was chosen on Hierarchy");
 }

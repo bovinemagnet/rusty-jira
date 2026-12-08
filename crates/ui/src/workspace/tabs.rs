@@ -197,7 +197,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let reopened = self.open_tabs.iter().any(|t| t.key == key && t.reopened);
-        if !reopened || !matches!(error, JiraError::NotFound(_) | JiraError::Forbidden(_)) {
+        if !reopened || !matches!(error, JiraError::NotFound(_)) {
             self.record_error(error.actionable_message());
             return;
         }
@@ -460,14 +460,20 @@ impl WorkspaceView {
         self.tabs_focus.is_focused(window)
     }
 
-    /// Go › Tabs: focuses the tab strip, where Shift+F10 opens the active tab's menu.
+    /// Go › Tabs: focuses the tab strip, where Shift+F10 opens the active tab's menu. Nothing
+    /// happens where the strip is not shown, on Hierarchy and Releases, so focus is not left on
+    /// something not drawn, which would stop the shortcuts.
     pub(super) fn on_focus_tabs(
         &mut self,
         _: &FocusTabs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_open() || self.open_tabs.is_empty() {
+        let strip_shown = !matches!(
+            self.active_view,
+            ActiveView::Hierarchy(_) | ActiveView::Releases(_)
+        );
+        if self.dialog_open() || self.open_tabs.is_empty() || !strip_shown {
             return;
         }
         window.focus(&self.tabs_focus, cx);

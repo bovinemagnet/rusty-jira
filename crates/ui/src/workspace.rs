@@ -4901,7 +4901,7 @@ impl WorkspaceView {
         if self.cancel_focused_inline_edit(window, cx) {
             return;
         }
-        if self.projects_have_focus(window) {
+        if self.projects_have_focus(window) || self.tabs_have_focus(window) {
             window.focus(self.home_focus(), cx);
         }
         if self.overlay != ActiveOverlay::None {
