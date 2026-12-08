@@ -17,6 +17,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Ctrl/Cmd+Enter` creates the issue, which opens in a tab. What is typed is kept as the project's
   draft when the form is closed, offline or if creating fails. A create Jira does not confirm is never sent again: the
   project is searched for it first. The demo workspace can create issues too.
+- **New child issue / Add sub-issue** from Hierarchy ([#107](https://github.com/bovinemagnet/rusty-jira/issues/107)):
+  right-click a tree row or graph card, or press `Shift+F10` or the Menu key on the selected
+  node. Only the types one hierarchy level down are offered, the parent is sent with the issue,
+  and the new issue is selected under its parent. Drafts are kept per parent.
 - Pushing a version tag builds release binaries for Linux x86_64, macOS on Apple silicon and
   Windows x86_64, and publishes them as a GitHub release with checksums
   ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).

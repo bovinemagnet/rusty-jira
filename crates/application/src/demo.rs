@@ -1634,6 +1634,7 @@ impl JiraGateway for DemoJiraGateway {
             .state
             .write()
             .map_err(|_| JiraError::Internal("demo lock".into()))?;
+        check_demo_parent(&g.issues, &request, &issue_type)?;
         g.next_issue_seq += 1;
         let seq = g.next_issue_seq;
         let now = Utc::now();
@@ -1666,7 +1667,7 @@ impl JiraGateway for DemoJiraGateway {
             reporter: g.users.first().cloned(),
             labels: request.labels,
             fix_versions: Vec::new(),
-            parent_key: None,
+            parent_key: request.parent_key,
             due_date: None,
             created_at: now,
             updated_at: now,
@@ -1730,6 +1731,7 @@ impl JiraGateway for DemoJiraGateway {
             field("issuetype", "Issue type", true, "issuetype"),
             field("summary", "Summary", true, "string"),
             field("description", "Description", false, "string"),
+            field("parent", "Parent", issue_type_id == "sub-task", "issuelink"),
             priority,
             field("labels", "Labels", false, "array"),
         ])
@@ -1757,6 +1759,38 @@ impl DemoJiraGateway {
 }
 
 /// The issue types the demo's projects offer, with the ids and levels its seeded issues use.
+/// Refuses a new issue whose parent Jira would refuse: a sub-task needs one, and a parent
+/// must be in the same project, one hierarchy level up.
+fn check_demo_parent(
+    issues: &[Issue],
+    request: &CreateIssueRequest,
+    issue_type: &IssueType,
+) -> Result<(), JiraError> {
+    let refuse = |why: &str| JiraError::Validation {
+        message: "The parent cannot hold this issue".into(),
+        field_errors: BTreeMap::from([("parent".to_owned(), why.to_owned())]),
+    };
+    let Some(parent_key) = &request.parent_key else {
+        return if issue_type.subtask {
+            Err(refuse("A sub-task needs a parent"))
+        } else {
+            Ok(())
+        };
+    };
+    let parent = issues
+        .iter()
+        .find(|i| &i.key == parent_key && i.project_key == request.project_key)
+        .ok_or_else(|| refuse("Not an issue of this project"))?;
+    let level = |t: &IssueType| t.hierarchy_level.unwrap_or(if t.subtask { -1 } else { 0 });
+    if level(&parent.issue_type) != level(issue_type) + 1 {
+        return Err(refuse(&format!(
+            "A {} cannot be created under a {}",
+            issue_type.name, parent.issue_type.name
+        )));
+    }
+    Ok(())
+}
+
 fn demo_issue_types() -> Vec<IssueType> {
     [
         ("Epic", false),
@@ -2039,6 +2073,7 @@ mod tests {
                 project_key: ProjectKey::new("ARCH"),
                 issue_type_name: "Epic".into(),
                 issue_type_id: None,
+                parent_key: None,
                 summary: "Synthetic epic".into(),
                 description_adf: None,
                 priority_name: None,
@@ -2353,6 +2388,14 @@ mod tests {
             .await
             .expect("story fields");
         assert_eq!(required(story), ["project", "issuetype", "summary"]);
+        let sub_task = gw
+            .create_fields(&arch, "sub-task")
+            .await
+            .expect("sub-task fields");
+        assert_eq!(
+            required(sub_task),
+            ["project", "issuetype", "summary", "parent"]
+        );
         assert!(matches!(
             gw.create_fields(&arch, "nope").await,
             Err(JiraError::NotFound(_))
@@ -2368,6 +2411,7 @@ mod tests {
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "ignored".into(),
             issue_type_id: Some(id.into()),
+            parent_key: Some(IssueKey::new("ARCH-124")),
             summary: "Synthetic sub-task".into(),
             description_adf: None,
             priority_name: None,
@@ -2392,6 +2436,47 @@ mod tests {
         assert!(field_errors.contains_key("issuetype"));
     }
 
+    /// A child issue sits under its parent, one level down, as Jira allows: a story under an
+    /// epic, a sub-task under a story. Any other parent is refused against the parent field.
+    #[tokio::test]
+    async fn a_child_issue_is_created_one_level_under_its_parent() {
+        let gw = DemoJiraGateway::seeded();
+        let request = |type_id: &str, parent: Option<&str>| CreateIssueRequest {
+            project_key: ProjectKey::new("ARCH"),
+            issue_type_name: String::new(),
+            issue_type_id: Some(type_id.into()),
+            parent_key: parent.map(IssueKey::new),
+            summary: "Synthetic child".into(),
+            description_adf: None,
+            priority_name: None,
+            labels: Vec::new(),
+            fields: BTreeMap::new(),
+        };
+        let story = gw
+            .create_issue(request("story", Some("ARCH-125")))
+            .await
+            .expect("a story under an epic");
+        assert_eq!(story.parent_key, Some(IssueKey::new("ARCH-125")));
+        let sub = gw
+            .create_issue(request("sub-task", Some("ARCH-124")))
+            .await
+            .expect("a sub-task under a story");
+        assert_eq!(sub.parent_key, Some(IssueKey::new("ARCH-124")));
+
+        for (type_id, parent) in [
+            ("sub-task", None),
+            ("story", Some("ARCH-124")),
+            ("sub-task", Some("ARCH-125")),
+            ("story", Some("ARCH-999")),
+        ] {
+            let result = gw.create_issue(request(type_id, parent)).await;
+            assert!(
+                matches!(&result, Err(JiraError::Validation { field_errors, .. }) if field_errors.contains_key("parent")),
+                "{type_id} under {parent:?}: {result:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn create_issue_requires_known_project_and_is_retrievable() {
         let gw = DemoJiraGateway::seeded();
@@ -2399,6 +2484,7 @@ mod tests {
             project_key: ProjectKey::new(project),
             issue_type_name: "Bug".into(),
             issue_type_id: None,
+            parent_key: None,
             summary: "Synthetic bug".into(),
             description_adf: None,
             priority_name: Some("High".into()),

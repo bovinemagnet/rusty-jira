@@ -229,6 +229,18 @@ impl HierarchyState {
         positions.iter().map(|&at| &self.issues[at]).collect()
     }
 
+    /// Where the row of `key` is among the tree's rows for the tree filter `filter`, if it is
+    /// shown.
+    pub fn tree_row_index(&self, filter: &str, key: &IssueKey) -> Option<usize> {
+        self.tree_rows(filter).iter().position(|row| match row {
+            TreeRow::Epic { issue, .. }
+            | TreeRow::Child { issue, .. }
+            | TreeRow::SubTask { issue, .. }
+            | TreeRow::NoEpic { issue } => &issue.key == key,
+            TreeRow::NoEpicHeader { .. } => false,
+        })
+    }
+
     /// The tree's rows, top to bottom, for the tree filter `filter`: what
     /// [`render_hierarchy_panes`] draws and the selection keys step through.
     fn tree_rows(&self, filter: &str) -> Vec<TreeRow<'_>> {
@@ -674,6 +686,9 @@ pub fn render_hierarchy_panes<V: 'static>(
     on_toggle_no_epic: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_expand_all: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
     let epics = state.epics();
@@ -722,6 +737,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
+                    node_menu_listener(epic.key.clone(), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         tog_epic_cb(ek.clone(), this, window, cx);
                         sel_epic_cb(ek.clone(), this, window, cx);
@@ -744,6 +760,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
+                    node_menu_listener(kid.key.clone(), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         if has_subs {
                             tog_child_cb(kk.clone(), this, window, cx);
@@ -764,6 +781,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
+                    node_menu_listener(sub.key.clone(), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         sel_sub_cb(sk.clone(), this, window, cx);
                     }),
@@ -815,6 +833,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
+                    node_menu_listener(issue.key.clone(), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         sel_cb(ik.clone(), this, window, cx);
                     }),
@@ -1094,6 +1113,14 @@ pub fn render_hierarchy_panes<V: 'static>(
                 .child(
                     div()
                         .id(SharedString::from(format!("g-epic-{}", epic.key)))
+                        .debug_selector({
+                            let selector = format!("g-epic-{}", epic.key);
+                            move || selector
+                        })
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            node_menu_listener(epic.key.clone(), on_node_menu.clone(), cx),
+                        )
                         .absolute()
                         .left(px(layout.epic_left))
                         .top(px(EPIC_TOP))
@@ -1174,6 +1201,14 @@ pub fn render_hierarchy_panes<V: 'static>(
                 host = host.child(
                     div()
                         .id(SharedString::from(format!("g-child-{}", issue.key)))
+                        .debug_selector({
+                            let selector = format!("g-child-{}", issue.key);
+                            move || selector
+                        })
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            node_menu_listener(issue.key.clone(), on_node_menu.clone(), cx),
+                        )
                         .absolute()
                         .left(px(cpos.left))
                         .top(px(cpos.top))
@@ -1275,6 +1310,14 @@ pub fn render_hierarchy_panes<V: 'static>(
                 host = host.child(
                     div()
                         .id(SharedString::from(format!("g-sub-{}", sub.key)))
+                        .debug_selector({
+                            let selector = format!("g-sub-{}", sub.key);
+                            move || selector
+                        })
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            node_menu_listener(sub.key.clone(), on_node_menu.clone(), cx),
+                        )
                         .absolute()
                         .left(px(spos.left))
                         .top(px(spos.top))
@@ -1583,6 +1626,18 @@ pub fn render_hierarchy_panes<V: 'static>(
     (tree_pane, graph_pane)
 }
 
+/// A right-click handler that opens `key`'s node menu where the pointer is.
+fn node_menu_listener<V: 'static>(
+    key: IssueKey,
+    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        on_node_menu(key.clone(), event.position, this, window, cx);
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     id: SharedString,
@@ -1593,6 +1648,7 @@ fn tree_row(
     pal: &Palette,
     dark: bool,
     mono: &SharedString,
+    on_right_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let sc = status_pill_colors(issue.status.category, dark);
@@ -1619,6 +1675,7 @@ fn tree_row(
         .flex_row()
         .items_center()
         .gap(px(8.0))
+        .on_mouse_down(gpui::MouseButton::Right, on_right_click)
         .on_click(on_click)
         .child(match expanded {
             Some(true) => stroke_icon(StrokeIcon::ChevronDown, 12.0, pal.text_caption),

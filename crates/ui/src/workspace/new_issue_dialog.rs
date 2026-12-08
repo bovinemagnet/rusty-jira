@@ -1,17 +1,20 @@
 //! The New issue dialog (#107), opened from a project's menu in the sidebar or with the New
-//! issue shortcut: the project's issue types, the chosen type's fields, and the issue Jira
-//! creates opened in a tab. What it asks for and sends is worked out in
-//! [`crate::new_issue`].
+//! issue shortcut, or from a Hierarchy node's menu for an issue under that node: the issue
+//! types offered there, the chosen type's fields, and the issue Jira creates opened in a tab
+//! or selected in Hierarchy. What it asks for and sends is worked out in [`crate::new_issue`].
 
 use super::*;
 use crate::new_issue::{
-    FormValues, NewIssuePlan, blocked_message, cycle, new_issue_menu_item, new_issue_request,
-    overlay_draft, place_field_errors, plan_new_issue, top_level_types, values_from_draft,
+    FormValues, NewIssueParent, NewIssuePlan, blocked_message, child_types, cycle,
+    new_issue_menu_item, new_issue_request, overlay_draft, place_field_errors, plan_new_issue,
+    top_level_types, values_from_draft,
 };
 
-/// The New issue form, open for one project.
+/// The New issue form, open for one project, at its top or under a parent.
 pub(super) struct NewIssueForm {
     pub(super) project: ProjectKey,
+    /// The issue the new one is created under, if any.
+    pub(super) parent: Option<NewIssueParent>,
     /// The session and site the form was opened in; the issue is only ever created there.
     pub(super) session: Generation,
     pub(super) site_id: SiteId,
@@ -90,6 +93,7 @@ impl NewIssueForm {
         if request.issue_type_id.as_deref() == Some("") {
             request.issue_type_id = None;
         }
+        request.parent_key = self.parent.as_ref().map(|p| p.key.clone());
         request
     }
 
@@ -140,7 +144,7 @@ impl WorkspaceView {
                     .on_click(move |_, window, cx| {
                         let project = project.clone();
                         let _ = view.update(cx, |this, cx| {
-                            this.open_new_issue(project, window, cx);
+                            this.open_new_issue(project, None, window, cx);
                         });
                     }),
             )
@@ -174,7 +178,7 @@ impl WorkspaceView {
             return;
         }
         if let Some(project) = self.rail_project_key() {
-            self.open_new_issue(project, window, cx);
+            self.open_new_issue(project, None, window, cx);
         } else {
             self.toast_banner = Some("No project is listed to create an issue in.".to_owned());
             cx.notify();
@@ -259,16 +263,19 @@ impl WorkspaceView {
         self.submit_new_issue(window, cx);
     }
 
-    /// Opens the New issue form for `project` with focus in the summary, then lists the
-    /// project's issue types, asks whether the user may create issues there, and shows the
-    /// project's draft, if one was kept. Offline the form only says why nothing can be created.
+    /// Opens the New issue form for `project`, under `parent` if given, with focus in the
+    /// summary. It then lists the issue types offered there, asks whether the user may create
+    /// issues in the project, and shows the draft kept there, if any. Offline the form only
+    /// says why nothing can be created.
     pub(super) fn open_new_issue(
         &mut self,
         project: ProjectKey,
+        parent: Option<NewIssueParent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.project_menu = None;
+        self.hierarchy_menu = None;
         self.keep_new_issue_draft(cx);
         let generation = self.new_issue_generation.bump();
         let (session, site_id) = self
@@ -285,8 +292,10 @@ impl WorkspaceView {
         let labels_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("labels, separated, by commas"));
         window.focus(&summary_input.focus_handle(cx), cx);
+        let parent_key = parent.as_ref().map(|p| p.key.clone());
         self.new_issue = Some(NewIssueForm {
             project: project.clone(),
+            parent,
             session,
             site_id,
             types: None,
@@ -320,7 +329,7 @@ impl WorkspaceView {
             if let Some(saving) = saving {
                 let _ = saving.await;
             }
-            svc.new_issue_draft(&pk).await
+            svc.new_issue_draft(&pk, parent_key.as_ref()).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = draft.await;
@@ -407,8 +416,9 @@ impl WorkspaceView {
         }
     }
 
-    /// Shows the types offered and whether the user may create issues, and chooses a type:
-    /// the draft's, else the first standard type, else the first.
+    /// Shows the types offered (those under the parent, or at the top of the project) and
+    /// whether the user may create issues, and chooses a type: the draft's, else the first
+    /// standard type, else the first.
     fn apply_new_issue_metadata(
         &mut self,
         types: Result<Vec<CreateIssueType>, JiraError>,
@@ -423,7 +433,10 @@ impl WorkspaceView {
             self.create_permission.insert(form.project.clone(), allowed);
         }
         let types = types
-            .map(|t| top_level_types(&t))
+            .map(|t| match &form.parent {
+                Some(parent) => child_types(parent.level, &t),
+                None => top_level_types(&t),
+            })
             .map_err(|e| e.actionable_message());
         let preferred = form.restored.as_ref().and_then(|d| d.issue_type_id.clone());
         let chosen = types.as_ref().ok().and_then(|types| {
@@ -619,8 +632,9 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Closes the form for the issue Jira created, refreshes the list if it shows the issue's
-    /// project (keeping the selection), and opens the issue in a tab.
+    /// Closes the form for the issue Jira created and refreshes the list or hierarchy if it
+    /// shows the issue's project, keeping the selection. On that project's Hierarchy, an
+    /// issue created under a parent is selected there; any other is opened in a tab.
     fn show_created_issue(
         &mut self,
         issue: Issue,
@@ -635,13 +649,20 @@ impl WorkspaceView {
                 self.close_overlay(window, cx);
             }
         }
-        self.toast_banner = Some(format!("Created {}", issue.key));
-        if let ActiveView::Project { key, .. } | ActiveView::Hierarchy(key) = &self.active_view
+        let in_hierarchy = self.active_view == ActiveView::Hierarchy(issue.project_key.clone());
+        let selected_there = in_hierarchy && issue.parent_key.is_some();
+        if in_hierarchy {
+            self.show_created_in_hierarchy(issue.clone(), window, cx);
+        } else if let ActiveView::Project { key, .. } = &self.active_view
             && key == &issue.project_key
         {
             self.load_active_view(None, window, cx);
         }
-        self.open_issue_in_tab(issue.key, Some(issue.summary), window, cx);
+        // Set after selecting the issue in Hierarchy, which says where an issue is.
+        self.toast_banner = Some(format!("Created {}", issue.key));
+        if !selected_there {
+            self.open_issue_in_tab(issue.key, Some(issue.summary), window, cx);
+        }
         cx.notify();
     }
 
@@ -667,7 +688,8 @@ impl WorkspaceView {
         let (session, site_id) = (form.session, form.site_id);
         let saving = self.run_tokio(async move {
             let kept = if empty {
-                svc.discard_new_issue_draft(&request.project_key).await
+                svc.discard_new_issue_draft(&request.project_key, request.parent_key.as_ref())
+                    .await
             } else {
                 svc.save_new_issue_draft(session, &site_id, &request).await
             };
@@ -721,6 +743,29 @@ impl WorkspaceView {
         };
 
         let mut body = div().flex().flex_col().gap_3();
+        if let Some(parent) = &form.parent {
+            body = body.child(
+                div()
+                    .debug_selector(|| "new-issue-parent".to_owned())
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .text_size(px(12.5))
+                    .child(label("Parent", false))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(pal.text_strong)
+                            .child(parent.key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_color(pal.text_secondary)
+                            .truncate()
+                            .child(parent.summary.clone()),
+                    ),
+            );
+        }
         let offline = self.writes_offline();
         let forbidden = self.create_permission.get(&form.project) == Some(&false);
         if offline {
@@ -757,10 +802,16 @@ impl WorkspaceView {
             Some(Ok(types)) if types.is_empty() => {
                 body = body.child(note(
                     "new-issue-no-types",
-                    format!(
-                        "{} offers no issue types that can be created here.",
-                        form.project
-                    ),
+                    match &form.parent {
+                        Some(parent) => format!(
+                            "{} offers no issue type that can be created under {}.",
+                            form.project, parent.key
+                        ),
+                        None => format!(
+                            "{} offers no issue types that can be created here.",
+                            form.project
+                        ),
+                    },
                     pal.text_muted,
                 ));
             }
@@ -1013,10 +1064,18 @@ impl WorkspaceView {
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_strong)
-                                    .child(format!(
-                                        "New issue in {project_name} ({})",
-                                        form.project
-                                    )),
+                                    .child(match &form.parent {
+                                        Some(parent) if parent.level >= 1 => {
+                                            format!("New child issue under {}", parent.key)
+                                        }
+                                        Some(parent) => {
+                                            format!("New sub-issue under {}", parent.key)
+                                        }
+                                        None => format!(
+                                            "New issue in {project_name} ({})",
+                                            form.project
+                                        ),
+                                    }),
                             )
                             .child(kbd_cap("Esc", pal, &mono)),
                     )

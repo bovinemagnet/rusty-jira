@@ -52,7 +52,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
+mod hierarchy_menu;
 mod new_issue_dialog;
+use hierarchy_menu::HierarchyMenu;
 use new_issue_dialog::{NewIssueForm, ProjectMenu};
 
 /// How long the assignee picker waits after a keystroke before searching, so typing a name
@@ -462,6 +464,11 @@ pub struct WorkspaceView {
     release_menu: Option<ReleaseMenu>,
     /// The context menu open on a sidebar project.
     project_menu: Option<ProjectMenu>,
+    /// The context menu open on a Hierarchy node, if any.
+    hierarchy_menu: Option<HierarchyMenu>,
+    /// Issues created in the project whose hierarchy is shown that Jira's search has not
+    /// returned yet, kept in the hierarchy until it does.
+    hierarchy_created: Vec<Issue>,
     /// The New issue form, while open (#107).
     new_issue: Option<NewIssueForm>,
     /// Bumped whenever the New issue form opens or closes, so results for an earlier form are
@@ -855,6 +862,8 @@ impl WorkspaceView {
             row_menu: None,
             release_menu: None,
             project_menu: None,
+            hierarchy_menu: None,
+            hierarchy_created: Vec::new(),
             new_issue: None,
             new_issue_generation: Generation::default(),
             new_issue_draft_save: None,
@@ -1652,6 +1661,8 @@ impl WorkspaceView {
         self.row_menu = None;
         self.release_menu = None;
         self.project_menu = None;
+        self.hierarchy_menu = None;
+        self.hierarchy_created.clear();
         // A form for the site left is dropped unsaved: its draft would land on the next site.
         self.new_issue = None;
         self.new_issue_generation.bump();
@@ -2144,7 +2155,8 @@ impl WorkspaceView {
                 this.busy_label = None;
                 match res {
                     Ok(snapshot) => {
-                        this.hierarchy_state.set_issues(snapshot.issues);
+                        let issues = this.with_created_issues(&pk, snapshot.issues);
+                        this.hierarchy_state.set_issues(issues);
                         this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
                         this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
@@ -4016,14 +4028,16 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Opens the selected row's context menu from the keyboard, just below the row.
+    /// Opens the selected row's context menu from the keyboard, just below the row, or on
+    /// Hierarchy, the selected node's.
     fn on_open_row_menu(&mut self, _: &OpenRowMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay != ActiveOverlay::None
-            || matches!(
-                self.active_view,
-                ActiveView::Releases(_) | ActiveView::Hierarchy(_)
-            )
+            || matches!(self.active_view, ActiveView::Releases(_))
         {
+            return;
+        }
+        if let ActiveView::Hierarchy(_) = self.active_view {
+            self.open_selected_hierarchy_menu(window, cx);
             return;
         }
         let Some(pos) = self.selected_index else {
@@ -10447,6 +10461,14 @@ impl Render for WorkspaceView {
                 window.focus(&this.focus_handle, cx);
             });
         }
+        if self.overlay != ActiveOverlay::None
+            && let Some(hierarchy_menu) = self.hierarchy_menu.take()
+            && hierarchy_menu.menu.focus_handle(cx).is_focused(window)
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.home_focus().clone(), cx);
+            });
+        }
         // However the New issue form was closed (escape, or another dialog opened over it),
         // what was typed is kept as its project's draft.
         if self.overlay != ActiveOverlay::NewIssue && self.new_issue.is_some() {
@@ -10581,6 +10603,9 @@ impl Render for WorkspaceView {
                     |key, sum, this, window, cx| {
                         this.open_issue_in_tab(key, Some(sum), window, cx);
                     },
+                    |key, position, this, window, cx| {
+                        this.open_hierarchy_menu(key, position, window, cx);
+                    },
                 )
             }
             _ => (
@@ -10710,6 +10735,17 @@ impl Render for WorkspaceView {
                         .position(project_menu.position)
                         .snap_to_window_with_margin(px(8.0))
                         .child(project_menu.menu.clone()),
+                )
+                .with_priority(1),
+            );
+        }
+        if let Some(hierarchy_menu) = &self.hierarchy_menu {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(hierarchy_menu.position)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(hierarchy_menu.menu.clone()),
                 )
                 .with_priority(1),
             );
@@ -13599,7 +13635,7 @@ mod tests {
         });
         let service = demo.read(|view| view.service.clone());
         demo.runtime
-            .block_on(service.new_issue_draft(&ProjectKey::new(project)))
+            .block_on(service.new_issue_draft(&ProjectKey::new(project), None))
             .expect("draft read")
     }
 
@@ -13608,6 +13644,7 @@ mod tests {
             project_key: ProjectKey::new(project),
             issue_type_name: "Bug".into(),
             issue_type_id: Some("bug".into()),
+            parent_key: None,
             summary: "Stored summary".into(),
             description_adf: None,
             priority_name: Some("High".into()),
@@ -13691,7 +13728,7 @@ mod tests {
             }
         });
         demo.update_in(|view, window, cx| {
-            view.open_new_issue(ProjectKey::new("ARCH"), window, cx);
+            view.open_new_issue(ProjectKey::new("ARCH"), None, window, cx);
         });
         demo.run_until("the draft to show", |view| {
             view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
@@ -13754,6 +13791,375 @@ mod tests {
         });
         assert!(rendered(&mut demo, "new-issue-no-permission"));
         assert!(!rendered(&mut demo, "new-issue-submit"));
+    }
+
+    /// Right-clicks the element drawn for `selector`.
+    fn right_click(demo: &mut DemoWorkspace, selector: &str) {
+        let selector: &'static str = selector.to_owned().leak();
+        let bounds = demo
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"));
+        demo.cx.simulate_mouse_down(
+            bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        demo.cx.run_until_parked();
+    }
+
+    /// The parent the New issue form is open under, and the names of the types it offers.
+    fn new_issue_parent_and_types(demo: &mut DemoWorkspace) -> (Option<IssueKey>, Vec<String>) {
+        demo.read(|view| {
+            let form = view.new_issue.as_ref().expect("form open");
+            let offered = match &form.types {
+                Some(Ok(types)) => types.iter().map(|t| t.name.clone()).collect(),
+                _ => Vec::new(),
+            };
+            (form.parent.as_ref().map(|p| p.key.clone()), offered)
+        })
+    }
+
+    /// The draft stored under `parent` in `project`, once the form's last save has finished.
+    fn stored_child_draft(
+        demo: &mut DemoWorkspace,
+        project: &str,
+        parent: &str,
+    ) -> Option<CreateIssueRequest> {
+        stored_new_issue_draft(demo, project);
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(
+                service.new_issue_draft(&ProjectKey::new(project), Some(&IssueKey::new(parent))),
+            )
+            .expect("draft read")
+    }
+
+    /// Right-clicking an epic in Hierarchy offers a child issue under it: the form shows the
+    /// parent and offers only the types one level down. The issue created is selected under
+    /// its parent, not opened in a tab.
+    #[gpui::test]
+    fn right_clicking_an_epic_offers_a_child_issue_under_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        right_click(&mut demo, "tr-epic-ARCH-125");
+        demo.read(|view| {
+            assert!(view.hierarchy_menu.is_some(), "the menu opens");
+            assert_eq!(
+                view.hierarchy_state.selected_node_key,
+                Some(IssueKey::new("ARCH-125")),
+                "right-clicking selects the node"
+            );
+        });
+
+        demo.press("down enter");
+        let summary =
+            demo.read(|view| view.new_issue.as_ref().expect("form").summary_input.clone());
+        let focused = demo
+            .cx
+            .update(|window, cx| summary.focus_handle(cx).is_focused(window));
+        assert!(
+            focused,
+            "typing goes into the summary, not back to the tree"
+        );
+        wait_for_new_issue_form(&mut demo);
+        assert!(
+            demo.read(|view| view.hierarchy_menu.is_none()),
+            "the menu closes"
+        );
+        let (parent, offered) = new_issue_parent_and_types(&mut demo);
+        assert_eq!(parent, Some(IssueKey::new("ARCH-125")));
+        assert_eq!(offered, ["Story", "Task", "Bug"]);
+        assert!(rendered(&mut demo, "new-issue-parent"));
+
+        let tabs = demo.read(|view| view.open_tabs.len());
+        type_new_issue_summary(&mut demo, "Child of the epic");
+        demo.press("secondary-enter");
+        demo.run_until("the child to be selected", |view| {
+            view.hierarchy_state
+                .selected_node_key
+                .as_ref()
+                .and_then(|key| view.hierarchy_state.issue(key))
+                .is_some_and(|issue| {
+                    issue.summary == "Child of the epic"
+                        && issue.parent_key == Some(IssueKey::new("ARCH-125"))
+                })
+        });
+        assert_eq!(
+            demo.read(|view| view.open_tabs.len()),
+            tabs,
+            "no tab is opened"
+        );
+        let (selected, toast) = demo.read(|view| {
+            (
+                view.hierarchy_state.selected_node_key.clone(),
+                view.toast_banner.clone(),
+            )
+        });
+        assert_eq!(toast, selected.map(|key| format!("Created {key}")));
+    }
+
+    /// A sub-issue under a story with no epic is selected in the No epic group, where it is
+    /// listed, and the status bar says it was created.
+    #[gpui::test]
+    fn a_sub_issue_under_a_story_without_an_epic_is_selected_there(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.update(|view| {
+            view.hierarchy_state.reveal(&IssueKey::new("ARCH-118"));
+        });
+        // One frame scrolls the row into view, the next draws it there.
+        for _ in 0..2 {
+            demo.cx.update(|window, _| window.refresh());
+            demo.cx.run_until_parked();
+        }
+        right_click(&mut demo, "tr-orphan-ARCH-118");
+        demo.press("down enter");
+        wait_for_new_issue_form(&mut demo);
+        assert_eq!(
+            new_issue_parent_and_types(&mut demo),
+            (Some(IssueKey::new("ARCH-118")), vec!["Sub-task".to_owned()])
+        );
+        type_new_issue_summary(&mut demo, "Under a story with no epic");
+        demo.press("secondary-enter");
+        demo.run_until("the sub-issue to be selected", |view| {
+            view.hierarchy_state
+                .selected_node_key
+                .as_ref()
+                .and_then(|key| view.hierarchy_state.issue(key))
+                .is_some_and(|issue| issue.summary == "Under a story with no epic")
+        });
+        let key = demo
+            .read(|view| view.hierarchy_state.selected_node_key.clone())
+            .expect("selected");
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()),
+            Some(format!("Created {key}"))
+        );
+        let row: &'static str = format!("tr-orphan-{key}").leak();
+        assert!(rendered(&mut demo, row));
+    }
+
+    /// Shift+F10 on a story in Hierarchy offers a sub-issue under it, with only sub-task
+    /// types. Its draft is kept under the story, apart from the project's.
+    #[gpui::test]
+    fn shift_f10_on_a_story_offers_a_sub_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.update(|view| {
+            view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-124"));
+        });
+        demo.press("shift-f10");
+        let row = demo
+            .cx
+            .debug_bounds("tr-kid-ARCH-124")
+            .expect("the story's row is drawn");
+        let menu = demo.read(|view| {
+            view.hierarchy_menu.as_ref().map(|m| {
+                (
+                    view.hierarchy_state
+                        .selected_node_key
+                        .clone()
+                        .expect("selected"),
+                    m.position,
+                )
+            })
+        });
+        let (key, position) = menu.expect("the menu opens");
+        assert_eq!(key, IssueKey::new("ARCH-124"));
+        assert!(
+            (position.y - row.bottom()).abs() < px(1.0),
+            "the menu opens just below the row: {position:?} under {row:?}"
+        );
+
+        demo.press("down enter");
+        wait_for_new_issue_form(&mut demo);
+        let (parent, offered) = new_issue_parent_and_types(&mut demo);
+        assert_eq!(parent, Some(IssueKey::new("ARCH-124")));
+        assert_eq!(offered, ["Sub-task"]);
+
+        type_new_issue_summary(&mut demo, "Half typed");
+        demo.press("escape");
+        let focused = demo
+            .cx
+            .update(|window, cx| demo.view.read(cx).tree_focus_handle.is_focused(window));
+        assert!(focused, "closing the form returns to the tree");
+        assert_eq!(
+            stored_child_draft(&mut demo, "ARCH", "ARCH-124").map(|d| d.summary),
+            Some("Half typed".to_owned())
+        );
+        assert_eq!(
+            stored_new_issue_draft(&mut demo, "ARCH"),
+            None,
+            "the project's own draft is untouched"
+        );
+    }
+
+    /// Closing an empty child form discards only its own draft, never the project's.
+    #[gpui::test]
+    fn an_empty_child_form_leaves_the_projects_draft(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let stored = bug_draft("ARCH");
+        store_new_issue_draft(&mut demo, &stored);
+        demo.update(|view| {
+            view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-125"));
+        });
+        demo.press("shift-f10 down enter");
+        demo.run_until("the child form's draft to be read", |view| {
+            view.new_issue.as_ref().is_some_and(|f| f.draft_loaded)
+        });
+        demo.press("escape");
+        assert_eq!(stored_new_issue_draft(&mut demo, "ARCH"), Some(stored));
+    }
+
+    /// An issue created in a hierarchy is kept while Jira's search does not return it, but
+    /// not for ever: it may since have been deleted.
+    #[gpui::test]
+    fn a_created_issue_is_kept_in_the_hierarchy_for_a_while(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let arch = ProjectKey::new("ARCH");
+        let kept = demo.update(|view| {
+            let mut recent = view
+                .hierarchy_state
+                .issue(&IssueKey::new("ARCH-124"))
+                .expect("loaded")
+                .clone();
+            recent.key = IssueKey::new("ARCH-901");
+            let mut old = recent.clone();
+            old.key = IssueKey::new("ARCH-902");
+            old.fetched_at = Utc::now() - chrono::Duration::minutes(20);
+            view.hierarchy_created = vec![recent, old];
+            view.with_created_issues(&arch, Vec::new())
+                .into_iter()
+                .map(|i| i.key)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(kept, [IssueKey::new("ARCH-901")]);
+    }
+
+    /// Closing a Hierarchy node's menu returns focus to the tree, so its arrow keys work.
+    #[gpui::test]
+    fn escape_from_a_hierarchy_menu_returns_to_the_tree(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        right_click(&mut demo, "g-epic-ARCH-125");
+        demo.read(|view| {
+            assert!(
+                view.hierarchy_menu.is_some(),
+                "the graph's cards have the menu too"
+            );
+            assert_eq!(
+                view.hierarchy_state.selected_node_key,
+                Some(IssueKey::new("ARCH-125"))
+            );
+        });
+        demo.press("escape");
+        assert!(demo.read(|view| view.hierarchy_menu.is_none()));
+        let focused = demo
+            .cx
+            .update(|window, cx| demo.view.read(cx).tree_focus_handle.is_focused(window));
+        assert!(focused, "focus is back in the tree");
+    }
+
+    /// On a live site, Jira's search can lag behind a create. A child issue it does not
+    /// return yet stays in the hierarchy, selected, through the reload that follows.
+    #[gpui::test]
+    fn a_new_child_stays_in_the_hierarchy_until_search_finds_it(cx: &mut TestAppContext) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = connect_to_two_projects_with_epics(&mut demo);
+        demo.runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/mypermissions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "permissions": { "CREATE_ISSUES": { "havePermission": true } }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/createmeta/ALPHA/issuetypes"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "issueTypes": [
+                        { "id": "11", "name": "Epic", "subtask": false, "hierarchyLevel": 1 },
+                        { "id": "10", "name": "Story", "subtask": false, "hierarchyLevel": 0 }
+                    ],
+                    "total": 2
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/createmeta/ALPHA/issuetypes/10"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "fields": [{
+                        "fieldId": "summary", "name": "Summary", "required": true,
+                        "schema": { "type": "string" }
+                    }],
+                    "total": 1
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue"))
+                .respond_with(
+                    ResponseTemplate::new(201)
+                        .set_body_json(json!({ "id": "61003", "key": "ALPHA-3" })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/ALPHA-3"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(hierarchy_issue_json(
+                        "ALPHA-3",
+                        "61003",
+                        "ALPHA",
+                        "Story",
+                        Some("ALPHA-1"),
+                    )),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ALPHA"), None, window, cx)
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+
+        right_click(&mut demo, "tr-epic-ALPHA-1");
+        demo.press("down enter");
+        wait_for_new_issue_form(&mut demo);
+        assert_eq!(new_issue_parent_and_types(&mut demo).1, ["Story"]);
+        type_new_issue_summary(&mut demo, "Not searchable yet");
+        demo.press("secondary-enter");
+        demo.run_until("the create and the reload after it", |view| {
+            view.new_issue.is_none()
+                && view.busy_label.is_none()
+                && view
+                    .hierarchy_state
+                    .issue(&IssueKey::new("ALPHA-3"))
+                    .is_some()
+        });
+        demo.read(|view| {
+            assert_eq!(
+                view.hierarchy_state.selected_node_key,
+                Some(IssueKey::new("ALPHA-3"))
+            );
+            assert_eq!(
+                view.hierarchy_state
+                    .children_of(&IssueKey::new("ALPHA-1"))
+                    .iter()
+                    .map(|i| i.key.as_str())
+                    .collect::<Vec<_>>(),
+                ["ALPHA-2", "ALPHA-3"]
+            );
+        });
     }
 
     #[gpui::test]
