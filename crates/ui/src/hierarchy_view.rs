@@ -3187,6 +3187,52 @@ mod tests {
         assert_eq!(state.selected_epic_key, Some(IssueKey::new("PLAT-5")));
     }
 
+    /// A sub-task whose parent story and that story's epic are both in another project sits
+    /// under them, three levels deep, as in that project.
+    #[test]
+    fn a_sub_task_under_a_story_and_epic_in_another_project_sits_under_them() {
+        let mut state = HierarchyState::default();
+        state.set_hierarchy(
+            vec![
+                issue("ARCH-1", "Epic", None),
+                issue("ARCH-50", "Sub-task", Some("PLAT-7")),
+            ],
+            CrossProjectRelatives {
+                issues: vec![
+                    elsewhere("PLAT-7", "Story", Some("PLAT-1")),
+                    elsewhere("PLAT-1", "Epic", None),
+                ],
+                parents: RelativesLookup::Complete,
+                ..CrossProjectRelatives::default()
+            },
+        );
+        let keys_of = |issues: Vec<&Issue>| -> Vec<String> {
+            issues.iter().map(|i| i.key.as_str().to_owned()).collect()
+        };
+
+        assert_eq!(keys_of(state.epics()), ["ARCH-1", "PLAT-1"]);
+        assert_eq!(
+            keys_of(state.children_of(&IssueKey::new("PLAT-1"))),
+            ["PLAT-7"]
+        );
+        assert_eq!(
+            keys_of(state.children_of(&IssueKey::new("PLAT-7"))),
+            ["ARCH-50"]
+        );
+        assert!(state.other_project_group("").is_none());
+        assert!(state.no_epic_group("").is_none());
+        assert_eq!(
+            state.reveal(&IssueKey::new("ARCH-50")),
+            Reveal::UnderOtherProjectEpic {
+                epic: IssueKey::new("PLAT-1")
+            }
+        );
+        assert_eq!(
+            state.row_note(&IssueKey::new("PLAT-7")).as_deref(),
+            Some("other project")
+        );
+    }
+
     #[test]
     fn revealing_an_issue_under_another_projects_epic_shows_that_epic() {
         let mut state = state_with_relatives();

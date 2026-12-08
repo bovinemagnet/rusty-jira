@@ -1,5 +1,6 @@
 //! The issues in other projects that a project's hierarchy refers to (#124): the parents its
-//! issues name that it did not load, and the children of its epics that live elsewhere.
+//! issues name that it did not load, the epics above those parents that are not epics, and the
+//! children of its epics that live elsewhere.
 //!
 //! They are read after the project's own issues, in the same request, with at most two
 //! bounded searches (more only for long lists), asking only for the fields the hierarchy
@@ -26,7 +27,8 @@ pub const RELATIVE_FIELDS: [&str; 7] = [
 /// Most keys one `key in` or `parent in` search names.
 pub const KEYS_PER_SEARCH: usize = 50;
 
-/// Most parents in other projects looked up for one hierarchy; the rest are named only.
+/// Most parents in other projects, and epics above them, looked up for one hierarchy; the
+/// rest are named only.
 pub const MAX_OTHER_PROJECT_PARENTS: usize = 100;
 
 /// Most children in other projects shown for one hierarchy.
@@ -163,20 +165,13 @@ impl WorkspaceService {
             relatives
                 .missing_parents
                 .extend(over.iter().map(|k| (k.clone(), MissingParent::OverLimit)));
-            match self
-                .storage
-                .get_issues_by_keys(tenant.clone(), asked.to_vec())
-                .await
-            {
-                Ok(found) => {
-                    let found = only_asked(found, asked);
-                    for key in asked {
-                        if !found.iter().any(|i| same_key(&i.key, key)) {
-                            relatives
-                                .missing_parents
-                                .insert(key.clone(), MissingParent::NotCached);
-                        }
-                    }
+            match self.cached_parents(tenant, project_key, asked).await {
+                Ok((found, not_cached)) => {
+                    relatives.missing_parents.extend(
+                        not_cached
+                            .into_iter()
+                            .map(|k| (k, MissingParent::NotCached)),
+                    );
                     relatives.issues.extend(found);
                 }
                 Err(e) => {
@@ -217,6 +212,41 @@ impl WorkspaceService {
     }
 }
 
+/// Offline, the cached issues among `asked`, and the cached epics above those that are not
+/// epics, as [`lookup_parents`] finds them online, with the keys not cached.
+impl WorkspaceService {
+    async fn cached_parents(
+        &self,
+        tenant: &TenantKey,
+        project_key: &ProjectKey,
+        asked: &[IssueKey],
+    ) -> Result<(Vec<Issue>, Vec<IssueKey>), JiraError> {
+        let mut found = only_asked(
+            self.storage
+                .get_issues_by_keys(tenant.clone(), asked.to_vec())
+                .await?,
+            asked,
+        );
+        let above = epics_above(&found, project_key);
+        let room = MAX_OTHER_PROJECT_PARENTS.saturating_sub(asked.len());
+        let above = &above[..above.len().min(room)];
+        if !above.is_empty() {
+            let more = self
+                .storage
+                .get_issues_by_keys(tenant.clone(), above.to_vec())
+                .await?;
+            add_unseen(&mut found, only_asked(more, above));
+        }
+        let not_cached = asked
+            .iter()
+            .chain(above)
+            .filter(|key| !found.iter().any(|i| same_key(&i.key, key)))
+            .cloned()
+            .collect();
+        Ok((found, not_cached))
+    }
+}
+
 /// Looks up the relatives of `project_key`'s `issues` in Jira, both lookups at once, for at
 /// most `limit`.
 async fn fetch_relatives(
@@ -229,7 +259,7 @@ async fn fetch_relatives(
     let epics = epic_keys(issues);
     let lookups = async {
         tokio::join!(
-            lookup_parents(gateway, &wanted),
+            lookup_parents(gateway, project_key, &wanted),
             lookup_children(gateway, project_key, &epics)
         )
     };
@@ -309,24 +339,82 @@ fn epic_keys(issues: &[Issue]) -> Vec<IssueKey> {
         .collect()
 }
 
-/// Looks up `wanted` by key, [`KEYS_PER_SEARCH`] at a time, up to
-/// [`MAX_OTHER_PROJECT_PARENTS`] of them. A list Jira refuses as invalid, as it may when it
-/// names a key Jira does not have, is halved and tried again while requests remain, so one
-/// such key does not hide the others.
+/// Looks up the parents `wanted` in other projects, then, once, the epics above those found
+/// that are not epics, such as a sub-task's parent story, so the issues under them can be
+/// placed under an epic. [`MAX_OTHER_PROJECT_PARENTS`] keys and [`MAX_RELATIVE_SEARCHES`]
+/// requests in all.
 async fn lookup_parents(
     gateway: &dyn JiraGateway,
+    project_key: &ProjectKey,
     wanted: &[IssueKey],
 ) -> (
     Vec<Issue>,
     BTreeMap<IssueKey, MissingParent>,
     RelativesLookup,
 ) {
-    let mut missing = BTreeMap::new();
     if wanted.is_empty() {
-        return (Vec::new(), missing, RelativesLookup::NotNeeded);
+        return (Vec::new(), BTreeMap::new(), RelativesLookup::NotNeeded);
     }
+    let mut searches = 0;
+    let (mut found, mut missing, mut outcome) =
+        lookup_keys(gateway, wanted, MAX_OTHER_PROJECT_PARENTS, &mut searches).await;
+    if matches!(outcome, RelativesLookup::Failed(_)) {
+        return (found, missing, outcome);
+    }
+    let above = epics_above(&found, project_key);
+    if !above.is_empty() {
+        let room = MAX_OTHER_PROJECT_PARENTS.saturating_sub(wanted.len());
+        let (more, more_missing, more_outcome) =
+            lookup_keys(gateway, &above, room, &mut searches).await;
+        add_unseen(&mut found, more);
+        missing.extend(more_missing);
+        outcome = worse(outcome, more_outcome);
+    }
+    (found, missing, outcome)
+}
+
+/// The parents of the issues in `found` that are not epics, where those parents are in
+/// another project than `project_key` and not in `found`, each once.
+fn epics_above(found: &[Issue], project_key: &ProjectKey) -> Vec<IssueKey> {
+    let mut seen: HashSet<String> = found.iter().map(|i| upper(&i.key)).collect();
+    found
+        .iter()
+        .filter(|i| !i.issue_type.is_epic())
+        .filter_map(|i| i.parent_key.as_ref())
+        .filter(|p| p.project_key().as_ref() != Some(project_key))
+        .filter(|p| seen.insert(upper(p)))
+        .cloned()
+        .collect()
+}
+
+/// The less complete of two lookups' outcomes.
+fn worse(first: RelativesLookup, second: RelativesLookup) -> RelativesLookup {
+    match (first, second) {
+        (failed @ RelativesLookup::Failed(_), _) | (_, failed @ RelativesLookup::Failed(_)) => {
+            failed
+        }
+        (RelativesLookup::Capped, _) | (_, RelativesLookup::Capped) => RelativesLookup::Capped,
+        (first, _) => first,
+    }
+}
+
+/// Looks up `wanted` by key, [`KEYS_PER_SEARCH`] at a time, up to `most` of them, counting
+/// requests in `searches`. A list Jira refuses as invalid, as it may when it names a key Jira
+/// does not have, is halved and tried again while requests remain, so one such key does not
+/// hide the others.
+async fn lookup_keys(
+    gateway: &dyn JiraGateway,
+    wanted: &[IssueKey],
+    most: usize,
+    searches: &mut usize,
+) -> (
+    Vec<Issue>,
+    BTreeMap<IssueKey, MissingParent>,
+    RelativesLookup,
+) {
+    let mut missing = BTreeMap::new();
     let mut outcome = RelativesLookup::Complete;
-    let (asked, over) = wanted.split_at(wanted.len().min(MAX_OTHER_PROJECT_PARENTS));
+    let (asked, over) = wanted.split_at(wanted.len().min(most));
     if !over.is_empty() {
         outcome = RelativesLookup::Capped;
         missing.extend(over.iter().map(|k| (k.clone(), MissingParent::OverLimit)));
@@ -334,9 +422,8 @@ async fn lookup_parents(
     let mut queue: VecDeque<Vec<IssueKey>> =
         asked.chunks(KEYS_PER_SEARCH).map(<[_]>::to_vec).collect();
     let mut found = Vec::new();
-    let mut searches = 0;
     while let Some(chunk) = queue.pop_front() {
-        if searches >= MAX_RELATIVE_SEARCHES {
+        if *searches >= MAX_RELATIVE_SEARCHES {
             outcome = RelativesLookup::Capped;
             for key in chunk.iter().chain(queue.iter().flatten()) {
                 missing.insert(key.clone(), MissingParent::OverLimit);
@@ -346,7 +433,7 @@ async fn lookup_parents(
         let jql = JqlBuilder::new().keys_in(&chunk).build();
         let asked: HashSet<String> = chunk.iter().map(upper).collect();
         let keep = |i: &Issue| asked.contains(&upper(&i.key));
-        match search_all(gateway, jql, usize::MAX, keep, &mut searches).await {
+        match search_all(gateway, jql, usize::MAX, keep, searches).await {
             Ok((issues, complete)) => {
                 for key in &chunk {
                     if !issues.iter().any(|i| same_key(&i.key, key)) {

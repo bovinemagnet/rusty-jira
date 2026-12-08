@@ -571,3 +571,102 @@ async fn offline_relatives_come_only_from_the_cache() {
         .expect("cached issues");
     assert_eq!(offline.cached_as_of, Some(oldest));
 }
+
+/// A sub-task whose parent is a story in another project sits under that story's epic there:
+/// the epic is looked up too, once, so the sub-task can be placed under it. Nothing above an
+/// epic is looked up.
+#[tokio::test]
+async fn the_epic_of_a_parent_in_another_project_is_looked_up_too() {
+    let server = MockServer::start().await;
+    let project = vec![
+        site_issue("ARCH-1", "ARCH", "Epic", None),
+        site_issue("ARCH-50", "ARCH", "Sub-task", Some("PLAT-7")),
+        site_issue("ARCH-51", "ARCH", "Story", Some("PLAT-5")),
+    ];
+    let others = vec![
+        site_issue("PLAT-7", "PLAT", "Story", Some("PLAT-1")),
+        site_issue("PLAT-1", "PLAT", "Epic", Some("INIT-1")),
+        site_issue("PLAT-5", "PLAT", "Epic", None),
+        site_issue("INIT-1", "INIT", "Initiative", None),
+    ];
+    let (svc, _, _) = connect_with_search(
+        &server,
+        FakeSearch::new(project, others),
+        CachePolicy::default(),
+    )
+    .await;
+
+    let relatives = svc
+        .load_project_hierarchy_with_relatives(&arch())
+        .await
+        .expect("hierarchy")
+        .relatives;
+
+    let asked: Vec<Vec<String>> = relative_searches(&server, "key in")
+        .await
+        .iter()
+        .map(|b| listed(b["jql"].as_str().unwrap_or_default(), "key in (").unwrap_or_default())
+        .collect();
+    assert_eq!(
+        asked,
+        vec![vec!["PLAT-7", "PLAT-5"], vec!["PLAT-1"]],
+        "the parents, then the epic above the one that is not an epic"
+    );
+    assert_eq!(
+        key_list(&relatives.issues),
+        vec!["PLAT-7", "PLAT-5", "PLAT-1"]
+    );
+    assert!(relatives.missing_parents.is_empty());
+    assert!(matches!(relatives.parents, RelativesLookup::Complete));
+}
+
+/// Offline, the epic above a cached parent in another project comes from the cache too.
+#[tokio::test]
+async fn offline_the_epic_of_a_cached_parent_comes_from_the_cache_too() {
+    let (svc, storage, _) = demo_service().await;
+    let tenant = svc.active_tenant().await;
+    let demo = DemoJiraGateway::seeded();
+    let story = demo.issue("ARCH-150").await.expect("demo story");
+    let epic = demo.issue("PLAT-5").await.expect("demo epic");
+    let made = |from: &Issue, key: &str, id: &str, project: &str, parent: &str| {
+        let mut issue = from.clone();
+        issue.key = IssueKey::new(key);
+        issue.id = IssueId::new(id);
+        issue.project_key = ProjectKey::new(project);
+        issue.parent_key = Some(IssueKey::new(parent));
+        issue
+    };
+    let mut plat_9 = epic.clone();
+    plat_9.key = IssueKey::new("PLAT-9");
+    plat_9.id = IssueId::new("20009");
+    storage
+        .upsert_issues(
+            tenant,
+            CachePolicy::MetadataOnly,
+            vec![
+                made(&story, "ARCH-162", "10162", "ARCH", "PLAT-8"),
+                made(&story, "PLAT-8", "20008", "PLAT", "PLAT-9"),
+                plat_9,
+            ],
+        )
+        .await
+        .expect("cache");
+    svc.set_offline(true).await;
+
+    let offline = svc
+        .load_project_hierarchy_with_relatives(&arch())
+        .await
+        .expect("offline hierarchy")
+        .relatives;
+
+    let keys = key_list(&offline.issues);
+    assert!(
+        keys.contains(&"PLAT-8") && keys.contains(&"PLAT-9"),
+        "{keys:?}"
+    );
+    assert!(
+        offline.missing_parents.is_empty(),
+        "{:?}",
+        offline.missing_parents
+    );
+}

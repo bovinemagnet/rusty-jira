@@ -85,7 +85,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Parents and children in other projects** in the Hierarchy
   ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124), ADR-002, ADR-004). Loading a
   project's hierarchy also looks up, in bounded searches that ask only for the fields the tree
-  needs, the parents its issues name in other projects and the children its epics have in other
+  needs, the parents its issues name in other projects, the epic above such a parent when it is
+  not an epic itself (a sub-task's parent story, say), and the children its epics have in other
   projects. An epic from another project is shown in the tree with this project's issues under
   it, and a child from another project under this project's epic; both are marked "other project"
   in words, and the header counts them. Parents that could not be loaded stay under **Parent in
