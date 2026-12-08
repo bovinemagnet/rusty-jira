@@ -66,6 +66,10 @@ actions!(
         SubmitLink,
         FocusProjects,
         OpenCommandPalette,
+        NextNewIssueField,
+        PrevNewIssueField,
+        NextNewIssueChoice,
+        PrevNewIssueChoice,
     ]
 );
 
@@ -322,6 +326,42 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             "New issue: previous priority",
         ),
         binding(
+            "tab",
+            Box::new(NextNewIssueField),
+            "NewIssue",
+            "New issue: next field",
+        ),
+        binding(
+            "shift-tab",
+            Box::new(PrevNewIssueField),
+            "NewIssue",
+            "New issue: previous field",
+        ),
+        binding(
+            "tab",
+            Box::new(NextNewIssueField),
+            "NewIssue > Input",
+            "New issue: next field",
+        ),
+        binding(
+            "shift-tab",
+            Box::new(PrevNewIssueField),
+            "NewIssue > Input",
+            "New issue: previous field",
+        ),
+        binding(
+            "right",
+            Box::new(NextNewIssueChoice),
+            "NewIssueChoice",
+            "New issue: next value of the choice field",
+        ),
+        binding(
+            "left",
+            Box::new(PrevNewIssueChoice),
+            "NewIssueChoice",
+            "New issue: previous value of the choice field",
+        ),
+        binding(
             "secondary-alt-down",
             Box::new(NextLinkRelation),
             "LinkIssue",
@@ -444,6 +484,13 @@ pub(crate) fn shortcut_rows() -> Vec<ShortcutRow> {
     let mut rows: Vec<ShortcutRow> = Vec::new();
     for binding in default_bindings() {
         let label = shortcut_label(binding.keys);
+        // The same key for the same thing in another key context, such as Tab inside the New
+        // issue form's inputs, is already listed.
+        if rows.iter().any(|r| {
+            r.description == binding.description && r.keys.split(" / ").any(|k| k == label)
+        }) {
+            continue;
+        }
         match rows.last_mut() {
             Some(row) if row.description == binding.description => {
                 row.keys = format!("{} / {label}", row.keys);
@@ -496,8 +543,12 @@ mod tests {
         let rows = shortcut_rows();
         let bindings = default_bindings();
         assert!(bindings.iter().all(|b| !b.description.is_empty()));
-        let mut descriptions: Vec<&str> = bindings.iter().map(|b| b.description).collect();
-        descriptions.dedup();
+        let mut descriptions: Vec<&str> = Vec::new();
+        for binding in &bindings {
+            if !descriptions.contains(&binding.description) {
+                descriptions.push(binding.description);
+            }
+        }
         assert_eq!(
             rows.iter().map(|row| row.description).collect::<Vec<_>>(),
             descriptions,
@@ -728,6 +779,50 @@ mod tests {
             .map(|b| (b.keys, b.context))
             .collect();
         assert_eq!(bound, vec![("secondary-shift-e", "Workspace")]);
+    }
+
+    /// In the New issue form, Tab and Shift+Tab move between fields, and Left and Right
+    /// choose a value while a choice field has focus (#107). Inside the form, Tab in a text
+    /// input moves on too, rather than indenting the description as the input's own binding,
+    /// matched at the same depth but registered earlier, would.
+    #[test]
+    fn new_issue_field_keys_are_bound() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [
+                    &NextNewIssueField as &dyn Action,
+                    &PrevNewIssueField,
+                    &NextNewIssueChoice,
+                    &PrevNewIssueChoice,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("tab", "NewIssue"),
+                ("shift-tab", "NewIssue"),
+                ("tab", "NewIssue > Input"),
+                ("shift-tab", "NewIssue > Input"),
+                ("right", "NewIssueChoice"),
+                ("left", "NewIssueChoice"),
+            ]
+        );
+    }
+
+    /// A key bound twice for the same thing, as Tab is in the New issue form, is listed once.
+    #[test]
+    fn help_lists_a_key_bound_twice_for_one_thing_once() {
+        let rows: Vec<_> = shortcut_rows()
+            .into_iter()
+            .filter(|r| r.description == "New issue: next field")
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].keys, "Tab");
     }
 
     #[test]

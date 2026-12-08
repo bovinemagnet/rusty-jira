@@ -2217,7 +2217,8 @@ impl WorkspaceView {
     }
 
     /// Selects `key` in the loaded hierarchy, clearing the tree filter so its row is shown, and
-    /// says so in the status bar when it has no epic or is not among the loaded issues.
+    /// says so in the status bar when it has no epic, sits under an issue in another project,
+    /// or is not among the loaded issues.
     fn reveal_in_hierarchy(
         &mut self,
         key: &IssueKey,
@@ -2230,6 +2231,17 @@ impl WorkspaceView {
         self.toast_banner = match self.hierarchy_state.reveal(key) {
             Reveal::InEpic => None,
             Reveal::NoEpic => Some(format!("{key} has no epic; it is listed under No epic.")),
+            Reveal::ParentInOtherProject { parent, via: None } => Some(format!(
+                "{key}'s parent {parent} is in another project; it is listed under Parent in \
+                 another project."
+            )),
+            Reveal::ParentInOtherProject {
+                parent,
+                via: Some(via),
+            } => Some(format!(
+                "{key}'s parent {via} is under {parent}, which is in another project; both are \
+                 listed under Parent in another project."
+            )),
             Reveal::NotLoaded => Some(format!(
                 "{key} is not among the issues loaded for the {project_key} hierarchy."
             )),
@@ -5124,8 +5136,14 @@ impl WorkspaceView {
         self.set_theme_preference(ThemePreference::System, window, cx);
     }
 
-    /// Reveals the selected list row's issue, or else the open issue, in its project's
-    /// hierarchy.
+    /// Reveals the issue the inspector shows, in its project's hierarchy, or the selected list
+    /// row's issue when no issue is open.
+    ///
+    /// Selecting a row opens its issue in the inspector, so the two agree after a selection;
+    /// an issue opened any other way (a tab, quick lookup, a linked issue, a notification)
+    /// leaves the row selected, and the inspector then shows what the user is looking at. The
+    /// active tab is used rather than the loaded detail, which still holds the issue before
+    /// while the next one loads.
     fn on_open_in_hierarchy(
         &mut self,
         _: &OpenInHierarchy,
@@ -5136,12 +5154,21 @@ impl WorkspaceView {
             self.active_view,
             ActiveView::Releases(_) | ActiveView::Hierarchy(_)
         );
-        let issue = self
-            .selected_index
-            .filter(|_| in_list)
-            .and_then(|pos| self.filtered_issue(pos))
-            .or(self.active_detail.as_ref().map(|detail| &detail.issue))
-            .map(|issue| (issue.project_key.clone(), issue.key.clone()));
+        let issue = match &self.active_tab_key {
+            Some(key) => self
+                .active_detail
+                .as_ref()
+                .map(|detail| &detail.issue)
+                .filter(|issue| &issue.key == key)
+                .map(|issue| issue.project_key.clone())
+                .or_else(|| key.project_key())
+                .map(|project| (project, key.clone())),
+            None => self
+                .selected_index
+                .filter(|_| in_list)
+                .and_then(|pos| self.filtered_issue(pos))
+                .map(|issue| (issue.project_key.clone(), issue.key.clone())),
+        };
         if let Some((project, key)) = issue {
             self.open_hierarchy(project, Some(key), window, cx);
         }
@@ -10737,6 +10764,11 @@ impl Render for WorkspaceView {
                         cx.notify();
                     },
                     |this, _, cx| {
+                        this.hierarchy_state.expand_other_project =
+                            !this.hierarchy_state.expand_other_project;
+                        cx.notify();
+                    },
+                    |this, _, cx| {
                         this.hierarchy_state.expand_all();
                         cx.notify();
                     },
@@ -10809,6 +10841,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
             .on_action(cx.listener(Self::on_focus_projects))
+            .on_action(cx.listener(Self::on_next_new_issue_field))
+            .on_action(cx.listener(Self::on_prev_new_issue_field))
+            .on_action(cx.listener(Self::on_next_new_issue_choice))
+            .on_action(cx.listener(Self::on_prev_new_issue_choice))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_next_link_relation))
             .on_action(cx.listener(Self::on_prev_link_relation))
@@ -13584,6 +13620,93 @@ mod tests {
         });
     }
 
+    /// The New issue form's summary, description and labels as typed.
+    fn new_issue_texts(demo: &mut DemoWorkspace) -> (String, String, String) {
+        let mut texts = Default::default();
+        demo.update_in(|view, _, cx| {
+            let form = view.new_issue.as_ref().expect("form open");
+            texts = (
+                form.summary_input.read(cx).value().to_string(),
+                form.description_input.read(cx).value().to_string(),
+                form.labels_input.read(cx).value().to_string(),
+            );
+        });
+        texts
+    }
+
+    /// Tab moves from the summary to the description and labels, and round again; Shift+Tab
+    /// goes back. Tab in the description moves on rather than typing a tab (#107).
+    #[gpui::test]
+    fn tab_moves_through_the_new_issue_form(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        demo.cx.simulate_input("Title");
+        demo.press("tab");
+        demo.cx.simulate_input("Steps");
+        demo.press("tab");
+        demo.cx.simulate_input("ui");
+        demo.press("tab");
+        demo.cx.simulate_input("!");
+        demo.press("shift-tab");
+        demo.cx.simulate_input(" web");
+        assert_eq!(
+            new_issue_texts(&mut demo),
+            ("Title!".to_owned(), "Steps".to_owned(), "ui web".to_owned())
+        );
+    }
+
+    /// An extra required choice field takes focus with Tab, and Left and Right choose among
+    /// its values, so an issue of any type can be created from the keyboard (#107).
+    #[gpui::test]
+    fn a_choice_field_is_set_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        let team = FieldMeta {
+            allowed_options: vec![
+                AllowedValue {
+                    id: "7".into(),
+                    name: "Platform".into(),
+                },
+                AllowedValue {
+                    id: "8".into(),
+                    name: "Security".into(),
+                },
+            ],
+            ..required_field("customfield_10020", "Team", "option")
+        };
+        demo.update_in(|view, window, cx| {
+            view.apply_new_issue_fields(Ok(vec![team]), window, cx);
+        });
+        demo.cx.run_until_parked();
+        let chosen = |demo: &mut DemoWorkspace| {
+            demo.read(|view| {
+                view.new_issue
+                    .as_ref()
+                    .and_then(|f| f.choices.get("customfield_10020").cloned())
+            })
+        };
+        demo.press("right");
+        assert_eq!(
+            chosen(&mut demo),
+            None,
+            "Right in the summary chooses nothing"
+        );
+        demo.press("tab tab");
+        demo.press("right");
+        assert_eq!(chosen(&mut demo).as_deref(), Some("7"));
+        demo.press("right");
+        assert_eq!(chosen(&mut demo).as_deref(), Some("8"));
+        demo.press("left");
+        assert_eq!(chosen(&mut demo).as_deref(), Some("7"));
+        demo.press("tab");
+        demo.cx.simulate_input("Back");
+        assert_eq!(new_issue_texts(&mut demo).0, "Back", "round to the summary");
+    }
+
     fn type_new_issue_summary(demo: &mut DemoWorkspace, text: &str) {
         focus_input(demo, |view| {
             view.new_issue
@@ -14849,6 +14972,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_in_hierarchy_without_an_epic_draws_no_other_epic(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_in_tab_and_wait(&mut demo, "ARCH-118");
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.cx.run_until_parked();
+
+        let epics: Vec<IssueKey> = demo.read(|view| {
+            view.hierarchy_state
+                .epics()
+                .iter()
+                .map(|epic| epic.key.clone())
+                .collect()
+        });
+        assert!(!epics.is_empty(), "the demo project has epics");
+        for epic in epics {
+            assert!(
+                !rendered(&mut demo, format!("g-epic-{epic}").leak()),
+                "the graph should not draw {epic}, which ARCH-118 is not under"
+            );
+        }
+        assert!(
+            rendered(&mut demo, "hierarchy-graph-note"),
+            "the graph pane should say why no epic is drawn"
+        );
+        assert!(
+            rendered(&mut demo, "hierarchy-open-tab"),
+            "the revealed issue's panel, with Open in tab, is still shown"
+        );
+    }
+
+    #[gpui::test]
     fn open_in_hierarchy_scrolls_the_tree_to_the_issue(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
@@ -15854,8 +16011,18 @@ mod tests {
     fn open_in_hierarchy_reveals_the_selected_issue(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
+        // Selecting a row opens its issue, so the list and the inspector agree.
         let pos = list_position(&mut demo, "ARCH-131");
-        demo.update(|view| view.selected_index = Some(pos));
+        update_and_redraw(&mut demo, |view| {
+            view.list_scroll
+                .scroll_to_item(pos, gpui::ScrollStrategy::Center)
+        });
+        click(&mut demo, "issue-row-ARCH-131".to_owned());
+        wait_until_idle(&mut demo, "the clicked row's issue to load");
+        assert_eq!(
+            demo.read(|view| (view.selected_index, view.active_tab_key.clone())),
+            (Some(pos), Some(IssueKey::new("ARCH-131")))
+        );
 
         demo.cx.dispatch_action(OpenInHierarchy);
         wait_for_hierarchy(&mut demo, "ARCH");
@@ -15863,6 +16030,85 @@ mod tests {
         assert_eq!(
             demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
             Some(IssueKey::new("ARCH-131"))
+        );
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_reveals_an_issue_opened_while_it_still_loads(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let shown = demo.read(|view| view.active_detail.as_ref().map(|d| d.issue.key.clone()));
+        assert_ne!(shown, Some(IssueKey::new("ARCH-118")));
+
+        // Before the new issue's detail arrives, the inspector still holds the one before.
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(IssueKey::new("ARCH-118"), None, window, cx);
+            view.on_open_in_hierarchy(&OpenInHierarchy, window, cx);
+        });
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-118"))
+        );
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_with_no_issue_open_reveals_the_selected_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = list_position(&mut demo, "ARCH-131");
+        // As when every tab has been closed and a row is still selected.
+        demo.update(|view| {
+            view.open_tabs.clear();
+            view.active_tab_key = None;
+            view.active_detail = None;
+            view.selected_index = Some(pos);
+        });
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-131"))
+        );
+    }
+
+    /// Opens `key` in a tab, as quick lookup, a linked issue or a notification do, and waits
+    /// until the inspector shows it.
+    fn open_in_tab_and_wait(demo: &mut DemoWorkspace, key: &str) {
+        let opened = IssueKey::new(key);
+        let key = opened.clone();
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(key, None, window, cx));
+        demo.run_until("the issue opened in a tab to load", |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.issue.key == opened)
+        });
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_reveals_the_issue_shown_not_the_list_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = list_position(&mut demo, "ARCH-131");
+        demo.update(|view| view.selected_index = Some(pos));
+        open_in_tab_and_wait(&mut demo, "ARCH-118");
+        assert_eq!(
+            demo.read(|view| view.selected_index),
+            Some(pos),
+            "opening a tab leaves the list row selected"
+        );
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-118"))
         );
     }
 
@@ -22839,6 +23085,79 @@ mod tests {
             }
         });
         server
+    }
+
+    #[gpui::test]
+    fn revealing_an_issue_whose_parent_is_in_another_project_names_that_parent(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &server);
+        demo.runtime.block_on(async {
+            // ALPHA-3's parent, PLAT-5, is in a project whose issues the hierarchy does not load.
+            let issues = serde_json::json!({
+                "issues": [
+                    hierarchy_issue_json("ALPHA-1", "61001", "ALPHA", "Epic", None),
+                    hierarchy_issue_json("ALPHA-2", "61002", "ALPHA", "Story", Some("ALPHA-1")),
+                    hierarchy_issue_json("ALPHA-3", "61003", "ALPHA", "Story", Some("PLAT-5")),
+                ],
+                "isLast": true
+            });
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .and(body_string_contains("ALPHA"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(issues))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ALPHA"),
+                Some(IssueKey::new("ALPHA-3")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        demo.cx.run_until_parked();
+
+        let (selected, toast, error) = demo.read(|view| {
+            (
+                view.hierarchy_state.selected_node_key.clone(),
+                view.toast_banner.clone(),
+                view.error_banner.clone(),
+            )
+        });
+        assert_eq!(selected, Some(IssueKey::new("ALPHA-3")));
+        assert_eq!(error, None);
+        let toast = toast.expect("a status message should say where the issue is");
+        assert!(
+            toast.contains("ALPHA-3")
+                && toast.contains("PLAT-5")
+                && toast.contains("another project"),
+            "{toast}"
+        );
+        assert!(!toast.contains("no epic"), "{toast}");
+        assert!(rendered(&mut demo, "tr-other-project-ALPHA-3"));
+        assert!(!rendered(&mut demo, "tr-orphan-ALPHA-3"));
+        assert!(
+            !rendered(&mut demo, "g-epic-ALPHA-1"),
+            "ALPHA-1 is not ALPHA-3's epic"
+        );
+        assert!(rendered(&mut demo, "hierarchy-graph-note"));
+
+        click(&mut demo, "tr-other-project-toggle".to_owned());
+        assert!(!demo.read(|view| view.hierarchy_state.expand_other_project));
+        assert!(
+            !rendered(&mut demo, "tr-other-project-ALPHA-3"),
+            "its heading closes the group"
+        );
     }
 
     #[gpui::test]
