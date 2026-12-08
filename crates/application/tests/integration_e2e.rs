@@ -163,7 +163,11 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
         base_url: "https://bench.atlassian.net".into(),
         cloud_id: None,
         auth_mode: AuthMode::Demo,
-        cache_config: CacheConfig::default(),
+        // The corpus is cached under this policy, so its descriptions are indexed.
+        cache_config: CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..CacheConfig::default()
+        },
         created_at: Utc::now(),
     };
     storage.blocking_upsert_account_site(&site).expect("site");

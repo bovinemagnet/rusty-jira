@@ -461,7 +461,10 @@ mod tests {
             base_url: "https://example.atlassian.net".into(),
             cloud_id: None,
             auth_mode: AuthMode::Demo,
-            cache_config: CacheConfig::default(),
+            cache_config: CacheConfig {
+                policy: CachePolicy::FullSelectedProjects,
+                ..CacheConfig::default()
+            },
             created_at: Utc::now(),
         };
         storage.blocking_upsert_account_site(&site).expect("site");
