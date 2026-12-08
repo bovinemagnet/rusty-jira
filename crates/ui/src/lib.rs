@@ -6,6 +6,7 @@ pub mod help;
 pub mod hierarchy_view;
 pub mod icons;
 pub mod menus;
+pub mod new_issue;
 pub mod notification_alerts;
 pub mod notification_schedule;
 pub mod pane_layout;

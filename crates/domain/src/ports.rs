@@ -69,6 +69,20 @@ pub trait JiraGateway: Send + Sync {
     ) -> Result<Vec<UserRef>, JiraError>;
     async fn parse_jql(&self, jql: &str) -> Result<JqlParseResult, JiraError>;
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError>;
+    /// The issue types `project`'s issues can be created with.
+    async fn create_issue_types(
+        &self,
+        project: &ProjectKey,
+    ) -> Result<Vec<CreateIssueType>, JiraError>;
+    /// The fields an issue of type `issue_type_id` in `project` can be created with. A field
+    /// Jira fills by default is not reported as required.
+    async fn create_fields(
+        &self,
+        project: &ProjectKey,
+        issue_type_id: &str,
+    ) -> Result<Vec<FieldMeta>, JiraError>;
+    /// Whether the user may create issues in `project` (`CREATE_ISSUES`).
+    async fn can_create_issues(&self, project: &ProjectKey) -> Result<bool, JiraError>;
 }
 
 /// Optional semantic search adapter port (Atlassian Rovo MCP — PRD Section 11).

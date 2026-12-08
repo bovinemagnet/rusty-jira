@@ -463,6 +463,22 @@ mod tests {
         async fn create_issue(&self, _: CreateIssueRequest) -> Result<Issue, JiraError> {
             unimplemented!()
         }
+        async fn create_issue_types(
+            &self,
+            _: &ProjectKey,
+        ) -> Result<Vec<CreateIssueType>, JiraError> {
+            unimplemented!()
+        }
+        async fn create_fields(
+            &self,
+            _: &ProjectKey,
+            _: &str,
+        ) -> Result<Vec<FieldMeta>, JiraError> {
+            unimplemented!()
+        }
+        async fn can_create_issues(&self, _: &ProjectKey) -> Result<bool, JiraError> {
+            unimplemented!()
+        }
     }
 
     fn summary_proposal(site: &str) -> ProposedMutation {

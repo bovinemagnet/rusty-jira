@@ -867,16 +867,101 @@ impl JiraGateway for JiraCloudClient {
         })
     }
 
+    async fn create_issue_types(
+        &self,
+        project: &ProjectKey,
+    ) -> Result<Vec<CreateIssueType>, JiraError> {
+        let path = format!(
+            "issue/createmeta/{}/issuetypes",
+            path_segment(project.as_str())?
+        );
+        let mut types = Vec::new();
+        let mut start = 0;
+        for _ in 0..MAX_CREATE_META_PAGES {
+            let page: CreateMetaTypesPageDto = self
+                .send_read::<(), _>(Method::GET, &path, &create_meta_page(start), None)
+                .await?;
+            let total = page.total;
+            let items: Vec<_> = page
+                .issue_types
+                .into_iter()
+                .chain(page.create_meta_issue_type)
+                .collect();
+            start += items.len();
+            if items.is_empty() {
+                break;
+            }
+            types.extend(items.into_iter().filter_map(CreateMetaTypeDto::into_domain));
+            if total.is_none_or(|t| start >= t as usize) {
+                break;
+            }
+        }
+        Ok(types)
+    }
+
+    async fn create_fields(
+        &self,
+        project: &ProjectKey,
+        issue_type_id: &str,
+    ) -> Result<Vec<FieldMeta>, JiraError> {
+        let path = format!(
+            "issue/createmeta/{}/issuetypes/{}",
+            path_segment(project.as_str())?,
+            path_segment(issue_type_id)?
+        );
+        let mut fields = Vec::new();
+        let mut start = 0;
+        for _ in 0..MAX_CREATE_META_PAGES {
+            let page: CreateMetaFieldsPageDto = self
+                .send_read::<(), _>(Method::GET, &path, &create_meta_page(start), None)
+                .await?;
+            let total = page.total;
+            let items: Vec<_> = page.fields.into_iter().chain(page.results).collect();
+            start += items.len();
+            if items.is_empty() {
+                break;
+            }
+            fields.extend(
+                items
+                    .into_iter()
+                    .filter_map(CreateMetaFieldDto::into_domain),
+            );
+            if total.is_none_or(|t| start >= t as usize) {
+                break;
+            }
+        }
+        Ok(fields)
+    }
+
+    async fn can_create_issues(&self, project: &ProjectKey) -> Result<bool, JiraError> {
+        let query = [
+            ("projectKey", project.as_str().to_owned()),
+            ("permissions", "CREATE_ISSUES".to_owned()),
+        ];
+        let dto: MyPermissionsDto = self
+            .send_read::<(), _>(Method::GET, "mypermissions", &query, None)
+            .await?;
+        Ok(dto
+            .permissions
+            .get("CREATE_ISSUES")
+            .and_then(|p| p.have_permission)
+            .unwrap_or(false))
+    }
+
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError> {
+        // An extra field naming the project or summary would overwrite the one set below.
+        request.check_own_field_keys()?;
         let mut fields = Map::new();
         fields.insert(
             "project".into(),
             json!({ "key": request.project_key.as_str() }),
         );
-        fields.insert(
-            "issuetype".into(),
-            json!({ "name": request.issue_type_name }),
-        );
+        // The metadata's id names the type unambiguously; the name is the fallback.
+        let issue_type = match &request.issue_type_id {
+            Some(id) => json!({ "id": id }),
+            None => json!({ "name": request.issue_type_name }),
+        };
+        fields.insert("issuetype".into(), issue_type);
         fields.insert("summary".into(), Value::String(request.summary));
         if let Some(desc) = request.description_adf {
             fields.insert("description".into(), desc);
@@ -917,6 +1002,11 @@ impl JiraGateway for JiraCloudClient {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                // A type sent by id still needs its name in the issue returned.
+                fields.insert(
+                    "issuetype".into(),
+                    json!({ "id": request.issue_type_id, "name": request.issue_type_name }),
+                );
                 let dto = IssueDto {
                     id,
                     key: key.to_owned(),
@@ -1189,6 +1279,17 @@ fn compute_backoff(err: &JiraError, attempt: u32) -> Option<Duration> {
     let base_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
     let jitter: u64 = rand::rng().random_range(0..=150);
     Some(Duration::from_millis((base_ms + jitter).min(5_000)))
+}
+
+/// The most pages of create metadata read for one project or issue type.
+const MAX_CREATE_META_PAGES: usize = 20;
+
+/// The paging query for create metadata, starting at item `start`.
+fn create_meta_page(start: usize) -> [(&'static str, String); 2] {
+    [
+        ("startAt", start.to_string()),
+        ("maxResults", "50".to_owned()),
+    ]
 }
 
 /// Validates and percent-encodes a dynamic path segment (issue key/id, project key).
@@ -2191,6 +2292,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .create_issue(CreateIssueRequest {
                 project_key: ProjectKey::new("ARCH"),
                 issue_type_name: "Task".into(),
+                issue_type_id: None,
                 summary: "Created".into(),
                 description_adf: None,
                 priority_name: None,
@@ -2247,6 +2349,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         CreateIssueRequest {
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "Task".into(),
+            issue_type_id: None,
             summary: "Created".into(),
             description_adf: None,
             priority_name: None,
@@ -2511,14 +2614,24 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .mount(&server)
             .await;
 
+        let request = CreateIssueRequest {
+            issue_type_name: "Bug".into(),
+            issue_type_id: Some("10004".into()),
+            ..create_request()
+        };
         let created = test_client(&server.uri())
-            .create_issue(create_request())
+            .create_issue(request)
             .await
             .expect("the issue was created even though it could not be re-read");
         assert_eq!(created.key.as_str(), "ARCH-9");
         assert_eq!(created.id.as_str(), "9");
         assert_eq!(created.summary, "Created");
         assert_eq!(created.project_key.as_str(), "ARCH");
+        assert_eq!(created.issue_type.id, "10004");
+        assert_eq!(
+            created.issue_type.name, "Bug",
+            "a type sent by id keeps its name"
+        );
         server.verify().await;
     }
 
@@ -3263,6 +3376,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         let request = CreateIssueRequest {
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "Task".into(),
+            issue_type_id: None,
             summary: "Created".into(),
             description_adf: None,
             priority_name: None,
@@ -3274,6 +3388,203 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .await
             .expect("create ok");
         assert_eq!(created.key.as_str(), "ARCH-9");
+        server.verify().await;
+    }
+
+    /// Create metadata is read a page at a time until Jira has listed every issue type and
+    /// field, whichever name the page gives its list (#107).
+    #[tokio::test]
+    async fn create_metadata_reads_every_page_of_types_and_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0, "maxResults": 2, "total": 3,
+                "issueTypes": [
+                    { "id": "10000", "name": "Epic", "subtask": false, "hierarchyLevel": 1 },
+                    { "id": "10001", "name": "Story", "subtask": false, "hierarchyLevel": 0 }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 2, "maxResults": 2, "total": 3,
+                "createMetaIssueType": [
+                    { "id": "10003", "name": "Sub-task", "subtask": true, "hierarchyLevel": -1 }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes/10001"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0, "maxResults": 2, "total": 3,
+                "fields": [
+                    { "fieldId": "summary", "name": "Summary", "required": true,
+                      "hasDefaultValue": false, "schema": { "type": "string", "system": "summary" } },
+                    { "fieldId": "reporter", "name": "Reporter", "required": true,
+                      "hasDefaultValue": true, "schema": { "type": "user", "system": "reporter" } }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes/10001"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 2, "maxResults": 2, "total": 3,
+                "results": [
+                    { "fieldId": "customfield_10020", "name": "Team", "required": true,
+                      "schema": { "type": "option" },
+                      "allowedValues": [{ "id": "1", "value": "Platform" }] }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server.uri());
+        let types = client
+            .create_issue_types(&ProjectKey::new("ARCH"))
+            .await
+            .expect("issue types");
+        let summary: Vec<_> = types
+            .iter()
+            .map(|t| (t.id.as_str(), t.name.as_str(), t.subtask, t.hierarchy_level))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("10000", "Epic", false, Some(1)),
+                ("10001", "Story", false, Some(0)),
+                ("10003", "Sub-task", true, Some(-1))
+            ]
+        );
+
+        let fields = client
+            .create_fields(&ProjectKey::new("ARCH"), "10001")
+            .await
+            .expect("fields");
+        let required: Vec<_> = fields
+            .iter()
+            .map(|f| (f.key.as_str(), f.required))
+            .collect();
+        assert_eq!(
+            required,
+            [
+                ("summary", true),
+                ("reporter", false),
+                ("customfield_10020", true)
+            ],
+            "a required field Jira fills by default need not be filled in"
+        );
+        assert_eq!(fields[2].allowed_options[0].name, "Platform");
+    }
+
+    /// Whether issues can be created is asked of the project itself.
+    #[tokio::test]
+    async fn create_permission_is_asked_for_the_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .and(query_param("projectKey", "ARCH"))
+            .and(query_param("permissions", "CREATE_ISSUES"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "permissions": { "CREATE_ISSUES": { "havePermission": false } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let allowed = test_client(&server.uri())
+            .can_create_issues(&ProjectKey::new("ARCH"))
+            .await
+            .expect("permission");
+        assert!(!allowed);
+        server.verify().await;
+    }
+
+    /// A new issue names its type by id when the metadata gave one.
+    #[tokio::test]
+    async fn create_issue_names_its_type_by_id_when_known() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(json!({
+                "fields": {
+                    "project": { "key": "ARCH" },
+                    "issuetype": { "id": "10001" },
+                    "summary": "Created"
+                }
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({ "id": "9", "key": "ARCH-9" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-9"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_json("9", "ARCH-9", "Created")),
+            )
+            .mount(&server)
+            .await;
+        let request = CreateIssueRequest {
+            issue_type_id: Some("10001".into()),
+            ..create_request()
+        };
+        test_client(&server.uri())
+            .create_issue(request)
+            .await
+            .expect("create ok");
+        server.verify().await;
+    }
+
+    /// `fields` cannot overwrite the fields a new issue carries itself, such as its summary
+    /// or project, even when the client is called directly; nothing is sent.
+    #[tokio::test]
+    async fn create_issue_refuses_fields_that_overwrite_its_own() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut request = create_request();
+        request
+            .fields
+            .insert("project".into(), json!({ "key": "OTHER" }));
+        let result = test_client(&server.uri()).create_issue(request).await;
+        assert!(
+            matches!(&result, Err(JiraError::Validation { field_errors, .. }) if field_errors.contains_key("project")),
+            "{result:?}"
+        );
+        server.verify().await;
+    }
+
+    /// A create that times out may still have been made, so it is ambiguous, and sent once.
+    #[tokio::test]
+    async fn a_create_that_times_out_is_ambiguous_and_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201).set_delay(Duration::from_secs(2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client_with(&server.uri(), |c| {
+            c.request_timeout = Duration::from_millis(200);
+        });
+        let result = client.create_issue(create_request()).await;
+        assert!(
+            matches!(result, Err(JiraError::AmbiguousMutation(_))),
+            "{result:?}"
+        );
         server.verify().await;
     }
 
@@ -3290,6 +3601,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .create_issue(CreateIssueRequest {
                 project_key: ProjectKey::new("ARCH"),
                 issue_type_name: "Task".into(),
+                issue_type_id: None,
                 summary: "Created".into(),
                 description_adf: None,
                 priority_name: None,

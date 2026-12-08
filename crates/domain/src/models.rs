@@ -462,15 +462,118 @@ pub struct IssueHistory {
     pub complete: bool,
 }
 
+/// An issue type a project's issues can be created with, from Jira's create metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateIssueType {
+    pub id: String,
+    pub name: String,
+    pub subtask: bool,
+    /// The type's level: 1 for epics, 0 for standard issues, -1 for sub-tasks, when known.
+    pub hierarchy_level: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateIssueRequest {
     pub project_key: ProjectKey,
     pub issue_type_name: String,
+    /// The issue type's id from the create metadata, which Jira is sent in preference to the
+    /// name.
+    #[serde(default)]
+    pub issue_type_id: Option<String>,
     pub summary: String,
     pub description_adf: Option<serde_json::Value>,
     pub priority_name: Option<String>,
     pub labels: Vec<String>,
+    /// Further fields by id; each must be on the issue type's create screen.
     pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl CreateIssueRequest {
+    /// The fields the request always sends, or carries in fields of its own, which `fields`
+    /// may not set.
+    const OWN_FIELDS: [&'static str; 6] = [
+        "project",
+        "issuetype",
+        "summary",
+        "description",
+        "priority",
+        "labels",
+    ];
+
+    /// Checks the request against the issue type's create screen, `screen`: `fields` may set
+    /// only fields the screen lists (and none the request carries itself), and every field it
+    /// requires must be filled in. Each problem is reported against its field.
+    pub fn check_fields(&self, screen: &[FieldMeta]) -> Result<(), crate::JiraError> {
+        let mut field_errors = self.own_field_errors();
+        for key in self.fields.keys() {
+            if !screen.iter().any(|f| &f.key == key) {
+                field_errors.insert(
+                    key.clone(),
+                    "Not a field this issue type can be created with".to_owned(),
+                );
+            }
+        }
+        for field in screen.iter().filter(|f| f.required) {
+            let filled = match field.key.as_str() {
+                "project" | "issuetype" => true,
+                "summary" => !self.summary.trim().is_empty(),
+                "description" => self.description_adf.is_some(),
+                "priority" => self.priority_name.is_some(),
+                "labels" => !self.labels.is_empty(),
+                key => self.fields.get(key).is_some_and(has_value),
+            };
+            if !filled {
+                field_errors.insert(field.key.clone(), format!("{} is required", field.name));
+            }
+        }
+        if field_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::JiraError::Validation {
+                message: "The new issue is missing fields, or sets fields it cannot".into(),
+                field_errors,
+            })
+        }
+    }
+}
+
+impl CreateIssueRequest {
+    /// Refuses `fields` that would overwrite a field the request carries itself, such as its
+    /// project or summary, which would skip the checks those fields have.
+    pub fn check_own_field_keys(&self) -> Result<(), crate::JiraError> {
+        let field_errors = self.own_field_errors();
+        if field_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::JiraError::Validation {
+                message: "The new issue sets one of its own fields as an extra field".into(),
+                field_errors,
+            })
+        }
+    }
+
+    fn own_field_errors(&self) -> BTreeMap<String, String> {
+        self.fields
+            .keys()
+            .filter(|key| Self::OWN_FIELDS.contains(&key.as_str()))
+            .map(|key| {
+                (
+                    key.clone(),
+                    "Set by the new issue itself, not as an extra field".to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Whether a field value says anything: not null, blank text or an empty list.
+fn has_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,6 +923,8 @@ pub struct SavedView {
 pub enum DraftKind {
     IssueEdit,
     Comment,
+    /// A new issue not yet created, kept per project.
+    NewIssue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1781,6 +1886,112 @@ mod tests {
         let json = serde_json::to_string(&stored).expect("serialise");
         let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(back, stored);
+    }
+
+    fn create_field(key: &str, required: bool) -> FieldMeta {
+        FieldMeta {
+            key: key.into(),
+            name: key.to_uppercase(),
+            required,
+            schema_type: Some("string".into()),
+            allowed_values: Vec::new(),
+            allowed_options: Vec::new(),
+            schema_system: None,
+            schema_custom: None,
+        }
+    }
+
+    fn create_request() -> CreateIssueRequest {
+        CreateIssueRequest {
+            project_key: ProjectKey::new("ARCH"),
+            issue_type_name: "Bug".into(),
+            issue_type_id: Some("10004".into()),
+            summary: "Login fails".into(),
+            description_adf: None,
+            priority_name: None,
+            labels: Vec::new(),
+            fields: BTreeMap::new(),
+        }
+    }
+
+    /// A new issue may set only fields the issue type's create screen lists, and not the
+    /// fields the request carries itself, so `fields` cannot slip past their checks (#107).
+    #[test]
+    fn a_new_issue_sets_only_fields_its_type_offers() {
+        let screen = [
+            create_field("project", true),
+            create_field("issuetype", true),
+            create_field("summary", true),
+            create_field("customfield_10010", false),
+        ];
+        let mut request = create_request();
+        request
+            .fields
+            .insert("customfield_10010".into(), serde_json::json!("ok"));
+        assert!(request.check_fields(&screen).is_ok());
+
+        request
+            .fields
+            .insert("customfield_99999".into(), serde_json::json!("x"));
+        request
+            .fields
+            .insert("summary".into(), serde_json::json!("sneaked in"));
+        let Err(JiraError::Validation { field_errors, .. }) = request.check_fields(&screen) else {
+            panic!("unknown fields are refused");
+        };
+        assert_eq!(
+            field_errors.keys().collect::<Vec<_>>(),
+            ["customfield_99999", "summary"]
+        );
+    }
+
+    /// Every field the create screen requires must be filled in, each reported by name;
+    /// the project and issue type are always sent.
+    #[test]
+    fn a_new_issue_fills_in_every_required_field() {
+        let screen = [
+            create_field("project", true),
+            create_field("issuetype", true),
+            create_field("summary", true),
+            create_field("description", true),
+            create_field("priority", true),
+            create_field("labels", true),
+            create_field("customfield_10010", true),
+        ];
+        let mut request = create_request();
+        request.summary = "  ".into();
+        let Err(JiraError::Validation { field_errors, .. }) = request.check_fields(&screen) else {
+            panic!("missing required fields are refused");
+        };
+        assert_eq!(
+            field_errors.keys().collect::<Vec<_>>(),
+            [
+                "customfield_10010",
+                "description",
+                "labels",
+                "priority",
+                "summary"
+            ]
+        );
+        assert_eq!(field_errors["summary"], "SUMMARY is required");
+
+        request.summary = "Login fails".into();
+        request.description_adf =
+            Some(serde_json::json!({"type": "doc", "version": 1, "content": []}));
+        request.priority_name = Some("High".into());
+        request.labels = vec!["auth".into()];
+        request
+            .fields
+            .insert("customfield_10010".into(), serde_json::json!({"id": "1"}));
+        assert!(request.check_fields(&screen).is_ok());
+
+        request
+            .fields
+            .insert("customfield_10010".into(), serde_json::json!([]));
+        assert!(
+            request.check_fields(&screen).is_err(),
+            "an empty value is missing"
+        );
     }
 
     /// Desktop alerts start unasked, so off; every kind is on, and alerts show the key and

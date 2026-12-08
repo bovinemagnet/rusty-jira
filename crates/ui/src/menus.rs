@@ -54,6 +54,8 @@ const MENUS: &[(&str, &[Entry])] = &[
     (
         "File",
         &[
+            Item("New issue…", || Box::new(NewIssue)),
+            Separator,
             Item("Connect to Jira…", || Box::new(ConnectToJira)),
             Item("Verify connection", || Box::new(VerifyConnection)),
             Item("Use Demo Workspace", || Box::new(UseDemoWorkspace)),
@@ -125,8 +127,8 @@ const MENUS: &[(&str, &[Entry])] = &[
     ),
 ];
 
-/// Actions no menu offers, with why: the arrow keys and Esc act on whatever has focus, and the
-/// row menu belongs to a row.
+/// Actions no menu offers, with why: the arrow keys and Esc act on whatever has focus, the
+/// row menu belongs to a row, and the New issue form's keys belong to the form.
 #[cfg(test)]
 const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::SelectNextIssue",
@@ -141,6 +143,11 @@ const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::SelectPrevNotification",
     "rusty_jira::OpenSelectedNotification",
     "rusty_jira::ToggleNotificationRead",
+    "rusty_jira::SubmitNewIssue",
+    "rusty_jira::NextNewIssueType",
+    "rusty_jira::PrevNewIssueType",
+    "rusty_jira::NextNewIssuePriority",
+    "rusty_jira::PrevNewIssuePriority",
 ];
 
 /// An item of a menu as shown.
@@ -466,6 +473,8 @@ mod tests {
     #[test]
     fn each_menu_offers_its_commands() {
         let mut file = vec![
+            "New issue…",
+            "-",
             "Connect to Jira…",
             "Verify connection",
             "Use Demo Workspace",

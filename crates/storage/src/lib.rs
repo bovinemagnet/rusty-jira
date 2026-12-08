@@ -2077,6 +2077,7 @@ impl SqliteStorage {
         let kind = match draft.kind {
             DraftKind::IssueEdit => "issue_edit",
             DraftKind::Comment => "comment",
+            DraftKind::NewIssue => "new_issue",
         };
         conn.execute(
             "INSERT INTO drafts
@@ -2121,10 +2122,10 @@ impl SqliteStorage {
                     ],
                     |row| {
                         let kind_str: String = row.get(3)?;
-                        let kind = if kind_str == "comment" {
-                            DraftKind::Comment
-                        } else {
-                            DraftKind::IssueEdit
+                        let kind = match kind_str.as_str() {
+                            "comment" => DraftKind::Comment,
+                            "new_issue" => DraftKind::NewIssue,
+                            _ => DraftKind::IssueEdit,
                         };
                         Ok(Draft {
                             id: DraftId::new(row.get::<_, String>(0)?),

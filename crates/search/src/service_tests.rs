@@ -218,6 +218,15 @@ impl JiraGateway for RecordingGateway {
     async fn create_issue(&self, _req: CreateIssueRequest) -> Result<Issue, JiraError> {
         unused()
     }
+    async fn create_issue_types(&self, _: &ProjectKey) -> Result<Vec<CreateIssueType>, JiraError> {
+        unused()
+    }
+    async fn create_fields(&self, _: &ProjectKey, _: &str) -> Result<Vec<FieldMeta>, JiraError> {
+        unused()
+    }
+    async fn can_create_issues(&self, _: &ProjectKey) -> Result<bool, JiraError> {
+        unused()
+    }
 }
 
 fn as_port(gw: &Arc<RecordingGateway>) -> Arc<dyn JiraGateway> {

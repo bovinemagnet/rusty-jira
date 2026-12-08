@@ -52,6 +52,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
+mod new_issue_dialog;
+use new_issue_dialog::{NewIssueForm, ProjectMenu};
+
 /// How long the assignee picker waits after a keystroke before searching, so typing a name
 /// sends one search rather than one per letter.
 const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -157,6 +160,7 @@ enum ActiveOverlay {
     Settings,
     Help,
     Notifications,
+    NewIssue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +460,17 @@ pub struct WorkspaceView {
     help_scroll: gpui::ScrollHandle,
     row_menu: Option<RowMenu>,
     release_menu: Option<ReleaseMenu>,
+    /// The context menu open on a sidebar project.
+    project_menu: Option<ProjectMenu>,
+    /// The New issue form, while open (#107).
+    new_issue: Option<NewIssueForm>,
+    /// Bumped whenever the New issue form opens or closes, so results for an earlier form are
+    /// dropped.
+    new_issue_generation: Generation,
+    /// The last New issue draft being saved, which reopening the form waits for.
+    new_issue_draft_save: Option<tokio::task::JoinHandle<()>>,
+    /// Whether Jira says the user may create issues in each project asked about this session.
+    create_permission: BTreeMap<ProjectKey, bool>,
     quick_lookup_hits: Vec<Issue>,
     quick_lookup_selected: usize,
     /// Why the last quick lookup failed, shown in the dialog in place of its hits.
@@ -839,6 +854,11 @@ impl WorkspaceView {
             help_scroll: gpui::ScrollHandle::new(),
             row_menu: None,
             release_menu: None,
+            project_menu: None,
+            new_issue: None,
+            new_issue_generation: Generation::default(),
+            new_issue_draft_save: None,
+            create_permission: BTreeMap::new(),
             quick_lookup_hits: Vec::new(),
             quick_lookup_selected: 0,
             quick_lookup_error: None,
@@ -1631,6 +1651,14 @@ impl WorkspaceView {
         self.selected_index = None;
         self.row_menu = None;
         self.release_menu = None;
+        self.project_menu = None;
+        // A form for the site left is dropped unsaved: its draft would land on the next site.
+        self.new_issue = None;
+        self.new_issue_generation.bump();
+        if self.overlay == ActiveOverlay::NewIssue {
+            self.overlay = ActiveOverlay::None;
+        }
+        self.create_permission.clear();
         self.pane_widths = PaneWidths::default();
         self.layout = LayoutSettings::default();
         // The checks belong to the site left; the next site's start once it has loaded. Its
@@ -5606,10 +5634,26 @@ impl WorkspaceView {
                 .to_ascii_uppercase()
                 .to_string();
             let pk_tog = proj.key.clone();
+            let pk_menu = proj.key.clone();
+            let hdr_selector = format!("proj-hdr-{}", proj.key);
+            // A project's header is highlighted while its menu is open.
+            let menu_open = self
+                .project_menu
+                .as_ref()
+                .is_some_and(|menu| menu.project == proj.key);
 
             proj_col = proj_col.child(
                 div()
-                    .id(SharedString::from(format!("proj-hdr-{}", proj.key)))
+                    .id(SharedString::from(hdr_selector.clone()))
+                    .debug_selector(move || hdr_selector.clone())
+                    .when(menu_open, |el| el.bg(pal.bg_selected))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_menu(pk_menu.clone(), event.position, window, cx);
+                        }),
+                    )
                     .h(px(30.0))
                     .px(px(10.0))
                     .rounded(px(6.0))
@@ -10395,6 +10439,19 @@ impl Render for WorkspaceView {
                 window.focus(&this.focus_handle, cx);
             });
         }
+        if self.overlay != ActiveOverlay::None
+            && let Some(project_menu) = self.project_menu.take()
+            && project_menu.menu.focus_handle(cx).is_focused(window)
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+        }
+        // However the New issue form was closed (escape, or another dialog opened over it),
+        // what was typed is kept as its project's draft.
+        if self.overlay != ActiveOverlay::NewIssue && self.new_issue.is_some() {
+            self.keep_new_issue_draft(cx);
+        }
         if (self.overlay != ActiveOverlay::None
             || !matches!(self.active_view, ActiveView::Releases(_)))
             && let Some(release_menu) = self.release_menu.take()
@@ -10584,6 +10641,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_full_resync))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_row_menu))
+            .on_action(cx.listener(Self::on_new_issue))
+            .on_action(cx.listener(Self::on_submit_new_issue))
+            .on_action(cx.listener(Self::on_next_new_issue_type))
+            .on_action(cx.listener(Self::on_prev_new_issue_type))
+            .on_action(cx.listener(Self::on_next_new_issue_priority))
+            .on_action(cx.listener(Self::on_prev_new_issue_priority))
             .on_action(cx.listener(Self::on_open_help))
             .on_action(cx.listener(Self::on_connect_to_jira))
             .on_action(cx.listener(Self::on_verify_connection))
@@ -10640,6 +10703,17 @@ impl Render for WorkspaceView {
                 .with_priority(1),
             );
         }
+        if let Some(project_menu) = &self.project_menu {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(project_menu.position)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(project_menu.menu.clone()),
+                )
+                .with_priority(1),
+            );
+        }
         if let Some(release_menu) = &self.release_menu {
             root = root.child(
                 deferred(
@@ -10668,6 +10742,9 @@ impl Render for WorkspaceView {
             }
             ActiveOverlay::Notifications => {
                 root = root.child(self.render_notifications_overlay(&pal, cx));
+            }
+            ActiveOverlay::NewIssue => {
+                root = root.child(self.render_new_issue_overlay(&pal, cx));
             }
         }
 
@@ -13029,6 +13106,403 @@ mod tests {
                 && view.hierarchy_state.fetched_at.is_some()
                 && view.busy_label.is_none()
         });
+    }
+
+    // ---------------------------------------------------------------------
+    // New issue (#107)
+    // ---------------------------------------------------------------------
+
+    /// Presses the right mouse button on `project`'s header in the sidebar.
+    fn right_click_project(demo: &mut DemoWorkspace, project: &str) {
+        let selector: &'static str = format!("proj-hdr-{project}").leak();
+        let bounds = demo
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} was not rendered"));
+        demo.cx.simulate_mouse_down(
+            bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        demo.cx.run_until_parked();
+    }
+
+    /// The project the New issue form is open for, if it is open.
+    fn new_issue_project(demo: &mut DemoWorkspace) -> Option<ProjectKey> {
+        demo.read(|view| {
+            (view.overlay == ActiveOverlay::NewIssue)
+                .then(|| view.new_issue.as_ref().map(|f| f.project.clone()))
+                .flatten()
+        })
+    }
+
+    /// Waits until the open form has listed its issue types and loaded the chosen type's
+    /// fields.
+    fn wait_for_new_issue_form(demo: &mut DemoWorkspace) {
+        demo.run_until("the New issue form to load", |view| {
+            view.new_issue
+                .as_ref()
+                .is_some_and(|f| matches!(f.types, Some(Ok(_))) && matches!(f.plan, Some(Ok(_))))
+        });
+    }
+
+    fn type_new_issue_summary(demo: &mut DemoWorkspace, text: &str) {
+        focus_input(demo, |view| {
+            view.new_issue
+                .as_ref()
+                .expect("form open")
+                .summary_input
+                .clone()
+        });
+        demo.cx.simulate_input(text);
+        demo.cx.run_until_parked();
+    }
+
+    fn new_issue_summary_text(demo: &mut DemoWorkspace) -> String {
+        input_text(demo, |view| {
+            view.new_issue
+                .as_ref()
+                .expect("form open")
+                .summary_input
+                .clone()
+        })
+    }
+
+    /// Right-clicking a project offers New issue…, which opens the form for that project,
+    /// offering its types but sub-tasks and choosing a standard type first.
+    #[gpui::test]
+    fn right_clicking_a_project_offers_a_new_issue_for_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        right_click_project(&mut demo, "PLAT");
+        assert_eq!(
+            demo.read(|view| view.project_menu.as_ref().map(|m| m.project.clone())),
+            Some(ProjectKey::new("PLAT"))
+        );
+
+        demo.press("down enter");
+        assert_eq!(new_issue_project(&mut demo), Some(ProjectKey::new("PLAT")));
+        assert!(
+            demo.read(|view| view.project_menu.is_none()),
+            "the menu closes"
+        );
+        wait_for_new_issue_form(&mut demo);
+        let (offered, chosen) = demo.read(|view| {
+            let form = view.new_issue.as_ref().expect("form");
+            let offered: Vec<String> = match &form.types {
+                Some(Ok(types)) => types.iter().map(|t| t.name.clone()).collect(),
+                _ => Vec::new(),
+            };
+            (offered, form.type_id.clone())
+        });
+        assert_eq!(offered, ["Epic", "Story", "Task", "Bug"]);
+        assert_eq!(chosen.as_deref(), Some("story"));
+        assert!(rendered(&mut demo, "new-issue-dialog"));
+    }
+
+    /// The New issue shortcut opens the form for the project on screen, with focus in the
+    /// summary.
+    #[gpui::test]
+    fn the_new_issue_shortcut_opens_the_form_for_the_current_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.select_project(ProjectKey::new("INT"), ProjectPreset::All, window, cx);
+        });
+        demo.press("secondary-n");
+        assert_eq!(new_issue_project(&mut demo), Some(ProjectKey::new("INT")));
+        wait_for_new_issue_form(&mut demo);
+        let summary =
+            demo.read(|view| view.new_issue.as_ref().expect("form").summary_input.clone());
+        let focused = demo
+            .cx
+            .update(|window, cx| summary.focus_handle(cx).is_focused(window));
+        assert!(focused, "typing goes into the summary");
+    }
+
+    /// A bug needs a priority: submitting without one names it against the field and creates
+    /// nothing. With one, the issue is created, opens in a tab and is listed in its project.
+    #[gpui::test]
+    fn a_new_bug_needs_a_priority_then_opens_in_a_tab(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.select_project(ProjectKey::new("ARCH"), ProjectPreset::All, window, cx);
+        });
+        demo.run_until("ARCH to list", |view| view.busy_label.is_none());
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        click(&mut demo, "new-issue-type-bug".into());
+        wait_for_new_issue_form(&mut demo);
+        type_new_issue_summary(&mut demo, "Synthetic login failure");
+
+        demo.press("secondary-enter");
+        demo.run_until("the missing priority to be named", |view| {
+            view.new_issue
+                .as_ref()
+                .is_some_and(|f| !f.submitting && f.field_errors.contains_key("priority"))
+        });
+        assert!(rendered(&mut demo, "new-issue-field-error-priority"));
+
+        click(&mut demo, "new-issue-priority-High".into());
+        demo.press("secondary-enter");
+        demo.run_until("the new issue to open", |view| {
+            view.overlay == ActiveOverlay::None
+                && view
+                    .open_tabs
+                    .iter()
+                    .any(|t| t.summary == "Synthetic login failure")
+        });
+        let key = demo
+            .read(|view| view.active_tab_key.clone())
+            .expect("a tab");
+        assert!(key.as_str().starts_with("ARCH-"), "{key}");
+        demo.run_until("ARCH to list the new issue", |view| {
+            view.busy_label.is_none() && view.issues.iter().any(|i| i.key == key)
+        });
+        assert!(demo.read(|view| view.new_issue.is_none()));
+    }
+
+    /// The type and priority can be chosen from the keyboard while typing the summary, so an
+    /// issue can be created without the mouse.
+    #[gpui::test]
+    fn the_type_and_priority_can_be_chosen_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        let type_id = |demo: &mut DemoWorkspace| {
+            demo.read(|view| view.new_issue.as_ref().and_then(|f| f.type_id.clone()))
+        };
+        assert_eq!(type_id(&mut demo).as_deref(), Some("story"));
+        demo.press("secondary-alt-down secondary-alt-down");
+        assert_eq!(type_id(&mut demo).as_deref(), Some("bug"));
+        demo.press("secondary-alt-up");
+        assert_eq!(type_id(&mut demo).as_deref(), Some("task"));
+        demo.press("secondary-alt-down");
+        wait_for_new_issue_form(&mut demo);
+
+        let priority = |demo: &mut DemoWorkspace| {
+            demo.read(|view| view.new_issue.as_ref().and_then(|f| f.priority.clone()))
+        };
+        demo.press("secondary-alt-right");
+        assert_eq!(priority(&mut demo).as_deref(), Some("Highest"));
+        demo.press("secondary-alt-right");
+        assert_eq!(priority(&mut demo).as_deref(), Some("High"));
+        demo.press("secondary-alt-left secondary-alt-left");
+        assert_eq!(
+            priority(&mut demo).as_deref(),
+            Some("Lowest"),
+            "it wraps round"
+        );
+
+        type_new_issue_summary(&mut demo, "Made from the keyboard");
+        demo.press("secondary-enter");
+        demo.run_until("the new issue to open", |view| {
+            view.open_tabs
+                .iter()
+                .any(|t| t.summary == "Made from the keyboard")
+        });
+    }
+
+    /// Escape closes the form and keeps what was typed as the project's draft, which the
+    /// form shows when it is opened again.
+    #[gpui::test]
+    fn escape_keeps_the_new_issue_as_a_draft(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        type_new_issue_summary(&mut demo, "Half typed");
+        demo.press("escape");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        demo.run_until("the draft to be restored", |view| {
+            view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
+        });
+        assert_eq!(new_issue_summary_text(&mut demo), "Half typed");
+    }
+
+    /// A stored draft for the open form's site and session, as the form would have kept it.
+    fn store_new_issue_draft(demo: &mut DemoWorkspace, request: &CreateIssueRequest) {
+        let (service, session, site) = demo.read(|view| {
+            let c = view.connection.as_ref().expect("connected");
+            (view.service.clone(), c.session, c.site.site_id.clone())
+        });
+        demo.runtime
+            .block_on(service.save_new_issue_draft(session, &site, request))
+            .expect("draft stored");
+    }
+
+    /// The project's stored draft, once the form's last save has finished.
+    fn stored_new_issue_draft(
+        demo: &mut DemoWorkspace,
+        project: &str,
+    ) -> Option<CreateIssueRequest> {
+        demo.run_until("the draft save to finish", |view| {
+            view.new_issue_draft_save
+                .as_ref()
+                .is_none_or(|h| h.is_finished())
+        });
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.new_issue_draft(&ProjectKey::new(project)))
+            .expect("draft read")
+    }
+
+    fn bug_draft(project: &str) -> CreateIssueRequest {
+        CreateIssueRequest {
+            project_key: ProjectKey::new(project),
+            issue_type_name: "Bug".into(),
+            issue_type_id: Some("bug".into()),
+            summary: "Stored summary".into(),
+            description_adf: None,
+            priority_name: Some("High".into()),
+            labels: vec!["auth".into()],
+            fields: BTreeMap::new(),
+        }
+    }
+
+    /// The draft shows at once, without waiting for Jira, and closing the form while Jira
+    /// has not answered keeps it.
+    #[gpui::test]
+    fn the_draft_shows_while_jira_is_still_answering(cx: &mut TestAppContext) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (mut demo, jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let jira = jira.expect("the saved site's Jira");
+        wait_for_live_site(&mut demo);
+        demo.runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "issueTypes": [], "total": 0 }))
+                        .set_delay(Duration::from_secs(3)),
+                )
+                .mount(&jira.server)
+                .await;
+        });
+        let mut stored = bug_draft("ARCH");
+        stored.issue_type_id = Some("10004".into());
+        store_new_issue_draft(&mut demo, &stored);
+
+        demo.press("secondary-n");
+        demo.run_until("the draft to show", |view| {
+            view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
+        });
+        assert!(
+            demo.read(|view| view.new_issue.as_ref().is_some_and(|f| f.types.is_none())),
+            "the draft did not wait for Jira's issue types"
+        );
+        assert_eq!(new_issue_summary_text(&mut demo), "Stored summary");
+        demo.press("escape");
+        assert_eq!(stored_new_issue_draft(&mut demo, "ARCH"), Some(stored));
+    }
+
+    /// Text typed before the draft arrives is kept; the draft fills only what is empty.
+    #[gpui::test]
+    fn a_late_draft_does_not_overwrite_what_was_typed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        type_new_issue_summary(&mut demo, "Typed now");
+        demo.update_in(|view, window, cx| {
+            view.apply_new_issue_draft(Ok(Some(bug_draft("ARCH"))), window, cx);
+        });
+        assert_eq!(new_issue_summary_text(&mut demo), "Typed now");
+        let labels = input_text(&mut demo, |view| {
+            view.new_issue.as_ref().expect("form").labels_input.clone()
+        });
+        assert_eq!(labels, "auth", "an empty field takes the draft's value");
+    }
+
+    /// Offline, the type's fields never load; closing the form keeps the draft's type,
+    /// priority and labels all the same.
+    #[gpui::test]
+    fn an_offline_draft_keeps_its_type_priority_and_labels(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let stored = bug_draft("ARCH");
+        store_new_issue_draft(&mut demo, &stored);
+        go_offline(&mut demo);
+        demo.update(|view| {
+            if let Some(c) = view.connection.as_mut() {
+                c.offline = true;
+            }
+        });
+        demo.update_in(|view, window, cx| {
+            view.open_new_issue(ProjectKey::new("ARCH"), window, cx);
+        });
+        demo.run_until("the draft to show", |view| {
+            view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
+        });
+        demo.press("escape");
+        assert_eq!(stored_new_issue_draft(&mut demo, "ARCH"), Some(stored));
+    }
+
+    /// Offline, the form says why nothing can be created and offers no Create button.
+    #[gpui::test]
+    fn offline_a_new_issue_says_why_it_cannot_be_created(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        go_offline(&mut demo);
+        demo.update(|view| {
+            if let Some(c) = view.connection.as_mut() {
+                c.offline = true;
+            }
+        });
+        demo.press("secondary-n");
+        assert!(new_issue_project(&mut demo).is_some());
+        assert!(rendered(&mut demo, "new-issue-offline"));
+        assert!(!rendered(&mut demo, "new-issue-submit"));
+    }
+
+    /// Without permission to create issues in a project, the form says so and offers no
+    /// Create button, and the project's menu then names the reason.
+    #[gpui::test]
+    fn without_permission_a_new_issue_says_why(cx: &mut TestAppContext) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (mut demo, jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let jira = jira.expect("the saved site's Jira");
+        wait_for_live_site(&mut demo);
+        demo.runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/mypermissions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "permissions": { "CREATE_ISSUES": { "havePermission": false } }
+                })))
+                .mount(&jira.server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "issueTypes": [], "total": 0
+                })))
+                .mount(&jira.server)
+                .await;
+        });
+        demo.press("secondary-n");
+        assert_eq!(new_issue_project(&mut demo), Some(ProjectKey::new("ARCH")));
+        demo.run_until("the permission to be known", |view| {
+            view.create_permission.get(&ProjectKey::new("ARCH")) == Some(&false)
+        });
+        assert!(rendered(&mut demo, "new-issue-no-permission"));
+        assert!(!rendered(&mut demo, "new-issue-submit"));
     }
 
     #[gpui::test]
