@@ -29,7 +29,7 @@ use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, DismissEvent, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement, PromptButton,
     PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, anchored, deferred, div, px, uniform_list,
+    UniformListScrollHandle, Window, anchored, canvas, deferred, div, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{
@@ -46,7 +46,9 @@ use rusty_jira_application::{
 };
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle as TokioHandle;
@@ -55,6 +57,7 @@ use tokio::task::AbortHandle;
 mod hierarchy_menu;
 mod link_issue_dialog;
 mod new_issue_dialog;
+mod sidebar_projects;
 use hierarchy_menu::HierarchyMenu;
 use link_issue_dialog::LinkIssueForm;
 use new_issue_dialog::{NewIssueForm, ProjectMenu};
@@ -467,6 +470,12 @@ pub struct WorkspaceView {
     release_menu: Option<ReleaseMenu>,
     /// The context menu open on a sidebar project.
     project_menu: Option<ProjectMenu>,
+    /// Focus for the sidebar's projects, given by [`FocusProjects`].
+    projects_focus: FocusHandle,
+    /// The project highlighted while the sidebar's projects have focus.
+    project_cursor: Option<ProjectKey>,
+    /// Where each project's name was last drawn, for a menu opened from the keyboard.
+    project_header_bounds: Rc<RefCell<HashMap<ProjectKey, gpui::Bounds<gpui::Pixels>>>>,
     /// The context menu open on a Hierarchy node, if any.
     hierarchy_menu: Option<HierarchyMenu>,
     /// Issues created in the project whose hierarchy is shown that Jira's search has not
@@ -876,6 +885,9 @@ impl WorkspaceView {
             project_menu: None,
             hierarchy_menu: None,
             hierarchy_created: Vec::new(),
+            projects_focus: cx.focus_handle(),
+            project_cursor: None,
+            project_header_bounds: Rc::new(RefCell::new(HashMap::new())),
             link_issue: None,
             link_generation: Generation::default(),
             link_permission: BTreeMap::new(),
@@ -4062,6 +4074,10 @@ impl WorkspaceView {
     /// Opens the selected row's context menu from the keyboard, just below the row, or on
     /// Hierarchy, the selected node's.
     fn on_open_row_menu(&mut self, _: &OpenRowMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects_have_focus(window) {
+            self.open_project_menu_at_cursor(window, cx);
+            return;
+        }
         if self.overlay != ActiveOverlay::None
             || matches!(self.active_view, ActiveView::Releases(_))
         {
@@ -4195,6 +4211,10 @@ impl WorkspaceView {
     }
 
     fn on_select_next(&mut self, _: &SelectNextIssue, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects_have_focus(window) {
+            self.step_project_cursor(true, cx);
+            return;
+        }
         if self.overlay == ActiveOverlay::LinkIssue {
             self.step_link_hit(true, cx);
             return;
@@ -4231,6 +4251,10 @@ impl WorkspaceView {
     }
 
     fn on_select_prev(&mut self, _: &SelectPrevIssue, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects_have_focus(window) {
+            self.step_project_cursor(false, cx);
+            return;
+        }
         if self.overlay == ActiveOverlay::LinkIssue {
             self.step_link_hit(false, cx);
             return;
@@ -4269,6 +4293,10 @@ impl WorkspaceView {
     ) {
         if self.overlay == ActiveOverlay::QuickLookup {
             self.confirm_quick_lookup_selection(window, cx);
+            return;
+        }
+        if self.projects_have_focus(window) {
+            self.open_project_at_cursor(window, cx);
             return;
         }
         if self.overlay != ActiveOverlay::None || self.inline_input_focused(window, cx) {
@@ -4386,6 +4414,9 @@ impl WorkspaceView {
         // The field passes escape on after handling it; one escape does one thing.
         if self.cancel_focused_inline_edit(window, cx) {
             return;
+        }
+        if self.projects_have_focus(window) {
+            window.focus(self.home_focus(), cx);
         }
         if self.overlay != ActiveOverlay::None {
             // Focus was inside the overlay, which is no longer rendered; without this the
@@ -5587,7 +5618,12 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(
+        &self,
+        pal: &Palette,
+        projects_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono = mono_font(cx);
         let mut sidebar = div()
             .id("workspace-sidebar")
@@ -5658,6 +5694,8 @@ impl WorkspaceView {
 
         // PROJECTS (§2.1: coloured initial tile, name, mono key; expanded shows All, In progress, Open bugs, Releases, Hierarchy)
         let mut proj_col = div()
+            .track_focus(&self.projects_focus)
+            .key_context("ProjectSidebar")
             .flex()
             .flex_col()
             .gap(px(1.0))
@@ -5694,17 +5732,50 @@ impl WorkspaceView {
                 .project_menu
                 .as_ref()
                 .is_some_and(|menu| menu.project == proj.key);
+            // And outlined while the projects have focus and it is the one highlighted.
+            let at_cursor = projects_focused && self.project_cursor.as_ref() == Some(&proj.key);
+            let header_bounds = self.project_header_bounds.clone();
+            let bounds_key = proj.key.clone();
 
             proj_col = proj_col.child(
                 div()
                     .id(SharedString::from(hdr_selector.clone()))
                     .debug_selector(move || hdr_selector.clone())
                     .when(menu_open, |el| el.bg(pal.bg_selected))
+                    .relative()
+                    .border_1()
+                    .border_color(if at_cursor {
+                        pal.accent
+                    } else {
+                        gpui::Rgba {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }
+                    })
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                header_bounds.borrow_mut().insert(bounds_key, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_project_menu(pk_menu.clone(), event.position, window, cx);
+                            let workspace_focus = this.focus_handle.clone();
+                            this.open_project_menu(
+                                pk_menu.clone(),
+                                event.position,
+                                workspace_focus,
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .h(px(30.0))
@@ -10561,7 +10632,7 @@ impl Render for WorkspaceView {
 
         let fitted = self.fitted_panes(f32::from(window.viewport_size().width));
         let sidebar = fitted.sidebar.map(|width| {
-            let content = self.render_sidebar(&pal, cx);
+            let content = self.render_sidebar(&pal, self.projects_have_focus(window), cx);
             self.resizable_pane(Pane::Sidebar, width, HandleEdge::Trailing, content, cx)
         });
         let left_nav = div()
@@ -10712,6 +10783,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_row_menu))
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
+            .on_action(cx.listener(Self::on_focus_projects))
             .on_action(cx.listener(Self::on_next_link_relation))
             .on_action(cx.listener(Self::on_prev_link_relation))
             .on_action(cx.listener(Self::on_submit_link))
@@ -14305,6 +14377,101 @@ mod tests {
             demo.read(|view| view.toast_banner.clone()).as_deref(),
             Some("ARCH-131 is blocked by ARCH-118")
         );
+    }
+
+    fn projects_focused(demo: &mut DemoWorkspace) -> bool {
+        let mut focused = false;
+        demo.update_in(|view, window, _| {
+            focused = view.projects_focus.is_focused(window);
+        });
+        focused
+    }
+
+    fn project_cursor(demo: &mut DemoWorkspace) -> Option<ProjectKey> {
+        demo.read(|view| view.project_cursor.clone())
+    }
+
+    /// Ctrl/Cmd+Shift+E puts focus on the sidebar's projects, at the project on screen, and
+    /// Shift+F10 opens that project's menu, whose New issue… opens the form (#107). The Menu
+    /// key opens it too, and closing it gives focus back to the projects.
+    #[gpui::test]
+    fn the_keyboard_reaches_a_projects_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-shift-e");
+        assert!(projects_focused(&mut demo));
+        assert_eq!(project_cursor(&mut demo), Some(ProjectKey::new("ARCH")));
+        demo.press("menu");
+        assert_eq!(
+            demo.read(|view| view.project_menu.as_ref().map(|m| m.project.clone())),
+            Some(ProjectKey::new("ARCH"))
+        );
+        let header = demo
+            .cx
+            .debug_bounds("proj-hdr-ARCH")
+            .expect("the project's name is drawn");
+        let at = demo.read(|view| view.project_menu.as_ref().map(|m| m.position));
+        let below = at.map(|p| (p.y - header.bottom()).abs());
+        // Measured inside the name's 1 px focus border.
+        assert!(below.is_some_and(|gap| gap <= px(1.0)), "just below its name: {at:?}");
+        demo.press("escape");
+        assert!(demo.read(|view| view.project_menu.is_none()));
+        assert!(projects_focused(&mut demo), "focus is back on the projects");
+        demo.press("shift-f10");
+        demo.press("down enter");
+        assert_eq!(new_issue_project(&mut demo), Some(ProjectKey::new("ARCH")));
+    }
+
+    /// On the projects, Up and Down move between them, Enter opens the one highlighted and
+    /// gives focus to its issues, and Esc gives focus back without opening anything.
+    #[gpui::test]
+    fn arrows_move_between_projects_and_enter_opens_one(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let projects: Vec<ProjectKey> =
+            demo.read(|view| view.projects.iter().map(|p| p.key.clone()).collect());
+        assert!(projects.len() >= 2, "{projects:?}");
+        demo.press("secondary-shift-e");
+        demo.press("up");
+        assert_eq!(
+            project_cursor(&mut demo),
+            Some(projects[0].clone()),
+            "stays at the top"
+        );
+        demo.press("down");
+        assert_eq!(project_cursor(&mut demo), Some(projects[1].clone()));
+        demo.press("escape");
+        assert!(!projects_focused(&mut demo));
+        assert!(
+            matches!(demo.read(|view| view.active_view.clone()), ActiveView::Project { key, .. } if key == projects[0]),
+            "Esc opened nothing"
+        );
+
+        demo.press("secondary-shift-e");
+        demo.press("down enter");
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            matches!(demo.read(|view| view.active_view.clone()), ActiveView::Project { key, preset: ProjectPreset::All } if key == projects[1])
+        );
+        assert!(!projects_focused(&mut demo));
+        demo.update_in(|view, window, _| {
+            assert!(
+                view.focus_handle.is_focused(window),
+                "the issues have focus"
+            );
+        });
+    }
+
+    /// With the sidebar hidden, Ctrl/Cmd+Shift+E shows it before giving the projects focus.
+    #[gpui::test]
+    fn the_projects_key_shows_a_hidden_sidebar(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-b");
+        assert!(demo.read(|view| view.sidebar_collapsed));
+        demo.press("secondary-shift-e");
+        assert!(!demo.read(|view| view.sidebar_collapsed));
+        assert!(projects_focused(&mut demo));
     }
 
     /// A Hierarchy node's menu offers Link issue too, after its other items.
