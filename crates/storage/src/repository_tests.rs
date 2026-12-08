@@ -27,10 +27,11 @@ fn site(acc: &str, site_id: &str) -> AccountSite {
     }
 }
 
-fn tenant(storage: &SqliteStorage, acc: &str, site_id: &str) -> TenantKey {
+async fn tenant(storage: &SqliteStorage, acc: &str, site_id: &str) -> TenantKey {
     let s = site(acc, site_id);
     storage
-        .blocking_upsert_account_site(&s)
+        .upsert_account_site(s.clone())
+        .await
         .expect("register site");
     s.tenant_key()
 }
@@ -96,20 +97,41 @@ fn comment(id: &str, issue_id: &str, text: &str, author: &str, created: &str) ->
 
 const FULL: CachePolicy = CachePolicy::FullSelectedProjects;
 
-fn upsert(storage: &SqliteStorage, t: &TenantKey, issues: &[Issue]) {
+async fn upsert(storage: &SqliteStorage, t: &TenantKey, issues: &[Issue]) {
     storage
-        .blocking_upsert_issues(t, FULL, issues)
+        .upsert_issues(t.clone(), FULL, issues.to_vec())
+        .await
         .expect("upsert issues");
 }
 
-fn hits(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<RawSearchMatch> {
+/// The documents a search for `text` under `filter` finds, through the search the app runs
+/// ([`SqliteStorage::search_page`]), for up to 100 issues.
+async fn search(
+    storage: &SqliteStorage,
+    t: &TenantKey,
+    text: TextMatch,
+    filter: SearchFilter,
+) -> Result<Vec<RawSearchMatch>, JiraError> {
     storage
-        .search_fts(t, expr, &SearchFilter::default(), 100)
-        .expect("fts query")
+        .search_page(t.clone(), text, String::new(), filter, true, 100)
+        .await
+        .map(|page| page.matches)
 }
 
-fn hit_keys(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<String> {
+async fn hits(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<RawSearchMatch> {
+    search(
+        storage,
+        t,
+        TextMatch::Fts(expr.to_owned()),
+        SearchFilter::default(),
+    )
+    .await
+    .expect("fts query")
+}
+
+async fn hit_keys(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<String> {
     let mut keys: Vec<String> = hits(storage, t, expr)
+        .await
         .into_iter()
         .map(|m| m.issue_key.as_str().to_owned())
         .collect();
@@ -118,46 +140,97 @@ fn hit_keys(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<String> {
     keys
 }
 
-/// Verifies the external-content FTS5 index exactly matches `search_documents`.
-fn assert_fts_consistent(storage: &SqliteStorage) {
-    let conn = storage.lock_conn().expect("lock");
-    conn.execute(
-        "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
-        [],
-    )
-    .expect("FTS5 index must match search_documents");
+/// The tenant's cached issue with the Jira ID `id`. The app looks issues up by key, so this
+/// reads the row directly.
+async fn issue_by_id(
+    storage: &SqliteStorage,
+    t: &TenantKey,
+    id: &IssueId,
+) -> Result<Option<Issue>, JiraError> {
+    let (t, id) = (t.clone(), id.clone());
+    storage
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                        description_adf_json, status_id, status_name, status_category,
+                        issue_type_json, priority_json, assignee_json, reporter_json,
+                        labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                        custom_fields_json, links_json, comment_count, capabilities_json,
+                        fix_versions_json
+                 FROM issues
+                 WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+                params![t.account_id.as_str(), t.site_id.as_str(), id.as_str()],
+                row_to_issue,
+            )
+            .optional()
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        })
+        .await
 }
 
-fn count(storage: &SqliteStorage, sql: &str, t: &TenantKey) -> i64 {
-    let conn = storage.lock_conn().expect("lock");
-    conn.query_row(
-        sql,
-        params![t.account_id.as_str(), t.site_id.as_str()],
-        |r| r.get(0),
-    )
-    .expect("count query")
+/// Verifies the external-content FTS5 index exactly matches `search_documents`. Its
+/// `integrity-check` command is a write, so it runs on the writer.
+async fn assert_fts_consistent(storage: &SqliteStorage) {
+    storage
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
+                [],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        })
+        .await
+        .expect("FTS5 index must match search_documents");
 }
 
-fn doc_count(storage: &SqliteStorage, t: &TenantKey) -> i64 {
+async fn count(storage: &SqliteStorage, sql: &str, t: &TenantKey) -> i64 {
+    let (sql, t) = (sql.to_owned(), t.clone());
+    storage
+        .read(move |conn| {
+            conn.query_row(
+                &sql,
+                params![t.account_id.as_str(), t.site_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        })
+        .await
+        .expect("count query")
+}
+
+/// Runs `f` with the writer connection, inside a write's transaction, to inspect the
+/// connection or set up a scenario the repository methods cannot.
+async fn on_writer<T: Send + 'static>(
+    storage: &SqliteStorage,
+    f: impl FnOnce(&Connection) -> T + Send + 'static,
+) -> T {
+    storage
+        .write(move |tx| Ok(f(tx)))
+        .await
+        .expect("the writer runs the job")
+}
+
+async fn doc_count(storage: &SqliteStorage, t: &TenantKey) -> i64 {
     count(
         storage,
         "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2",
         t,
     )
+    .await
 }
 
 // -----------------------------------------------------------------------------
 // Migrations
 // -----------------------------------------------------------------------------
 
-#[test]
-fn reopening_file_database_reapplies_migration_idempotently() {
+#[tokio::test]
+async fn reopening_file_database_reapplies_migration_idempotently() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("nested").join("cache.db");
 
     {
         let storage = SqliteStorage::open_file(&path).expect("first open");
-        let t = tenant(&storage, "acc", "site");
+        let t = tenant(&storage, "acc", "site").await;
         upsert(
             &storage,
             &t,
@@ -168,51 +241,59 @@ fn reopening_file_database_reapplies_migration_idempotently() {
                 "Persisted ticket",
                 Some("body"),
             )],
-        );
+        )
+        .await;
     }
 
     let storage = SqliteStorage::open_file(&path).expect("second open");
     let t = site("acc", "site").tenant_key();
     let found = storage
-        .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+        .await
         .expect("read");
     assert_eq!(
         found.map(|i| i.summary),
         Some("Persisted ticket".to_owned())
     );
-    assert_eq!(hit_keys(&storage, &t, "\"Persisted\""), vec!["ARCH-1"]);
+    assert_eq!(
+        hit_keys(&storage, &t, "\"Persisted\"").await,
+        vec!["ARCH-1"]
+    );
 
-    let conn = storage.lock_conn().expect("lock");
-    let versions: Vec<i64> = conn
-        .prepare("SELECT version FROM schema_migrations")
-        .expect("prepare")
-        .query_map([], |r| r.get(0))
-        .expect("query")
-        .collect::<Result<_, _>>()
-        .expect("rows");
+    let (versions, mode, fk) = on_writer(&storage, |conn| {
+        let versions: Vec<i64> = conn
+            .prepare("SELECT version FROM schema_migrations")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("journal mode");
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .expect("fk pragma");
+        (versions, mode, fk)
+    })
+    .await;
     assert_eq!(versions, vec![1]);
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .expect("journal mode");
     assert_eq!(mode.to_ascii_lowercase(), "wal");
-    let fk: i64 = conn
-        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
-        .expect("fk pragma");
     assert_eq!(fk, 1);
 }
 
-#[test]
-fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
+#[tokio::test]
+async fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     let at = ts("2026-03-01T00:00:00Z");
     {
         let storage = SqliteStorage::open_file(&path).expect("first open");
-        let t = tenant(&storage, "acc", "site");
+        let t = tenant(&storage, "acc", "site").await;
         storage
-            .blocking_upsert_sync_state(
-                &t,
-                &SyncState {
+            .upsert_sync_state(
+                t.clone(),
+                (SyncState {
                     scope: "project:ARCH".into(),
                     watermark: Some(at),
                     last_completed_at: Some(at),
@@ -220,49 +301,57 @@ fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
                     indexed_comments: 0,
                     comments_complete: false,
                     last_error: None,
-                },
+                })
+                .clone(),
             )
+            .await
             .expect("checkpoint");
         // Recreate the table as an older version of the schema had it.
-        storage
-            .lock_conn()
-            .expect("lock")
-            .execute_batch("ALTER TABLE sync_state DROP COLUMN last_reconciled_at")
-            .expect("drop column");
+        on_writer(&storage, |conn| {
+            conn.execute_batch("ALTER TABLE sync_state DROP COLUMN last_reconciled_at")
+                .expect("drop column");
+        })
+        .await;
     }
 
     let storage = SqliteStorage::open_file(&path).expect("second open");
     let t = site("acc", "site").tenant_key();
     assert_eq!(
         storage
-            .blocking_last_reconciled_at(&t, "project:ARCH")
+            .last_reconciled_at(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("read"),
         None
     );
     storage
-        .blocking_record_reconciled_at(&t, "project:ARCH", at)
+        .record_reconciled_at(t.clone(), ("project:ARCH").to_owned(), at)
+        .await
         .expect("record");
     assert_eq!(
         storage
-            .blocking_last_reconciled_at(&t, "project:ARCH")
+            .last_reconciled_at(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("read"),
         Some(at)
     );
 }
 
-#[test]
-fn issues_require_a_registered_tenant() {
+#[tokio::test]
+async fn issues_require_a_registered_tenant() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let unregistered = TenantKey::new("ghost", "nowhere");
-    let result = storage.blocking_upsert_issues(
-        &unregistered,
-        FULL,
-        &[issue("1", "ARCH-1", "ARCH", "Orphan", None)],
-    );
+    let result = storage
+        .upsert_issues(
+            unregistered.clone(),
+            FULL,
+            vec![issue("1", "ARCH-1", "ARCH", "Orphan", None)],
+        )
+        .await;
     assert!(matches!(result, Err(JiraError::Storage(_))));
     assert!(
         storage
-            .blocking_list_issues(&unregistered, None, None, 10, 0)
+            .list_issues(unregistered.clone(), None, None, 10, 0)
+            .await
             .expect("list")
             .is_empty()
     );
@@ -277,8 +366,13 @@ struct Seeded {
     word: &'static str,
 }
 
-fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static str) -> Seeded {
-    let t = tenant(storage, acc, site_id);
+async fn seed_tenant(
+    storage: &SqliteStorage,
+    acc: &str,
+    site_id: &str,
+    word: &'static str,
+) -> Seeded {
+    let t = tenant(storage, acc, site_id).await;
     // Identical IDs and keys across tenants: only the tenant partition differs.
     let mut i = issue(
         "100",
@@ -288,12 +382,12 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
         Some(word),
     );
     i.assignee = Some(user("u-shared", "Shared User"));
-    upsert(storage, &t, std::slice::from_ref(&i));
+    upsert(storage, &t, std::slice::from_ref(&i)).await;
     storage
-        .blocking_upsert_projects(
-            &t,
+        .upsert_projects(
+            t.clone(),
             FULL,
-            &[Project {
+            vec![Project {
                 id: ProjectId::new("p-ARCH"),
                 key: ProjectKey::new("ARCH"),
                 name: format!("{word} project"),
@@ -303,15 +397,16 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
                 is_favourite: false,
             }],
         )
+        .await
         .expect("projects");
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[comment(
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![comment(
                 "c-1",
                 "100",
                 &format!("{word}comment"),
@@ -319,11 +414,12 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
                 "2026-02-02T00:00:00Z",
             )],
         )
+        .await
         .expect("comments");
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &SyncState {
+        .upsert_sync_state(
+            t.clone(),
+            (SyncState {
                 scope: "project:ARCH".into(),
                 watermark: Some(ts("2026-02-03T00:00:00Z")),
                 last_completed_at: Some(ts("2026-02-03T00:00:00Z")),
@@ -331,13 +427,15 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
                 indexed_comments: 1,
                 comments_complete: true,
                 last_error: Some(word.into()),
-            },
+            })
+            .clone(),
         )
+        .await
         .expect("sync state");
     storage
-        .blocking_save_view(
-            &t,
-            &SavedView {
+        .save_view(
+            t.clone(),
+            (SavedView {
                 id: SavedViewId::new("v-1"),
                 name: format!("{word} view"),
                 jql: "project = ARCH".into(),
@@ -345,202 +443,232 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
                 columns: vec!["key".into()],
                 group_by: None,
                 created_at: ts("2026-02-01T00:00:00Z"),
-            },
+            })
+            .clone(),
         )
+        .await
         .expect("view");
     storage
-        .blocking_save_draft(
-            &t,
+        .save_draft(
+            t.clone(),
             FULL,
-            &Draft {
+            (Draft {
                 id: DraftId::new("d-1"),
                 issue_id: i.id.clone(),
                 issue_key: i.key.clone(),
                 kind: DraftKind::Comment,
                 payload_json: format!("{{\"text\":\"{word}\"}}"),
                 updated_at: ts("2026-02-01T00:00:00Z"),
-            },
+            })
+            .clone(),
         )
+        .await
         .expect("draft");
     let prefs = WorkspacePreferences {
         selected_project_key: Some(ProjectKey::new(word)),
         ..WorkspacePreferences::default()
     };
     storage
-        .blocking_save_preferences(&t, &prefs)
+        .save_preferences(t.clone(), prefs.clone())
+        .await
         .expect("prefs");
     storage
-        .blocking_record_recent_issue(&t, FULL, &i)
+        .record_recent_issue(t.clone(), FULL, i.clone())
+        .await
         .expect("recent");
     assert!(
         storage
-            .blocking_toggle_favourite_issue(&t, &i.key)
+            .toggle_favourite_issue(t.clone(), i.key.clone())
+            .await
             .expect("favourite")
     );
     Seeded { tenant: t, word }
 }
 
-fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str]) {
+async fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str]) {
     let t = &s.tenant;
     let key = IssueKey::new("ARCH-1");
     let id = IssueId::new("100");
     let summary = format!("{} summary", s.word);
 
     let by_key = storage
-        .blocking_get_issue_by_key(t, &key)
+        .get_issue_by_key(t.clone(), key.clone())
+        .await
         .expect("by key")
         .expect("present");
     assert_eq!(by_key.summary, summary);
-    let by_id = storage
-        .get_issue_by_id(t, &id)
+    let by_id = issue_by_id(storage, t, &id)
+        .await
         .expect("by id")
         .expect("present");
     assert_eq!(by_id.summary, summary);
     let listed = storage
-        .blocking_list_issues(
-            t,
-            Some(&ProjectKey::new("ARCH")),
-            Some(&UserAccountId::new("u-shared")),
+        .list_issues(
+            t.clone(),
+            Some(ProjectKey::new("ARCH")),
+            Some(UserAccountId::new("u-shared")),
             10,
             0,
         )
+        .await
         .expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].summary, summary);
     let quick = storage
-        .blocking_quick_lookup_issues(t, "ARCH", 10)
+        .quick_lookup_issues(t.clone(), ("ARCH").to_owned(), 10)
+        .await
         .expect("quick");
     assert_eq!(quick.len(), 1);
     assert_eq!(quick[0].summary, summary);
 
-    let projects = storage.blocking_list_projects(t).expect("projects");
+    let projects = storage.list_projects(t.clone()).await.expect("projects");
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].name, format!("{} project", s.word));
 
-    let comments = storage.blocking_list_comments(t, &id).expect("comments");
+    let comments = storage
+        .list_comments(t.clone(), id.clone())
+        .await
+        .expect("comments");
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].author.display_name, s.word);
 
     let state = storage
-        .blocking_get_sync_state(t, "project:ARCH")
+        .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+        .await
         .expect("state")
         .expect("present");
     assert_eq!(state.last_error.as_deref(), Some(s.word));
-    let coverage = storage.blocking_index_coverage(t, FULL).expect("coverage");
+    let coverage = storage
+        .index_coverage(t.clone(), FULL)
+        .await
+        .expect("coverage");
     assert_eq!(coverage.indexed_issues, 1);
     assert_eq!(coverage.indexed_comments, 1);
 
-    let views = storage.blocking_list_saved_views(t).expect("views");
+    let views = storage.list_saved_views(t.clone()).await.expect("views");
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].name, format!("{} view", s.word));
     let drafts = storage
-        .blocking_list_drafts_for_issue(t, &id)
+        .list_drafts_for_issue(t.clone(), id.clone())
+        .await
         .expect("drafts");
     assert_eq!(drafts.len(), 1);
     assert!(drafts[0].payload_json.contains(s.word));
-    let prefs = storage.blocking_load_preferences(t).expect("prefs");
+    let prefs = storage.load_preferences(t.clone()).await.expect("prefs");
     assert_eq!(prefs.selected_project_key, Some(ProjectKey::new(s.word)));
     assert_eq!(
         storage
-            .blocking_list_recent_issues(t, 10)
+            .list_recent_issues(t.clone(), 10)
+            .await
             .expect("recent")
             .len(),
         1
     );
     assert_eq!(
-        storage.blocking_list_favourite_issues(t).expect("favs"),
+        storage
+            .list_favourite_issues(t.clone())
+            .await
+            .expect("favs"),
         vec![key]
     );
 
     assert_eq!(
-        hit_keys(storage, t, &format!("\"{}\"", s.word)),
+        hit_keys(storage, t, &format!("\"{}\"", s.word)).await,
         vec!["ARCH-1"]
     );
     assert_eq!(
-        storage
-            .search_literal(
-                t,
-                &format!("{}comment", s.word),
-                &SearchFilter::default(),
-                10
-            )
-            .expect("literal")
-            .len(),
+        search(
+            storage,
+            t,
+            TextMatch::Literal(format!("{}comment", s.word)),
+            SearchFilter::default()
+        )
+        .await
+        .expect("literal")
+        .len(),
         1
     );
     for other in others {
         assert!(
-            hits(storage, t, &format!("\"{other}\"")).is_empty(),
+            hits(storage, t, &format!("\"{other}\"")).await.is_empty(),
             "{other} leaked"
         );
         assert!(
-            storage
-                .search_literal(t, other, &SearchFilter::default(), 10)
-                .expect("literal")
-                .is_empty(),
+            search(
+                storage,
+                t,
+                TextMatch::Literal(other.to_string()),
+                SearchFilter::default()
+            )
+            .await
+            .expect("literal")
+            .is_empty(),
             "{other} leaked via literal search"
         );
     }
 }
 
-#[test]
-fn every_repository_is_partitioned_by_account_and_site() {
+#[tokio::test]
+async fn every_repository_is_partitioned_by_account_and_site() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha");
-    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
-    let b1 = seed_tenant(&storage, "acc-b", "site-1", "charlie");
+    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha").await;
+    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo").await;
+    let b1 = seed_tenant(&storage, "acc-b", "site-1", "charlie").await;
 
-    assert_sees_only_own_data(&storage, &a1, &["bravo", "charlie"]);
-    assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
-    assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]);
-    assert_fts_consistent(&storage);
+    assert_sees_only_own_data(&storage, &a1, &["bravo", "charlie"]).await;
+    assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]).await;
+    assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]).await;
+    assert_fts_consistent(&storage).await;
 
     // Mutations in one tenant never touch another tenant's identical IDs.
     let evicted = storage
-        .blocking_reconcile_project_membership(
-            &a1.tenant,
-            &ProjectKey::new("ARCH"),
-            &HashSet::new(),
-        )
+        .reconcile_project_membership(a1.tenant.clone(), ProjectKey::new("ARCH"), HashSet::new())
+        .await
         .expect("reconcile");
     assert_eq!(evicted, 1);
     storage
-        .blocking_set_project_favourite(&a1.tenant, &ProjectKey::new("ARCH"), true)
+        .set_project_favourite(a1.tenant.clone(), ProjectKey::new("ARCH"), true)
+        .await
         .expect("favourite project");
     storage
-        .blocking_delete_saved_view(&a1.tenant, &SavedViewId::new("v-1"))
+        .delete_saved_view(a1.tenant.clone(), SavedViewId::new("v-1"))
+        .await
         .expect("delete view");
     storage
-        .blocking_delete_draft(&a1.tenant, &DraftId::new("d-1"))
+        .delete_draft(a1.tenant.clone(), DraftId::new("d-1"))
+        .await
         .expect("delete draft");
     // The eviction took the issue's favourite with it, so toggling adds it back.
     assert!(
         storage
-            .blocking_list_favourite_issues(&a1.tenant)
+            .list_favourite_issues(a1.tenant.clone())
+            .await
             .expect("favourites")
             .is_empty()
     );
     assert!(
         storage
-            .blocking_toggle_favourite_issue(&a1.tenant, &IssueKey::new("ARCH-1"))
+            .toggle_favourite_issue(a1.tenant.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("favourite again")
     );
 
-    assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
-    assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]);
-    assert!(!storage.blocking_list_projects(&a2.tenant).expect("p")[0].is_favourite);
-    assert_fts_consistent(&storage);
+    assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]).await;
+    assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]).await;
+    assert!(!storage.list_projects(a2.tenant.clone()).await.expect("p")[0].is_favourite);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
+#[tokio::test]
+async fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha");
-    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
+    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha").await;
+    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo").await;
     let t = &a1.tenant;
 
     storage
-        .blocking_purge_tenant(t, false)
+        .purge_tenant(t.clone(), false)
+        .await
         .expect("purge cache");
     for table in [
         "issues",
@@ -553,59 +681,66 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
         "recent_issues",
     ] {
         let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1 AND site_id = ?2");
-        assert_eq!(count(&storage, &sql, t), 0, "{table} not purged");
+        assert_eq!(count(&storage, &sql, t).await, 0, "{table} not purged");
     }
-    assert!(hits(&storage, t, "\"alpha\"").is_empty());
-    let coverage = storage.blocking_index_coverage(t, FULL).expect("coverage");
+    assert!(hits(&storage, t, "\"alpha\"").await.is_empty());
+    let coverage = storage
+        .index_coverage(t.clone(), FULL)
+        .await
+        .expect("coverage");
     assert_eq!(coverage.indexed_issues, 0);
     assert!(coverage.last_sync_at.is_none());
     // Without account removal, the site registration, saved views and preferences remain.
     assert_eq!(
-        storage.blocking_list_saved_views(t).expect("views").len(),
+        storage
+            .list_saved_views(t.clone())
+            .await
+            .expect("views")
+            .len(),
         1
     );
     assert_eq!(
         storage
-            .blocking_load_preferences(t)
+            .load_preferences(t.clone())
+            .await
             .expect("prefs")
             .selected_project_key,
         Some(ProjectKey::new("alpha"))
     );
-    assert_eq!(
-        storage.blocking_list_account_sites().expect("sites").len(),
-        2
-    );
-    assert_fts_consistent(&storage);
+    assert_eq!(storage.list_account_sites().await.expect("sites").len(), 2);
+    assert_fts_consistent(&storage).await;
 
     storage
-        .blocking_purge_tenant(t, true)
+        .purge_tenant(t.clone(), true)
+        .await
         .expect("purge account");
     assert!(
         storage
-            .blocking_list_saved_views(t)
+            .list_saved_views(t.clone())
+            .await
             .expect("views")
             .is_empty()
     );
     assert_eq!(
-        storage.blocking_load_preferences(t).expect("prefs"),
+        storage.load_preferences(t.clone()).await.expect("prefs"),
         WorkspacePreferences::default()
     );
-    let sites = storage.blocking_list_account_sites().expect("sites");
+    let sites = storage.list_account_sites().await.expect("sites");
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].tenant_key(), a2.tenant);
 
-    assert_sees_only_own_data(&storage, &a2, &["alpha"]);
-    assert_fts_consistent(&storage);
+    assert_sees_only_own_data(&storage, &a2, &["alpha"]).await;
+    assert_fts_consistent(&storage).await;
 }
 
 // -----------------------------------------------------------------------------
 // Issues and FTS consistency
 // -----------------------------------------------------------------------------
 
-#[test]
-fn repeated_issue_upsert_is_idempotent() {
+#[tokio::test]
+async fn repeated_issue_upsert_is_idempotent() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue(
         "1",
         "ARCH-1",
@@ -614,31 +749,32 @@ fn repeated_issue_upsert_is_idempotent() {
         Some("Relay worker design"),
     );
 
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    let docs_after_first = doc_count(&storage, &t);
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    let docs_after_first = doc_count(&storage, &t).await;
     assert_eq!(
         docs_after_first, 3,
         "key, summary and description documents"
     );
     for _ in 0..3 {
-        upsert(&storage, &t, std::slice::from_ref(&i));
+        upsert(&storage, &t, std::slice::from_ref(&i)).await;
     }
-    assert_eq!(doc_count(&storage, &t), docs_after_first);
+    assert_eq!(doc_count(&storage, &t).await, docs_after_first);
     assert_eq!(
         storage
-            .blocking_list_issues(&t, None, None, 10, 0)
+            .list_issues(t.clone(), None, None, 10, 0)
+            .await
             .expect("list")
             .len(),
         1
     );
-    assert_eq!(hits(&storage, &t, "\"relay\"").len(), 2);
-    assert_fts_consistent(&storage);
+    assert_eq!(hits(&storage, &t, "\"relay\"").await.len(), 2);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn issue_round_trips_all_persisted_fields() {
+#[tokio::test]
+async fn issue_round_trips_all_persisted_fields() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Round trip", Some("Body text"));
     i.assignee = Some(user("u-1", "Alice"));
     i.reporter = Some(user("u-2", "Bob"));
@@ -665,10 +801,10 @@ fn issue_round_trips_all_persisted_fields() {
     i.status.category = StatusCategory::InProgress;
     i.comment_count = 4;
     i.capabilities.can_edit = true;
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
-    let mut back = storage
-        .get_issue_by_id(&t, &i.id)
+    let mut back = issue_by_id(&storage, &t, &i.id)
+        .await
         .expect("read")
         .expect("present");
     // The persisted site comes from the tenant partition, not the DTO.
@@ -677,10 +813,10 @@ fn issue_round_trips_all_persisted_fields() {
     assert_eq!(back, i);
 }
 
-#[test]
-fn issue_updates_replace_stale_index_terms() {
+#[tokio::test]
+async fn issue_updates_replace_stale_index_terms() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue(
         "1",
         "ARCH-1",
@@ -688,57 +824,62 @@ fn issue_updates_replace_stale_index_terms() {
         "Kafka partition skew",
         Some("Rebalance consumers"),
     );
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    assert_eq!(hit_keys(&storage, &t, "\"kafka\""), vec!["ARCH-1"]);
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    assert_eq!(hit_keys(&storage, &t, "\"kafka\"").await, vec!["ARCH-1"]);
 
     i.summary = "Pulsar topic skew".into();
     i.description_adf = Some(AdfDocument::from_plain_text("Tune bookkeepers").into_value());
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    assert!(hits(&storage, &t, "\"kafka\"").is_empty());
-    assert!(hits(&storage, &t, "\"rebalance\"").is_empty());
-    assert_eq!(hit_keys(&storage, &t, "\"pulsar\""), vec!["ARCH-1"]);
-    assert_eq!(hit_keys(&storage, &t, "\"bookkeepers\""), vec!["ARCH-1"]);
-    assert_eq!(doc_count(&storage, &t), 3);
-    assert_fts_consistent(&storage);
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    assert!(hits(&storage, &t, "\"kafka\"").await.is_empty());
+    assert!(hits(&storage, &t, "\"rebalance\"").await.is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"pulsar\"").await, vec!["ARCH-1"]);
+    assert_eq!(
+        hit_keys(&storage, &t, "\"bookkeepers\"").await,
+        vec!["ARCH-1"]
+    );
+    assert_eq!(doc_count(&storage, &t).await, 3);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn moved_issue_is_found_only_by_its_new_key() {
+#[tokio::test]
+async fn moved_issue_is_found_only_by_its_new_key() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
     i.key = IssueKey::new("OPS-7");
     i.project_key = ProjectKey::new("OPS");
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
     assert!(
         storage
-            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("old")
             .is_none()
     );
     assert!(
         storage
-            .blocking_get_issue_by_key(&t, &IssueKey::new("ops-7"))
+            .get_issue_by_key(t.clone(), IssueKey::new("ops-7"))
+            .await
             .expect("new")
             .is_some()
     );
-    assert!(hits(&storage, &t, "\"ARCH-1\"").is_empty());
-    let moved = hits(&storage, &t, "\"moved\"");
+    assert!(hits(&storage, &t, "\"ARCH-1\"").await.is_empty());
+    let moved = hits(&storage, &t, "\"moved\"").await;
     assert!(
         moved
             .iter()
             .all(|m| m.issue_key.as_str() == "OPS-7" && m.project_key.as_str() == "OPS")
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn clearing_description_text_removes_it_from_the_index() {
+#[tokio::test]
+async fn clearing_description_text_removes_it_from_the_index() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue(
         "1",
         "ARCH-1",
@@ -746,27 +887,27 @@ fn clearing_description_text_removes_it_from_the_index() {
         "Summary",
         Some("obsolete rollout plan"),
     );
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    assert_eq!(hit_keys(&storage, &t, "\"obsolete\""), vec!["ARCH-1"]);
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    assert_eq!(hit_keys(&storage, &t, "\"obsolete\"").await, vec!["ARCH-1"]);
 
     i.description_adf = Some(AdfDocument::from_plain_text("").into_value());
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    let stored = storage
-        .get_issue_by_id(&t, &i.id)
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    let stored = issue_by_id(&storage, &t, &i.id)
+        .await
         .expect("read")
         .expect("present");
     assert_eq!(stored.description_adf, i.description_adf);
     assert!(
-        hits(&storage, &t, "\"obsolete\"").is_empty(),
+        hits(&storage, &t, "\"obsolete\"").await.is_empty(),
         "index must not retain text that is no longer in the stored description"
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn description_removed_on_server_is_cleared_from_cache_and_index() {
+#[tokio::test]
+async fn description_removed_on_server_is_cleared_from_cache_and_index() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue(
         "1",
         "ARCH-1",
@@ -774,14 +915,17 @@ fn description_removed_on_server_is_cleared_from_cache_and_index() {
         "Summary",
         Some("withdrawn migration notes"),
     );
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    assert_eq!(hit_keys(&storage, &t, "\"withdrawn\""), vec!["ARCH-1"]);
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    assert_eq!(
+        hit_keys(&storage, &t, "\"withdrawn\"").await,
+        vec!["ARCH-1"]
+    );
 
     // Every full-content fetch requests `description`, so `None` means the server value is null.
     i.description_adf = None;
-    upsert(&storage, &t, std::slice::from_ref(&i));
-    let stored = storage
-        .get_issue_by_id(&t, &i.id)
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
+    let stored = issue_by_id(&storage, &t, &i.id)
+        .await
         .expect("read")
         .expect("present");
     assert!(
@@ -789,27 +933,28 @@ fn description_removed_on_server_is_cleared_from_cache_and_index() {
         "a description cleared on the server must not survive in the cache"
     );
     assert!(
-        hits(&storage, &t, "\"withdrawn\"").is_empty(),
+        hits(&storage, &t, "\"withdrawn\"").await.is_empty(),
         "a cleared description must leave the index"
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn metadata_only_upsert_drops_a_previously_cached_description_and_custom_fields() {
+#[tokio::test]
+async fn metadata_only_upsert_drops_a_previously_cached_description_and_custom_fields() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Summary", Some("retained rollout"));
     i.custom_fields
         .insert("customfield_10010".into(), serde_json::json!({"value": 5}));
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
     // MetadataOnly never keeps issue content, even content cached under a fuller policy.
     storage
-        .blocking_upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .upsert_issues(t.clone(), CachePolicy::MetadataOnly, vec![i.clone()])
+        .await
         .expect("metadata upsert");
-    let stored = storage
-        .get_issue_by_id(&t, &i.id)
+    let stored = issue_by_id(&storage, &t, &i.id)
+        .await
         .expect("read")
         .expect("present");
     assert!(
@@ -820,25 +965,26 @@ fn metadata_only_upsert_drops_a_previously_cached_description_and_custom_fields(
         stored.custom_fields.is_empty(),
         "cached custom fields must not survive a MetadataOnly sync"
     );
-    assert!(hits(&storage, &t, "\"retained\"").is_empty());
-    assert_eq!(hit_keys(&storage, &t, "\"summary\""), vec!["ARCH-1"]);
-    assert_fts_consistent(&storage);
+    assert!(hits(&storage, &t, "\"retained\"").await.is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"summary\"").await, vec!["ARCH-1"]);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn metadata_only_insert_never_stores_custom_fields() {
+#[tokio::test]
+async fn metadata_only_insert_never_stores_custom_fields() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Summary", None);
     i.custom_fields.insert(
         "customfield_10010".into(),
         serde_json::json!("secret estimate"),
     );
     storage
-        .blocking_upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .upsert_issues(t.clone(), CachePolicy::MetadataOnly, vec![i.clone()])
+        .await
         .expect("metadata upsert");
-    let stored = storage
-        .get_issue_by_id(&t, &i.id)
+    let stored = issue_by_id(&storage, &t, &i.id)
+        .await
         .expect("read")
         .expect("present");
     assert!(stored.custom_fields.is_empty());
@@ -847,32 +993,34 @@ fn metadata_only_insert_never_stores_custom_fields() {
             &storage,
             "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2 AND custom_fields_json = '{}'",
             &t,
-        ),
+        ).await,
         1
     );
 }
 
-#[test]
-fn metadata_only_comment_writes_remove_previously_cached_comments() {
+#[tokio::test]
+async fn metadata_only_comment_writes_remove_previously_cached_comments() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue("1", "ARCH-1", "ARCH", "Summary", None);
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     let old = comment("c-1", "1", "stalecomment", "Alice", "2026-02-02T00:00:00Z");
     let other = comment("c-2", "1", "othercomment", "Bob", "2026-02-02T01:00:00Z");
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[old, other.clone()],
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![old, other.clone()],
         )
+        .await
         .expect("full comments");
     assert_eq!(
         storage
-            .blocking_list_comments(&t, &i.id)
+            .list_comments(t.clone(), i.id.clone())
+            .await
             .expect("comments")
             .len(),
         2
@@ -880,60 +1028,64 @@ fn metadata_only_comment_writes_remove_previously_cached_comments() {
 
     // A single comment write under MetadataOnly removes that comment's cached copy.
     storage
-        .blocking_upsert_comment(
-            &t,
+        .upsert_comment(
+            t.clone(),
             CachePolicy::MetadataOnly,
-            &i.key,
-            &i.project_key,
-            &other,
+            i.key.clone(),
+            i.project_key.clone(),
+            other.clone(),
         )
+        .await
         .expect("metadata upsert");
-    assert!(hits(&storage, &t, "\"othercomment\"").is_empty());
+    assert!(hits(&storage, &t, "\"othercomment\"").await.is_empty());
     assert_eq!(
         storage
-            .blocking_list_comments(&t, &i.id)
+            .list_comments(t.clone(), i.id.clone())
+            .await
             .expect("comments")
             .len(),
         1
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 
     // A complete comment scan under MetadataOnly removes everything cached for the issue.
     let fresh = comment("c-3", "1", "freshcomment", "Carol", "2026-02-03T00:00:00Z");
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             CachePolicy::MetadataOnly,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            std::slice::from_ref(&fresh),
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![fresh.clone()],
         )
+        .await
         .expect("metadata replace");
     assert!(
         storage
-            .blocking_list_comments(&t, &i.id)
+            .list_comments(t.clone(), i.id.clone())
+            .await
             .expect("comments")
             .is_empty()
     );
-    assert!(hits(&storage, &t, "\"stalecomment\"").is_empty());
-    assert!(hits(&storage, &t, "\"freshcomment\"").is_empty());
+    assert!(hits(&storage, &t, "\"stalecomment\"").await.is_empty());
+    assert!(hits(&storage, &t, "\"freshcomment\"").await.is_empty());
     assert_eq!(
         count(
             &storage,
             "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2 AND source_type = 'comment'",
             &t,
-        ),
+        ).await,
         0
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn purging_issue_content_keeps_metadata_and_other_tenants() {
+#[tokio::test]
+async fn purging_issue_content_keeps_metadata_and_other_tenants() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha");
-    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo");
+    let a1 = seed_tenant(&storage, "acc-a", "site-1", "alpha").await;
+    let a2 = seed_tenant(&storage, "acc-a", "site-2", "bravo").await;
     for s in [&a1, &a2] {
         let mut i = issue(
             "100",
@@ -945,16 +1097,18 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
         i.assignee = Some(user("u-shared", "Shared User"));
         i.custom_fields
             .insert("customfield_10010".into(), serde_json::json!(s.word));
-        upsert(&storage, &s.tenant, std::slice::from_ref(&i));
+        upsert(&storage, &s.tenant, std::slice::from_ref(&i)).await;
     }
     let t = &a1.tenant;
 
     storage
-        .blocking_purge_issue_content(t)
+        .purge_issue_content(t.clone())
+        .await
         .expect("purge content");
 
     let stored = storage
-        .blocking_get_issue_by_key(t, &IssueKey::new("ARCH-1"))
+        .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+        .await
         .expect("read")
         .expect("issue metadata remains");
     assert!(stored.description_adf.is_none());
@@ -967,12 +1121,17 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
     );
     assert!(
         storage
-            .blocking_list_comments(t, &stored.id)
+            .list_comments(t.clone(), stored.id.clone())
+            .await
             .expect("c")
             .is_empty()
     );
     assert_eq!(
-        storage.blocking_list_projects(t).expect("projects").len(),
+        storage
+            .list_projects(t.clone())
+            .await
+            .expect("projects")
+            .len(),
         1
     );
     assert_eq!(
@@ -980,30 +1139,34 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
             &storage,
             "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2 AND source_type IN ('description', 'comment')",
             t,
-        ),
+        ).await,
         0
     );
-    assert!(hits(&storage, t, "\"alphacomment\"").is_empty());
+    assert!(hits(&storage, t, "\"alphacomment\"").await.is_empty());
     // Key and summary index entries are issue metadata and stay searchable.
-    assert_eq!(hit_keys(&storage, t, "\"summary\""), vec!["ARCH-1"]);
-    assert_eq!(doc_count(&storage, t), 2);
+    assert_eq!(hit_keys(&storage, t, "\"summary\"").await, vec!["ARCH-1"]);
+    assert_eq!(doc_count(&storage, t).await, 2);
 
     // The other tenant keeps its content.
-    assert_sees_only_own_data(&storage, &a2, &["alpha"]);
+    assert_sees_only_own_data(&storage, &a2, &["alpha"]).await;
     let other = storage
-        .blocking_get_issue_by_key(&a2.tenant, &IssueKey::new("ARCH-1"))
+        .get_issue_by_key(a2.tenant.clone(), IssueKey::new("ARCH-1"))
+        .await
         .expect("read")
         .expect("present");
     assert!(other.description_adf.is_some());
     assert_eq!(other.custom_fields.len(), 1);
-    assert_eq!(hit_keys(&storage, &a2.tenant, "\"bravo\""), vec!["ARCH-1"]);
-    assert_fts_consistent(&storage);
+    assert_eq!(
+        hit_keys(&storage, &a2.tenant, "\"bravo\"").await,
+        vec!["ARCH-1"]
+    );
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn metadata_only_policy_stores_neither_description_nor_comments() {
+#[tokio::test]
+async fn metadata_only_policy_stores_neither_description_nor_comments() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue(
         "1",
         "ARCH-1",
@@ -1012,15 +1175,16 @@ fn metadata_only_policy_stores_neither_description_nor_comments() {
         Some("confidential body"),
     );
     storage
-        .blocking_upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .upsert_issues(t.clone(), CachePolicy::MetadataOnly, vec![i.clone()])
+        .await
         .expect("upsert");
-    let stored = storage
-        .get_issue_by_id(&t, &i.id)
+    let stored = issue_by_id(&storage, &t, &i.id)
+        .await
         .expect("read")
         .expect("present");
     assert!(stored.description_adf.is_none());
-    assert!(hits(&storage, &t, "\"confidential\"").is_empty());
-    assert_eq!(hit_keys(&storage, &t, "\"visible\""), vec!["ARCH-1"]);
+    assert!(hits(&storage, &t, "\"confidential\"").await.is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"visible\"").await, vec!["ARCH-1"]);
 
     let c = comment(
         "c-1",
@@ -1030,37 +1194,46 @@ fn metadata_only_policy_stores_neither_description_nor_comments() {
         "2026-02-02T00:00:00Z",
     );
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             CachePolicy::MetadataOnly,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            std::slice::from_ref(&c),
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![c.clone()],
         )
+        .await
         .expect("replace no-op");
     storage
-        .blocking_upsert_comment(&t, CachePolicy::MetadataOnly, &i.key, &i.project_key, &c)
+        .upsert_comment(
+            t.clone(),
+            CachePolicy::MetadataOnly,
+            i.key.clone(),
+            i.project_key.clone(),
+            c.clone(),
+        )
+        .await
         .expect("upsert no-op");
     assert!(
         storage
-            .blocking_list_comments(&t, &i.id)
+            .list_comments(t.clone(), i.id.clone())
+            .await
             .expect("comments")
             .is_empty()
     );
-    assert!(hits(&storage, &t, "\"private\"").is_empty());
+    assert!(hits(&storage, &t, "\"private\"").await.is_empty());
 }
 
-#[test]
-fn disabled_policy_skips_projects_drafts_and_recents() {
+#[tokio::test]
+async fn disabled_policy_skips_projects_drafts_and_recents() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue("1", "ARCH-1", "ARCH", "S", None);
     storage
-        .blocking_upsert_projects(
-            &t,
+        .upsert_projects(
+            t.clone(),
             CachePolicy::Disabled,
-            &[Project {
+            vec![Project {
                 id: ProjectId::new("p"),
                 key: ProjectKey::new("ARCH"),
                 name: "Arch".into(),
@@ -1070,34 +1243,46 @@ fn disabled_policy_skips_projects_drafts_and_recents() {
                 is_favourite: false,
             }],
         )
+        .await
         .expect("projects");
     storage
-        .blocking_save_draft(
-            &t,
+        .save_draft(
+            t.clone(),
             CachePolicy::Disabled,
-            &Draft {
+            (Draft {
                 id: DraftId::new("d"),
                 issue_id: i.id.clone(),
                 issue_key: i.key.clone(),
                 kind: DraftKind::IssueEdit,
                 payload_json: "{}".into(),
                 updated_at: Utc::now(),
-            },
+            })
+            .clone(),
         )
+        .await
         .expect("draft");
     storage
-        .blocking_record_recent_issue(&t, CachePolicy::Disabled, &i)
+        .record_recent_issue(t.clone(), CachePolicy::Disabled, i.clone())
+        .await
         .expect("recent");
-    assert!(storage.blocking_list_projects(&t).expect("p").is_empty());
     assert!(
         storage
-            .blocking_list_drafts_for_issue(&t, &i.id)
+            .list_projects(t.clone())
+            .await
+            .expect("p")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .list_drafts_for_issue(t.clone(), i.id.clone())
+            .await
             .expect("d")
             .is_empty()
     );
     assert!(
         storage
-            .blocking_list_recent_issues(&t, 10)
+            .list_recent_issues(t.clone(), 10)
+            .await
             .expect("r")
             .is_empty()
     );
@@ -1107,10 +1292,10 @@ fn disabled_policy_skips_projects_drafts_and_recents() {
 // Eviction
 // -----------------------------------------------------------------------------
 
-#[test]
-fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
+#[tokio::test]
+async fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let keep = issue("1", "ARCH-1", "ARCH", "Retained ticket", Some("kept body"));
     let gone = issue(
         "2",
@@ -1126,15 +1311,15 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
         "Other project",
         Some("vanished elsewhere"),
     );
-    upsert(&storage, &t, &[keep.clone(), gone.clone(), other.clone()]);
+    upsert(&storage, &t, &[keep.clone(), gone.clone(), other.clone()]).await;
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &gone.id,
-            &gone.key,
-            &gone.project_key,
-            &[comment(
+            gone.id.clone(),
+            gone.key.clone(),
+            gone.project_key.clone(),
+            vec![comment(
                 "c-9",
                 "2",
                 "orphanable remark",
@@ -1142,56 +1327,62 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
                 "2026-02-02T00:00:00Z",
             )],
         )
+        .await
         .expect("comments");
 
     let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
     let evicted = storage
-        .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), live.clone())
+        .await
         .expect("reconcile");
     assert_eq!(evicted, 1);
 
     assert!(
-        storage
-            .get_issue_by_id(&t, &gone.id)
+        issue_by_id(&storage, &t, &gone.id)
+            .await
             .expect("read")
             .is_none()
     );
     assert!(
         storage
-            .blocking_list_comments(&t, &gone.id)
+            .list_comments(t.clone(), gone.id.clone())
+            .await
             .expect("comments")
             .is_empty()
     );
-    assert!(hits(&storage, &t, "\"orphanable\"").is_empty());
-    assert_eq!(hit_keys(&storage, &t, "\"vanished\""), vec!["OPS-1"]);
+    assert!(hits(&storage, &t, "\"orphanable\"").await.is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"vanished\"").await, vec!["OPS-1"]);
     assert!(
-        storage
-            .get_issue_by_id(&t, &keep.id)
+        issue_by_id(&storage, &t, &keep.id)
+            .await
             .expect("read")
             .is_some()
     );
     assert!(
-        storage
-            .get_issue_by_id(&t, &other.id)
+        issue_by_id(&storage, &t, &other.id)
+            .await
             .expect("read")
             .is_some()
     );
-    let docs_for_gone = {
-        let conn = storage.lock_conn().expect("lock");
-        conn.query_row(
-            "SELECT COUNT(*) FROM search_documents WHERE issue_id = '2'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .expect("count")
-    };
+    let docs_for_gone = storage
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM search_documents WHERE issue_id = '2'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))
+        })
+        .await
+        .expect("count");
     assert_eq!(docs_for_gone, 0);
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 
     // A second pass with the same membership is a no-op.
     assert_eq!(
         storage
-            .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+            .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), live.clone())
+            .await
             .expect("reconcile again"),
         0
     );
@@ -1232,10 +1423,11 @@ fn checkpoint(scope: &str) -> SyncState {
     }
 }
 
-fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+async fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     sorted(
         storage
-            .blocking_list_favourite_issues(t)
+            .list_favourite_issues(t.clone())
+            .await
             .expect("favourites")
             .into_iter()
             .map(|k| k.as_str().to_owned())
@@ -1243,10 +1435,11 @@ fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     )
 }
 
-fn recent_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+async fn recent_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     sorted(
         storage
-            .blocking_list_recent_issues(t, 100)
+            .list_recent_issues(t.clone(), 100)
+            .await
             .expect("recents")
             .into_iter()
             .map(|r| r.issue_key.as_str().to_owned())
@@ -1254,54 +1447,60 @@ fn recent_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     )
 }
 
-#[test]
-fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
+#[tokio::test]
+async fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let keep = issue("1", "ARCH-1", "ARCH", "Retained", None);
     let gone = issue("2", "ARCH-2", "ARCH", "Deleted", None);
-    upsert(&storage, &t, &[keep.clone(), gone.clone()]);
+    upsert(&storage, &t, &[keep.clone(), gone.clone()]).await;
     for i in [&keep, &gone] {
         storage
-            .blocking_record_recent_issue(&t, FULL, i)
+            .record_recent_issue(t.clone(), FULL, i.clone())
+            .await
             .expect("recent");
         assert!(
             storage
-                .blocking_toggle_favourite_issue(&t, &i.key)
+                .toggle_favourite_issue(t.clone(), i.key.clone())
+                .await
                 .expect("fav")
         );
     }
     let draft = draft_for(&gone, "unsent reply");
     storage
-        .blocking_save_draft(&t, FULL, &draft)
+        .save_draft(t.clone(), FULL, draft.clone())
+        .await
         .expect("draft");
 
     let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
     let evicted = storage
-        .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), live.clone())
+        .await
         .expect("reconcile");
 
     assert_eq!(evicted, 1);
-    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
-    assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(recent_keys(&storage, &t).await, vec!["ARCH-1"]);
+    assert_eq!(favourite_keys(&storage, &t).await, vec!["ARCH-1"]);
     // A draft is the user's unsent text: it outlives the cached copy of its issue.
     assert_eq!(
         storage
-            .blocking_list_drafts_for_issue(&t, &gone.id)
+            .list_drafts_for_issue(t.clone(), gone.id.clone())
+            .await
             .expect("drafts"),
         vec![draft]
     );
 }
 
-#[test]
-fn complete_project_listing_evicts_missing_projects_with_their_data() {
+#[tokio::test]
+async fn complete_project_listing_evicts_missing_projects_with_their_data() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
-    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+    let t = tenant(&storage, "acc", "site").await;
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo").await;
     // A tenant that can still see its own OPS project keeps it.
-    let still_listed = tenant(&storage, "acc-c", "site-c");
+    let still_listed = tenant(&storage, "acc-c", "site-c").await;
     storage
-        .blocking_upsert_projects(&still_listed, FULL, &[project_record("OPS")])
+        .upsert_projects(still_listed.clone(), FULL, vec![project_record("OPS")])
+        .await
         .expect("other projects");
     upsert(
         &storage,
@@ -1313,21 +1512,27 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
             "Survivor",
             Some("survivor body"),
         )],
-    );
+    )
+    .await;
     storage
-        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH"), project_record("OPS")])
+        .upsert_projects(
+            t.clone(),
+            FULL,
+            vec![project_record("ARCH"), project_record("OPS")],
+        )
+        .await
         .expect("projects");
     let kept = issue("1", "ARCH-1", "ARCH", "Kept ticket", Some("kept body"));
     let gone = issue("2", "OPS-1", "OPS", "Gone ticket", Some("vanished body"));
-    upsert(&storage, &t, &[kept.clone(), gone.clone()]);
+    upsert(&storage, &t, &[kept.clone(), gone.clone()]).await;
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &gone.id,
-            &gone.key,
-            &gone.project_key,
-            &[comment(
+            gone.id.clone(),
+            gone.key.clone(),
+            gone.project_key.clone(),
+            vec![comment(
                 "c-1",
                 "2",
                 "orphanable remark",
@@ -1335,173 +1540,196 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
                 "2026-02-02T00:00:00Z",
             )],
         )
+        .await
         .expect("comments");
     for scope in ["project:ARCH", "project:OPS"] {
         storage
-            .blocking_upsert_sync_state(&t, &checkpoint(scope))
+            .upsert_sync_state(t.clone(), checkpoint(scope).clone())
+            .await
             .expect("checkpoint");
     }
     for i in [&kept, &gone] {
         storage
-            .blocking_record_recent_issue(&t, FULL, i)
+            .record_recent_issue(t.clone(), FULL, i.clone())
+            .await
             .expect("recent");
         assert!(
             storage
-                .blocking_toggle_favourite_issue(&t, &i.key)
+                .toggle_favourite_issue(t.clone(), i.key.clone())
+                .await
                 .expect("fav")
         );
     }
     // A favourite of an issue in the project that was never cached goes too.
     assert!(
         storage
-            .blocking_toggle_favourite_issue(&t, &IssueKey::new("OPS-77"))
+            .toggle_favourite_issue(t.clone(), IssueKey::new("OPS-77"))
+            .await
             .expect("fav")
     );
     let draft = draft_for(&gone, "unsent reply");
     storage
-        .blocking_save_draft(&t, FULL, &draft)
+        .save_draft(t.clone(), FULL, draft.clone())
+        .await
         .expect("draft");
 
     let evicted = storage
-        .blocking_evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .evict_projects_missing_from(t.clone(), vec![project_record("ARCH")])
+        .await
         .expect("evict");
 
     assert_eq!(evicted, 1);
     let keys: Vec<String> = storage
-        .blocking_list_projects(&t)
+        .list_projects(t.clone())
+        .await
         .expect("projects")
         .into_iter()
         .map(|p| p.key.as_str().to_owned())
         .collect();
     assert_eq!(keys, vec!["ARCH"]);
-    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(all_cached_keys(&storage, &t).await, vec!["ARCH-1"]);
     assert!(
         storage
-            .blocking_list_comments(&t, &gone.id)
+            .list_comments(t.clone(), gone.id.clone())
+            .await
             .expect("comments")
             .is_empty()
     );
-    assert!(hits(&storage, &t, "\"vanished\"").is_empty());
-    assert!(hits(&storage, &t, "\"orphanable\"").is_empty());
-    assert_eq!(hit_keys(&storage, &t, "\"kept\""), vec!["ARCH-1"]);
+    assert!(hits(&storage, &t, "\"vanished\"").await.is_empty());
+    assert!(hits(&storage, &t, "\"orphanable\"").await.is_empty());
+    assert_eq!(hit_keys(&storage, &t, "\"kept\"").await, vec!["ARCH-1"]);
     assert!(
         storage
-            .blocking_get_sync_state(&t, "project:OPS")
+            .get_sync_state(t.clone(), ("project:OPS").to_owned())
+            .await
             .expect("state")
             .is_none()
     );
     assert!(
         storage
-            .blocking_get_sync_state(&t, "project:ARCH")
+            .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("state")
             .is_some()
     );
-    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
-    assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(recent_keys(&storage, &t).await, vec!["ARCH-1"]);
+    assert_eq!(favourite_keys(&storage, &t).await, vec!["ARCH-1"]);
     assert_eq!(
         storage
-            .blocking_list_drafts_for_issue(&t, &gone.id)
+            .list_drafts_for_issue(t.clone(), gone.id.clone())
+            .await
             .expect("drafts"),
         vec![draft]
     );
-    assert_fts_consistent(&storage);
-    assert_sees_only_own_data(&storage, &other, &["vanished", "orphanable"]);
+    assert_fts_consistent(&storage).await;
+    assert_sees_only_own_data(&storage, &other, &["vanished", "orphanable"]).await;
     assert_eq!(
         storage
-            .blocking_list_projects(&still_listed)
+            .list_projects(still_listed.clone())
+            .await
             .expect("other")
             .len(),
         1
     );
     assert_eq!(
-        hit_keys(&storage, &still_listed, "\"survivor\""),
+        hit_keys(&storage, &still_listed, "\"survivor\"").await,
         vec!["OPS-1"]
     );
 
     // Evicting again with the same listing finds nothing left to remove.
     assert_eq!(
         storage
-            .blocking_evict_projects_missing_from(&t, &[project_record("ARCH")])
+            .evict_projects_missing_from(t.clone(), vec![project_record("ARCH")])
+            .await
             .expect("evict again"),
         0
     );
 }
 
-#[test]
-fn evicting_a_project_keeps_data_under_a_key_a_listed_project_now_holds() {
+#[tokio::test]
+async fn evicting_a_project_keeps_data_under_a_key_a_listed_project_now_holds() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut old = project_record("ARCH");
     old.id = ProjectId::new("p-old");
     storage
-        .blocking_upsert_projects(&t, FULL, &[old])
+        .upsert_projects(t.clone(), FULL, vec![old])
+        .await
         .expect("old project");
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Current", None)],
-    );
+    )
+    .await;
 
     // The listed project now holds the key the missing one had.
     let evicted = storage
-        .blocking_evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .evict_projects_missing_from(t.clone(), vec![project_record("ARCH")])
+        .await
         .expect("evict");
 
     assert_eq!(evicted, 1);
-    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
+    assert_eq!(all_cached_keys(&storage, &t).await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn reconcile_time_is_stored_apart_from_the_checkpoint() {
+#[tokio::test]
+async fn reconcile_time_is_stored_apart_from_the_checkpoint() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let at = ts("2026-03-01T00:00:00Z");
-    let read = |t: &TenantKey| {
+    let read = async |t: &TenantKey| {
         storage
-            .blocking_last_reconciled_at(t, "project:ARCH")
+            .last_reconciled_at(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("read reconcile time")
     };
 
     // Recording needs an existing sync record: it never creates one.
     storage
-        .blocking_record_reconciled_at(&t, "project:ARCH", at)
+        .record_reconciled_at(t.clone(), ("project:ARCH").to_owned(), at)
+        .await
         .expect("record without a row");
     assert!(
         storage
-            .blocking_get_sync_state(&t, "project:ARCH")
+            .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("state")
             .is_none()
     );
-    assert_eq!(read(&t), None);
+    assert_eq!(read(&t).await, None);
 
     storage
-        .blocking_upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .upsert_sync_state(t.clone(), checkpoint("project:ARCH").clone())
+        .await
         .expect("checkpoint");
-    assert_eq!(read(&t), None);
+    assert_eq!(read(&t).await, None);
     storage
-        .blocking_record_reconciled_at(&t, "project:ARCH", at)
+        .record_reconciled_at(t.clone(), ("project:ARCH").to_owned(), at)
+        .await
         .expect("record");
-    assert_eq!(read(&t), Some(at));
+    assert_eq!(read(&t).await, Some(at));
 
     // A later checkpoint write keeps it; another tenant has none.
     storage
-        .blocking_upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .upsert_sync_state(t.clone(), checkpoint("project:ARCH").clone())
+        .await
         .expect("checkpoint again");
-    assert_eq!(read(&t), Some(at));
-    let other = tenant(&storage, "acc-b", "site-b");
-    assert_eq!(read(&other), None);
+    assert_eq!(read(&t).await, Some(at));
+    let other = tenant(&storage, "acc-b", "site-b").await;
+    assert_eq!(read(&other).await, None);
 }
 
 // -----------------------------------------------------------------------------
 // Comments
 // -----------------------------------------------------------------------------
 
-#[test]
-fn replacing_comments_reindexes_edits_and_drops_deletions() {
+#[tokio::test]
+async fn replacing_comments_reindexes_edits_and_drops_deletions() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue("1", "ARCH-1", "ARCH", "Ticket", None);
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     let first = [
         comment(
             "c-1",
@@ -1513,11 +1741,19 @@ fn replacing_comments_reindexes_edits_and_drops_deletions() {
         comment("c-2", "1", "soon deleted", "Bob", "2026-02-03T00:00:00Z"),
     ];
     storage
-        .blocking_replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &first)
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            first.to_vec(),
+        )
+        .await
         .expect("first");
     assert_eq!(
-        storage
-            .get_issue_by_id(&t, &i.id)
+        issue_by_id(&storage, &t, &i.id)
+            .await
             .expect("r")
             .expect("p")
             .comment_count,
@@ -1532,57 +1768,76 @@ fn replacing_comments_reindexes_edits_and_drops_deletions() {
         "2026-02-02T00:00:00Z",
     )];
     storage
-        .blocking_replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &edited)
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            edited.to_vec(),
+        )
+        .await
         .expect("second");
-    assert!(hits(&storage, &t, "\"original\"").is_empty());
-    assert!(hits(&storage, &t, "\"deleted\"").is_empty());
-    assert_eq!(hits(&storage, &t, "\"revised\"").len(), 1);
-    let comments = storage.blocking_list_comments(&t, &i.id).expect("comments");
+    assert!(hits(&storage, &t, "\"original\"").await.is_empty());
+    assert!(hits(&storage, &t, "\"deleted\"").await.is_empty());
+    assert_eq!(hits(&storage, &t, "\"revised\"").await.len(), 1);
+    let comments = storage
+        .list_comments(t.clone(), i.id.clone())
+        .await
+        .expect("comments");
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].body_adf, edited[0].body_adf);
     assert_eq!(
-        storage
-            .get_issue_by_id(&t, &i.id)
+        issue_by_id(&storage, &t, &i.id)
+            .await
             .expect("r")
             .expect("p")
             .comment_count,
         1
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn single_comment_upsert_is_idempotent_and_ordered_by_creation() {
+#[tokio::test]
+async fn single_comment_upsert_is_idempotent_and_ordered_by_creation() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue("1", "ARCH-1", "ARCH", "Ticket", None);
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     let later = comment("c-2", "1", "second remark", "Bob", "2026-02-05T00:00:00Z");
     let earlier = comment("c-1", "1", "first remark", "Alice", "2026-02-04T00:00:00Z");
     for c in [&later, &earlier, &later] {
         storage
-            .blocking_upsert_comment(&t, FULL, &i.key, &i.project_key, c)
+            .upsert_comment(
+                t.clone(),
+                FULL,
+                i.key.clone(),
+                i.project_key.clone(),
+                c.clone(),
+            )
+            .await
             .expect("upsert comment");
     }
     let ids: Vec<String> = storage
-        .blocking_list_comments(&t, &i.id)
+        .list_comments(t.clone(), i.id.clone())
+        .await
         .expect("comments")
         .into_iter()
         .map(|c| c.id.as_str().to_owned())
         .collect();
     assert_eq!(ids, vec!["c-1", "c-2"]);
-    assert_eq!(hits(&storage, &t, "\"remark\"").len(), 2);
-    assert_fts_consistent(&storage);
+    assert_eq!(hits(&storage, &t, "\"remark\"").await.len(), 2);
+    assert_fts_consistent(&storage).await;
 }
 
 // -----------------------------------------------------------------------------
 // Search queries
 // -----------------------------------------------------------------------------
 
-#[test]
-fn search_matches_reference_their_source_document() {
+#[tokio::test]
+async fn search_matches_reference_their_source_document() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue(
         "1",
         "ARCH-1",
@@ -1590,15 +1845,15 @@ fn search_matches_reference_their_source_document() {
         "Ledger summary",
         Some("ledger description"),
     );
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[comment(
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![comment(
                 "c-42",
                 "1",
                 "ledger comment",
@@ -1606,9 +1861,10 @@ fn search_matches_reference_their_source_document() {
                 "2026-02-02T00:00:00Z",
             )],
         )
+        .await
         .expect("comments");
 
-    let matches = hits(&storage, &t, "\"ledger\"");
+    let matches = hits(&storage, &t, "\"ledger\"").await;
     assert_eq!(matches.len(), 3);
     for m in &matches {
         assert_eq!(m.issue_key.as_str(), "ARCH-1");
@@ -1631,23 +1887,24 @@ fn search_matches_reference_their_source_document() {
     }
 }
 
-#[test]
-fn search_filters_narrow_by_project_status_assignee_and_field() {
+#[tokio::test]
+async fn search_filters_narrow_by_project_status_assignee_and_field() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut a = issue("1", "ARCH-1", "ARCH", "Cache warmup", Some("cache body"));
     a.assignee = Some(user("u-1", "Alice"));
     let mut b = issue("2", "OPS-1", "OPS", "Cache eviction", None);
     b.status.name = "Done".into();
-    upsert(&storage, &t, &[a, b]);
+    upsert(&storage, &t, &[a, b]).await;
 
-    let run = |filter: SearchFilter| -> Vec<String> {
-        let mut keys: Vec<String> = storage
-            .search_fts(&t, "\"cache\"", &filter, 100)
-            .expect("fts")
-            .into_iter()
-            .map(|m| m.issue_key.as_str().to_owned())
-            .collect();
+    let run = async |filter: SearchFilter| -> Vec<String> {
+        let mut keys: Vec<String> =
+            search(&storage, &t, TextMatch::Fts("\"cache\"".to_owned()), filter)
+                .await
+                .expect("fts")
+                .into_iter()
+                .map(|m| m.issue_key.as_str().to_owned())
+                .collect();
         keys.sort();
         keys.dedup();
         keys
@@ -1656,36 +1913,40 @@ fn search_filters_narrow_by_project_status_assignee_and_field() {
         run(SearchFilter {
             project_key: Some(ProjectKey::new("OPS")),
             ..SearchFilter::default()
-        }),
+        })
+        .await,
         vec!["OPS-1"]
     );
     assert_eq!(
         run(SearchFilter {
             status_name: Some("dOnE".into()),
             ..SearchFilter::default()
-        }),
+        })
+        .await,
         vec!["OPS-1"]
     );
     assert_eq!(
         run(SearchFilter {
             assignee_account_id: Some(UserAccountId::new("u-1")),
             ..SearchFilter::default()
-        }),
+        })
+        .await,
         vec!["ARCH-1"]
     );
     assert_eq!(
         run(SearchFilter {
             field_kind: Some(SearchFieldKind::Description),
             ..SearchFilter::default()
-        }),
+        })
+        .await,
         vec!["ARCH-1"]
     );
 }
 
-#[test]
-fn cached_issue_types_keep_their_hierarchy_level_and_older_rows_still_read() {
+#[tokio::test]
+async fn cached_issue_types_keep_their_hierarchy_level_and_older_rows_still_read() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut epic = issue("1", "ARCH-1", "ARCH", "Épica de pagos", None);
     epic.issue_type = IssueType {
         id: "10000".into(),
@@ -1694,37 +1955,38 @@ fn cached_issue_types_keep_their_hierarchy_level_and_older_rows_still_read() {
         hierarchy_level: Some(1),
     };
     let older = issue("2", "ARCH-2", "ARCH", "Cached earlier", None);
-    upsert(&storage, &t, &[epic, older]);
+    upsert(&storage, &t, &[epic, older]).await;
     // A row stored before hierarchy levels were recorded.
-    storage
-        .lock_conn()
-        .expect("lock")
-        .execute(
+    on_writer(&storage, |conn| {
+        conn.execute(
             "UPDATE issues SET issue_type_json = ?1 WHERE issue_key = 'ARCH-2'",
             params![r#"{"id":"10000","name":"Epic","subtask":false}"#],
         )
         .expect("store an older row");
+    })
+    .await;
 
-    let read = |key: &str| {
+    let read = async |key: &str| {
         storage
-            .blocking_get_issue_by_key(&t, &IssueKey::new(key))
+            .get_issue_by_key(t.clone(), IssueKey::new(key))
+            .await
             .expect("read")
             .expect("cached")
             .issue_type
     };
-    let epic = read("ARCH-1");
+    let epic = read("ARCH-1").await;
     assert_eq!(epic.hierarchy_level, Some(1));
     assert!(epic.is_epic());
-    let older = read("ARCH-2");
+    let older = read("ARCH-2").await;
     assert_eq!(older.name, "Epic", "not replaced by the Task stand-in");
     assert_eq!(older.hierarchy_level, None);
     assert!(older.is_epic());
 }
 
-#[test]
-fn search_filter_narrows_by_issue_type_name() {
+#[tokio::test]
+async fn search_filter_narrows_by_issue_type_name() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let task = issue("1", "ARCH-1", "ARCH", "Ledger task", Some("ledger body"));
     let mut bug = issue("2", "ARCH-2", "ARCH", "Ledger bug", Some("ledger body"));
     bug.issue_type = IssueType {
@@ -1733,7 +1995,7 @@ fn search_filter_narrows_by_issue_type_name() {
         subtask: false,
         hierarchy_level: None,
     };
-    upsert(&storage, &t, &[task, bug]);
+    upsert(&storage, &t, &[task, bug]).await;
 
     let filter = SearchFilter {
         issue_type: Some("bUg".into()),
@@ -1750,49 +2012,72 @@ fn search_filter_narrows_by_issue_type_name() {
     };
     assert_eq!(
         keys(
-            storage
-                .search_fts(&t, "\"ledger\"", &filter, 100)
-                .expect("fts")
+            search(
+                &storage,
+                &t,
+                TextMatch::Fts("\"ledger\"".to_owned()),
+                filter.clone()
+            )
+            .await
+            .expect("fts")
         ),
         vec!["ARCH-2"]
     );
     assert_eq!(
         keys(
-            storage
-                .search_literal(&t, "ledger", &filter, 100)
-                .expect("literal")
+            search(
+                &storage,
+                &t,
+                TextMatch::Literal("ledger".to_owned()),
+                filter.clone()
+            )
+            .await
+            .expect("literal")
         ),
         vec!["ARCH-2"]
     );
 }
 
-#[test]
-fn malformed_fts_expression_is_an_error_and_storage_stays_usable() {
+#[tokio::test]
+async fn malformed_fts_expression_is_an_error_and_storage_stays_usable() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Healthy", None)],
-    );
+    )
+    .await;
     for bad in ["\"unbalanced", "AND", "NEAR(", "a OR", "*", "ARCH-1"] {
-        let result = storage.search_fts(&t, bad, &SearchFilter::default(), 10);
+        let result = search(
+            &storage,
+            &t,
+            TextMatch::Fts(bad.to_owned()),
+            SearchFilter::default(),
+        )
+        .await;
         assert!(
             matches!(result, Err(JiraError::Storage(_)) | Ok(_)),
             "{bad:?} must not panic"
         );
     }
     assert!(matches!(
-        storage.search_fts(&t, "\"unbalanced", &SearchFilter::default(), 10),
+        search(
+            &storage,
+            &t,
+            TextMatch::Fts("\"unbalanced".to_owned()),
+            SearchFilter::default()
+        )
+        .await,
         Err(JiraError::Storage(_))
     ));
-    assert_eq!(hit_keys(&storage, &t, "\"healthy\""), vec!["ARCH-1"]);
+    assert_eq!(hit_keys(&storage, &t, "\"healthy\"").await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn literal_search_matches_punctuated_identifiers_with_bounded_excerpt() {
+#[tokio::test]
+async fn literal_search_matches_punctuated_identifiers_with_bounded_excerpt() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let long_prefix = "lorem ipsum ".repeat(10);
     upsert(
         &storage,
@@ -1806,10 +2091,16 @@ fn literal_search_matches_punctuated_identifiers_with_bounded_excerpt() {
                 "{long_prefix}failure at Foo::bar() in com/example/x.rs"
             )),
         )],
-    );
-    let matches = storage
-        .search_literal(&t, "foo::BAR()", &SearchFilter::default(), 10)
-        .expect("literal");
+    )
+    .await;
+    let matches = search(
+        &storage,
+        &t,
+        TextMatch::Literal("foo::BAR()".to_owned()),
+        SearchFilter::default(),
+    )
+    .await
+    .expect("literal");
     assert_eq!(matches.len(), 1);
     let snippet = &matches[0].snippet;
     assert!(snippet.starts_with('…'));
@@ -1817,22 +2108,33 @@ fn literal_search_matches_punctuated_identifiers_with_bounded_excerpt() {
     assert!(snippet.chars().count() <= 141);
 }
 
-#[test]
-fn literal_search_tolerates_case_folding_that_changes_byte_length() {
+#[tokio::test]
+async fn literal_search_tolerates_case_folding_that_changes_byte_length() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "TR-1", "TR", "İstanbul çalışma planı", None)],
-    );
-    let matches = storage
-        .search_literal(&t, "çalış", &SearchFilter::default(), 10)
-        .expect("literal search must not fail");
+    )
+    .await;
+    let matches = search(
+        &storage,
+        &t,
+        TextMatch::Literal("çalış".to_owned()),
+        SearchFilter::default(),
+    )
+    .await
+    .expect("literal search must not fail");
     assert_eq!(matches.len(), 1);
     assert!(matches[0].snippet.contains("çalışma"));
     // The connection must remain usable afterwards (no poisoned mutex).
-    assert!(storage.blocking_list_issues(&t, None, None, 10, 0).is_ok());
+    assert!(
+        storage
+            .list_issues(t.clone(), None, None, 10, 0)
+            .await
+            .is_ok()
+    );
 }
 
 #[test]
@@ -1845,19 +2147,20 @@ fn literal_excerpt_is_char_boundary_safe() {
     assert_eq!(build_literal_excerpt("abc", "zzz", 2), "ab");
 }
 
-#[test]
-fn quick_lookup_ranks_exact_key_then_prefix_then_summary() {
+#[tokio::test]
+async fn quick_lookup_ranks_exact_key_then_prefix_then_summary() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut prefix = issue("2", "ARCH-12", "ARCH", "Prefix match", None);
     prefix.updated_at = ts("2026-03-01T00:00:00Z");
     let mut summary = issue("3", "OPS-5", "OPS", "Mentions arch-1 in summary", None);
     summary.updated_at = ts("2026-04-01T00:00:00Z");
     let exact = issue("1", "ARCH-1", "ARCH", "Exact match", None);
-    upsert(&storage, &t, &[summary, prefix, exact]);
+    upsert(&storage, &t, &[summary, prefix, exact]).await;
 
     let keys: Vec<String> = storage
-        .blocking_quick_lookup_issues(&t, "  arch-1 ", 10)
+        .quick_lookup_issues(t.clone(), ("  arch-1 ").to_owned(), 10)
+        .await
         .expect("lookup")
         .into_iter()
         .map(|i| i.key.as_str().to_owned())
@@ -1865,17 +2168,18 @@ fn quick_lookup_ranks_exact_key_then_prefix_then_summary() {
     assert_eq!(keys, vec!["ARCH-1", "ARCH-12", "OPS-5"]);
     assert_eq!(
         storage
-            .blocking_quick_lookup_issues(&t, "arch-1", 1)
+            .quick_lookup_issues(t.clone(), ("arch-1").to_owned(), 1)
+            .await
             .expect("l")
             .len(),
         1
     );
 }
 
-#[test]
-fn quick_lookup_treats_like_wildcards_literally() {
+#[tokio::test]
+async fn quick_lookup_treats_like_wildcards_literally() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -1899,10 +2203,12 @@ fn quick_lookup_treats_like_wildcards_literally() {
             issue("5", "ARCH-5", "ARCH", "Escape C:\\temp path", None),
             issue("6", "ARCH-6", "ARCH", "Escape C:temp path", None),
         ],
-    );
-    let lookup = |q: &str| -> Vec<String> {
+    )
+    .await;
+    let lookup = async |q: &str| -> Vec<String> {
         let mut keys: Vec<String> = storage
-            .blocking_quick_lookup_issues(&t, q, 10)
+            .quick_lookup_issues(t.clone(), q.to_owned(), 10)
+            .await
             .expect("lookup")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -1910,25 +2216,25 @@ fn quick_lookup_treats_like_wildcards_literally() {
         keys.sort();
         keys
     };
-    assert_eq!(lookup("50%"), vec!["ARCH-1"]);
-    assert_eq!(lookup("snake_case"), vec!["ARCH-3"]);
-    assert_eq!(lookup("C:\\temp"), vec!["ARCH-5"]);
+    assert_eq!(lookup("50%").await, vec!["ARCH-1"]);
+    assert_eq!(lookup("snake_case").await, vec!["ARCH-3"]);
+    assert_eq!(lookup("C:\\temp").await, vec!["ARCH-5"]);
     assert_eq!(
-        lookup("%"),
+        lookup("%").await,
         vec!["ARCH-1"],
         "a bare % must not match everything"
     );
     assert_eq!(
-        lookup("_"),
+        lookup("_").await,
         vec!["ARCH-3"],
         "a bare _ must not match everything"
     );
 }
 
-#[test]
-fn list_issues_filters_and_paginates_newest_first() {
+#[tokio::test]
+async fn list_issues_filters_and_paginates_newest_first() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut issues = Vec::new();
     for n in 1..=5 {
         let mut i = issue(&n.to_string(), &format!("ARCH-{n}"), "ARCH", "S", None);
@@ -1936,63 +2242,66 @@ fn list_issues_filters_and_paginates_newest_first() {
         issues.push(i);
     }
     issues.push(issue("9", "OPS-9", "OPS", "S", None));
-    upsert(&storage, &t, &issues);
+    upsert(&storage, &t, &issues).await;
 
-    let page = |offset| -> Vec<String> {
+    let page = async |offset| -> Vec<String> {
         storage
-            .blocking_list_issues(&t, Some(&ProjectKey::new("ARCH")), None, 2, offset)
+            .list_issues(t.clone(), Some(ProjectKey::new("ARCH")), None, 2, offset)
+            .await
             .expect("list")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
             .collect()
     };
-    assert_eq!(page(0), vec!["ARCH-5", "ARCH-4"]);
-    assert_eq!(page(2), vec!["ARCH-3", "ARCH-2"]);
-    assert_eq!(page(4), vec!["ARCH-1"]);
-    assert!(page(6).is_empty());
+    assert_eq!(page(0).await, vec!["ARCH-5", "ARCH-4"]);
+    assert_eq!(page(2).await, vec!["ARCH-3", "ARCH-2"]);
+    assert_eq!(page(4).await, vec!["ARCH-1"]);
+    assert!(page(6).await.is_empty());
 }
 
 // -----------------------------------------------------------------------------
 // Structured cached issue queries (offline lists, issue #7)
 // -----------------------------------------------------------------------------
 
-fn query_keys(
+async fn query_keys(
     storage: &SqliteStorage,
     t: &TenantKey,
     query: &CachedIssueQuery,
     limit: usize,
 ) -> Vec<String> {
     storage
-        .blocking_query_cached_issues(t, query, limit, 0)
+        .query_cached_issues(t.clone(), query.clone(), limit, 0)
+        .await
         .expect("cached query")
         .into_iter()
         .map(|i| i.key.as_str().to_owned())
         .collect()
 }
 
-#[test]
-fn cached_query_offsets_page_through_ties_without_gaps_or_repeats() {
+#[tokio::test]
+async fn cached_query_offsets_page_through_ties_without_gaps_or_repeats() {
     let storage = SqliteStorage::open_in_memory().expect("db");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     // Every issue shares one updated time, so only the tiebreak orders them.
     let issues: Vec<Issue> = (1..=250)
         .map(|n| issue(&n.to_string(), &format!("ARCH-{n}"), "ARCH", "paged", None))
         .collect();
-    upsert(&storage, &t, &issues);
+    upsert(&storage, &t, &issues).await;
     let query = CachedIssueQuery {
         project_key: Some(ProjectKey::new("ARCH")),
         sort: (SortField::Updated, SortDirection::Desc),
         ..CachedIssueQuery::default()
     };
-    let page = |offset| {
+    let page = async |offset| {
         storage
-            .blocking_query_cached_issues(&t, &query, 201, offset)
+            .query_cached_issues(t.clone(), query.clone(), 201, offset)
+            .await
             .expect("cached query")
     };
 
-    let first = page(0);
+    let first = page(0).await;
     assert_eq!(first.len(), 201, "one row past the page shows more remain");
-    let second = page(200);
+    let second = page(200).await;
     assert_eq!(second.len(), 50);
     let mut keys: Vec<String> = first[..200]
         .iter()
@@ -2004,9 +2313,10 @@ fn cached_query_offsets_page_through_ties_without_gaps_or_repeats() {
     assert_eq!(keys.len(), 250);
 }
 
-fn all_cached_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
+async fn all_cached_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     let mut keys: Vec<String> = storage
-        .blocking_list_issues(t, None, None, 10_000, 0)
+        .list_issues(t.clone(), None, None, 10_000, 0)
+        .await
         .expect("list")
         .into_iter()
         .map(|i| i.key.as_str().to_owned())
@@ -2039,10 +2349,10 @@ fn with_type(mut i: Issue, name: &str) -> Issue {
     i
 }
 
-#[test]
-fn cached_query_filters_by_project() {
+#[tokio::test]
+async fn cached_query_filters_by_project() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2050,39 +2360,40 @@ fn cached_query_filters_by_project() {
             issue("1", "ARCH-1", "ARCH", "S", None),
             issue("2", "OPS-2", "OPS", "S", None),
         ],
-    );
-    assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1", "OPS-2"]);
+    )
+    .await;
+    assert_eq!(all_cached_keys(&storage, &t).await, vec!["ARCH-1", "OPS-2"]);
 
     let query = CachedIssueQuery {
         project_key: Some(ProjectKey::new("ARCH")),
         ..CachedIssueQuery::default()
     };
-    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t, &query, 50).await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn cached_query_filters_by_assignee() {
+#[tokio::test]
+async fn cached_query_filters_by_assignee() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut mine = issue("1", "ARCH-1", "ARCH", "S", None);
     mine.assignee = Some(user("user:me", "Me"));
     let mut theirs = issue("2", "ARCH-2", "ARCH", "S", None);
     theirs.assignee = Some(user("user:other", "Other"));
     let unassigned = issue("3", "ARCH-3", "ARCH", "S", None);
-    upsert(&storage, &t, &[mine, theirs, unassigned]);
-    assert_eq!(all_cached_keys(&storage, &t).len(), 3);
+    upsert(&storage, &t, &[mine, theirs, unassigned]).await;
+    assert_eq!(all_cached_keys(&storage, &t).await.len(), 3);
 
     let query = CachedIssueQuery {
         assignee: Some(UserAccountId::new("user:me")),
         ..CachedIssueQuery::default()
     };
-    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t, &query, 50).await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn cached_query_matches_status_name_ignoring_case() {
+#[tokio::test]
+async fn cached_query_matches_status_name_ignoring_case() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2098,20 +2409,21 @@ fn cached_query_matches_status_name_ignoring_case() {
                 StatusCategory::InProgress,
             ),
         ],
-    );
-    assert_eq!(all_cached_keys(&storage, &t).len(), 2);
+    )
+    .await;
+    assert_eq!(all_cached_keys(&storage, &t).await.len(), 2);
 
     let query = CachedIssueQuery {
         status_name: Some("in PROGRESS".into()),
         ..CachedIssueQuery::default()
     };
-    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t, &query, 50).await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn cached_query_can_exclude_done_issues() {
+#[tokio::test]
+async fn cached_query_can_exclude_done_issues() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2137,23 +2449,24 @@ fn cached_query_can_exclude_done_issues() {
                 StatusCategory::InProgress,
             ),
         ],
-    );
-    assert_eq!(all_cached_keys(&storage, &t).len(), 4);
+    )
+    .await;
+    assert_eq!(all_cached_keys(&storage, &t).await.len(), 4);
 
     let query = CachedIssueQuery {
         exclude_done: true,
         ..CachedIssueQuery::default()
     };
     assert_eq!(
-        sorted(query_keys(&storage, &t, &query, 50)),
+        sorted(query_keys(&storage, &t, &query, 50).await),
         vec!["ARCH-1", "ARCH-4"]
     );
 }
 
-#[test]
-fn cached_query_matches_issue_type_ignoring_case() {
+#[tokio::test]
+async fn cached_query_matches_issue_type_ignoring_case() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2161,20 +2474,21 @@ fn cached_query_matches_issue_type_ignoring_case() {
             with_type(issue("1", "ARCH-1", "ARCH", "S", None), "Bug"),
             with_type(issue("2", "ARCH-2", "ARCH", "S", None), "Story"),
         ],
-    );
-    assert_eq!(all_cached_keys(&storage, &t).len(), 2);
+    )
+    .await;
+    assert_eq!(all_cached_keys(&storage, &t).await.len(), 2);
 
     let query = CachedIssueQuery {
         issue_type_name: Some("bUG".into()),
         ..CachedIssueQuery::default()
     };
-    assert_eq!(query_keys(&storage, &t, &query, 50), vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t, &query, 50).await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn cached_query_filters_before_applying_the_limit() {
+#[tokio::test]
+async fn cached_query_filters_before_applying_the_limit() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut old_bug = with_type(issue("1", "ARCH-1", "ARCH", "S", None), "Bug");
     old_bug.updated_at = ts("2026-01-01T00:00:00Z");
     let mut issues = vec![old_bug];
@@ -2184,9 +2498,9 @@ fn cached_query_filters_before_applying_the_limit() {
         task.updated_at = ts(&format!("2026-03-0{n}T00:00:00Z"));
         issues.push(task);
     }
-    upsert(&storage, &t, &issues);
+    upsert(&storage, &t, &issues).await;
     assert_eq!(
-        query_keys(&storage, &t, &CachedIssueQuery::default(), 3),
+        query_keys(&storage, &t, &CachedIssueQuery::default(), 3).await,
         vec!["ARCH-6", "ARCH-5", "ARCH-4"],
         "the newest rows do not match, so a filter applied after the limit finds nothing"
     );
@@ -2195,13 +2509,13 @@ fn cached_query_filters_before_applying_the_limit() {
         issue_type_name: Some("Bug".into()),
         ..CachedIssueQuery::default()
     };
-    assert_eq!(query_keys(&storage, &t, &query, 3), vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t, &query, 3).await, vec!["ARCH-1"]);
 }
 
-#[test]
-fn cached_query_sorts_keys_numerically_both_ways() {
+#[tokio::test]
+async fn cached_query_sorts_keys_numerically_both_ways() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut issues = Vec::new();
     // Most recently updated first would give ARCH-100, ARCH-9, OPS-2, ARCH-99.
     for (n, (id, key, project)) in [
@@ -2217,26 +2531,26 @@ fn cached_query_sorts_keys_numerically_both_ways() {
         i.updated_at = ts(&format!("2026-02-0{}T00:00:00Z", n + 1));
         issues.push(i);
     }
-    upsert(&storage, &t, &issues);
+    upsert(&storage, &t, &issues).await;
 
     let by_key = |dir| CachedIssueQuery {
         sort: (SortField::Key, dir),
         ..CachedIssueQuery::default()
     };
     assert_eq!(
-        query_keys(&storage, &t, &by_key(SortDirection::Asc), 50),
+        query_keys(&storage, &t, &by_key(SortDirection::Asc), 50).await,
         vec!["ARCH-9", "ARCH-99", "ARCH-100", "OPS-2"]
     );
     assert_eq!(
-        query_keys(&storage, &t, &by_key(SortDirection::Desc), 50),
+        query_keys(&storage, &t, &by_key(SortDirection::Desc), 50).await,
         vec!["OPS-2", "ARCH-100", "ARCH-99", "ARCH-9"]
     );
 }
 
-#[test]
-fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
+#[tokio::test]
+async fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut a = issue("1", "ARCH-100", "ARCH", "S", None);
     a.created_at = ts("2026-01-01T00:00:00Z");
     a.updated_at = ts("2026-02-03T00:00:00Z");
@@ -2246,7 +2560,7 @@ fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
     let mut c = issue("3", "ARCH-5", "ARCH", "S", None);
     c.created_at = ts("2026-01-03T00:00:00Z");
     c.updated_at = ts("2026-02-02T00:00:00Z");
-    upsert(&storage, &t, &[a, b, c]);
+    upsert(&storage, &t, &[a, b, c]).await;
 
     let by = |field, dir| CachedIssueQuery {
         sort: (field, dir),
@@ -2258,7 +2572,8 @@ fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
             &t,
             &by(SortField::Updated, SortDirection::Desc),
             50
-        ),
+        )
+        .await,
         vec!["ARCH-100", "ARCH-5", "ARCH-99"]
     );
     assert_eq!(
@@ -2267,7 +2582,8 @@ fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
             &t,
             &by(SortField::Updated, SortDirection::Asc),
             50
-        ),
+        )
+        .await,
         vec!["ARCH-99", "ARCH-5", "ARCH-100"]
     );
     // ARCH-99 and ARCH-100 were created together: the key breaks the tie, in numeric order.
@@ -2277,7 +2593,8 @@ fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
             &t,
             &by(SortField::Created, SortDirection::Desc),
             50
-        ),
+        )
+        .await,
         vec!["ARCH-5", "ARCH-99", "ARCH-100"]
     );
     assert_eq!(
@@ -2286,16 +2603,17 @@ fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak() {
             &t,
             &by(SortField::Created, SortDirection::Asc),
             50
-        ),
+        )
+        .await,
         vec!["ARCH-99", "ARCH-100", "ARCH-5"]
     );
 }
 
-#[test]
-fn cached_query_refuses_priority_and_status_sort() {
+#[tokio::test]
+async fn cached_query_refuses_priority_and_status_sort() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
-    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "S", None)]);
+    let t = tenant(&storage, "acc", "site").await;
+    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "S", None)]).await;
 
     for (field, operation) in [
         (SortField::Priority, "sort by priority"),
@@ -2305,40 +2623,44 @@ fn cached_query_refuses_priority_and_status_sort() {
             sort: (field, SortDirection::Asc),
             ..CachedIssueQuery::default()
         };
-        match storage.blocking_query_cached_issues(&t, &query, 50, 0) {
+        match storage
+            .query_cached_issues(t.clone(), query.clone(), 50, 0)
+            .await
+        {
             Err(JiraError::Offline { operation: op }) => assert_eq!(op, operation),
             other => panic!("{field:?} sort must be refused offline, got {other:?}"),
         }
     }
 }
 
-#[test]
-fn cached_query_is_scoped_to_the_tenant() {
+#[tokio::test]
+async fn cached_query_is_scoped_to_the_tenant() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t1 = tenant(&storage, "acc-1", "site");
-    let t2 = tenant(&storage, "acc-2", "site");
-    upsert(&storage, &t1, &[issue("1", "ARCH-1", "ARCH", "S", None)]);
-    upsert(&storage, &t2, &[issue("2", "ARCH-2", "ARCH", "S", None)]);
+    let t1 = tenant(&storage, "acc-1", "site").await;
+    let t2 = tenant(&storage, "acc-2", "site").await;
+    upsert(&storage, &t1, &[issue("1", "ARCH-1", "ARCH", "S", None)]).await;
+    upsert(&storage, &t2, &[issue("2", "ARCH-2", "ARCH", "S", None)]).await;
 
     let query = CachedIssueQuery {
         project_key: Some(ProjectKey::new("ARCH")),
         ..CachedIssueQuery::default()
     };
-    assert_eq!(query_keys(&storage, &t1, &query, 50), vec!["ARCH-1"]);
-    assert_eq!(query_keys(&storage, &t2, &query, 50), vec!["ARCH-2"]);
+    assert_eq!(query_keys(&storage, &t1, &query, 50).await, vec!["ARCH-1"]);
+    assert_eq!(query_keys(&storage, &t2, &query, 50).await, vec!["ARCH-2"]);
 }
 
 // -----------------------------------------------------------------------------
 // Checkpoints and coverage
 // -----------------------------------------------------------------------------
 
-#[test]
-fn sync_checkpoint_round_trips_and_overwrites() {
+#[tokio::test]
+async fn sync_checkpoint_round_trips_and_overwrites() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     assert!(
         storage
-            .blocking_get_sync_state(&t, "project:ARCH")
+            .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("get")
             .is_none()
     );
@@ -2353,11 +2675,13 @@ fn sync_checkpoint_round_trips_and_overwrites() {
         last_error: Some("boom".into()),
     };
     storage
-        .blocking_upsert_sync_state(&t, &state)
+        .upsert_sync_state(t.clone(), state.clone())
+        .await
         .expect("save");
     assert_eq!(
         storage
-            .blocking_get_sync_state(&t, "project:ARCH")
+            .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("get"),
         Some(state.clone())
     );
@@ -2366,11 +2690,13 @@ fn sync_checkpoint_round_trips_and_overwrites() {
     state.last_error = None;
     state.comments_complete = true;
     storage
-        .blocking_upsert_sync_state(&t, &state)
+        .upsert_sync_state(t.clone(), state.clone())
+        .await
         .expect("overwrite");
     assert_eq!(
         storage
-            .blocking_get_sync_state(&t, "project:ARCH")
+            .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("get"),
         Some(state)
     );
@@ -2379,18 +2705,20 @@ fn sync_checkpoint_round_trips_and_overwrites() {
             &storage,
             "SELECT COUNT(*) FROM sync_state WHERE account_id = ?1 AND site_id = ?2",
             &t
-        ),
+        )
+        .await,
         1
     );
 }
 
-#[test]
-fn index_coverage_reports_per_project_state_and_oldest_sync() {
+#[tokio::test]
+async fn index_coverage_reports_per_project_state_and_oldest_sync() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
 
     let empty = storage
-        .blocking_index_coverage(&t, CachePolicy::MetadataOnly)
+        .index_coverage(t.clone(), CachePolicy::MetadataOnly)
+        .await
         .expect("coverage");
     assert_eq!(empty.indexed_issues, 0);
     assert!(
@@ -2408,7 +2736,8 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
             issue("2", "OPS-1", "OPS", "b", None),
             issue("3", "WEB-1", "WEB", "c", None),
         ],
-    );
+    )
+    .await;
     let state = |scope: &str, at: &str, complete: bool, err: Option<&str>| SyncState {
         scope: scope.into(),
         watermark: Some(ts(at)),
@@ -2419,30 +2748,37 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
         last_error: err.map(str::to_owned),
     };
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &state("project:ARCH", "2026-02-01T00:00:00Z", true, None),
+        .upsert_sync_state(
+            t.clone(),
+            (state("project:ARCH", "2026-02-01T00:00:00Z", true, None)).clone(),
         )
+        .await
         .expect("a");
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &state("project:OPS", "2026-02-03T00:00:00Z", false, None),
+        .upsert_sync_state(
+            t.clone(),
+            (state("project:OPS", "2026-02-03T00:00:00Z", false, None)).clone(),
         )
+        .await
         .expect("b");
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &state(
+        .upsert_sync_state(
+            t.clone(),
+            (state(
                 "project:WEB",
                 "2026-02-02T00:00:00Z",
                 true,
                 Some("HTTP 503"),
-            ),
+            ))
+            .clone(),
         )
+        .await
         .expect("c");
 
-    let coverage = storage.blocking_index_coverage(&t, FULL).expect("coverage");
+    let coverage = storage
+        .index_coverage(t.clone(), FULL)
+        .await
+        .expect("coverage");
     assert_eq!(coverage.indexed_issues, 3);
     assert_eq!(coverage.projects_indexed, vec!["ARCH", "OPS", "WEB"]);
     assert_eq!(
@@ -2458,27 +2794,31 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
     assert!(!coverage.comments_complete);
 
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &state("project:OPS", "2026-02-03T00:00:00Z", true, None),
+        .upsert_sync_state(
+            t.clone(),
+            (state("project:OPS", "2026-02-03T00:00:00Z", true, None)).clone(),
         )
+        .await
         .expect("b complete");
     assert!(
         !storage
-            .blocking_index_coverage(&t, FULL)
+            .index_coverage(t.clone(), FULL)
+            .await
             .expect("coverage")
             .comments_complete,
         "a project whose last sync failed is not complete (#18)"
     );
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &state("project:WEB", "2026-02-02T00:00:00Z", true, None),
+        .upsert_sync_state(
+            t.clone(),
+            (state("project:WEB", "2026-02-02T00:00:00Z", true, None)).clone(),
         )
+        .await
         .expect("c recovered");
     assert!(
         storage
-            .blocking_index_coverage(&t, FULL)
+            .index_coverage(t.clone(), FULL)
+            .await
             .expect("coverage")
             .comments_complete
     );
@@ -2497,10 +2837,10 @@ fn synced(scope: &str, at: Option<&str>, complete: bool, err: Option<&str>) -> S
     }
 }
 
-#[test]
-fn coverage_is_stale_while_any_synced_project_has_never_completed() {
+#[tokio::test]
+async fn coverage_is_stale_while_any_synced_project_has_never_completed() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2508,19 +2848,28 @@ fn coverage_is_stale_while_any_synced_project_has_never_completed() {
             issue("1", "ARCH-1", "ARCH", "a", None),
             issue("2", "OPS-1", "OPS", "b", None),
         ],
-    );
+    )
+    .await;
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
+        .upsert_sync_state(
+            t.clone(),
+            (synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None)).clone(),
         )
+        .await
         .expect("arch");
     // OPS's first sync failed, so it has never completed.
     storage
-        .blocking_upsert_sync_state(&t, &synced("project:OPS", None, false, Some("HTTP 503")))
+        .upsert_sync_state(
+            t.clone(),
+            (synced("project:OPS", None, false, Some("HTTP 503"))).clone(),
+        )
+        .await
         .expect("ops");
 
-    let coverage = storage.blocking_index_coverage(&t, FULL).expect("coverage");
+    let coverage = storage
+        .index_coverage(t.clone(), FULL)
+        .await
+        .expect("coverage");
     assert_eq!(coverage.last_sync_at, None);
     assert_eq!(
         coverage.project_sync_times,
@@ -2531,10 +2880,10 @@ fn coverage_is_stale_while_any_synced_project_has_never_completed() {
     );
 }
 
-#[test]
-fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
+#[tokio::test]
+async fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2542,67 +2891,82 @@ fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
             issue("1", "ARCH-1", "ARCH", "a", None),
             issue("2", "OPS-1", "OPS", "b", None),
         ],
-    );
+    )
+    .await;
     assert!(
         !storage
-            .blocking_index_coverage(&t, FULL)
+            .index_coverage(t.clone(), FULL)
+            .await
             .expect("coverage")
             .comments_complete,
         "issues cached without any sync have no comment coverage"
     );
 
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
+        .upsert_sync_state(
+            t.clone(),
+            (synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None)).clone(),
         )
+        .await
         .expect("arch");
     assert!(
         !storage
-            .blocking_index_coverage(&t, FULL)
+            .index_coverage(t.clone(), FULL)
+            .await
             .expect("coverage")
             .comments_complete,
         "OPS issues are cached but OPS was never synced"
     );
 
     storage
-        .blocking_upsert_sync_state(
-            &t,
-            &synced("project:OPS", Some("2026-02-03T00:00:00Z"), true, None),
+        .upsert_sync_state(
+            t.clone(),
+            (synced("project:OPS", Some("2026-02-03T00:00:00Z"), true, None)).clone(),
         )
+        .await
         .expect("ops");
     assert!(
         storage
-            .blocking_index_coverage(&t, FULL)
+            .index_coverage(t.clone(), FULL)
+            .await
             .expect("coverage")
             .comments_complete
     );
     assert!(
         !storage
-            .blocking_index_coverage(&t, CachePolicy::MetadataOnly)
+            .index_coverage(t.clone(), CachePolicy::MetadataOnly)
+            .await
             .expect("coverage")
             .comments_complete,
         "MetadataOnly keeps no comments, so they are never complete"
     );
 }
 
-#[test]
-fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
+#[tokio::test]
+async fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
-    let other = tenant(&storage, "acc", "other-site");
+    let t = tenant(&storage, "acc", "site").await;
+    let other = tenant(&storage, "acc", "other-site").await;
     let mut row = synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None);
     row.indexed_issues = 5;
     row.indexed_comments = 7;
-    storage.blocking_upsert_sync_state(&t, &row).expect("t");
     storage
-        .blocking_upsert_sync_state(&other, &row)
+        .upsert_sync_state(t.clone(), row.clone())
+        .await
+        .expect("t");
+    storage
+        .upsert_sync_state(other.clone(), row.clone())
+        .await
         .expect("other");
 
-    storage.blocking_reset_sync_checkpoints(&t).expect("reset");
+    storage
+        .reset_sync_checkpoints(t.clone())
+        .await
+        .expect("reset");
 
     let reset = storage
-        .blocking_get_sync_state(&t, "project:ARCH")
+        .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+        .await
         .expect("get")
         .expect("row kept");
     assert_eq!(reset.watermark, None);
@@ -2611,17 +2975,18 @@ fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
     assert_eq!(reset.indexed_comments, 0);
     assert_eq!(
         storage
-            .blocking_get_sync_state(&other, "project:ARCH")
+            .get_sync_state(other.clone(), ("project:ARCH").to_owned())
+            .await
             .expect("get"),
         Some(row),
         "another tenant's checkpoint is untouched"
     );
 }
 
-#[test]
-fn project_index_counts_cover_only_that_project() {
+#[tokio::test]
+async fn project_index_counts_cover_only_that_project() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let arch = issue("1", "ARCH-1", "ARCH", "a", None);
     let ops = issue("3", "OPS-1", "OPS", "c", None);
     upsert(
@@ -2632,40 +2997,45 @@ fn project_index_counts_cover_only_that_project() {
             issue("2", "ARCH-2", "ARCH", "b", None),
             ops.clone(),
         ],
-    );
+    )
+    .await;
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &arch.id,
-            &arch.key,
-            &arch.project_key,
-            &[comment("c1", "1", "hello", "Ann", "2026-02-02T00:00:00Z")],
+            arch.id.clone(),
+            arch.key.clone(),
+            arch.project_key.clone(),
+            vec![comment("c1", "1", "hello", "Ann", "2026-02-02T00:00:00Z")],
         )
+        .await
         .expect("arch comments");
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &ops.id,
-            &ops.key,
-            &ops.project_key,
-            &[
+            ops.id.clone(),
+            ops.key.clone(),
+            ops.project_key.clone(),
+            vec![
                 comment("c2", "3", "one", "Ann", "2026-02-02T00:00:00Z"),
                 comment("c3", "3", "two", "Ann", "2026-02-02T00:00:00Z"),
             ],
         )
+        .await
         .expect("ops comments");
 
     assert_eq!(
         storage
-            .blocking_project_index_counts(&t, &ProjectKey::new("ARCH"))
+            .project_index_counts(t.clone(), ProjectKey::new("ARCH"))
+            .await
             .expect("counts"),
         (2, 1)
     );
     assert_eq!(
         storage
-            .blocking_project_index_counts(&t, &ProjectKey::new("OPS"))
+            .project_index_counts(t.clone(), ProjectKey::new("OPS"))
+            .await
             .expect("counts"),
         (1, 2)
     );
@@ -2675,10 +3045,10 @@ fn project_index_counts_cover_only_that_project() {
 // Workspace state repositories
 // -----------------------------------------------------------------------------
 
-#[test]
-fn project_favourite_survives_metadata_refresh() {
+#[tokio::test]
+async fn project_favourite_survives_metadata_refresh() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let project = |id: &str, key: &str, name: &str| Project {
         id: ProjectId::new(id),
         key: ProjectKey::new(key),
@@ -2689,39 +3059,42 @@ fn project_favourite_survives_metadata_refresh() {
         is_favourite: false,
     };
     storage
-        .blocking_upsert_projects(
-            &t,
+        .upsert_projects(
+            t.clone(),
             FULL,
-            &[
+            vec![
                 project("1", "ARCH", "Architecture"),
                 project("2", "OPS", "Operations"),
             ],
         )
+        .await
         .expect("projects");
     storage
-        .blocking_set_project_favourite(&t, &ProjectKey::new("OPS"), true)
+        .set_project_favourite(t.clone(), ProjectKey::new("OPS"), true)
+        .await
         .expect("favourite");
     storage
-        .blocking_upsert_projects(
-            &t,
+        .upsert_projects(
+            t.clone(),
             FULL,
-            &[
+            vec![
                 project("1", "ARCH", "Architecture"),
                 project("2", "OPS", "Operations (renamed)"),
             ],
         )
+        .await
         .expect("refresh");
-    let listed = storage.blocking_list_projects(&t).expect("list");
+    let listed = storage.list_projects(t.clone()).await.expect("list");
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].key.as_str(), "OPS");
     assert!(listed[0].is_favourite);
     assert_eq!(listed[0].name, "Operations (renamed)");
 }
 
-#[test]
-fn drafts_upsert_by_id_and_preserve_kind() {
+#[tokio::test]
+async fn drafts_upsert_by_id_and_preserve_kind() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut draft = Draft {
         id: DraftId::new("d-1"),
         issue_id: IssueId::new("1"),
@@ -2730,37 +3103,44 @@ fn drafts_upsert_by_id_and_preserve_kind() {
         payload_json: "{\"v\":1}".into(),
         updated_at: ts("2026-02-01T00:00:00Z"),
     };
-    storage.blocking_save_draft(&t, FULL, &draft).expect("save");
+    storage
+        .save_draft(t.clone(), FULL, draft.clone())
+        .await
+        .expect("save");
     draft.payload_json = "{\"v\":2}".into();
     draft.updated_at = ts("2026-02-02T00:00:00Z");
     storage
-        .blocking_save_draft(&t, FULL, &draft)
+        .save_draft(t.clone(), FULL, draft.clone())
+        .await
         .expect("update");
     assert_eq!(
         storage
-            .blocking_list_drafts_for_issue(&t, &draft.issue_id)
+            .list_drafts_for_issue(t.clone(), draft.issue_id.clone())
+            .await
             .expect("list"),
         vec![draft.clone()]
     );
     storage
-        .blocking_delete_draft(&t, &draft.id)
+        .delete_draft(t.clone(), draft.id.clone())
+        .await
         .expect("delete");
     assert!(
         storage
-            .blocking_list_drafts_for_issue(&t, &draft.issue_id)
+            .list_drafts_for_issue(t.clone(), draft.issue_id.clone())
+            .await
             .expect("list")
             .is_empty()
     );
 }
 
-/// The async issue, comment, draft and recent issue calls store and read what their blocking
-/// twins do, through the same query functions (ADR-011).
+/// The issue, comment, draft and recent issue calls read back what they stored, and the
+/// key lookup ignores case (ADR-011).
 #[tokio::test]
-async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
+async fn issue_detail_calls_read_back_what_they_stored() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue("1", "ARCH-1", "ARCH", "Summary", Some("Body"));
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
     assert_eq!(
         storage
@@ -2768,7 +3148,8 @@ async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
             .await
             .expect("by key"),
         storage
-            .blocking_get_issue_by_key(&t, &i.key)
+            .get_issue_by_key(t.clone(), i.key.clone())
+            .await
             .expect("by key")
     );
 
@@ -2800,11 +3181,7 @@ async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
         .await
         .expect("comments");
     assert_eq!(comments, vec![first, second]);
-    assert_eq!(
-        comments,
-        storage.blocking_list_comments(&t, &i.id).expect("comments")
-    );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 
     let draft = draft_for(&i, "unsent");
     storage
@@ -2816,19 +3193,14 @@ async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
         .await
         .expect("drafts");
     assert_eq!(drafts, vec![draft.clone()]);
-    assert_eq!(
-        drafts,
-        storage
-            .blocking_list_drafts_for_issue(&t, &i.id)
-            .expect("drafts")
-    );
     storage
         .delete_draft(t.clone(), draft.id.clone())
         .await
         .expect("delete draft");
     assert!(
         storage
-            .blocking_list_drafts_for_issue(&t, &i.id)
+            .list_drafts_for_issue(t.clone(), i.id.clone())
+            .await
             .expect("drafts")
             .is_empty()
     );
@@ -2837,7 +3209,7 @@ async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
         .record_recent_issue(t.clone(), FULL, i.clone())
         .await
         .expect("record recent");
-    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1".to_owned()]);
+    assert_eq!(recent_keys(&storage, &t).await, vec!["ARCH-1".to_owned()]);
 
     // Under `Disabled` nothing is written.
     let other = issue("2", "ARCH-2", "ARCH", "Other", None);
@@ -2851,19 +3223,20 @@ async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
         .expect("disabled recent");
     assert!(
         storage
-            .blocking_list_drafts_for_issue(&t, &other.id)
+            .list_drafts_for_issue(t.clone(), other.id.clone())
+            .await
             .expect("drafts")
             .is_empty()
     );
-    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1".to_owned()]);
+    assert_eq!(recent_keys(&storage, &t).await, vec!["ARCH-1".to_owned()]);
 }
 
-/// The async quick lookup and index coverage read what their blocking twins do, through the
-/// same query functions (ADR-011).
+/// The quick lookup puts the exact key first, and the index coverage counts the cached
+/// issues (ADR-011).
 #[tokio::test]
-async fn async_search_reads_agree_with_the_blocking_ones() {
+async fn search_reads_find_the_cached_issues() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -2871,7 +3244,8 @@ async fn async_search_reads_agree_with_the_blocking_ones() {
             issue("1", "ARCH-1", "ARCH", "Event bus", Some("Body")),
             issue("2", "ARCH-12", "ARCH", "Other", None),
         ],
-    );
+    )
+    .await;
 
     let quick = storage
         .quick_lookup_issues(t.clone(), "arch-1".to_owned(), 10)
@@ -2879,29 +3253,19 @@ async fn async_search_reads_agree_with_the_blocking_ones() {
         .expect("quick lookup");
     assert_eq!(quick.len(), 2);
     assert_eq!(quick[0].key.as_str(), "ARCH-1", "the exact key comes first");
-    assert_eq!(
-        quick,
-        storage
-            .blocking_quick_lookup_issues(&t, "arch-1", 10)
-            .expect("quick lookup")
-    );
 
     let coverage = storage
         .index_coverage(t.clone(), FULL)
         .await
         .expect("coverage");
     assert_eq!(coverage.indexed_issues, 2);
-    assert_eq!(
-        coverage,
-        storage.blocking_index_coverage(&t, FULL).expect("coverage")
-    );
 }
 
 /// A new issue's draft keeps its kind when read back (#107).
-#[test]
-fn a_new_issue_draft_keeps_its_kind() {
+#[tokio::test]
+async fn a_new_issue_draft_keeps_its_kind() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let draft = Draft {
         id: DraftId::new("new-issue:ARCH"),
         issue_id: IssueId::new("new-issue:ARCH"),
@@ -2910,55 +3274,67 @@ fn a_new_issue_draft_keeps_its_kind() {
         payload_json: "{}".into(),
         updated_at: ts("2026-02-01T00:00:00Z"),
     };
-    storage.blocking_save_draft(&t, FULL, &draft).expect("save");
+    storage
+        .save_draft(t.clone(), FULL, draft.clone())
+        .await
+        .expect("save");
     assert_eq!(
         storage
-            .blocking_list_drafts_for_issue(&t, &draft.issue_id)
+            .list_drafts_for_issue(t.clone(), draft.issue_id.clone())
+            .await
             .expect("list"),
         vec![draft]
     );
 }
 
-#[test]
-fn recent_issues_and_favourites_do_not_duplicate() {
+#[tokio::test]
+async fn recent_issues_and_favourites_do_not_duplicate() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Old title", None);
     storage
-        .blocking_record_recent_issue(&t, FULL, &i)
+        .record_recent_issue(t.clone(), FULL, i.clone())
+        .await
         .expect("recent");
     i.summary = "New title".into();
     storage
-        .blocking_record_recent_issue(&t, FULL, &i)
+        .record_recent_issue(t.clone(), FULL, i.clone())
+        .await
         .expect("recent again");
-    let recents = storage.blocking_list_recent_issues(&t, 10).expect("list");
+    let recents = storage
+        .list_recent_issues(t.clone(), 10)
+        .await
+        .expect("list");
     assert_eq!(recents.len(), 1);
     assert_eq!(recents[0].summary, "New title");
 
     assert!(
         storage
-            .blocking_toggle_favourite_issue(&t, &i.key)
+            .toggle_favourite_issue(t.clone(), i.key.clone())
+            .await
             .expect("on")
     );
     assert!(
         !storage
-            .blocking_toggle_favourite_issue(&t, &i.key)
+            .toggle_favourite_issue(t.clone(), i.key.clone())
+            .await
             .expect("off")
     );
     assert!(
         storage
-            .blocking_list_favourite_issues(&t)
+            .list_favourite_issues(t.clone())
+            .await
             .expect("list")
             .is_empty()
     );
 }
 
-#[test]
-fn preferences_default_until_saved() {
+#[tokio::test]
+async fn preferences_default_until_saved() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     assert_eq!(
-        storage.blocking_load_preferences(&t).expect("load"),
+        storage.load_preferences(t.clone()).await.expect("load"),
         WorkspacePreferences::default()
     );
     let prefs = WorkspacePreferences {
@@ -2989,97 +3365,121 @@ fn preferences_default_until_saved() {
             pause: rusty_jira_domain::NotificationPause::UntilResumed,
         },
     };
-    storage.blocking_save_preferences(&t, &prefs).expect("save");
-    assert_eq!(storage.blocking_load_preferences(&t).expect("load"), prefs);
+    storage
+        .save_preferences(t.clone(), prefs.clone())
+        .await
+        .expect("save");
+    assert_eq!(
+        storage.load_preferences(t.clone()).await.expect("load"),
+        prefs
+    );
 }
 
-#[test]
-fn mcp_settings_are_kept_per_tenant() {
+#[tokio::test]
+async fn mcp_settings_are_kept_per_tenant() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let a = tenant(&storage, "acc-a", "site-1");
-    let other_site = tenant(&storage, "acc-a", "site-2");
-    let other_account = tenant(&storage, "acc-b", "site-1");
-    assert_eq!(storage.blocking_load_mcp_settings(&a).expect("load"), None);
+    let a = tenant(&storage, "acc-a", "site-1").await;
+    let other_site = tenant(&storage, "acc-a", "site-2").await;
+    let other_account = tenant(&storage, "acc-b", "site-1").await;
+    assert_eq!(
+        storage.load_mcp_settings(a.clone()).await.expect("load"),
+        None
+    );
 
     storage
-        .blocking_save_mcp_settings(&a, r#"{"enabled":true}"#)
+        .save_mcp_settings(a.clone(), (r#"{"enabled":true}"#).to_owned())
+        .await
         .expect("save");
     assert_eq!(
         storage
-            .blocking_load_mcp_settings(&a)
+            .load_mcp_settings(a.clone())
+            .await
             .expect("load")
             .as_deref(),
         Some(r#"{"enabled":true}"#)
     );
     for t in [&other_site, &other_account] {
         assert_eq!(
-            storage.blocking_load_mcp_settings(t).expect("load"),
+            storage.load_mcp_settings(t.clone()).await.expect("load"),
             None,
             "{t:?}"
         );
     }
 
     storage
-        .blocking_save_mcp_settings(&a, r#"{"enabled":false}"#)
+        .save_mcp_settings(a.clone(), (r#"{"enabled":false}"#).to_owned())
+        .await
         .expect("replace");
     assert_eq!(
         storage
-            .blocking_load_mcp_settings(&a)
+            .load_mcp_settings(a.clone())
+            .await
             .expect("load")
             .as_deref(),
         Some(r#"{"enabled":false}"#)
     );
 }
 
-#[test]
-fn sign_out_removes_only_that_tenants_mcp_settings() {
+#[tokio::test]
+async fn sign_out_removes_only_that_tenants_mcp_settings() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let a = tenant(&storage, "acc-a", "site-1");
-    let b = tenant(&storage, "acc-a", "site-2");
+    let a = tenant(&storage, "acc-a", "site-1").await;
+    let b = tenant(&storage, "acc-a", "site-2").await;
     for t in [&a, &b] {
         storage
-            .blocking_save_mcp_settings(t, r#"{"enabled":true}"#)
+            .save_mcp_settings(t.clone(), (r#"{"enabled":true}"#).to_owned())
+            .await
             .expect("save");
     }
 
     // A cache purge, as when the cache policy is lowered to Disabled, is not a sign-out.
     storage
-        .blocking_purge_tenant(&a, false)
+        .purge_tenant(a.clone(), false)
+        .await
         .expect("purge cache");
     assert!(
         storage
-            .blocking_load_mcp_settings(&a)
+            .load_mcp_settings(a.clone())
+            .await
             .expect("load")
             .is_some()
     );
 
     storage
-        .blocking_purge_tenant(&a, true)
+        .purge_tenant(a.clone(), true)
+        .await
         .expect("purge account");
-    assert_eq!(storage.blocking_load_mcp_settings(&a).expect("load"), None);
+    assert_eq!(
+        storage.load_mcp_settings(a.clone()).await.expect("load"),
+        None
+    );
     assert!(
         storage
-            .blocking_load_mcp_settings(&b)
+            .load_mcp_settings(b.clone())
+            .await
             .expect("load")
             .is_some()
     );
 }
 
-#[test]
-fn account_site_upsert_updates_in_place() {
+#[tokio::test]
+async fn account_site_upsert_updates_in_place() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let mut s = site("acc", "site");
-    storage.blocking_upsert_account_site(&s).expect("insert");
+    storage
+        .upsert_account_site(s.clone())
+        .await
+        .expect("insert");
     s.display_name = "Renamed".into();
     s.auth_mode = AuthMode::PersonalApiToken {
         email: "someone@example.com".into(),
     };
     s.cache_config.policy = CachePolicy::MetadataOnly;
-    storage.blocking_upsert_account_site(&s).expect("update");
-    assert_eq!(
-        storage.blocking_list_account_sites().expect("list"),
-        vec![s]
-    );
+    storage
+        .upsert_account_site(s.clone())
+        .await
+        .expect("update");
+    assert_eq!(storage.list_account_sites().await.expect("list"), vec![s]);
 }
 
 /// The site record `site(acc, site_id)` created at `created`.
@@ -3134,7 +3534,8 @@ async fn updating_a_site_keeps_when_it_was_last_used() {
     let used = site_created("acc", "used", "2026-01-02T00:00:00Z");
     for s in [&other, &used] {
         storage
-            .blocking_upsert_account_site(s)
+            .upsert_account_site(s.clone())
+            .await
             .expect("register site");
     }
     // Ordered by creation alone, `other` would now come first.
@@ -3150,7 +3551,8 @@ async fn updating_a_site_keeps_when_it_was_last_used() {
     let mut changed = used.clone();
     changed.cache_config.policy = CachePolicy::MetadataOnly;
     storage
-        .blocking_upsert_account_site(&changed)
+        .upsert_account_site(changed.clone())
+        .await
         .expect("update");
 
     assert_eq!(
@@ -3166,17 +3568,19 @@ async fn reopening_a_database_from_before_last_use_times_adds_the_column() {
     {
         let storage = SqliteStorage::open_file(&path).expect("first open");
         storage
-            .blocking_upsert_account_site(&site_created("acc", "a", "2026-01-01T00:00:00Z"))
+            .upsert_account_site((site_created("acc", "a", "2026-01-01T00:00:00Z")).clone())
+            .await
             .expect("register site");
         storage
-            .blocking_upsert_account_site(&site_created("acc", "b", "2026-01-02T00:00:00Z"))
+            .upsert_account_site((site_created("acc", "b", "2026-01-02T00:00:00Z")).clone())
+            .await
             .expect("register site");
         // Recreate the table as an older version of the schema had it.
-        storage
-            .lock_conn()
-            .expect("lock")
-            .execute_batch("ALTER TABLE accounts_sites DROP COLUMN last_used_at")
-            .expect("drop column");
+        on_writer(&storage, |conn| {
+            conn.execute_batch("ALTER TABLE accounts_sites DROP COLUMN last_used_at")
+                .expect("drop column");
+        })
+        .await;
     }
 
     let storage = SqliteStorage::open_file(&path).expect("second open");
@@ -3194,10 +3598,9 @@ async fn reopening_a_database_from_before_last_use_times_adds_the_column() {
     );
 }
 
-/// The async site and preference calls and their blocking twins share one query each, so
-/// either sees what the other stored.
+/// The site and preference calls read back what they stored.
 #[tokio::test]
-async fn async_site_and_preference_calls_agree_with_the_blocking_ones() {
+async fn site_and_preference_calls_read_back_what_they_stored() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let first = site_created("acc", "first", "2026-01-01T00:00:00Z");
     let second = site_created("acc", "second", "2026-01-02T00:00:00Z");
@@ -3206,15 +3609,11 @@ async fn async_site_and_preference_calls_agree_with_the_blocking_ones() {
         .await
         .expect("register site");
     storage
-        .blocking_upsert_account_site(&second)
+        .upsert_account_site(second.clone())
+        .await
         .expect("register site");
     let listed = storage.list_account_sites().await.expect("list");
     assert_eq!(site_ids(&listed), ["first", "second"]);
-    assert_eq!(
-        listed,
-        storage.blocking_list_account_sites().expect("list"),
-        "both listings read the same sites"
-    );
 
     let t = first.tenant_key();
     assert_eq!(
@@ -3230,49 +3629,56 @@ async fn async_site_and_preference_calls_agree_with_the_blocking_ones() {
         .save_preferences(t.clone(), saved.clone())
         .await
         .expect("save");
-    assert_eq!(storage.blocking_load_preferences(&t).expect("load"), saved);
+    assert_eq!(
+        storage.load_preferences(t.clone()).await.expect("load"),
+        saved
+    );
     let resaved = WorkspacePreferences {
         theme: ThemePreference::Light,
         ..saved
     };
     storage
-        .blocking_save_preferences(&t, &resaved)
+        .save_preferences(t.clone(), resaved.clone())
+        .await
         .expect("save");
     assert_eq!(storage.load_preferences(t).await.expect("load"), resaved);
 }
 
-#[test]
-fn fts_integrity_helper_detects_orphaned_index_rows() {
+#[tokio::test]
+async fn fts_integrity_helper_detects_orphaned_index_rows() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Orphan me", None)],
-    );
-    let conn = storage.lock_conn().expect("lock");
-    // Remove a content row without the matching FTS5 'delete' command.
-    conn.execute(
-        "DELETE FROM search_documents WHERE source_type = 'summary'",
-        [],
     )
-    .expect("delete content row");
-    let check = conn.execute(
-        "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
-        [],
-    );
+    .await;
+    let check = on_writer(&storage, |conn| {
+        // Remove a content row without the matching FTS5 'delete' command.
+        conn.execute(
+            "DELETE FROM search_documents WHERE source_type = 'summary'",
+            [],
+        )
+        .expect("delete content row");
+        conn.execute(
+            "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
+            [],
+        )
+    })
+    .await;
     assert!(
         check.is_err(),
         "integrity-check must flag the orphaned index entry"
     );
 }
 
-#[test]
-fn comment_edited_to_no_text_is_removed_from_the_index() {
+#[tokio::test]
+async fn comment_edited_to_no_text_is_removed_from_the_index() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue("1", "ARCH-1", "ARCH", "Ticket", None);
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     let mut c = comment(
         "c-1",
         "1",
@@ -3281,34 +3687,53 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
         "2026-02-02T00:00:00Z",
     );
     storage
-        .blocking_upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            i.key.clone(),
+            i.project_key.clone(),
+            c.clone(),
+        )
+        .await
         .expect("first");
-    assert_eq!(hits(&storage, &t, "\"superseded\"").len(), 1);
+    assert_eq!(hits(&storage, &t, "\"superseded\"").await.len(), 1);
 
     // The edited body keeps only non-text content (e.g. an attachment).
     c.body_adf = serde_json::json!({"type": "doc", "version": 1, "content": [
         {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "m-1"}}]}
     ]});
     storage
-        .blocking_upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            i.key.clone(),
+            i.project_key.clone(),
+            c.clone(),
+        )
+        .await
         .expect("edit");
     assert_eq!(
-        storage.blocking_list_comments(&t, &i.id).expect("list")[0].body_adf,
+        storage
+            .list_comments(t.clone(), i.id.clone())
+            .await
+            .expect("list")[0]
+            .body_adf,
         c.body_adf
     );
     assert!(
-        hits(&storage, &t, "\"superseded\"").is_empty(),
+        hits(&storage, &t, "\"superseded\"").await.is_empty(),
         "index must not retain text that is no longer in the stored comment"
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
 // -----------------------------------------------------------------------------
 // Hardening: pragmas, scrubbing purged content and file permissions (#16)
 // -----------------------------------------------------------------------------
 
-fn pragma_value(storage: &SqliteStorage, name: &str) -> String {
-    connection_pragma(&storage.lock_conn().expect("lock"), name)
+async fn pragma_value(storage: &SqliteStorage, name: &str) -> String {
+    let name = name.to_owned();
+    on_writer(storage, move |conn| connection_pragma(conn, &name)).await
 }
 
 fn connection_pragma(conn: &Connection, name: &str) -> String {
@@ -3323,17 +3748,17 @@ fn connection_pragma(conn: &Connection, name: &str) -> String {
     .expect("pragma")
 }
 
-#[test]
-fn opened_databases_overwrite_deleted_content_and_keep_temporary_data_in_memory() {
+#[tokio::test]
+async fn opened_databases_overwrite_deleted_content_and_keep_temporary_data_in_memory() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("file db");
-    assert_eq!(pragma_value(&file, "secure_delete"), "1");
-    assert_eq!(pragma_value(&file, "temp_store"), "2", "MEMORY");
-    assert_eq!(pragma_value(&file, "journal_mode"), "wal");
+    assert_eq!(pragma_value(&file, "secure_delete").await, "1");
+    assert_eq!(pragma_value(&file, "temp_store").await, "2", "MEMORY");
+    assert_eq!(pragma_value(&file, "journal_mode").await, "wal");
 
     let memory = SqliteStorage::open_in_memory().expect("memory db");
-    assert_eq!(pragma_value(&memory, "secure_delete"), "1");
-    assert_eq!(pragma_value(&memory, "temp_store"), "2", "MEMORY");
+    assert_eq!(pragma_value(&memory, "secure_delete").await, "1");
+    assert_eq!(pragma_value(&memory, "temp_store").await, "2", "MEMORY");
 }
 
 /// A token no other test data contains, lower case so a leftover FTS5 term matches too.
@@ -3354,10 +3779,10 @@ fn file_contains_sentinel(path: &Path) -> bool {
 
 /// Opens a file database holding the sentinel in a description, a comment and their search
 /// entries, and checks that the sentinel reached the files on disk.
-fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::PathBuf; 2]) {
+async fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::PathBuf; 2]) {
     let path = dir.join("cache.db");
     let storage = SqliteStorage::open_file(&path).expect("file db");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let i = issue(
         "1",
         "ARCH-1",
@@ -3365,15 +3790,15 @@ fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::P
         "Harmless summary",
         Some(&format!("Confidential {SENTINEL} rollout")),
     );
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[comment(
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![comment(
                 "c-1",
                 "1",
                 &format!("Private {SENTINEL} remark"),
@@ -3381,6 +3806,7 @@ fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::P
                 "2026-02-02T00:00:00Z",
             )],
         )
+        .await
         .expect("comments");
     let files = [path.clone(), dir.join("cache.db-wal")];
     assert!(
@@ -3390,51 +3816,53 @@ fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::P
     (storage, t, files)
 }
 
-#[test]
-fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
+#[tokio::test]
+async fn purging_a_tenant_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
-    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo").await;
 
-    storage.blocking_purge_tenant(&t, true).expect("purge");
+    storage.purge_tenant(t.clone(), true).await.expect("purge");
 
     // Read while the database is open: closing it would checkpoint and delete the WAL.
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
     // Rebuilding the file keeps the index in step and another tenant's data intact.
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     assert_eq!(
-        hit_keys(&storage, &other.tenant, "\"bravo\""),
+        hit_keys(&storage, &other.tenant, "\"bravo\"").await,
         vec!["ARCH-1"]
     );
-    assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
+    assert_sees_only_own_data(&storage, &other, &[SENTINEL]).await;
     drop(storage);
 }
 
-#[test]
-fn purging_issue_content_leaves_no_trace_in_the_database_files() {
+#[tokio::test]
+async fn purging_issue_content_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
-    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo");
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
+    let other = seed_tenant(&storage, "acc-b", "site-b", "bravo").await;
 
     storage
-        .blocking_purge_issue_content(&t)
+        .purge_issue_content(t.clone())
+        .await
         .expect("purge content");
 
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
-    assert_eq!(hit_keys(&storage, &t, "\"harmless\""), vec!["ARCH-1"]);
+    assert_fts_consistent(&storage).await;
+    assert_eq!(hit_keys(&storage, &t, "\"harmless\"").await, vec!["ARCH-1"]);
     assert_eq!(
-        hit_keys(&storage, &other.tenant, "\"bravo\""),
+        hit_keys(&storage, &other.tenant, "\"bravo\"").await,
         vec!["ARCH-1"]
     );
-    assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
+    assert_sees_only_own_data(&storage, &other, &[SENTINEL]).await;
     assert!(
         storage
-            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("read")
             .is_some(),
         "issue metadata remains"
@@ -3442,39 +3870,41 @@ fn purging_issue_content_leaves_no_trace_in_the_database_files() {
     drop(storage);
 }
 
-#[test]
-fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
+#[tokio::test]
+async fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
 
     let evicted = storage
-        .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &HashSet::new())
+        .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), HashSet::new())
+        .await
         .expect("reconcile");
 
     assert_eq!(evicted, 1);
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     drop(storage);
 }
 
-#[test]
-fn dropping_a_stale_key_holder_leaves_no_trace_in_the_database_files() {
+#[tokio::test]
+async fn dropping_a_stale_key_holder_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
 
     // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
     upsert(
         &storage,
         &t,
         &[issue("2", "ARCH-1", "ARCH", "New holder", None)],
-    );
+    )
+    .await;
 
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     drop(storage);
 }
 
@@ -3482,7 +3912,7 @@ fn dropping_a_stale_key_holder_leaves_no_trace_in_the_database_files() {
 #[tokio::test]
 async fn an_async_upsert_dropping_a_stale_key_holder_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
 
     // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
     storage
@@ -3497,7 +3927,7 @@ async fn an_async_upsert_dropping_a_stale_key_holder_leaves_no_trace_in_the_data
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     drop(storage);
 }
 
@@ -3507,7 +3937,7 @@ async fn an_async_upsert_dropping_a_stale_key_holder_leaves_no_trace_in_the_data
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     // A running read holds a snapshot from before the upsert, so the scrub has to wait.
     let gate = Gate::new();
     let read = tokio::spawn({
@@ -3567,7 +3997,7 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     assert!(!gate.gave_up());
     drop(storage);
 }
@@ -3633,7 +4063,7 @@ async fn assert_an_eviction_scrubs_after_its_caller_goes<F>(
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     assert!(!gate.gave_up());
     drop(storage);
 }
@@ -3643,7 +4073,7 @@ async fn assert_an_eviction_scrubs_after_its_caller_goes<F>(
 #[tokio::test]
 async fn an_async_reconcile_whose_caller_goes_after_it_commits_still_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
 
     let evict = {
         let storage = storage.clone();
@@ -3668,9 +4098,10 @@ async fn an_async_reconcile_whose_caller_goes_after_it_commits_still_scrubs() {
 #[tokio::test]
 async fn an_async_project_eviction_whose_caller_goes_after_it_commits_still_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     storage
-        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .upsert_projects(t.clone(), FULL, vec![project_record("ARCH")])
+        .await
         .expect("project");
 
     let evict = {
@@ -3692,7 +4123,7 @@ async fn an_async_project_eviction_whose_caller_goes_after_it_commits_still_scru
 #[tokio::test]
 async fn an_async_upsert_dropping_a_stale_key_holder_scrubs_after_its_caller_goes() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
 
     // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
     let evict = {
@@ -3718,11 +4149,11 @@ async fn an_async_upsert_dropping_a_stale_key_holder_scrubs_after_its_caller_goe
     .await;
 }
 
-/// The async reconcile and project eviction evict and scrub as the blocking ones do.
+/// The async reconcile and project eviction evict and scrub.
 #[tokio::test]
 async fn async_evictions_leave_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     let evicted = storage
         .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), HashSet::new())
         .await
@@ -3731,13 +4162,14 @@ async fn async_evictions_leave_no_trace_in_the_database_files() {
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     drop(storage);
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     storage
-        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .upsert_projects(t.clone(), FULL, vec![project_record("ARCH")])
+        .await
         .expect("project");
     let evicted = storage
         .evict_projects_missing_from(t, Vec::new())
@@ -3747,7 +4179,7 @@ async fn async_evictions_leave_no_trace_in_the_database_files() {
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     drop(storage);
 }
 
@@ -3785,46 +4217,54 @@ impl AsyncPurge {
     }
 
     /// Asserts that nothing of `t`'s cached content is left in the tables or the index.
-    fn assert_no_content_left(self, storage: &SqliteStorage, t: &TenantKey) {
+    async fn assert_no_content_left(self, storage: &SqliteStorage, t: &TenantKey) {
         let comments = count(
             storage,
             "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2",
             t,
-        );
+        )
+        .await;
         assert_eq!(comments, 0, "{self:?} left comments");
         let content_docs = count(
             storage,
             "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2
              AND source_type IN ('description', 'comment')",
             t,
-        );
+        )
+        .await;
         assert_eq!(content_docs, 0, "{self:?} left content in the index");
         let descriptions = count(
             storage,
             "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2
              AND description_adf_json IS NOT NULL",
             t,
-        );
+        )
+        .await;
         assert_eq!(descriptions, 0, "{self:?} left descriptions");
         if let Self::Tenant = self {
-            assert_eq!(doc_count(storage, t), 0, "{self:?} left index entries");
+            assert_eq!(
+                doc_count(storage, t).await,
+                0,
+                "{self:?} left index entries"
+            );
             let issues = count(
                 storage,
                 "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
                 t,
-            );
+            )
+            .await;
             assert_eq!(issues, 0, "{self:?} left issues");
         }
-        assert_fts_consistent(storage);
+        assert_fts_consistent(storage).await;
     }
 }
 
-/// The async purges purge and scrub as the blocking ones do.
+/// The async purges purge and scrub.
 #[tokio::test]
 async fn async_purges_leave_no_trace_in_the_database_files() {
     for purge in AsyncPurge::ALL {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (storage, t, files) = file_db_with_sentinel(dir.path());
+        let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
         purge.run(&storage, &t).await.expect("purge");
         for f in &files {
             assert!(
@@ -3833,7 +4273,7 @@ async fn async_purges_leave_no_trace_in_the_database_files() {
                 f.display()
             );
         }
-        purge.assert_no_content_left(&storage, &t);
+        purge.assert_no_content_left(&storage, &t).await;
         drop(storage);
     }
 }
@@ -3844,7 +4284,7 @@ async fn async_purges_leave_no_trace_in_the_database_files() {
 async fn an_async_purge_whose_caller_goes_after_it_commits_still_scrubs() {
     for purge in AsyncPurge::ALL {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (storage, t, files) = file_db_with_sentinel(dir.path());
+        let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
         let purging = purge.run(&storage, &t);
         assert_an_eviction_scrubs_after_its_caller_goes(
             dir.path(),
@@ -3867,7 +4307,7 @@ fn an_async_purge_runs_after_the_writes_queued_before_it() {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("cache.db");
             let storage = SqliteStorage::open_file(&path).expect("open");
-            let t = tenant(&storage, "acc", "site");
+            let t = tenant(&storage, "acc", "site").await;
             let gate = Gate::new();
             let held_gate = Arc::clone(&gate);
             let mut held = Box::pin(storage.write(move |_| {
@@ -3919,7 +4359,7 @@ fn an_async_purge_runs_after_the_writes_queued_before_it() {
             commenting.await.expect("the comments are cached");
             purging.await.expect("purge");
 
-            purge.assert_no_content_left(&storage, &t);
+            purge.assert_no_content_left(&storage, &t).await;
             for f in [path.clone(), dir.path().join("cache.db-wal")] {
                 assert!(
                     !file_contains_sentinel(&f),
@@ -3950,7 +4390,7 @@ async fn lower_policy(storage: &SqliteStorage, lowered: CachePolicy) {
 #[tokio::test]
 async fn a_write_queued_after_lowering_to_metadata_only_stores_no_content() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     lower_policy(&storage, CachePolicy::MetadataOnly).await;
     storage
         .purge_issue_content(t.clone())
@@ -4007,20 +4447,24 @@ async fn a_write_queued_after_lowering_to_metadata_only_stores_no_content() {
         .await
         .expect("late comment");
 
-    AsyncPurge::IssueContent.assert_no_content_left(&storage, &t);
+    AsyncPurge::IssueContent
+        .assert_no_content_left(&storage, &t)
+        .await;
     let custom_fields = count(
         &storage,
         "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2
          AND custom_fields_json != '{}'",
         &t,
-    );
+    )
+    .await;
     assert_eq!(custom_fields, 0, "custom fields came back");
     assert_eq!(
         count(
             &storage,
             "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
             &t
-        ),
+        )
+        .await,
         1,
         "the issue's metadata is still cached"
     );
@@ -4035,7 +4479,7 @@ async fn a_write_queued_after_lowering_to_metadata_only_stores_no_content() {
 #[tokio::test]
 async fn a_write_queued_after_lowering_to_disabled_stores_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     lower_policy(&storage, CachePolicy::Disabled).await;
     storage
         .purge_tenant(t.clone(), false)
@@ -4123,45 +4567,48 @@ async fn a_write_queued_after_lowering_to_disabled_stores_nothing() {
             &storage,
             &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
             &t,
-        );
+        )
+        .await;
         assert_eq!(rows, 0, "{table} came back");
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} holds it", f.display());
     }
     drop(storage);
 }
 
-#[test]
-fn evicting_a_project_leaves_no_trace_in_the_database_files() {
+#[tokio::test]
+async fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let (storage, t, files) = file_db_with_sentinel(dir.path()).await;
     storage
-        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .upsert_projects(t.clone(), FULL, vec![project_record("ARCH")])
+        .await
         .expect("project");
 
     let evicted = storage
-        .blocking_evict_projects_missing_from(&t, &[])
+        .evict_projects_missing_from(t.clone(), vec![])
+        .await
         .expect("evict");
 
     assert_eq!(evicted, 1);
     for f in &files {
         assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
     }
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
     drop(storage);
 }
 
-#[test]
-fn a_failed_fts_optimise_on_purge_is_reported() {
+#[tokio::test]
+async fn a_failed_fts_optimise_on_purge_is_reported() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     storage
-        .blocking_upsert_projects(
-            &t,
+        .upsert_projects(
+            t.clone(),
             FULL,
-            &[Project {
+            vec![Project {
                 id: ProjectId::new("p-1"),
                 key: ProjectKey::new("ARCH"),
                 name: "Architecture".into(),
@@ -4171,16 +4618,17 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
                 is_favourite: false,
             }],
         )
+        .await
         .expect("project");
     // Without the index the optimise step cannot run; the tenant has no search entries,
     // so nothing before it touches the index.
-    storage
-        .lock_conn()
-        .expect("lock")
-        .execute_batch("DROP TABLE search_fts")
-        .expect("drop index");
+    on_writer(&storage, |conn| {
+        conn.execute_batch("DROP TABLE search_fts")
+            .expect("drop index");
+    })
+    .await;
 
-    let result = storage.blocking_purge_tenant(&t, false);
+    let result = storage.purge_tenant(t.clone(), false).await;
 
     assert!(
         matches!(&result, Err(JiraError::Storage(m)) if m.contains("optimise")),
@@ -4188,7 +4636,8 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
     );
     assert!(
         storage
-            .blocking_list_projects(&t)
+            .list_projects(t.clone())
+            .await
             .expect("projects")
             .is_empty()
     );
@@ -4198,20 +4647,20 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
 // Moved issues, reused keys, schema upgrades and corrupt timestamps (#75)
 // -----------------------------------------------------------------------------
 
-#[test]
-fn moved_issue_comment_documents_are_found_under_the_new_key_only() {
+#[tokio::test]
+async fn moved_issue_comment_documents_are_found_under_the_new_key_only() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
     storage
-        .blocking_replace_issue_comments(
-            &t,
+        .replace_issue_comments(
+            t.clone(),
             FULL,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[comment(
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![comment(
                 "c-1",
                 "1",
                 "Flaky turbine reading",
@@ -4219,34 +4668,35 @@ fn moved_issue_comment_documents_are_found_under_the_new_key_only() {
                 "2026-02-01T11:00:00Z",
             )],
         )
+        .await
         .expect("comments");
 
     i.key = IssueKey::new("OPS-7");
     i.project_key = ProjectKey::new("OPS");
-    upsert(&storage, &t, std::slice::from_ref(&i));
+    upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
-    let found = hits(&storage, &t, "\"turbine\"");
+    let found = hits(&storage, &t, "\"turbine\"").await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].source_type, SearchFieldKind::Comment);
     assert_eq!(found[0].issue_key.as_str(), "OPS-7");
     assert_eq!(found[0].project_key.as_str(), "OPS");
-    let in_project = |key: &str| {
-        storage
-            .search_fts(
-                &t,
-                "\"turbine\"",
-                &SearchFilter {
-                    project_key: Some(ProjectKey::new(key)),
-                    ..SearchFilter::default()
-                },
-                100,
-            )
-            .expect("filtered search")
-            .len()
+    let in_project = async |key: &str| {
+        search(
+            &storage,
+            &t,
+            TextMatch::Fts("\"turbine\"".to_owned()),
+            SearchFilter {
+                project_key: Some(ProjectKey::new(key)),
+                ..SearchFilter::default()
+            },
+        )
+        .await
+        .expect("filtered search")
+        .len()
     };
-    assert_eq!(in_project("OPS"), 1);
+    assert_eq!(in_project("OPS").await, 1);
     assert_eq!(
-        in_project("ARCH"),
+        in_project("ARCH").await,
         0,
         "no document is left under the old key"
     );
@@ -4256,80 +4706,89 @@ fn moved_issue_comment_documents_are_found_under_the_new_key_only() {
             "SELECT COUNT(*) FROM search_documents
              WHERE account_id = ?1 AND site_id = ?2 AND issue_key = 'ARCH-1'",
             &t,
-        ),
+        )
+        .await,
         0
     );
-    assert_fts_consistent(&storage);
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn recent_issue_follows_a_moved_issue_to_its_new_project() {
+#[tokio::test]
+async fn recent_issue_follows_a_moved_issue_to_its_new_project() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
     storage
-        .blocking_record_recent_issue(&t, FULL, &i)
+        .record_recent_issue(t.clone(), FULL, i.clone())
+        .await
         .expect("recent");
 
     i.key = IssueKey::new("OPS-7");
     i.project_key = ProjectKey::new("OPS");
     storage
-        .blocking_record_recent_issue(&t, FULL, &i)
+        .record_recent_issue(t.clone(), FULL, i.clone())
+        .await
         .expect("recent again");
 
-    let recents = storage.blocking_list_recent_issues(&t, 10).expect("list");
+    let recents = storage
+        .list_recent_issues(t.clone(), 10)
+        .await
+        .expect("list");
     assert_eq!(recents.len(), 1);
     assert_eq!(recents[0].issue_key.as_str(), "OPS-7");
     assert_eq!(recents[0].project_key.as_str(), "OPS");
 }
 
-#[test]
-fn a_batch_with_a_reused_key_stores_the_other_issues() {
+#[tokio::test]
+async fn a_batch_with_a_reused_key_stores_the_other_issues() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     // Cached before the issue holding ARCH-1 moved away and the key went to another issue.
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Stale holder", Some("orchid"))],
-    );
+    )
+    .await;
 
     storage
-        .blocking_upsert_issues(
-            &t,
+        .upsert_issues(
+            t.clone(),
             FULL,
-            &[
+            vec![
                 issue("2", "ARCH-2", "ARCH", "Before", None),
                 issue("3", "ARCH-1", "ARCH", "New holder", None),
                 issue("4", "ARCH-4", "ARCH", "After", None),
             ],
         )
+        .await
         .expect("a reused key must not abort the batch");
 
     assert_eq!(
-        all_cached_keys(&storage, &t),
+        all_cached_keys(&storage, &t).await,
         vec!["ARCH-1", "ARCH-2", "ARCH-4"]
     );
     let holder = storage
-        .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+        .await
         .expect("read")
         .expect("present");
     assert_eq!(holder.id.as_str(), "3");
     assert!(
-        storage
-            .get_issue_by_id(&t, &IssueId::new("1"))
+        issue_by_id(&storage, &t, &IssueId::new("1"))
+            .await
             .expect("read")
             .is_none(),
         "the stale row is dropped; its next sync fetches it under its new key"
     );
-    assert!(hits(&storage, &t, "\"orchid\"").is_empty());
-    assert_fts_consistent(&storage);
+    assert!(hits(&storage, &t, "\"orchid\"").await.is_empty());
+    assert_fts_consistent(&storage).await;
 }
 
-#[test]
-fn issues_swapping_keys_in_one_batch_are_both_stored() {
+#[tokio::test]
+async fn issues_swapping_keys_in_one_batch_are_both_stored() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
@@ -4337,7 +4796,8 @@ fn issues_swapping_keys_in_one_batch_are_both_stored() {
             issue("1", "ARCH-1", "ARCH", "First", None),
             issue("2", "ARCH-2", "ARCH", "Second", None),
         ],
-    );
+    )
+    .await;
 
     upsert(
         &storage,
@@ -4346,17 +4806,19 @@ fn issues_swapping_keys_in_one_batch_are_both_stored() {
             issue("1", "ARCH-2", "ARCH", "First", None),
             issue("2", "ARCH-1", "ARCH", "Second", None),
         ],
-    );
+    )
+    .await;
 
-    let id_of = |key: &str| {
+    let id_of = async |key: &str| {
         storage
-            .blocking_get_issue_by_key(&t, &IssueKey::new(key))
+            .get_issue_by_key(t.clone(), IssueKey::new(key))
+            .await
             .expect("read")
             .map(|i| i.id.as_str().to_owned())
     };
-    assert_eq!(id_of("ARCH-1").as_deref(), Some("2"));
-    assert_eq!(id_of("ARCH-2").as_deref(), Some("1"));
-    assert_fts_consistent(&storage);
+    assert_eq!(id_of("ARCH-1").await.as_deref(), Some("2"));
+    assert_eq!(id_of("ARCH-2").await.as_deref(), Some("1"));
+    assert_fts_consistent(&storage).await;
 }
 
 #[test]
@@ -4375,12 +4837,12 @@ fn a_guarded_alter_ignores_only_a_duplicate_column() {
 }
 
 /// Overwrites stored timestamps with a value that is not RFC 3339.
-fn corrupt(storage: &SqliteStorage, sql: &str) {
-    storage
-        .lock_conn()
-        .expect("lock")
-        .execute(sql, [])
-        .expect("corrupt a stored timestamp");
+async fn corrupt(storage: &SqliteStorage, sql: &str) {
+    let sql = sql.to_owned();
+    on_writer(storage, move |conn| {
+        conn.execute(&sql, []).expect("corrupt a stored timestamp");
+    })
+    .await;
 }
 
 const CORRUPT: &str = "not-a-time";
@@ -4396,56 +4858,83 @@ fn assert_corrupt_timestamp_error<T: std::fmt::Debug>(result: Result<T, JiraErro
     );
 }
 
-#[test]
-fn a_corrupt_issue_timestamp_is_not_read_as_now() {
+#[tokio::test]
+async fn a_corrupt_issue_timestamp_is_not_read_as_now() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Ticket", None)],
-    );
+    )
+    .await;
     corrupt(
         &storage,
         &format!("UPDATE issues SET updated_at = '{CORRUPT}' WHERE issue_id = '1'"),
-    );
+    )
+    .await;
 
-    assert_corrupt_timestamp_error(storage.blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1")));
-    assert_corrupt_timestamp_error(storage.blocking_list_issues(&t, None, None, 10, 0));
+    assert_corrupt_timestamp_error(
+        storage
+            .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+            .await,
+    );
+    assert_corrupt_timestamp_error(storage.list_issues(t.clone(), None, None, 10, 0).await);
 }
 
-#[test]
-fn a_corrupt_checkpoint_is_not_read_as_now() {
+#[tokio::test]
+async fn a_corrupt_checkpoint_is_not_read_as_now() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     storage
-        .blocking_upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .upsert_sync_state(t.clone(), checkpoint("project:ARCH").clone())
+        .await
         .expect("checkpoint");
     storage
-        .blocking_record_reconciled_at(&t, "project:ARCH", ts("2026-03-01T00:00:00Z"))
+        .record_reconciled_at(
+            t.clone(),
+            ("project:ARCH").to_owned(),
+            ts("2026-03-01T00:00:00Z"),
+        )
+        .await
         .expect("reconciled");
     corrupt(
         &storage,
         &format!("UPDATE sync_state SET watermark = '{CORRUPT}', last_reconciled_at = '{CORRUPT}'"),
-    );
+    )
+    .await;
 
-    assert_corrupt_timestamp_error(storage.blocking_get_sync_state(&t, "project:ARCH"));
-    assert_corrupt_timestamp_error(storage.blocking_last_reconciled_at(&t, "project:ARCH"));
+    assert_corrupt_timestamp_error(
+        storage
+            .get_sync_state(t.clone(), ("project:ARCH").to_owned())
+            .await,
+    );
+    assert_corrupt_timestamp_error(
+        storage
+            .last_reconciled_at(t.clone(), ("project:ARCH").to_owned())
+            .await,
+    );
 }
 
-#[test]
-fn a_corrupt_recent_issue_time_is_not_read_as_now() {
+#[tokio::test]
+async fn a_corrupt_recent_issue_time_is_not_read_as_now() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     storage
-        .blocking_record_recent_issue(&t, FULL, &issue("1", "ARCH-1", "ARCH", "Ticket", None))
+        .record_recent_issue(
+            t.clone(),
+            FULL,
+            (issue("1", "ARCH-1", "ARCH", "Ticket", None)).clone(),
+        )
+        .await
         .expect("recent");
     corrupt(
         &storage,
         &format!("UPDATE recent_issues SET viewed_at = '{CORRUPT}'"),
-    );
+    )
+    .await;
 
-    assert_corrupt_timestamp_error(storage.blocking_list_recent_issues(&t, 10));
+    assert_corrupt_timestamp_error(storage.list_recent_issues(t.clone(), 10).await);
 }
 
 /// Stores sites `healthy` (created 30 days ago, used 2 hours ago) and `damaged` (created a
@@ -4461,7 +4950,7 @@ async fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (Tenan
         ..site("damaged", "site")
     };
     for (s, used) in [(&healthy, 2), (&damaged, 1)] {
-        storage.blocking_upsert_account_site(s).expect("site");
+        storage.upsert_account_site(s.clone()).await.expect("site");
         storage
             .mark_site_used(s.tenant_key(), now - chrono::Duration::hours(used))
             .await
@@ -4470,7 +4959,8 @@ async fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (Tenan
     corrupt(
         storage,
         &format!("UPDATE accounts_sites SET {column} = '{CORRUPT}' WHERE account_id = 'damaged'"),
-    );
+    )
+    .await;
     (healthy.tenant_key(), damaged.tenant_key())
 }
 
@@ -4507,14 +4997,14 @@ async fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
     }
 }
 
-#[test]
-fn a_saved_view_with_a_corrupt_time_is_still_listed() {
+#[tokio::test]
+async fn a_saved_view_with_a_corrupt_time_is_still_listed() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     storage
-        .blocking_save_view(
-            &t,
-            &SavedView {
+        .save_view(
+            t.clone(),
+            (SavedView {
                 id: SavedViewId::new("v-1"),
                 name: "Open work".into(),
                 jql: "statusCategory != Done".into(),
@@ -4522,16 +5012,20 @@ fn a_saved_view_with_a_corrupt_time_is_still_listed() {
                 columns: Vec::new(),
                 group_by: None,
                 created_at: ts("2026-02-01T00:00:00Z"),
-            },
+            })
+            .clone(),
         )
+        .await
         .expect("save view");
     corrupt(
         &storage,
         &format!("UPDATE saved_views SET created_at = '{CORRUPT}'"),
-    );
+    )
+    .await;
 
     let views = storage
-        .blocking_list_saved_views(&t)
+        .list_saved_views(t.clone())
+        .await
         .expect("one damaged time does not fail the listing");
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].name, "Open work");
@@ -4549,18 +5043,19 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_new_database_and_its_directory_are_private_to_the_user() {
+#[tokio::test]
+async fn a_new_database_and_its_directory_are_private_to_the_user() {
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("rusty-jira");
     let path = data_dir.join("cache.db");
     let storage = SqliteStorage::open_file(&path).expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Summary", None)],
-    );
+    )
+    .await;
 
     assert_eq!(mode(&data_dir), 0o700, "data directory");
     for name in ["cache.db", "cache.db-wal", "cache.db-shm", "instance.lock"] {
@@ -4570,20 +5065,21 @@ fn a_new_database_and_its_directory_are_private_to_the_user() {
 }
 
 #[cfg(unix)]
-#[test]
-fn opening_tightens_an_existing_database_and_directory() {
+#[tokio::test]
+async fn opening_tightens_an_existing_database_and_directory() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("rusty-jira");
     let path = data_dir.join("cache.db");
     {
         let storage = SqliteStorage::open_file(&path).expect("first open");
-        let t = tenant(&storage, "acc", "site");
+        let t = tenant(&storage, "acc", "site").await;
         upsert(
             &storage,
             &t,
             &[issue("1", "ARCH-1", "ARCH", "Summary", None)],
-        );
+        )
+        .await;
     }
     let loosen = |p: &Path, m: u32| {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod")
@@ -4597,7 +5093,8 @@ fn opening_tightens_an_existing_database_and_directory() {
         &storage,
         &t,
         &[issue("2", "ARCH-2", "ARCH", "Summary", None)],
-    );
+    )
+    .await;
 
     assert_eq!(mode(&data_dir), 0o700, "data directory");
     for name in ["cache.db", "cache.db-wal", "cache.db-shm", "instance.lock"] {
@@ -4619,14 +5116,14 @@ fn database_files(data_dir: &Path) -> BTreeMap<String, Vec<u8>> {
 
 /// A second open of a data directory that is in use is refused as another running copy, and
 /// it neither reads nor writes the database (ADR-010).
-#[test]
-fn a_second_open_of_a_data_directory_in_use_is_refused_and_leaves_the_database_untouched() {
+#[tokio::test]
+async fn a_second_open_of_a_data_directory_in_use_is_refused_and_leaves_the_database_untouched() {
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("rusty-jira");
     let path = data_dir.join("cache.db");
     let first = SqliteStorage::open_file(&path).expect("first open");
-    let t = tenant(&first, "acc", "site");
-    upsert(&first, &t, &[issue("1", "ARCH-1", "ARCH", "Summary", None)]);
+    let t = tenant(&first, "acc", "site").await;
+    upsert(&first, &t, &[issue("1", "ARCH-1", "ARCH", "Summary", None)]).await;
     let before = database_files(&data_dir);
     assert!(before.contains_key("cache.db"));
 
@@ -4645,7 +5142,8 @@ fn a_second_open_of_a_data_directory_in_use_is_refused_and_leaves_the_database_u
     );
     assert_eq!(
         first
-            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("read")
             .map(|i| i.key),
         Some(IssueKey::new("ARCH-1")),
@@ -4802,11 +5300,11 @@ fn assert_connection_settings(conn: &Connection, file: bool) {
     }
 }
 
-#[test]
-fn every_connection_to_a_file_database_gets_the_same_settings() {
+#[tokio::test]
+async fn every_connection_to_a_file_database_gets_the_same_settings() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
-    assert_connection_settings(&storage.lock_conn().expect("lock"), true);
+    on_writer(&storage, |conn| assert_connection_settings(conn, true)).await;
 
     let second = storage
         .inner
@@ -4816,10 +5314,10 @@ fn every_connection_to_a_file_database_gets_the_same_settings() {
     assert_connection_settings(&second, true);
 }
 
-#[test]
-fn every_connection_to_a_memory_database_gets_the_same_settings() {
+#[tokio::test]
+async fn every_connection_to_a_memory_database_gets_the_same_settings() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    assert_connection_settings(&storage.lock_conn().expect("lock"), false);
+    on_writer(&storage, |conn| assert_connection_settings(conn, false)).await;
 
     let second = storage
         .inner
@@ -4831,15 +5329,16 @@ fn every_connection_to_a_memory_database_gets_the_same_settings() {
 
 /// Connections opened to an in-memory storage share its database, so pooled readers and a
 /// writer can use one in tests (ADR-011).
-#[test]
-fn connections_to_a_memory_database_see_each_others_committed_writes() {
+#[tokio::test]
+async fn connections_to_a_memory_database_see_each_others_committed_writes() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Shared ticket", None)],
-    );
+    )
+    .await;
 
     let second = storage
         .inner
@@ -4863,7 +5362,8 @@ fn connections_to_a_memory_database_see_each_others_committed_writes() {
         .expect("update from the second connection");
     assert_eq!(
         storage
-            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("read")
             .map(|i| i.summary),
         Some("Changed elsewhere".to_owned())
@@ -4871,20 +5371,22 @@ fn connections_to_a_memory_database_see_each_others_committed_writes() {
 }
 
 /// Each in-memory storage has a database of its own.
-#[test]
-fn separate_memory_databases_do_not_share_data() {
+#[tokio::test]
+async fn separate_memory_databases_do_not_share_data() {
     let one = SqliteStorage::open_in_memory().expect("one");
     let two = SqliteStorage::open_in_memory().expect("two");
-    let t = tenant(&one, "acc", "site");
+    let t = tenant(&one, "acc", "site").await;
     upsert(
         &one,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Only in one", None)],
-    );
+    )
+    .await;
 
-    assert!(two.blocking_list_account_sites().expect("sites").is_empty());
+    assert!(two.list_account_sites().await.expect("sites").is_empty());
     assert_eq!(
-        two.blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        two.get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("read")
             .map(|i| i.key),
         None
@@ -4979,42 +5481,59 @@ fn notification(key: &str, minute: u32) -> IssueNotification {
 
 /// Notifications are stored one per issue, listed newest first, and replaced when the issue
 /// has more activity.
-#[test]
-fn notifications_are_stored_one_per_issue_newest_first() {
+#[tokio::test]
+async fn notifications_are_stored_one_per_issue_newest_first() {
     let storage = SqliteStorage::open_in_memory().expect("db");
-    let t = tenant(&storage, "acc-1", "site-1");
-    assert!(storage.blocking_notifications(&t).expect("none").is_empty());
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    assert!(
+        storage
+            .notifications(t.clone())
+            .await
+            .expect("none")
+            .is_empty()
+    );
 
     storage
-        .blocking_upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
+        .upsert_notifications(
+            t.clone(),
+            vec![notification("ARCH-1", 1), notification("ARCH-2", 5)],
+        )
+        .await
         .expect("store");
     let mut newer = notification("ARCH-1", 9);
     newer.kinds.insert(NotificationKind::StatusChanged);
     storage
-        .blocking_upsert_notifications(&t, &[newer.clone()])
+        .upsert_notifications(t.clone(), vec![newer.clone()])
+        .await
         .expect("replace");
 
-    let listed = storage.blocking_notifications(&t).expect("list");
+    let listed = storage.notifications(t.clone()).await.expect("list");
     let keys: Vec<&str> = listed.iter().map(|n| n.issue_key.as_str()).collect();
     assert_eq!(keys, vec!["ARCH-1", "ARCH-2"]);
     assert_eq!(listed[0], newer);
 }
 
 /// One notification, or all of them, can be marked read and one marked unread again.
-#[test]
-fn notifications_can_be_marked_read_and_unread() {
+#[tokio::test]
+async fn notifications_can_be_marked_read_and_unread() {
     let storage = SqliteStorage::open_in_memory().expect("db");
-    let t = tenant(&storage, "acc-1", "site-1");
+    let t = tenant(&storage, "acc-1", "site-1").await;
     storage
-        .blocking_upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
+        .upsert_notifications(
+            t.clone(),
+            vec![notification("ARCH-1", 1), notification("ARCH-2", 5)],
+        )
+        .await
         .expect("store");
     let read_at = ts("2026-12-01T10:00:00Z");
 
     storage
-        .blocking_set_notification_read(&t, &IssueKey::new("ARCH-1"), Some(read_at))
+        .set_notification_read(t.clone(), IssueKey::new("ARCH-1"), Some(read_at))
+        .await
         .expect("read one");
     let unread: Vec<_> = storage
-        .blocking_notifications(&t)
+        .notifications(t.clone())
+        .await
         .expect("list")
         .into_iter()
         .filter(IssueNotification::is_unread)
@@ -5023,64 +5542,81 @@ fn notifications_can_be_marked_read_and_unread() {
     assert_eq!(unread, vec![IssueKey::new("ARCH-2")]);
 
     storage
-        .blocking_mark_all_notifications_read(&t, read_at)
+        .mark_all_notifications_read(t.clone(), read_at)
+        .await
         .expect("read all");
     assert!(
         storage
-            .blocking_notifications(&t)
+            .notifications(t.clone())
+            .await
             .expect("list")
             .iter()
             .all(|n| n.read_at == Some(read_at))
     );
     storage
-        .blocking_set_notification_read(&t, &IssueKey::new("ARCH-2"), None)
+        .set_notification_read(t.clone(), IssueKey::new("ARCH-2"), None)
+        .await
         .expect("unread");
-    let listed = storage.blocking_notifications(&t).expect("list");
+    let listed = storage.notifications(t.clone()).await.expect("list");
     let arch_2 = listed.iter().find(|n| n.issue_key.as_str() == "ARCH-2");
     assert!(arch_2.is_some_and(IssueNotification::is_unread));
 }
 
 /// Notifications and the check checkpoint belong to one account and site, and a purge of
 /// the tenant removes both.
-#[test]
-fn notifications_and_their_checkpoint_are_kept_per_tenant_and_purged() {
+#[tokio::test]
+async fn notifications_and_their_checkpoint_are_kept_per_tenant_and_purged() {
     let storage = SqliteStorage::open_in_memory().expect("db");
-    let a = tenant(&storage, "acc-1", "site-1");
-    let b = tenant(&storage, "acc-2", "site-1");
+    let a = tenant(&storage, "acc-1", "site-1").await;
+    let b = tenant(&storage, "acc-2", "site-1").await;
     let checkpoint = NotificationCheckpoint {
         checked_at: ts("2026-12-01T10:00:00Z"),
         seen_through: ts("2026-12-01T09:58:00Z"),
     };
     storage
-        .blocking_upsert_notifications(&a, &[notification("ARCH-1", 1)])
+        .upsert_notifications(a.clone(), vec![notification("ARCH-1", 1)])
+        .await
         .expect("store");
     storage
-        .blocking_save_notification_checkpoint(&a, &checkpoint)
+        .save_notification_checkpoint(a.clone(), checkpoint)
+        .await
         .expect("checkpoint");
 
-    assert!(storage.blocking_notifications(&b).expect("b").is_empty());
+    assert!(
+        storage
+            .notifications(b.clone())
+            .await
+            .expect("b")
+            .is_empty()
+    );
     assert_eq!(
-        storage.blocking_notification_checkpoint(&b).expect("b"),
+        storage.notification_checkpoint(b.clone()).await.expect("b"),
         None
     );
     assert_eq!(
-        storage.blocking_notification_checkpoint(&a).expect("a"),
+        storage.notification_checkpoint(a.clone()).await.expect("a"),
         Some(checkpoint)
     );
 
-    storage.blocking_purge_tenant(&a, false).expect("purge");
-    assert!(storage.blocking_notifications(&a).expect("a").is_empty());
+    storage.purge_tenant(a.clone(), false).await.expect("purge");
+    assert!(
+        storage
+            .notifications(a.clone())
+            .await
+            .expect("a")
+            .is_empty()
+    );
     assert_eq!(
-        storage.blocking_notification_checkpoint(&a).expect("a"),
+        storage.notification_checkpoint(a.clone()).await.expect("a"),
         None
     );
 }
 
 /// Only the newest notifications are kept, so the table cannot grow without bound.
-#[test]
-fn only_the_newest_notifications_are_kept() {
+#[tokio::test]
+async fn only_the_newest_notifications_are_kept() {
     let storage = SqliteStorage::open_in_memory().expect("db");
-    let t = tenant(&storage, "acc-1", "site-1");
+    let t = tenant(&storage, "acc-1", "site-1").await;
     let many: Vec<_> = (0..(NOTIFICATIONS_KEPT + 5))
         .map(|i| {
             let mut n = notification(&format!("ARCH-{i}"), 0);
@@ -5089,9 +5625,10 @@ fn only_the_newest_notifications_are_kept() {
         })
         .collect();
     storage
-        .blocking_upsert_notifications(&t, &many)
+        .upsert_notifications(t.clone(), many.to_vec())
+        .await
         .expect("store");
-    let kept = storage.blocking_notifications(&t).expect("list");
+    let kept = storage.notifications(t.clone()).await.expect("list");
     assert_eq!(kept.len(), NOTIFICATIONS_KEPT);
     assert_eq!(
         kept.last().map(|n| n.issue_key.as_str()),
@@ -5111,7 +5648,7 @@ const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
 /// A pooled read held open, after its first statement, until it is released.
 struct HeldRead {
     release: std::sync::mpsc::Sender<()>,
-    reader: std::thread::JoinHandle<Result<(), JiraError>>,
+    reader: std::sync::mpsc::Receiver<Result<(), JiraError>>,
 }
 
 impl HeldRead {
@@ -5119,8 +5656,8 @@ impl HeldRead {
     fn finish(self) {
         let _ = self.release.send(());
         self.reader
-            .join()
-            .expect("the held read's thread")
+            .recv_timeout(HANG_GUARD)
+            .expect("the held read ends")
             .expect("the held read");
     }
 }
@@ -5130,16 +5667,14 @@ impl HeldRead {
 fn hold_read(storage: &SqliteStorage) -> HeldRead {
     let (entered, has_entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let storage = storage.clone();
-    let reader = std::thread::spawn(move || {
-        storage.with_reader(|conn| {
-            let _: i64 = conn
-                .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let reader = in_background(storage, move |s| async move {
+        s.read(move |conn| {
+            count_sites(conn)?;
             let _ = entered.send(());
             let _ = released.recv();
             Ok(())
         })
+        .await
     });
     has_entered
         .recv_timeout(HANG_GUARD)
@@ -5147,15 +5682,24 @@ fn hold_read(storage: &SqliteStorage) -> HeldRead {
     HeldRead { release, reader }
 }
 
-/// Runs `work` on another thread and returns a receiver for its result.
-fn in_background<T: Send + 'static>(
+/// Runs `work` on another thread, on a runtime of its own, and returns a receiver for its
+/// result. It makes progress while the test's own thread waits.
+fn in_background<T, F>(
     storage: &SqliteStorage,
-    work: impl FnOnce(&SqliteStorage) -> T + Send + 'static,
-) -> std::sync::mpsc::Receiver<T> {
+    work: impl FnOnce(SqliteStorage) -> F + Send + 'static,
+) -> std::sync::mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T>,
+{
     let (done, result) = std::sync::mpsc::channel();
     let storage = storage.clone();
     std::thread::spawn(move || {
-        let _ = done.send(work(&storage));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _ = done.send(runtime.block_on(work(storage)));
     });
     result
 }
@@ -5172,13 +5716,13 @@ fn idle_readers(storage: &SqliteStorage) -> usize {
         .len()
 }
 
-#[test]
-fn a_slow_read_does_not_block_a_concurrent_read() {
+#[tokio::test]
+async fn a_slow_read_does_not_block_a_concurrent_read() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    tenant(&storage, "acc", "site");
+    tenant(&storage, "acc", "site").await;
     let slow = hold_read(&storage);
 
-    let sites = in_background(&storage, |s| s.blocking_list_account_sites())
+    let sites = in_background(&storage, |s| async move { s.list_account_sites().await })
         .recv_timeout(HANG_GUARD)
         .expect("a second read completes while the first is still running")
         .expect("list sites");
@@ -5187,23 +5731,28 @@ fn a_slow_read_does_not_block_a_concurrent_read() {
     slow.finish();
 }
 
-#[test]
-fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
+#[tokio::test]
+async fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    tenant(&storage, "acc", "site");
+    tenant(&storage, "acc", "site").await;
     let mut held: Vec<HeldRead> = (0..4).map(|_| hold_read(&storage)).collect();
     assert_eq!(idle_readers(&storage), 0, "the four reads use every reader");
 
-    let fifth = in_background(&storage, |s| s.blocking_list_account_sites());
+    let mut fifth = Box::pin(storage.list_account_sites());
     assert!(
-        wait_for_pool(&storage, |s| s.waiting == 1),
+        poll_once(&mut fifth).await.is_pending(),
         "the fifth read waits while four are running"
+    );
+    assert_eq!(
+        storage.inner.readers.permits.available_permits(),
+        0,
+        "it waits for a permit"
     );
     if let Some(one) = held.pop() {
         one.finish();
     }
-    let sites = fifth
-        .recv_timeout(HANG_GUARD)
+    let sites = tokio::time::timeout(HANG_GUARD, fifth)
+        .await
         .expect("the fifth read runs once a reader is free")
         .expect("list sites");
     assert_eq!(sites.len(), 1);
@@ -5218,13 +5767,14 @@ fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
     );
 }
 
-#[test]
-fn a_pooled_read_cannot_write() {
+#[tokio::test]
+async fn a_pooled_read_cannot_write() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    tenant(&storage, "acc", "site");
+    tenant(&storage, "acc", "site").await;
 
     let refused = storage
-        .with_reader(|conn| Ok(conn.execute("DELETE FROM accounts_sites", [])))
+        .read(|conn| Ok(conn.execute("DELETE FROM accounts_sites", [])))
+        .await
         .expect("the read itself runs")
         .expect_err("a reader is query-only");
     assert_eq!(
@@ -5232,39 +5782,53 @@ fn a_pooled_read_cannot_write() {
         Some(rusqlite::ErrorCode::ReadOnly),
         "{refused}"
     );
-    assert_eq!(
-        storage.blocking_list_account_sites().expect("sites").len(),
-        1
-    );
+    assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
+}
+
+fn count_issues(conn: &Connection) -> Result<i64, JiraError> {
+    conn.query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+        .map_err(|e| JiraError::Storage(e.to_string()))
 }
 
 /// A read that runs several statements, such as `index_coverage` or `search_page`, sees the
 /// database as it was at its first statement, even when a write commits part-way through.
-#[test]
-fn a_read_of_several_statements_sees_one_snapshot() {
+#[tokio::test]
+async fn a_read_of_several_statements_sees_one_snapshot() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
-    let t = tenant(&storage, "acc", "site");
-    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "First", None)]);
-    let count_issues = |conn: &Connection| -> Result<i64, JiraError> {
-        conn.query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
-            .map_err(|e| JiraError::Storage(e.to_string()))
-    };
+    let t = tenant(&storage, "acc", "site").await;
+    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "First", None)]).await;
 
-    let (before, after) = storage
-        .with_reader(|conn| {
+    let (counted, has_counted) = std::sync::mpsc::channel();
+    let (written, has_written) = std::sync::mpsc::channel::<()>();
+    let read = in_background(&storage, move |s| async move {
+        s.read(move |conn| {
             let before = count_issues(conn)?;
-            upsert(
-                &storage,
-                &t,
-                &[issue("2", "ARCH-2", "ARCH", "Second", None)],
-            );
+            let _ = counted.send(());
+            has_written
+                .recv_timeout(HANG_GUARD)
+                .map_err(|_| JiraError::Storage("the write never committed".to_owned()))?;
             Ok((before, count_issues(conn)?))
         })
+        .await
+    });
+    has_counted
+        .recv_timeout(HANG_GUARD)
+        .expect("the read runs its first statement");
+    upsert(
+        &storage,
+        &t,
+        &[issue("2", "ARCH-2", "ARCH", "Second", None)],
+    )
+    .await;
+    let _ = written.send(());
+    let (before, after) = read
+        .recv_timeout(HANG_GUARD)
+        .expect("the read ends")
         .expect("read");
     assert_eq!((before, after), (1, 1), "the read kept its first snapshot");
 
-    let next = storage.with_reader(count_issues).expect("next read");
+    let next = storage.read(count_issues).await.expect("next read");
     assert_eq!(next, 2, "the next read sees the committed write");
 }
 
@@ -5282,29 +5846,30 @@ fn wait_for_pool(storage: &SqliteStorage, ready: impl Fn(&ReadPoolState) -> bool
 }
 
 /// A file storage holding one issue with a description, and its tenant.
-fn purgeable_file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, TenantKey) {
+async fn purgeable_file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, TenantKey) {
     let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
-    let t = tenant(&storage, "acc", "site");
+    let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
         &t,
         &[issue("1", "ARCH-1", "ARCH", "Purged", Some("secret body"))],
-    );
+    )
+    .await;
     (storage, t)
 }
 
 /// The scrub after a purge checkpoints the WAL, which a read holding a snapshot from before
 /// the purge would make fail as busy. A purge that starts during a read waits for it, then
 /// scrubs.
-#[test]
-fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
+#[tokio::test]
+async fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t) = purgeable_file_storage(&dir);
+    let (storage, t) = purgeable_file_storage(&dir).await;
     let held = hold_read(&storage);
 
     let purged_tenant = t.clone();
-    let purge = in_background(&storage, move |s| {
-        s.blocking_purge_tenant(&purged_tenant, true)
+    let purge = in_background(&storage, move |s| async move {
+        s.purge_tenant(purged_tenant, true).await
     });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
@@ -5320,22 +5885,23 @@ fn a_purge_during_a_running_read_waits_for_it_then_scrubs() {
         .recv_timeout(HANG_GUARD)
         .expect("the purge finishes once the read has")
         .expect("the purge scrubs without a busy error once the read has finished");
-    assert_eq!(doc_count(&storage, &t), 0);
+    assert_eq!(doc_count(&storage, &t).await, 0);
     assert!(
         !storage.inner.readers.lock().draining,
         "reads may run again"
     );
 }
 
-/// While a scrub drains the pool, a read that starts waits until the scrub has ended.
-#[test]
-fn no_read_starts_while_a_scrub_drains_the_pool() {
+/// While a scrub drains the pool, a read that starts waits until the scrub has ended. It
+/// already holds a permit, so it waits for a connection on its blocking thread.
+#[tokio::test]
+async fn no_read_starts_while_a_scrub_drains_the_pool() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t) = purgeable_file_storage(&dir);
+    let (storage, t) = purgeable_file_storage(&dir).await;
     let held = hold_read(&storage);
     let purged_tenant = t.clone();
-    let purge = in_background(&storage, move |s| {
-        s.blocking_purge_tenant(&purged_tenant, true)
+    let purge = in_background(&storage, move |s| async move {
+        s.purge_tenant(purged_tenant, true).await
     });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
@@ -5343,14 +5909,13 @@ fn no_read_starts_while_a_scrub_drains_the_pool() {
     );
 
     // Three readers are idle, but the new read must not take one.
-    let new_read = in_background(&storage, |s| {
-        s.with_reader(|conn| {
-            let draining = s.inner.readers.lock().draining;
-            let sites: i64 = conn
-                .query_row("SELECT COUNT(*) FROM accounts_sites", [], |r| r.get(0))
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            Ok((draining, sites))
+    let new_read = in_background(&storage, |s| async move {
+        let pool = s.clone();
+        s.read(move |conn| {
+            let draining = pool.inner.readers.lock().draining;
+            Ok((draining, count_sites(conn)?))
         })
+        .await
     });
     assert!(
         wait_for_pool(&storage, |s| s.waiting == 1),
@@ -5371,10 +5936,10 @@ fn no_read_starts_while_a_scrub_drains_the_pool() {
 }
 
 /// A scrub that fails still lets reads run again.
-#[test]
-fn reads_still_run_after_a_scrub_fails() {
+#[tokio::test]
+async fn reads_still_run_after_a_scrub_fails() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t) = purgeable_file_storage(&dir);
+    let (storage, t) = purgeable_file_storage(&dir).await;
     // A connection outside the pool holds a snapshot from before the purge, so the scrub's
     // WAL checkpoint fails at once rather than after the busy timeout.
     let outside = storage.inner.location.open_connection().expect("outside");
@@ -5382,37 +5947,38 @@ fn reads_still_run_after_a_scrub_fails() {
     let _: i64 = outside
         .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
         .expect("take a snapshot");
-    storage
-        .lock_conn()
-        .expect("lock")
-        .pragma_update(None, "busy_timeout", 0_i64)
-        .expect("do not wait for the outside reader");
+    on_writer(&storage, |conn| {
+        conn.pragma_update(None, "busy_timeout", 0_i64)
+            .expect("do not wait for the outside reader");
+    })
+    .await;
 
-    match storage.blocking_purge_tenant(&t, true) {
+    match storage.purge_tenant(t.clone(), true).await {
         Err(JiraError::Storage(message)) => assert!(message.contains("busy"), "{message}"),
         other => panic!("expected the scrub to fail as busy, got {other:?}"),
     }
 
-    let sites = in_background(&storage, |s| s.blocking_list_account_sites())
-        .recv_timeout(HANG_GUARD)
+    let sites = tokio::time::timeout(HANG_GUARD, storage.list_account_sites())
+        .await
         .expect("a read runs after the failed scrub")
         .expect("list sites");
     assert!(sites.is_empty(), "the purge itself was committed");
     assert!(!storage.inner.readers.lock().draining);
 }
 
-#[test]
-fn pooled_readers_get_the_connection_settings_and_are_query_only() {
+#[tokio::test]
+async fn pooled_readers_get_the_connection_settings_and_are_query_only() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open file");
     let memory = SqliteStorage::open_in_memory().expect("open memory");
     for (storage, is_file) in [(&file, true), (&memory, false)] {
         storage
-            .with_reader(|conn| {
+            .read(move |conn| {
                 assert_connection_settings(conn, is_file);
                 assert_eq!(connection_pragma(conn, "query_only"), "1", "query_only");
                 Ok(())
             })
+            .await
             .expect("read");
     }
 }
@@ -5548,7 +6114,7 @@ fn an_async_read_waits_for_a_free_reader_without_holding_a_thread() {
     // One blocking thread more than there are readers.
     current_thread_runtime(READERS + 1).block_on(async {
         let storage = SqliteStorage::open_in_memory().expect("open");
-        tenant(&storage, "acc", "site");
+        tenant(&storage, "acc", "site").await;
         let gate = Gate::new();
         install_hold(&storage, &gate);
         let held: Vec<_> = (0..READERS)
@@ -5595,7 +6161,7 @@ fn an_async_read_waits_for_a_free_reader_without_holding_a_thread() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_running_async_read_interrupts_it_and_the_next_read_on_its_connection_runs() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    tenant(&storage, "acc", "site");
+    tenant(&storage, "acc", "site").await;
     let gate = Gate::new();
     install_hold(&storage, &gate);
     // Three readers are busy, so the dropped read and the next one share the fourth.
@@ -5620,8 +6186,9 @@ async fn dropping_a_running_async_read_interrupts_it_and_the_next_read_on_its_co
     assert!(running.await.is_err_and(|e| e.is_cancelled()));
     assert_eq!(
         storage.inner.readers.permits.available_permits(),
-        READERS - 1,
-        "the dropped read keeps its permit until its statement has stopped"
+        0,
+        "the dropped read keeps its permit until its statement has stopped, as the held \
+         reads keep theirs"
     );
     gate.open();
 
@@ -5648,16 +6215,16 @@ async fn dropping_a_running_async_read_interrupts_it_and_the_next_read_on_its_co
     }
 }
 
-#[test]
-fn an_interrupted_read_reports_cancelled_and_returns_its_connection() {
+#[tokio::test]
+async fn an_interrupted_read_reports_cancelled_and_returns_its_connection() {
     let storage = SqliteStorage::open_in_memory().expect("open");
-    tenant(&storage, "acc", "site");
+    tenant(&storage, "acc", "site").await;
     let gate = Gate::new();
     install_hold(&storage, &gate);
     let slot = Arc::new(Mutex::new(ReadCancel::default()));
     let interrupt = InterruptOnDrop(Arc::clone(&slot));
 
-    let read = in_background(&storage, move |s| {
+    let read = in_background(&storage, move |s| async move {
         s.inner.readers.run_cancellable(&slot, held_query)
     });
     gate.wait_for_arrivals(1);
@@ -5671,7 +6238,7 @@ fn an_interrupted_read_reports_cancelled_and_returns_its_connection() {
     );
     assert_eq!(idle_readers(&storage), READERS);
     assert_eq!(
-        storage.with_reader(count_sites).expect("next read"),
+        storage.read(count_sites).await.expect("next read"),
         1,
         "the connection is usable again"
     );
@@ -5699,7 +6266,7 @@ fn a_read_whose_caller_went_before_it_started_runs_no_statement() {
 fn a_read_dropped_after_it_finished_does_not_interrupt_the_next_read_on_its_connection() {
     current_thread_runtime(READERS + 1).block_on(async {
         let storage = SqliteStorage::open_in_memory().expect("open");
-        tenant(&storage, "acc", "site");
+        tenant(&storage, "acc", "site").await;
         let gate = Gate::new();
         install_hold(&storage, &gate);
         // Three readers are busy, so both reads below use the fourth.
@@ -5727,7 +6294,8 @@ fn a_read_dropped_after_it_finished_does_not_interrupt_the_next_read_on_its_conn
             wait_for_pool(&storage, |s| s.idle.len() == 1),
             "the first read's connection goes back to the pool"
         );
-        let next = in_background(&storage, |s| s.with_reader(held_query));
+        // Started on another thread's runtime, since this one is held.
+        let next = in_background(&storage, |s| async move { s.read(held_query).await });
         gate.wait_for_arrivals(1);
         finished.abort();
         assert!(
@@ -5747,80 +6315,19 @@ fn a_read_dropped_after_it_finished_does_not_interrupt_the_next_read_on_its_conn
     });
 }
 
-#[test]
-fn sync_and_async_reads_share_the_pool_without_deadlock() {
-    current_thread_runtime(READERS + 1).block_on(async {
-        let storage = SqliteStorage::open_in_memory().expect("open");
-        tenant(&storage, "acc", "site");
-        let gate = Gate::new();
-        install_hold(&storage, &gate);
-
-        // Four async reads hold every reader. A sync read on the runtime's own thread waits
-        // for one, and gets it while that thread is blocked.
-        let held: Vec<_> = (0..READERS)
-            .map(|_| {
-                let storage = storage.clone();
-                tokio::spawn(async move { storage.read(held_query).await })
-            })
-            .collect();
-        gate.arrivals(READERS).await;
-        let opener = {
-            let storage = storage.clone();
-            let gate = Arc::clone(&gate);
-            std::thread::spawn(move || {
-                let waiting = wait_for_pool(&storage, |s| s.waiting == 1);
-                gate.open();
-                waiting
-            })
-        };
-        assert_eq!(
-            storage.with_reader(count_sites).expect("sync read"),
-            1,
-            "a sync read gets a reader an async read gave back"
-        );
-        assert!(opener.join().expect("opener"), "the sync read waited");
-        for read in held {
-            read.await.expect("held read task").expect("held read");
-        }
-
-        // Four sync reads hold every reader. An async read waits for one without holding
-        // the runtime's thread.
-        let mut sync_held: Vec<HeldRead> = (0..READERS).map(|_| hold_read(&storage)).collect();
-        let waiting_read = tokio::spawn({
-            let storage = storage.clone();
-            async move { storage.read(count_sites).await }
-        });
-        let other_task = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
-            .await
-            .expect("the runtime runs other tasks while the async read waits");
-        assert_eq!(other_task.expect("task"), 8);
-        if let Some(one) = sync_held.pop() {
-            one.finish();
-        }
-        let sites = tokio::time::timeout(HANG_GUARD, waiting_read)
-            .await
-            .expect("the async read gets a reader a sync read gave back")
-            .expect("task")
-            .expect("async read");
-        assert_eq!(sites, 1);
-        for read in sync_held {
-            read.finish();
-        }
-        assert_eq!(idle_readers(&storage), READERS);
-        assert!(!gate.gave_up());
-    });
-}
-
 // -----------------------------------------------------------------------------
 // Async writes (ADR-011)
 // -----------------------------------------------------------------------------
 
-/// A file storage with a `write_log` table that test writes append to.
+/// A file storage with a `write_log` table that test writes append to. The table is made
+/// over a connection of the test's own, so no runtime is needed.
 fn file_storage_with_write_log(dir: &tempfile::TempDir) -> SqliteStorage {
     let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
     storage
-        .lock_conn()
-        .expect("lock")
+        .inner
+        .location
+        .open_connection()
+        .expect("connection")
         .execute_batch("CREATE TABLE write_log (n INTEGER NOT NULL, part TEXT NOT NULL)")
         .expect("create write_log");
     storage
@@ -5835,17 +6342,19 @@ fn log_write(tx: &Transaction<'_>, n: i64, part: &str) -> Result<(), JiraError> 
     .map_err(|e| JiraError::Storage(e.to_string()))
 }
 
+/// The committed `write_log`, read over a connection of the test's own.
 fn write_log(storage: &SqliteStorage) -> Vec<(i64, String)> {
-    storage
-        .with_reader(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT n, part FROM write_log ORDER BY rowid")
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| JiraError::Storage(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+    let conn = storage
+        .inner
+        .location
+        .open_connection()
+        .expect("connection");
+    let mut stmt = conn
+        .prepare("SELECT n, part FROM write_log ORDER BY rowid")
+        .expect("prepare");
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
         .expect("read write_log")
 }
 
@@ -5873,11 +6382,11 @@ fn writes_queued_together_run_in_order_each_in_one_transaction_without_busy_erro
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = file_storage_with_write_log(&dir);
         // Any lock contention between writes would fail at once rather than wait.
-        storage
-            .lock_conn()
-            .expect("lock")
-            .pragma_update(None, "busy_timeout", 0_i64)
-            .expect("no busy timeout");
+        on_writer(&storage, |conn| {
+            conn.pragma_update(None, "busy_timeout", 0_i64)
+                .expect("no busy timeout");
+        })
+        .await;
         let gate = Gate::new();
 
         let mut first = gated_write(&storage, &gate, 0);
@@ -5905,10 +6414,6 @@ fn writes_queued_together_run_in_order_each_in_one_transaction_without_busy_erro
             .await
             .expect("the runtime runs other tasks while a write is held");
         assert_eq!(other_task.expect("task"), 8);
-        // A sync write meanwhile waits for the writer connection rather than failing busy.
-        let sync_write = in_background(&storage, |s| {
-            s.blocking_upsert_account_site(&site("acc-sync", "sync.example.net"))
-        });
 
         gate.open();
         first.await.expect("first write");
@@ -5923,10 +6428,6 @@ fn writes_queued_together_run_in_order_each_in_one_transaction_without_busy_erro
                 assert_eq!(result.expect("queued write"), n);
             }
         }
-        sync_write
-            .recv_timeout(HANG_GUARD)
-            .expect("the sync write ends")
-            .expect("the sync write is not refused as busy");
 
         let mut expected = vec![(0, "only".to_owned())];
         for n in (1..=20).filter(|n| *n != 7) {
@@ -5947,7 +6448,7 @@ fn a_write_queued_after_a_sign_out_purge_is_refused() {
     current_thread_runtime(READERS + 1).block_on(async {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = file_storage_with_write_log(&dir);
-        let t = tenant(&storage, "acc", "site");
+        let t = tenant(&storage, "acc", "site").await;
         let gate = Gate::new();
 
         let mut first = gated_write(&storage, &gate, 0);
@@ -5990,7 +6491,8 @@ fn a_write_queued_after_a_sign_out_purge_is_refused() {
                 &storage,
                 "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
                 &t
-            ),
+            )
+            .await,
             0
         );
         assert!(!gate.gave_up());
@@ -6077,10 +6579,10 @@ fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     let storage = SqliteStorage::open_file(&path).expect("open");
-    tenant(&storage, "acc", "site");
+    let runtime = current_thread_runtime(READERS + 1);
+    runtime.block_on(tenant(&storage, "acc", "site"));
     let gate = Gate::new();
     install_hold(&storage, &gate);
-    let runtime = current_thread_runtime(READERS + 1);
     runtime.block_on(async {
         let running = tokio::spawn({
             let storage = storage.clone();
@@ -6106,11 +6608,12 @@ fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
     assert!(!gate.gave_up());
 }
 
-/// The scrub after a sync purge waits for a running async read too, then scrubs.
+/// The scrub after a purge waits for a read whose statement is still running too, then
+/// scrubs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (storage, t) = purgeable_file_storage(&dir);
+    let (storage, t) = purgeable_file_storage(&dir).await;
     let gate = Gate::new();
     install_hold(&storage, &gate);
     let read = tokio::spawn({
@@ -6120,7 +6623,9 @@ async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
     gate.arrivals(1).await;
 
     let purged = t.clone();
-    let purge = in_background(&storage, move |s| s.blocking_purge_tenant(&purged, true));
+    let purge = in_background(&storage, move |s| async move {
+        s.purge_tenant(purged, true).await
+    });
     assert!(
         wait_for_pool(&storage, |s| s.draining),
         "the purge waits for the running async read before it scrubs"
@@ -6131,7 +6636,7 @@ async fn a_purge_during_a_running_async_read_waits_for_it_then_scrubs() {
         .recv_timeout(HANG_GUARD)
         .expect("the purge finishes once the read has")
         .expect("the purge scrubs without a busy error");
-    assert_eq!(doc_count(&storage, &t), 0);
+    assert_eq!(doc_count(&storage, &t).await, 0);
     assert!(!gate.gave_up());
 }
 
@@ -6169,22 +6674,33 @@ fn a_write_that_drops_the_last_handle_finishes() {
     assert_eq!(write_log(&reopened), vec![(1, "only".to_owned())]);
 }
 
-#[test]
-fn notification_reads_do_not_wait_for_the_writer() {
-    let storage = SqliteStorage::open_in_memory().expect("open");
-    let key = tenant(&storage, "acc", "site");
-    let writer = storage.lock_conn().expect("hold the writer");
+#[tokio::test]
+async fn notification_reads_do_not_wait_for_the_writer() {
+    // A file database, since a memory database's readers wait for an open write transaction.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let key = tenant(&storage, "acc", "site").await;
+    let gate = Gate::new();
+    let job_gate = Arc::clone(&gate);
+    let mut writer = Box::pin(storage.write(move |_tx| {
+        job_gate.pass();
+        Ok(())
+    }));
+    assert!(poll_once(&mut writer).await.is_pending());
+    gate.arrivals(1).await;
 
-    let (notifications, checkpoint) = in_background(&storage, move |s| {
+    let (notifications, checkpoint) = tokio::time::timeout(HANG_GUARD, async {
         (
-            s.blocking_notifications(&key),
-            s.blocking_notification_checkpoint(&key),
+            storage.notifications(key.clone()).await,
+            storage.notification_checkpoint(key).await,
         )
     })
-    .recv_timeout(HANG_GUARD)
+    .await
     .expect("notification reads finish while the writer is held");
-    drop(writer);
+    gate.open();
+    writer.await.expect("the held write");
 
     assert!(notifications.expect("notifications").is_empty());
     assert!(checkpoint.expect("checkpoint").is_none());
+    assert!(!gate.gave_up());
 }

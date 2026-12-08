@@ -2229,6 +2229,7 @@ async fn fetch_issue_comments(
 mod tests {
     use super::*;
     use rusty_jira_credentials::InMemoryCredentialStore;
+    use rusty_jira_storage::TextMatch;
 
     #[tokio::test]
     async fn full_mvp_workflow_browse_edit_transition_comment_search_offline() {
@@ -2376,7 +2377,8 @@ mod tests {
         let tenant = svc.active_tenant().await;
         assert!(
             svc.storage
-                .blocking_list_drafts_for_issue(&tenant, &transitioned.id)
+                .list_drafts_for_issue(tenant, transitioned.id)
+                .await
                 .expect("drafts")
                 .is_empty()
         );
@@ -2618,7 +2620,7 @@ mod tests {
         assert_eq!(snap.site.site_id.as_str(), "demo-site");
         assert_eq!(snap.site.auth_mode, AuthMode::Demo);
 
-        let sites = storage.blocking_list_account_sites().expect("sites");
+        let sites = storage.list_account_sites().await.expect("sites");
         assert!(sites.iter().any(|s| s.site_id.as_str() == "demo-site"));
         assert_eq!(svc.list_saved_views().await.expect("views").len(), 3);
         assert!(svc.index_coverage().await.expect("coverage").indexed_issues > 0);
@@ -2640,7 +2642,8 @@ mod tests {
             .await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         storage
-            .blocking_upsert_account_site(&live_site_record(&server.uri()))
+            .upsert_account_site(live_site_record(&server.uri()))
+            .await
             .expect("seed site");
 
         let svc = WorkspaceService::bootstrap(storage, Arc::new(InMemoryCredentialStore::new()))
@@ -2661,7 +2664,8 @@ mod tests {
         let storage = SqliteStorage::open_in_memory().expect("db");
         let site = live_site_record(&server.uri());
         storage
-            .blocking_upsert_account_site(&site)
+            .upsert_account_site(site.clone())
+            .await
             .expect("seed site");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds
@@ -2713,7 +2717,8 @@ mod tests {
             ..live_site_record(&gateway.uri())
         };
         storage
-            .blocking_upsert_account_site(&site)
+            .upsert_account_site(site.clone())
+            .await
             .expect("seed site");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds
@@ -2750,7 +2755,8 @@ mod tests {
         let storage = SqliteStorage::open_in_memory().expect("db");
         let site = live_site_record(&server.uri());
         storage
-            .blocking_upsert_account_site(&site)
+            .upsert_account_site(site.clone())
+            .await
             .expect("seed site");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds
@@ -2782,9 +2788,14 @@ mod tests {
     // ---------------------------------------------------------------------
 
     /// Stores `site` and an API token for it, as a previous session would have.
-    fn save_site(storage: &SqliteStorage, creds: &InMemoryCredentialStore, site: &AccountSite) {
+    async fn save_site(
+        storage: &SqliteStorage,
+        creds: &InMemoryCredentialStore,
+        site: &AccountSite,
+    ) {
         storage
-            .blocking_upsert_account_site(site)
+            .upsert_account_site(site.clone())
+            .await
             .expect("seed site");
         creds
             .store(
@@ -2896,7 +2907,7 @@ mod tests {
         let storage = SqliteStorage::open_in_memory().expect("db");
         let creds = Arc::new(InMemoryCredentialStore::new());
         let site = live_site_record(&server.uri());
-        save_site(&storage, &creds, &site);
+        save_site(&storage, &creds, &site).await;
 
         let started = std::time::Instant::now();
         let svc = WorkspaceService::bootstrap(storage, creds)
@@ -2939,10 +2950,11 @@ mod tests {
         drop(svc);
         // The site's address no longer answers, as with no network.
         storage
-            .blocking_upsert_account_site(&AccountSite {
+            .upsert_account_site(AccountSite {
                 base_url: unreachable_origin(),
                 ..connected
             })
+            .await
             .expect("move the site");
 
         let restarted = WorkspaceService::bootstrap(storage, creds)
@@ -2992,10 +3004,11 @@ mod tests {
         // The site now presents something that is not a trusted TLS server, as behind an
         // intercepting proxy: this is not an outage, so the cache must not stand in for Jira.
         storage
-            .blocking_upsert_account_site(&AccountSite {
+            .upsert_account_site(AccountSite {
                 base_url: plaintext_tls_origin(),
                 ..connected
             })
+            .await
             .expect("move the site");
 
         let restarted = WorkspaceService::bootstrap(storage, creds)
@@ -3023,7 +3036,7 @@ mod tests {
             cache_config: cache(CachePolicy::FullSelectedProjects, false),
             ..live_site_record(&unreachable_origin())
         };
-        save_site(&storage, &creds, &site);
+        save_site(&storage, &creds, &site).await;
 
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
@@ -3051,7 +3064,7 @@ mod tests {
             .await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         let creds = Arc::new(InMemoryCredentialStore::new());
-        save_site(&storage, &creds, &live_site_record(&server.uri()));
+        save_site(&storage, &creds, &live_site_record(&server.uri())).await;
 
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
@@ -3076,7 +3089,8 @@ mod tests {
     async fn an_unavailable_keyring_at_startup_stays_in_the_demo_and_says_why() {
         let storage = SqliteStorage::open_in_memory().expect("db");
         storage
-            .blocking_upsert_account_site(&live_site_record(&unreachable_origin()))
+            .upsert_account_site(live_site_record(&unreachable_origin()))
+            .await
             .expect("seed site");
         let svc = WorkspaceService::bootstrap(storage, Arc::new(UnavailableCredentialStore))
             .await
@@ -3107,7 +3121,7 @@ mod tests {
         .await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         let creds = Arc::new(InMemoryCredentialStore::new());
-        save_site(&storage, &creds, &live_site_record(&server.uri()));
+        save_site(&storage, &creds, &live_site_record(&server.uri())).await;
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
             .expect("bootstrap");
@@ -3149,8 +3163,8 @@ mod tests {
             created_at: Utc::now() - chrono::Duration::days(1),
             ..live_site_record(&older.uri())
         };
-        save_site(&storage, &creds, &recent_site);
-        save_site(&storage, &creds, &older_site);
+        save_site(&storage, &creds, &recent_site).await;
+        save_site(&storage, &creds, &older_site).await;
         storage
             .mark_site_used(
                 older_site.tenant_key(),
@@ -3209,13 +3223,13 @@ mod tests {
             created_at: Utc::now() - chrono::Duration::days(30),
             ..live_site_record(&restored.uri())
         };
-        save_site(&storage, &creds, &site);
+        save_site(&storage, &creds, &site).await;
         let other = AccountSite {
             account_id: AccountId::new("acc-other"),
             created_at: Utc::now() - chrono::Duration::days(1),
             ..live_site_record(&unreachable_origin())
         };
-        save_site(&storage, &creds, &other);
+        save_site(&storage, &creds, &other).await;
         storage
             .mark_site_used(site.tenant_key(), Utc::now() - chrono::Duration::hours(2))
             .await
@@ -3288,7 +3302,7 @@ mod tests {
                 ..live_site_record(&damaged_server.uri())
             };
             for (site, hours) in [(&healthy, 2), (&damaged, 1)] {
-                save_site(&storage, &creds, site);
+                save_site(&storage, &creds, site).await;
                 storage
                     .mark_site_used(
                         site.tenant_key(),
@@ -3328,10 +3342,11 @@ mod tests {
             .await
             .expect("bootstrap");
         storage
-            .blocking_upsert_account_site(&AccountSite {
+            .upsert_account_site(AccountSite {
                 cache_config: full_content_config(),
                 ..live_site_record(&server.uri())
             })
+            .await
             .expect("stored site");
         corrupt_stored_time(
             &path,
@@ -3404,7 +3419,7 @@ mod tests {
         .await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         let creds = Arc::new(InMemoryCredentialStore::new());
-        save_site(&storage, &creds, &live_site_record(&server.uri()));
+        save_site(&storage, &creds, &live_site_record(&server.uri())).await;
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
             .expect("bootstrap");
@@ -3439,7 +3454,8 @@ mod tests {
                 account_id: AccountId::new("acc-saved"),
                 ..live_site_record(&saved.uri())
             },
-        );
+        )
+        .await;
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
             .expect("bootstrap");
@@ -3683,7 +3699,7 @@ mod tests {
         let (storage, _) = file_storage(&dir);
         let creds = Arc::new(InMemoryCredentialStore::new());
         let site = live_site_record(&server.uri());
-        save_site(&storage, &creds, &site);
+        save_site(&storage, &creds, &site).await;
         let svc = WorkspaceService::bootstrap(storage.clone(), creds)
             .await
             .expect("bootstrap");
@@ -4463,7 +4479,8 @@ mod tests {
         assert!(snap.is_demo);
         assert!(
             !storage
-                .blocking_list_projects(&snap.site.tenant_key())
+                .list_projects(snap.site.tenant_key())
+                .await
                 .expect("projects")
                 .is_empty()
         );
@@ -4478,7 +4495,8 @@ mod tests {
         let scope = "project:ARCH";
         assert!(
             storage
-                .blocking_get_sync_state(&site.tenant_key(), scope)
+                .get_sync_state(site.tenant_key(), scope.to_owned())
+                .await
                 .expect("checkpoint")
                 .and_then(|s| s.watermark)
                 .is_some(),
@@ -4498,7 +4516,8 @@ mod tests {
             .expect("raise the cache policy");
 
         let state = storage
-            .blocking_get_sync_state(&site.tenant_key(), scope)
+            .get_sync_state(site.tenant_key(), scope.to_owned())
+            .await
             .expect("checkpoint")
             .expect("the record is kept");
         assert_eq!(state.watermark, None, "the next sync is a full scan");
@@ -4664,18 +4683,20 @@ mod tests {
         );
         assert!(
             storage
-                .blocking_notification_checkpoint(&tenant)
+                .notification_checkpoint(tenant.clone())
+                .await
                 .expect("checkpoint")
                 .is_some()
         );
         storage
-            .blocking_upsert_notifications(
-                &tenant,
-                &[IssueNotification {
+            .upsert_notifications(
+                tenant,
+                vec![IssueNotification {
                     read_at: None,
                     ..crate::demo::demo_notifications(Utc::now()).remove(0)
                 }],
             )
+            .await
             .expect("a notification");
 
         let listed = waits_for_held_storage(
@@ -4751,10 +4772,7 @@ mod tests {
             );
         }
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(
-            storage.blocking_list_account_sites().expect("sites").len(),
-            1
-        );
+        assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
     }
 
     #[tokio::test]
@@ -4778,10 +4796,7 @@ mod tests {
             .expect_err("rejected");
         assert!(matches!(err, JiraError::Unauthorized(_)));
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(
-            storage.blocking_list_account_sites().expect("sites").len(),
-            1
-        );
+        assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
         let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
         assert!(
             creds
@@ -4814,7 +4829,8 @@ mod tests {
         assert!(svc.connection_snapshot().await.is_demo);
         assert!(
             storage
-                .blocking_list_account_sites()
+                .list_account_sites()
+                .await
                 .expect("sites")
                 .iter()
                 .all(|s| s.auth_mode == AuthMode::Demo),
@@ -4861,7 +4877,8 @@ mod tests {
         live_baseline(&svc).await;
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+                .await
                 .expect("lookup")
                 .is_some()
         );
@@ -4876,19 +4893,22 @@ mod tests {
         );
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+                .await
                 .expect("lookup")
                 .is_none()
         );
         assert!(
             storage
-                .blocking_list_projects(&tenant)
+                .list_projects(tenant.clone())
+                .await
                 .expect("projects")
                 .is_empty()
         );
         assert!(
             storage
-                .blocking_list_account_sites()
+                .list_account_sites()
+                .await
                 .expect("sites")
                 .iter()
                 .all(|s| s.site_id != tenant.site_id)
@@ -4940,10 +4960,10 @@ mod tests {
         let tenant = svc.connection_snapshot().await.site.tenant_key();
         let issue = live_baseline(&svc).await;
         storage
-            .blocking_save_draft(
-                &tenant,
+            .save_draft(
+                tenant.clone(),
                 CachePolicy::FullSelectedProjects,
-                &Draft {
+                Draft {
                     id: DraftId::new(format!("comment:{}", issue.id.as_str())),
                     issue_id: issue.id.clone(),
                     issue_key: issue.key.clone(),
@@ -4952,6 +4972,7 @@ mod tests {
                     updated_at: Utc::now(),
                 },
             )
+            .await
             .expect("draft");
 
         let err = svc
@@ -4963,26 +4984,30 @@ mod tests {
         assert!(message.contains("may remain"), "{message}");
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &issue.key)
+                .get_issue_by_key(tenant.clone(), issue.key)
+                .await
                 .expect("lookup")
                 .is_none(),
             "the cached issue is purged"
         );
         assert!(
             storage
-                .blocking_list_projects(&tenant)
+                .list_projects(tenant.clone())
+                .await
                 .expect("projects")
                 .is_empty()
         );
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &issue.id)
+                .list_drafts_for_issue(tenant.clone(), issue.id)
+                .await
                 .expect("drafts")
                 .is_empty()
         );
         assert!(
             storage
-                .blocking_list_account_sites()
+                .list_account_sites()
+                .await
                 .expect("sites")
                 .iter()
                 .all(|s| s.site_id != tenant.site_id)
@@ -5020,26 +5045,30 @@ mod tests {
 
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+                .await
                 .expect("lookup")
                 .is_none(),
             "the late read cached the purged site's issue"
         );
         assert!(
             storage
-                .blocking_list_projects(&tenant)
+                .list_projects(tenant.clone())
+                .await
                 .expect("projects")
                 .is_empty()
         );
         assert!(
             storage
-                .blocking_list_recent_issues(&tenant, 10)
+                .list_recent_issues(tenant.clone(), 10)
+                .await
                 .expect("recent")
                 .is_empty()
         );
         assert_eq!(
             storage
-                .blocking_index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+                .index_coverage(tenant.clone(), CachePolicy::FullSelectedProjects)
+                .await
                 .expect("coverage")
                 .indexed_issues,
             0,
@@ -5188,7 +5217,8 @@ mod tests {
         );
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&live_tenant, &demo_issue.id)
+                .list_drafts_for_issue(live_tenant.clone(), demo_issue.id.clone())
+                .await
                 .expect("drafts")
                 .is_empty(),
             "no draft is stored under the live site"
@@ -5441,7 +5471,8 @@ mod tests {
         );
 
         let drafts = storage
-            .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+            .list_drafts_for_issue(tenant.clone(), baseline.id.clone())
+            .await
             .expect("drafts");
         assert!(
             drafts.iter().any(
@@ -5687,10 +5718,12 @@ mod tests {
             issue.id = IssueId::new(format!("{}", 70_000 + n));
             issue.summary = format!("Cached {key}");
             storage
-                .blocking_upsert_issues(tenant, policy, std::slice::from_ref(&issue))
+                .upsert_issues(tenant.clone(), policy, vec![issue.clone()])
+                .await
                 .expect("cache the issue");
             storage
-                .blocking_record_recent_issue(tenant, policy, &issue)
+                .record_recent_issue(tenant.clone(), policy, issue.clone())
+                .await
                 .expect("record the view");
         }
     }
@@ -5799,7 +5832,8 @@ mod tests {
         assert_eq!(page.source, DataSource::Mixed);
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new("ARCH-9"))
+                .get_issue_by_key(tenant, IssueKey::new("ARCH-9"))
+                .await
                 .expect("read")
                 .is_some(),
             "the fetched issue is cached"
@@ -5978,14 +6012,15 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .blocking_replace_issue_comments(
-                tenant,
+            .replace_issue_comments(
+                tenant.clone(),
                 CachePolicy::FullSelectedProjects,
-                &issue.id,
-                &issue.key,
-                &issue.project_key,
-                std::slice::from_ref(&comment),
+                issue.id,
+                issue.key,
+                issue.project_key,
+                std::slice::from_ref(&comment).to_vec(),
             )
+            .await
             .expect("cache comment");
         Mock::given(method("GET"))
             .and(path(format!("/rest/api/3/issue/{LIVE_KEY}/comment")))
@@ -6127,7 +6162,8 @@ mod tests {
         assert!(detail.comments_complete);
         assert_eq!(detail.comments.last().map(|c| c.id.as_str()), Some("150"));
         let cached = storage
-            .blocking_list_comments(&tenant, &detail.issue.id)
+            .list_comments(tenant.clone(), detail.issue.id.clone())
+            .await
             .expect("cached comments");
         assert_eq!(cached.len(), 150, "a complete traversal replaces the cache");
     }
@@ -6269,14 +6305,15 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .blocking_replace_issue_comments(
-                &tenant,
+            .replace_issue_comments(
+                tenant.clone(),
                 CachePolicy::FullSelectedProjects,
-                &issue.id,
-                &issue.key,
-                &issue.project_key,
-                std::slice::from_ref(&cached),
+                issue.id.clone(),
+                issue.key,
+                issue.project_key,
+                std::slice::from_ref(&cached).to_vec(),
             )
+            .await
             .expect("cache comment");
         // A server that never reaches its stated total.
         Mock::given(method("GET"))
@@ -6304,7 +6341,8 @@ mod tests {
         assert_eq!(comment_reads, MAX_COMMENT_PAGES);
         assert_eq!(
             storage
-                .blocking_list_comments(&tenant, &issue.id)
+                .list_comments(tenant, issue.id)
+                .await
                 .expect("cached comments"),
             vec![cached],
             "a partial list never replaces the cache"
@@ -6329,7 +6367,8 @@ mod tests {
             let (svc, storage, _, tenant) = connect_live(&server).await;
             assert!(
                 !storage
-                    .blocking_list_projects(&tenant)
+                    .list_projects(tenant.clone())
+                    .await
                     .expect("projects")
                     .is_empty(),
                 "connecting cached the project list"
@@ -6377,7 +6416,8 @@ mod tests {
         );
         assert!(
             storage
-                .blocking_list_projects(&tenant)
+                .list_projects(tenant)
+                .await
                 .expect("stored")
                 .is_empty(),
             "Disabled stores nothing"
@@ -6584,7 +6624,8 @@ mod tests {
             })
             .collect();
         storage
-            .blocking_upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .upsert_issues(tenant, CachePolicy::MetadataOnly, cached.to_vec())
+            .await
             .expect("cache");
         svc.set_offline(true).await;
         let big = ProjectKey::new("BIG");
@@ -6621,7 +6662,8 @@ mod tests {
             issue
         });
         storage
-            .blocking_upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .upsert_issues(tenant, CachePolicy::MetadataOnly, cached.to_vec())
+            .await
             .expect("cache");
         svc.set_offline(true).await;
 
@@ -6655,33 +6697,47 @@ mod tests {
 
     /// Issue content cached for `tenant`: (descriptions, custom field maps, comments,
     /// description and comment search entries).
-    fn cached_content(storage: &SqliteStorage, tenant: &TenantKey) -> (usize, usize, usize, usize) {
+    async fn cached_content(
+        storage: &SqliteStorage,
+        tenant: &TenantKey,
+    ) -> (usize, usize, usize, usize) {
         let issues = storage
-            .blocking_list_issues(tenant, None, None, 10_000, 0)
+            .list_issues(tenant.clone(), None, None, 10_000, 0)
+            .await
             .expect("issues");
-        let comments: usize = issues
-            .iter()
-            .map(|i| {
-                storage
-                    .blocking_list_comments(tenant, &i.id)
-                    .expect("comments")
-                    .len()
-            })
-            .sum();
-        // An empty needle matches every search entry of the requested kind.
-        let docs: usize = [SearchFieldKind::Description, SearchFieldKind::Comment]
-            .into_iter()
-            .map(|kind| {
-                let filter = SearchFilter {
-                    field_kind: Some(kind),
-                    ..SearchFilter::default()
-                };
-                storage
-                    .search_literal(tenant, "", &filter, 100_000)
-                    .expect("search entries")
-                    .len()
-            })
-            .sum();
+        let mut comments = 0;
+        for i in &issues {
+            comments += storage
+                .list_comments(tenant.clone(), i.id.clone())
+                .await
+                .expect("comments")
+                .len();
+        }
+        // Every search entry of the requested kind that belongs to a cached issue.
+        let mut docs = 0;
+        for kind in [SearchFieldKind::Description, SearchFieldKind::Comment] {
+            let tenant = tenant.clone();
+            let entries: i64 = storage
+                .read(move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM search_documents d
+                         JOIN issues i ON i.account_id = d.account_id
+                                      AND i.site_id = d.site_id
+                                      AND i.issue_id = d.issue_id
+                         WHERE d.account_id = ?1 AND d.site_id = ?2 AND d.source_type = ?3",
+                        rusqlite::params![
+                            tenant.account_id.as_str(),
+                            tenant.site_id.as_str(),
+                            kind.as_str()
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| JiraError::Storage(e.to_string()))
+                })
+                .await
+                .expect("search entries");
+            docs += usize::try_from(entries).expect("a count");
+        }
         (
             issues
                 .iter()
@@ -6704,7 +6760,8 @@ mod tests {
     ) -> TenantKey {
         let demo = svc.active_tenant().await;
         let mut issue = storage
-            .blocking_get_issue_by_key(&demo, &IssueKey::new("ARCH-124"))
+            .get_issue_by_key(demo.clone(), IssueKey::new("ARCH-124"))
+            .await
             .expect("read")
             .expect("seeded issue");
         assert!(
@@ -6715,33 +6772,38 @@ mod tests {
             .custom_fields
             .insert("customfield_10050".into(), json!({ "value": "Platform" }));
         let comments = storage
-            .blocking_list_comments(&demo, &issue.id)
+            .list_comments(demo.clone(), issue.id.clone())
+            .await
             .expect("comments");
         assert!(!comments.is_empty(), "demo issue has comments");
         let full = CachePolicy::FullSelectedProjects;
         storage
-            .blocking_upsert_issues(&demo, full, std::slice::from_ref(&issue))
+            .upsert_issues(demo.clone(), full, vec![issue.clone()])
+            .await
             .expect("demo custom field");
 
         let mut other = live_site_record("https://other.example.net");
         // The content below was cached under this policy.
         other.cache_config = full_content_config();
         storage
-            .blocking_upsert_account_site(&other)
+            .upsert_account_site(other.clone())
+            .await
             .expect("other site");
         let other = other.tenant_key();
         storage
-            .blocking_upsert_issues(&other, full, std::slice::from_ref(&issue))
+            .upsert_issues(other.clone(), full, vec![issue.clone()])
+            .await
             .expect("other issue");
         storage
-            .blocking_replace_issue_comments(
-                &other,
+            .replace_issue_comments(
+                other.clone(),
                 full,
-                &issue.id,
-                &issue.key,
-                &issue.project_key,
-                &comments,
+                issue.id,
+                issue.key,
+                issue.project_key,
+                comments.to_vec(),
             )
+            .await
             .expect("other comments");
         other
     }
@@ -6751,11 +6813,11 @@ mod tests {
         let (svc, storage, _) = full_content_demo_service().await;
         let other = seed_content_in_two_tenants(&svc, &storage).await;
         let demo = svc.active_tenant().await;
-        let before = cached_content(&storage, &demo);
+        let before = cached_content(&storage, &demo).await;
         assert!(before.0 > 0 && before.1 > 0 && before.2 > 0 && before.3 > 0);
-        let other_before = cached_content(&storage, &other);
+        let other_before = cached_content(&storage, &other).await;
         let issues_before = all_cached(&svc).await;
-        let projects_before = storage.blocking_list_projects(&demo).expect("projects");
+        let projects_before = storage.list_projects(demo.clone()).await.expect("projects");
 
         svc.update_cache_config(CacheConfig {
             policy: CachePolicy::MetadataOnly,
@@ -6765,7 +6827,7 @@ mod tests {
         .expect("downgrade");
 
         assert_eq!(
-            cached_content(&storage, &demo),
+            cached_content(&storage, &demo).await,
             (0, 0, 0, 0),
             "descriptions, custom fields, comments and their search entries must be purged"
         );
@@ -6784,17 +6846,26 @@ mod tests {
         assert_eq!(kept.assignee, was.assignee);
         assert_eq!(kept.comment_count, was.comment_count);
         assert_eq!(
-            storage.blocking_list_projects(&demo).expect("projects"),
+            storage.list_projects(demo.clone()).await.expect("projects"),
             projects_before
         );
         // Summaries stay searchable.
         let summary_hits = storage
-            .search_literal(&demo, &was.summary, &SearchFilter::default(), 10)
-            .expect("summary search");
+            .search_page(
+                demo,
+                TextMatch::Literal(was.summary.clone()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                10,
+            )
+            .await
+            .expect("summary search")
+            .matches;
         assert!(summary_hits.iter().any(|m| m.issue_key == was.key));
 
         assert_eq!(
-            cached_content(&storage, &other),
+            cached_content(&storage, &other).await,
             other_before,
             "another tenant's content must be untouched"
         );
@@ -6805,7 +6876,7 @@ mod tests {
         let (svc, storage, _) = full_content_demo_service().await;
         seed_content_in_two_tenants(&svc, &storage).await;
         let demo = svc.active_tenant().await;
-        let full_content = cached_content(&storage, &demo);
+        let full_content = cached_content(&storage, &demo).await;
 
         // Full -> Full (another setting changes) keeps all content.
         svc.update_cache_config(CacheConfig {
@@ -6814,7 +6885,7 @@ mod tests {
         })
         .await
         .expect("keep full");
-        assert_eq!(cached_content(&storage, &demo), full_content);
+        assert_eq!(cached_content(&storage, &demo).await, full_content);
 
         // MetadataOnly -> Full keeps the metadata that remained.
         svc.update_cache_config(CacheConfig {
@@ -6824,13 +6895,13 @@ mod tests {
         .await
         .expect("downgrade");
         let metadata = all_cached(&svc).await;
-        let projects = storage.blocking_list_projects(&demo).expect("projects");
+        let projects = storage.list_projects(demo.clone()).await.expect("projects");
         svc.update_cache_config(full_content_config())
             .await
             .expect("upgrade");
         assert_eq!(all_cached(&svc).await, metadata);
         assert_eq!(
-            storage.blocking_list_projects(&demo).expect("projects"),
+            storage.list_projects(demo).await.expect("projects"),
             projects
         );
     }
@@ -6843,7 +6914,8 @@ mod tests {
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let issue = storage
-            .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+            .await
             .expect("read")
             .expect("cached live issue");
         let mut with_content = issue.clone();
@@ -6852,13 +6924,14 @@ mod tests {
             .custom_fields
             .insert("customfield_10050".into(), json!(3));
         storage
-            .blocking_upsert_issues(
-                &tenant,
+            .upsert_issues(
+                tenant.clone(),
                 CachePolicy::FullSelectedProjects,
-                std::slice::from_ref(&with_content),
+                std::slice::from_ref(&with_content).to_vec(),
             )
+            .await
             .expect("full content");
-        let before = cached_content(&storage, &tenant);
+        let before = cached_content(&storage, &tenant).await;
         assert!(before.0 > 0 && before.1 > 0 && before.3 > 0);
 
         svc.connect_personal_token(
@@ -6870,10 +6943,11 @@ mod tests {
         .await
         .expect("reconnect");
 
-        assert_eq!(cached_content(&storage, &tenant), (0, 0, 0, 0));
+        assert_eq!(cached_content(&storage, &tenant).await, (0, 0, 0, 0));
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .get_issue_by_key(tenant, IssueKey::new(LIVE_KEY))
+                .await
                 .expect("read")
                 .is_some(),
             "issue metadata remains"
@@ -6888,7 +6962,8 @@ mod tests {
         let _ = live_baseline(&svc).await;
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+                .await
                 .expect("read")
                 .is_some()
         );
@@ -6906,7 +6981,8 @@ mod tests {
         reconnect().await.expect("reconnect disabled");
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+                .await
                 .expect("read")
                 .is_none(),
             "lowering the policy to Disabled must purge cached issues"
@@ -6921,7 +6997,8 @@ mod tests {
         reconnect().await.expect("reconnect again");
         assert_eq!(
             storage
-                .blocking_list_favourite_issues(&tenant)
+                .list_favourite_issues(tenant)
+                .await
                 .expect("favourites"),
             vec![IssueKey::new(LIVE_KEY)],
             "an unchanged policy must not purge on reconnect"
@@ -6951,7 +7028,8 @@ mod tests {
 
         assert_eq!(snap.site.cache_config, CacheConfig::default());
         let stored = storage
-            .blocking_list_account_sites()
+            .list_account_sites()
+            .await
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == snap.site.tenant_key())
@@ -6972,7 +7050,8 @@ mod tests {
             CachePolicy::FullSelectedProjects
         );
         let stored = storage
-            .blocking_list_account_sites()
+            .list_account_sites()
+            .await
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == tenant)
@@ -6991,18 +7070,20 @@ mod tests {
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let mut with_content = storage
-            .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .get_issue_by_key(tenant.clone(), IssueKey::new(LIVE_KEY))
+            .await
             .expect("read")
             .expect("cached live issue");
         with_content.description_adf = Some(AdfDocument::from_plain_text("live body").into_value());
         storage
-            .blocking_upsert_issues(
-                &tenant,
+            .upsert_issues(
+                tenant.clone(),
                 CachePolicy::FullSelectedProjects,
-                std::slice::from_ref(&with_content),
+                std::slice::from_ref(&with_content).to_vec(),
             )
+            .await
             .expect("full content");
-        let before = cached_content(&storage, &tenant);
+        let before = cached_content(&storage, &tenant).await;
         assert!(before.0 > 0, "description cached");
         // The demo, now active, has the MetadataOnly default.
         svc.switch_to_demo().await.expect("demo");
@@ -7022,7 +7103,7 @@ mod tests {
             CachePolicy::FullSelectedProjects
         );
         assert_eq!(
-            cached_content(&storage, &tenant),
+            cached_content(&storage, &tenant).await,
             before,
             "keeping the policy must not purge"
         );
@@ -7036,10 +7117,11 @@ mod tests {
         let snap = svc.connection_snapshot().await;
         assert!(snap.is_demo);
         assert_eq!(snap.site.cache_config.policy, CachePolicy::MetadataOnly);
-        assert_eq!(cached_content(&storage, &demo_tenant()), (0, 0, 0, 0));
+        assert_eq!(cached_content(&storage, &demo_tenant()).await, (0, 0, 0, 0));
         assert!(
             !storage
-                .blocking_list_issues(&demo_tenant(), None, None, 10_000, 0)
+                .list_issues(demo_tenant(), None, None, 10_000, 0)
+                .await
                 .expect("issues")
                 .is_empty(),
             "issue metadata is still cached"
@@ -7064,7 +7146,7 @@ mod tests {
             svc.connection_snapshot().await.site.cache_config,
             full_content_config()
         );
-        let (descriptions, _, comments, docs) = cached_content(&storage, &demo_tenant());
+        let (descriptions, _, comments, docs) = cached_content(&storage, &demo_tenant()).await;
         assert!(descriptions > 0 && comments > 0 && docs > 0);
     }
 
@@ -7074,34 +7156,37 @@ mod tests {
         let (svc, storage, _) = full_content_demo_service().await;
         let other = seed_content_in_two_tenants(&svc, &storage).await;
         let mut site = storage
-            .blocking_list_account_sites()
+            .list_account_sites()
+            .await
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == other)
             .expect("other site");
         site.cache_config.policy = CachePolicy::MetadataOnly;
         storage
-            .blocking_upsert_account_site(&site)
+            .upsert_account_site(site.clone())
+            .await
             .expect("metadata-only site");
         let demo = svc.active_tenant().await;
-        let demo_before = cached_content(&storage, &demo);
-        assert_ne!(cached_content(&storage, &other), (0, 0, 0, 0));
+        let demo_before = cached_content(&storage, &demo).await;
+        assert_ne!(cached_content(&storage, &other).await, (0, 0, 0, 0));
 
         let _again =
             WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
                 .await
                 .expect("second bootstrap");
 
-        assert_eq!(cached_content(&storage, &other), (0, 0, 0, 0));
+        assert_eq!(cached_content(&storage, &other).await, (0, 0, 0, 0));
         assert!(
             storage
-                .blocking_get_issue_by_key(&other, &IssueKey::new("ARCH-124"))
+                .get_issue_by_key(other, IssueKey::new("ARCH-124"))
+                .await
                 .expect("read")
                 .is_some(),
             "issue metadata remains"
         );
         assert_eq!(
-            cached_content(&storage, &demo),
+            cached_content(&storage, &demo).await,
             demo_before,
             "a FullSelectedProjects tenant keeps its content"
         );
@@ -7136,9 +7221,10 @@ mod tests {
         }))
     }
 
-    fn cached_project_keys(storage: &SqliteStorage, tenant: &TenantKey) -> Vec<String> {
+    async fn cached_project_keys(storage: &SqliteStorage, tenant: &TenantKey) -> Vec<String> {
         let mut keys: Vec<String> = storage
-            .blocking_list_projects(tenant)
+            .list_projects(tenant.clone())
+            .await
             .expect("projects")
             .into_iter()
             .map(|p| p.key.as_str().to_owned())
@@ -7187,25 +7273,45 @@ mod tests {
         svc.sync_project_now(&ProjectKey::new("OPS"), false)
             .await
             .expect("sync OPS");
-        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
+        assert_eq!(
+            cached_project_keys(&storage, &tenant).await,
+            vec!["ARCH", "OPS"]
+        );
         let ops_issue = IssueKey::new("OPS-1");
-        let quarantined = |storage: &SqliteStorage| {
-            storage
-                .search_fts(&tenant, "\"quarantined\"", &SearchFilter::default(), 10)
-                .expect("fts")
-                .len()
+        // Search entries for "quarantined", from every matching issue's documents.
+        let quarantined = |storage: SqliteStorage| {
+            let tenant = tenant.clone();
+            async move {
+                storage
+                    .search_page(
+                        tenant,
+                        TextMatch::Fts("\"quarantined\"".to_owned()),
+                        String::new(),
+                        SearchFilter::default(),
+                        true,
+                        10,
+                    )
+                    .await
+                    .expect("fts")
+                    .matches
+                    .len()
+            }
         };
-        assert_eq!(quarantined(&storage), 1);
+        assert_eq!(quarantined(storage.clone()).await, 1);
 
         // The second page of the listing fails: OPS's absence proves nothing.
         server.reset().await;
         mount_project_listing(&server, 0, listing(&[("10001", "ARCH")], 2, false)).await;
         mount_project_listing(&server, 1, ResponseTemplate::new(404)).await;
         let _ = svc.list_projects().await;
-        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
+        assert_eq!(
+            cached_project_keys(&storage, &tenant).await,
+            vec!["ARCH", "OPS"]
+        );
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &ops_issue)
+                .get_issue_by_key(tenant.clone(), ops_issue.clone())
+                .await
                 .expect("read")
                 .is_some()
         );
@@ -7215,14 +7321,15 @@ mod tests {
         mount_project_listing(&server, 0, listing(&[("10001", "ARCH")], 1, true)).await;
         let listed = svc.list_projects().await.expect("projects");
         assert_eq!(listed.len(), 1);
-        assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH"]);
+        assert_eq!(cached_project_keys(&storage, &tenant).await, vec!["ARCH"]);
         assert!(
             storage
-                .blocking_get_issue_by_key(&tenant, &ops_issue)
+                .get_issue_by_key(tenant.clone(), ops_issue.clone())
+                .await
                 .expect("read")
                 .is_none()
         );
-        assert_eq!(quarantined(&storage), 0);
+        assert_eq!(quarantined(storage).await, 0);
     }
 
     // ---------------------------------------------------------------------
@@ -7233,7 +7340,8 @@ mod tests {
     async fn all_cached(svc: &WorkspaceService) -> Vec<Issue> {
         let tenant = svc.active_tenant().await;
         svc.storage
-            .blocking_list_issues(&tenant, None, None, 10_000, 0)
+            .list_issues(tenant, None, None, 10_000, 0)
+            .await
             .expect("cached issues")
     }
 
@@ -7283,11 +7391,12 @@ mod tests {
             category: StatusCategory::Done,
         };
         storage
-            .blocking_upsert_issues(
-                &snap.site.tenant_key(),
+            .upsert_issues(
+                snap.site.tenant_key(),
                 snap.site.cache_config.policy,
-                &[resolved_mine],
+                vec![resolved_mine],
             )
+            .await
             .expect("seed resolved issue");
         let cached = all_cached(&svc).await;
         assert!(cached.iter().any(|i| !assigned_to_me(i)));
@@ -7380,7 +7489,8 @@ mod tests {
             })
             .collect();
         storage
-            .blocking_upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .upsert_issues(tenant, CachePolicy::MetadataOnly, cached.to_vec())
+            .await
             .expect("cache");
     }
 
@@ -7601,7 +7711,8 @@ mod tests {
             other => panic!("expected conflict, got {other:?}"),
         }
         let drafts = storage
-            .blocking_list_drafts_for_issue(&tenant, &stale.id)
+            .list_drafts_for_issue(tenant.clone(), stale.id.clone())
+            .await
             .expect("drafts");
         assert!(
             drafts
@@ -7618,7 +7729,8 @@ mod tests {
         assert_eq!(saved.priority.map(|p| p.name).as_deref(), Some("Highest"));
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &stale.id)
+                .list_drafts_for_issue(tenant, stale.id)
+                .await
                 .expect("drafts")
                 .iter()
                 .all(|d| d.kind != DraftKind::IssueEdit)
@@ -7721,7 +7833,8 @@ mod tests {
         }
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant.clone(), baseline.id.clone())
+                .await
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Mine")),
@@ -7794,7 +7907,8 @@ mod tests {
         }
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant.clone(), baseline.id.clone())
+                .await
                 .expect("drafts")
                 .is_empty(),
             "a patch that can never be sent is not kept as a draft"
@@ -7891,7 +8005,8 @@ mod tests {
         }
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant.clone(), baseline.id.clone())
+                .await
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Green")),
@@ -8034,7 +8149,8 @@ mod tests {
         assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant, baseline.id)
+                .await
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Unverified"))
@@ -8125,7 +8241,8 @@ mod tests {
         assert!(matches!(err, JiraError::AmbiguousMutation(_)), "{err:?}");
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant, baseline.id)
+                .await
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Keep me"))
@@ -8175,7 +8292,7 @@ mod tests {
         assert!(matches!(err, JiraError::AmbiguousMutation(_)));
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant, baseline.id).await
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Maybe applied"))
@@ -8286,7 +8403,8 @@ mod tests {
         assert_eq!(comment.issue_id, issue.id);
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &issue.id)
+                .list_drafts_for_issue(tenant, issue.id)
+                .await
                 .expect("drafts")
                 .iter()
                 .all(|d| d.kind != DraftKind::Comment)
@@ -8313,7 +8431,8 @@ mod tests {
         );
         assert!(
             storage
-                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
+                .list_drafts_for_issue(tenant, baseline.id)
+                .await
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("Unsent reply"))
@@ -8364,14 +8483,15 @@ mod tests {
             .await;
     }
 
-    fn has_draft(
+    async fn has_draft(
         storage: &SqliteStorage,
         tenant: &TenantKey,
         issue: &Issue,
         kind: DraftKind,
     ) -> bool {
         storage
-            .blocking_list_drafts_for_issue(tenant, &issue.id)
+            .list_drafts_for_issue(tenant.clone(), issue.id.clone())
+            .await
             .expect("drafts")
             .iter()
             .any(|d| d.kind == kind)
@@ -8472,7 +8592,7 @@ mod tests {
             .await
             .expect("Jira accepted the comment");
         assert_eq!(comment.id.as_str(), "70001");
-        assert!(!has_draft(&storage, &tenant, &issue, DraftKind::Comment));
+        assert!(!has_draft(&storage, &tenant, &issue, DraftKind::Comment).await);
         server.verify().await;
     }
 
@@ -8509,12 +8629,7 @@ mod tests {
             .expect("Jira accepted the edit");
         assert_eq!(saved.key, baseline.key);
         assert_eq!(saved.summary, "Renamed");
-        assert!(!has_draft(
-            &storage,
-            &tenant,
-            &baseline,
-            DraftKind::IssueEdit
-        ));
+        assert!(!has_draft(&storage, &tenant, &baseline, DraftKind::IssueEdit).await);
         server.verify().await;
     }
 
@@ -9013,7 +9128,8 @@ mod tests {
         let tenant = svc.active_tenant().await;
         for (on, to) in [("ARCH-126", "ARCH-112"), ("ARCH-112", "ARCH-126")] {
             let cached = storage
-                .blocking_get_issue_by_key(&tenant, &IssueKey::new(on))
+                .get_issue_by_key(tenant.clone(), IssueKey::new(on))
+                .await
                 .expect("lookup")
                 .expect("cached");
             assert!(
@@ -9324,23 +9440,26 @@ mod tests {
         comments_complete: bool,
     }
 
-    fn demo_content(storage: &SqliteStorage) -> DemoContent {
+    async fn demo_content(storage: &SqliteStorage) -> DemoContent {
         let tenant = demo_tenant();
         let mut projects: Vec<_> = storage
-            .blocking_list_projects(&tenant)
+            .list_projects(tenant.clone())
+            .await
             .expect("projects")
             .into_iter()
             .map(|p| (p.key.as_str().to_owned(), p.name))
             .collect();
         projects.sort();
         let mut issue_rows = storage
-            .blocking_list_issues(&tenant, None, None, 10_000, 0)
+            .list_issues(tenant.clone(), None, None, 10_000, 0)
+            .await
             .expect("issues");
         issue_rows.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         let mut comments = Vec::new();
         for issue in &issue_rows {
             for c in storage
-                .blocking_list_comments(&tenant, &issue.id)
+                .list_comments(tenant.clone(), issue.id.clone())
+                .await
                 .expect("comments")
             {
                 comments.push((
@@ -9356,14 +9475,16 @@ mod tests {
             .map(|i| (i.key.as_str().to_owned(), i.summary, i.status.name))
             .collect();
         let mut saved_views: Vec<_> = storage
-            .blocking_list_saved_views(&tenant)
+            .list_saved_views(tenant.clone())
+            .await
             .expect("views")
             .into_iter()
             .map(|v| (v.id.as_str().to_owned(), v.name, v.jql))
             .collect();
         saved_views.sort();
         let cov = storage
-            .blocking_index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+            .index_coverage(tenant.clone(), CachePolicy::FullSelectedProjects)
+            .await
             .expect("coverage");
         DemoContent {
             projects,
@@ -9390,34 +9511,39 @@ mod tests {
         cache_config: CacheConfig,
     }
 
-    fn demo_user_state(storage: &SqliteStorage) -> DemoUserState {
+    async fn demo_user_state(storage: &SqliteStorage) -> DemoUserState {
         let tenant = demo_tenant();
         let mut saved_view_names: Vec<_> = storage
-            .blocking_list_saved_views(&tenant)
+            .list_saved_views(tenant.clone())
+            .await
             .expect("views")
             .into_iter()
             .map(|v| v.name)
             .collect();
         saved_view_names.sort();
         let favourite_projects = storage
-            .blocking_list_projects(&tenant)
+            .list_projects(tenant.clone())
+            .await
             .expect("projects")
             .into_iter()
             .filter(|p| p.is_favourite)
             .map(|p| p.key.as_str().to_owned())
             .collect();
         let arch_124 = storage
-            .blocking_get_issue_by_key(&tenant, &IssueKey::new("ARCH-124"))
+            .get_issue_by_key(tenant.clone(), IssueKey::new("ARCH-124"))
+            .await
             .expect("lookup")
             .expect("ARCH-124 cached");
         let drafts = storage
-            .blocking_list_drafts_for_issue(&tenant, &arch_124.id)
+            .list_drafts_for_issue(tenant.clone(), arch_124.id)
+            .await
             .expect("drafts")
             .into_iter()
             .map(|d| (d.kind, d.payload_json))
             .collect();
         let cache_config = storage
-            .blocking_list_account_sites()
+            .list_account_sites()
+            .await
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == tenant)
@@ -9427,16 +9553,18 @@ mod tests {
             saved_view_names,
             favourite_projects,
             favourite_issues: storage
-                .blocking_list_favourite_issues(&tenant)
+                .list_favourite_issues(tenant.clone())
+                .await
                 .expect("favs"),
             recent_issues: storage
-                .blocking_list_recent_issues(&tenant, 50)
+                .list_recent_issues(tenant.clone(), 50)
+                .await
                 .expect("recents")
                 .into_iter()
                 .map(|r| r.issue_key)
                 .collect(),
             drafts,
-            preferences: storage.blocking_load_preferences(&tenant).expect("prefs"),
+            preferences: storage.load_preferences(tenant).await.expect("prefs"),
             cache_config,
         }
     }
@@ -9527,7 +9655,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, storage, _) = full_content_demo_service().await;
-        let before = demo_content(&storage);
+        let before = demo_content(&storage).await;
         assert!(!before.projects.is_empty());
         assert!(!before.issues.is_empty());
         assert!(!before.comments.is_empty());
@@ -9536,14 +9664,14 @@ mod tests {
 
         connect_to(&svc, &server).await;
         assert_eq!(
-            demo_content(&storage),
+            demo_content(&storage).await,
             before,
             "demo rows stay stored while the live site is active"
         );
 
         let snap = svc.switch_to_demo().await.expect("switch back");
         assert!(snap.is_demo);
-        assert_eq!(demo_content(&storage), before);
+        assert_eq!(demo_content(&storage).await, before);
         assert_eq!(
             svc.list_projects().await.expect("projects").len(),
             before.projects.len()
@@ -9566,7 +9694,7 @@ mod tests {
         mount_live_handshake(&server).await;
         let (svc, storage, _) = demo_service().await;
         customise_demo(&svc).await;
-        let before = demo_user_state(&storage);
+        let before = demo_user_state(&storage).await;
         assert_eq!(before.saved_view_names.len(), 4);
         assert!(before.favourite_projects.contains(&"INT".to_owned()));
         assert_eq!(before.favourite_issues, vec![IssueKey::new("ARCH-124")]);
@@ -9577,7 +9705,7 @@ mod tests {
 
         connect_to(&svc, &server).await;
         let snap = svc.switch_to_demo().await.expect("switch back");
-        assert_eq!(demo_user_state(&storage), before);
+        assert_eq!(demo_user_state(&storage).await, before);
         assert_eq!(snap.site.cache_config, custom_demo_cache_config());
         assert_eq!(
             svc.load_preferences().await.expect("prefs"),
@@ -9587,7 +9715,7 @@ mod tests {
         connect_to(&svc, &server).await;
         svc.sign_out_and_purge().await.expect("live sign out");
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(demo_user_state(&storage), before);
+        assert_eq!(demo_user_state(&storage).await, before);
         assert_eq!(
             svc.connection_snapshot().await.site.cache_config,
             custom_demo_cache_config()
@@ -9600,8 +9728,8 @@ mod tests {
         mount_live_handshake(&server).await;
         let (svc, storage, creds) = demo_service().await;
         customise_demo(&svc).await;
-        let content_before = demo_content(&storage);
-        let state_before = demo_user_state(&storage);
+        let content_before = demo_content(&storage).await;
+        let state_before = demo_user_state(&storage).await;
         connect_to(&svc, &server).await;
         drop(svc);
 
@@ -9611,12 +9739,12 @@ mod tests {
             .expect("restart");
         restarted.restore_saved_site().await;
         assert!(!restarted.connection_snapshot().await.is_demo);
-        assert_eq!(demo_user_state(&storage), state_before);
+        assert_eq!(demo_user_state(&storage).await, state_before);
 
         let snap = restarted.switch_to_demo().await.expect("switch back");
         assert_eq!(snap.site.cache_config, custom_demo_cache_config());
-        assert_eq!(demo_content(&storage), content_before);
-        assert_eq!(demo_user_state(&storage), state_before);
+        assert_eq!(demo_content(&storage).await, content_before);
+        assert_eq!(demo_user_state(&storage).await, state_before);
     }
 
     #[tokio::test]
@@ -9657,13 +9785,15 @@ mod tests {
         // The cache is checked first: loading the detail rewrites it from the gateway.
         let tenant = demo_tenant();
         let cached = storage
-            .blocking_get_issue_by_key(&tenant, &key)
+            .get_issue_by_key(tenant.clone(), key.clone())
+            .await
             .expect("lookup")
             .expect("cached");
         assert_eq!(cached.status.name, "Done", "cached status");
         assert!(
             storage
-                .blocking_list_comments(&tenant, &cached.id)
+                .list_comments(tenant, cached.id)
+                .await
                 .expect("comments")
                 .iter()
                 .any(|c| c.body_adf.to_string().contains("must survive switching")),
@@ -9684,12 +9814,12 @@ mod tests {
     #[tokio::test]
     async fn purging_the_demo_workspace_reseeds_it() {
         let (svc, storage, _) = demo_service().await;
-        let before = demo_content(&storage);
+        let before = demo_content(&storage).await;
 
         svc.sign_out_and_purge().await.expect("demo purge");
 
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(demo_content(&storage), before);
+        assert_eq!(demo_content(&storage).await, before);
         assert_eq!(
             svc.list_projects().await.expect("projects").len(),
             before.projects.len()
@@ -9749,7 +9879,8 @@ mod tests {
         let (svc, storage, _) = demo_service().await;
         let tenant = svc.connection_snapshot().await.site.tenant_key();
         storage
-            .blocking_save_mcp_settings(&tenant, "{\"enabled\": true, \"endpoint\":")
+            .save_mcp_settings(tenant, "{\"enabled\": true, \"endpoint\":".to_owned())
+            .await
             .expect("store damaged settings");
 
         assert!(matches!(svc.mcp_config().await, Err(JiraError::Storage(_))));
@@ -9769,10 +9900,13 @@ mod tests {
             ..McpConfig::default()
         };
         storage
-            .blocking_save_mcp_settings(
-                &tenant,
-                &serde_json::to_string(&stored).expect("settings json"),
+            .save_mcp_settings(
+                tenant,
+                serde_json::to_string(&stored)
+                    .expect("settings json")
+                    .to_owned(),
             )
+            .await
             .expect("store settings");
 
         match svc.semantic_search("events", None).await {
@@ -9898,10 +10032,7 @@ mod tests {
         let snap = svc.connection_snapshot().await;
         assert!(snap.is_demo);
         assert_eq!(snap.site.site_id.as_str(), "demo-site");
-        assert_eq!(
-            storage.blocking_list_account_sites().expect("sites").len(),
-            1
-        );
+        assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
         let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
         for purpose in [
             CredentialPurpose::JiraApiToken,
@@ -10028,10 +10159,7 @@ mod tests {
         assert!(matches!(err, JiraError::Unauthorized(_)), "{err:?}");
         assert_eq!(request_count(&server).await, 1, "only /myself is called");
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(
-            storage.blocking_list_account_sites().expect("sites").len(),
-            1
-        );
+        assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
     }
 
     #[tokio::test]
@@ -10054,10 +10182,7 @@ mod tests {
             );
         }
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(
-            storage.blocking_list_account_sites().expect("sites").len(),
-            1
-        );
+        assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
     }
 
     #[tokio::test]
@@ -10270,7 +10395,8 @@ mod tests {
         let storage = SqliteStorage::open_in_memory().expect("db");
         let site = live_site_record(&server.uri());
         storage
-            .blocking_upsert_account_site(&site)
+            .upsert_account_site(site.clone())
+            .await
             .expect("seed site");
         let (svc, creds, gate) = gated_keyring_service(storage).await;
         creds
@@ -10437,7 +10563,8 @@ mod tests {
         assert!(first.activity.is_empty());
         assert!(
             storage
-                .blocking_notification_checkpoint(&tenant)
+                .notification_checkpoint(tenant)
+                .await
                 .expect("cp")
                 .is_some()
         );
@@ -10618,7 +10745,8 @@ mod tests {
         let (svc, storage, _, tenant) = connect_live(&server).await;
         svc.check_notifications().await.result.expect("baseline");
         let before = storage
-            .blocking_notification_checkpoint(&tenant)
+            .notification_checkpoint(tenant.clone())
+            .await
             .expect("cp");
 
         let now = Utc::now();
@@ -10655,9 +10783,7 @@ mod tests {
             .collect();
         assert_eq!(keys, vec![IssueKey::new("ARCH-8")]);
         assert_eq!(
-            storage
-                .blocking_notification_checkpoint(&tenant)
-                .expect("cp"),
+            storage.notification_checkpoint(tenant).await.expect("cp"),
             before
         );
     }
@@ -10677,14 +10803,13 @@ mod tests {
         assert_eq!(svc.notifications().await.expect("listed").len(), 1);
         assert!(
             storage
-                .blocking_notifications(&tenant)
+                .notifications(tenant.clone())
+                .await
                 .expect("stored")
                 .is_empty()
         );
         assert_eq!(
-            storage
-                .blocking_notification_checkpoint(&tenant)
-                .expect("cp"),
+            storage.notification_checkpoint(tenant).await.expect("cp"),
             None
         );
     }

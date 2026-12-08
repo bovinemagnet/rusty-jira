@@ -379,16 +379,16 @@ struct Harness {
     project: ProjectKey,
 }
 
-fn harness() -> Harness {
-    harness_on(SqliteStorage::open_in_memory().expect("open"))
+async fn harness() -> Harness {
+    harness_on(SqliteStorage::open_in_memory().expect("open")).await
 }
 
 /// A harness on a temporary-file database, whose reads and writes can overlap (ADR-011).
-fn file_harness(dir: &tempfile::TempDir) -> Harness {
-    harness_on(SqliteStorage::open_file(dir.path().join("cache.db")).expect("open"))
+async fn file_harness(dir: &tempfile::TempDir) -> Harness {
+    harness_on(SqliteStorage::open_file(dir.path().join("cache.db")).expect("open")).await
 }
 
-fn harness_on(storage: SqliteStorage) -> Harness {
+async fn harness_on(storage: SqliteStorage) -> Harness {
     let site = AccountSite {
         account_id: AccountId::new("acc"),
         site_id: SiteId::new("site"),
@@ -403,11 +403,12 @@ fn harness_on(storage: SqliteStorage) -> Harness {
         },
         created_at: ts("2026-01-01T00:00:00Z"),
     };
-    storage.blocking_upsert_account_site(&site).expect("site");
+    let tenant = site.tenant_key();
+    storage.upsert_account_site(site).await.expect("site");
     Harness {
         coordinator: SyncCoordinator::new(storage.clone()),
         storage,
-        tenant: site.tenant_key(),
+        tenant,
         project: ProjectKey::new("ARCH"),
     }
 }
@@ -425,16 +426,18 @@ impl Harness {
             .await
     }
 
-    fn state(&self) -> Option<SyncState> {
+    async fn state(&self) -> Option<SyncState> {
         self.storage
-            .blocking_get_sync_state(&self.tenant, "project:ARCH")
+            .get_sync_state(self.tenant.clone(), "project:ARCH".to_owned())
+            .await
             .expect("state")
     }
 
-    fn cached_keys(&self) -> Vec<String> {
+    async fn cached_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
             .storage
-            .blocking_list_issues(&self.tenant, None, None, 1000, 0)
+            .list_issues(self.tenant.clone(), None, None, 1000, 0)
+            .await
             .expect("list")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -443,13 +446,14 @@ impl Harness {
         keys
     }
 
-    fn seed(&self, issues: &[Issue]) {
+    async fn seed(&self, issues: &[Issue]) {
         self.storage
-            .blocking_upsert_issues(&self.tenant, FULL, issues)
+            .upsert_issues(self.tenant.clone(), FULL, issues.to_vec())
+            .await
             .expect("seed");
     }
 
-    fn seed_checkpoint(&self, watermark: DateTime<Utc>) -> SyncState {
+    async fn seed_checkpoint(&self, watermark: DateTime<Utc>) -> SyncState {
         let state = SyncState {
             scope: "project:ARCH".into(),
             watermark: Some(watermark),
@@ -460,29 +464,50 @@ impl Harness {
             last_error: None,
         };
         self.storage
-            .blocking_upsert_sync_state(&self.tenant, &state)
+            .upsert_sync_state(self.tenant.clone(), state.clone())
+            .await
             .expect("checkpoint");
         // A recent complete membership scan, so no reconcile is due yet.
-        self.seed_reconciled_at(Utc::now());
+        self.seed_reconciled_at(Utc::now()).await;
         state
     }
 
-    fn seed_reconciled_at(&self, at: DateTime<Utc>) {
+    async fn seed_reconciled_at(&self, at: DateTime<Utc>) {
         self.storage
-            .blocking_record_reconciled_at(&self.tenant, "project:ARCH", at)
+            .record_reconciled_at(self.tenant.clone(), "project:ARCH".to_owned(), at)
+            .await
             .expect("reconcile time");
     }
 
-    fn reconciled_at(&self) -> Option<DateTime<Utc>> {
+    async fn reconciled_at(&self) -> Option<DateTime<Utc>> {
         self.storage
-            .blocking_last_reconciled_at(&self.tenant, "project:ARCH")
+            .last_reconciled_at(self.tenant.clone(), "project:ARCH".to_owned())
+            .await
             .expect("reconcile time")
     }
 
-    fn cached_project_keys(&self) -> Vec<String> {
+    /// The cached search documents that match the FTS5 expression `expr`, from up to ten
+    /// issues.
+    async fn fts_hits(&self, expr: &str) -> Vec<rusty_jira_storage::RawSearchMatch> {
+        self.storage
+            .search_page(
+                self.tenant.clone(),
+                rusty_jira_storage::TextMatch::Fts(expr.to_owned()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                10,
+            )
+            .await
+            .expect("fts")
+            .matches
+    }
+
+    async fn cached_project_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
             .storage
-            .blocking_list_projects(&self.tenant)
+            .list_projects(self.tenant.clone())
+            .await
             .expect("projects")
             .into_iter()
             .map(|p| p.key.as_str().to_owned())
@@ -505,7 +530,7 @@ impl Harness {
 
 #[tokio::test]
 async fn project_sync_paginates_until_last_page() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira {
         projects: (1..=5).map(project).collect(),
         project_page_size: 2,
@@ -521,7 +546,8 @@ async fn project_sync_paginates_until_last_page() {
     assert_eq!(*fake.project_requests.lock().expect("lock"), vec![0, 2, 4]);
     assert_eq!(
         h.storage
-            .blocking_list_projects(&h.tenant)
+            .list_projects(h.tenant.clone())
+            .await
             .expect("list")
             .len(),
         5
@@ -530,7 +556,7 @@ async fn project_sync_paginates_until_last_page() {
 
 #[tokio::test]
 async fn cancelled_project_sync_stores_nothing() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira {
         projects: vec![project(1)],
         ..FakeJira::with_pages(Vec::new())
@@ -546,7 +572,8 @@ async fn cancelled_project_sync_stores_nothing() {
     assert!(fake.project_requests.lock().expect("lock").is_empty());
     assert!(
         h.storage
-            .blocking_list_projects(&h.tenant)
+            .list_projects(h.tenant.clone())
+            .await
             .expect("list")
             .is_empty()
     );
@@ -558,7 +585,7 @@ async fn cancelled_project_sync_stores_nothing() {
 
 #[tokio::test]
 async fn initial_sync_follows_cursor_pages_and_advances_checkpoint() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(vec![
         vec![issue("1", "ARCH-1", "one"), issue("2", "ARCH-2", "two")],
         vec![issue("3", "ARCH-3", "three"), issue("4", "ARCH-4", "four")],
@@ -585,11 +612,11 @@ async fn initial_sync_follows_cursor_pages_and_advances_checkpoint() {
         );
     }
     assert_eq!(
-        h.cached_keys(),
+        h.cached_keys().await,
         vec!["ARCH-1", "ARCH-2", "ARCH-3", "ARCH-4", "ARCH-5"]
     );
 
-    let state = h.state().expect("checkpoint");
+    let state = h.state().await.expect("checkpoint");
     let watermark = state.watermark.expect("watermark");
     assert!(watermark >= before && watermark <= report.completed_at);
     assert_eq!(state.last_completed_at, Some(report.completed_at));
@@ -600,13 +627,14 @@ async fn initial_sync_follows_cursor_pages_and_advances_checkpoint() {
 
 #[tokio::test]
 async fn incremental_sync_queries_overlapping_window_and_never_evicts() {
-    let h = harness();
+    let h = harness().await;
     h.seed(&[
         issue("1", "ARCH-1", "unchanged"),
         issue("2", "ARCH-2", "edited"),
-    ]);
+    ])
+    .await;
     let watermark = ts("2026-03-10T12:03:30Z");
-    h.seed_checkpoint(watermark);
+    h.seed_checkpoint(watermark).await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
         "2",
         "ARCH-2",
@@ -643,24 +671,26 @@ async fn incremental_sync_queries_overlapping_window_and_never_evicts() {
         report.issues_evicted, 0,
         "absence from a delta window is not deletion"
     );
-    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1", "ARCH-2"]);
     let edited = h
         .storage
-        .blocking_get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-2"))
+        .get_issue_by_key(h.tenant.clone(), IssueKey::new("ARCH-2"))
+        .await
         .expect("read")
         .expect("present");
     assert_eq!(edited.summary, "edited again");
-    assert!(h.state().expect("state").watermark.expect("wm") > watermark);
+    assert!(h.state().await.expect("state").watermark.expect("wm") > watermark);
 }
 
 #[tokio::test]
 async fn full_reconcile_ignores_watermark_and_evicts_missing_issues() {
-    let h = harness();
+    let h = harness().await;
     h.seed(&[
         issue("1", "ARCH-1", "kept"),
         issue("2", "ARCH-2", "deleted on server"),
-    ]);
-    h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    ])
+    .await;
+    h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
         "1", "ARCH-1", "kept",
     )]]));
@@ -679,17 +709,14 @@ async fn full_reconcile_ignores_watermark_and_evicts_missing_issues() {
 
     assert!(!fake.jqls()[0].contains("updated >="));
     assert_eq!(report.issues_evicted, 1);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
-    let search = h
-        .storage
-        .search_fts(&h.tenant, "\"deleted\"", &SearchFilter::default(), 10)
-        .expect("fts");
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1"]);
+    let search = h.fts_hits("\"deleted\"").await;
     assert!(search.is_empty(), "evicted issue must leave the index");
 }
 
 #[tokio::test]
 async fn duplicate_issue_across_pages_is_counted_once() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(vec![
         vec![issue("1", "ARCH-1", "a"), issue("2", "ARCH-2", "b")],
         vec![issue("2", "ARCH-2", "b"), issue("3", "ARCH-3", "c")],
@@ -706,7 +733,7 @@ async fn duplicate_issue_across_pages_is_counted_once() {
         .await
         .expect("sync");
     assert_eq!(report.issues_synced, 3);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2", "ARCH-3"]);
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1", "ARCH-2", "ARCH-3"]);
 }
 
 // -----------------------------------------------------------------------------
@@ -715,9 +742,10 @@ async fn duplicate_issue_across_pages_is_counted_once() {
 
 #[tokio::test]
 async fn failed_traversal_keeps_checkpoint_and_evicts_nothing() {
-    let h = harness();
-    h.seed(&[issue("9", "ARCH-9", "only on a later page")]);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = harness().await;
+    h.seed(&[issue("9", "ARCH-9", "only on a later page")])
+        .await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira {
         fail_issue_page: Some(1),
         ..FakeJira::with_pages(vec![
@@ -739,18 +767,19 @@ async fn failed_traversal_keeps_checkpoint_and_evicts_nothing() {
 
     assert!(matches!(result, Err(JiraError::Transient { .. })));
     assert_eq!(
-        h.cached_keys(),
+        h.cached_keys().await,
         vec!["ARCH-1", "ARCH-9"],
         "partial scan is inconclusive: nothing evicted, fetched pages kept"
     );
-    let state = h.state().expect("state");
+    let state = h.state().await.expect("state");
     assert_eq!(state.watermark, prior.watermark);
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(state.last_error.is_some());
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
     let coverage = h
         .storage
-        .blocking_index_coverage(&h.tenant, FULL)
+        .index_coverage(h.tenant.clone(), FULL)
+        .await
         .expect("coverage");
     assert_eq!(
         coverage.project_states,
@@ -760,8 +789,8 @@ async fn failed_traversal_keeps_checkpoint_and_evicts_nothing() {
 
 #[tokio::test]
 async fn cancellation_mid_traversal_is_inconclusive() {
-    let h = harness();
-    h.seed(&[issue("9", "ARCH-9", "not yet seen")]);
+    let h = harness().await;
+    h.seed(&[issue("9", "ARCH-9", "not yet seen")]).await;
     let cancel = CancellationToken::new();
     let fake = Arc::new(FakeJira {
         cancel_at_issue_page: Some((0, cancel.clone())),
@@ -784,18 +813,18 @@ async fn cancellation_mid_traversal_is_inconclusive() {
 
     assert!(matches!(result, Err(JiraError::Cancelled)));
     assert_eq!(fake.jqls().len(), 1);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-9"]);
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1", "ARCH-9"]);
     assert!(
-        h.state().is_none(),
+        h.state().await.is_none(),
         "cancellation is not a failure and must not record a checkpoint or error"
     );
 }
 
 #[tokio::test]
 async fn cancellation_keeps_prior_checkpoint_and_is_not_reported_as_failure() {
-    let h = harness();
-    h.seed(&[issue("9", "ARCH-9", "not yet seen")]);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = harness().await;
+    h.seed(&[issue("9", "ARCH-9", "not yet seen")]).await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let cancel = CancellationToken::new();
     let fake = Arc::new(FakeJira {
         cancel_at_issue_page: Some((0, cancel.clone())),
@@ -808,13 +837,14 @@ async fn cancellation_keeps_prior_checkpoint_and_is_not_reported_as_failure() {
     let result = h.sync(&fake, COMPLETE, &cancel).await;
 
     assert!(matches!(result, Err(JiraError::Cancelled)));
-    let state = h.state().expect("state");
+    let state = h.state().await.expect("state");
     assert_eq!(state.watermark, prior.watermark);
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(state.last_error.is_none(), "{:?}", state.last_error);
     let coverage = h
         .storage
-        .blocking_index_coverage(&h.tenant, FULL)
+        .index_coverage(h.tenant.clone(), FULL)
+        .await
         .expect("coverage");
     assert_eq!(
         coverage.project_states,
@@ -835,9 +865,10 @@ const RECONCILE: SyncOptions = SyncOptions {
 
 #[tokio::test]
 async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() {
-    let h = harness();
-    h.seed(&[issue("999", "ARCH-999", "beyond the page cap")]);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = harness().await;
+    h.seed(&[issue("999", "ARCH-999", "beyond the page cap")])
+        .await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira::with_pages(one_issue_pages(201)));
 
     let report = h
@@ -851,8 +882,8 @@ async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() 
         report.issues_evicted, 0,
         "a truncated scan is not deletion proof"
     );
-    assert!(h.cached_keys().contains(&"ARCH-999".to_owned()));
-    let state = h.state().expect("state");
+    assert!(h.cached_keys().await.contains(&"ARCH-999".to_owned()));
+    let state = h.state().await.expect("state");
     assert_eq!(
         state.watermark, prior.watermark,
         "unfetched pages must be picked up by the next run"
@@ -862,7 +893,8 @@ async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() 
     assert!(state.last_error.is_some());
     let coverage = h
         .storage
-        .blocking_index_coverage(&h.tenant, FULL)
+        .index_coverage(h.tenant.clone(), FULL)
+        .await
         .expect("coverage");
     assert!(!coverage.comments_complete);
     assert_eq!(
@@ -873,7 +905,7 @@ async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() 
 
 #[tokio::test]
 async fn truncated_sync_is_reported_as_partial() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(one_issue_pages(201)));
 
     let report = h
@@ -896,13 +928,15 @@ async fn truncated_sync_is_reported_as_partial() {
 
 #[tokio::test]
 async fn truncated_sync_fetches_comments_only_for_issues_it_visited() {
-    let h = harness();
+    let h = harness().await;
     // Comment coverage was left partial, which would otherwise backfill every cached issue.
-    h.seed(&[issue("999", "ARCH-999", "cached, beyond the page cap")]);
-    let mut prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    h.seed(&[issue("999", "ARCH-999", "cached, beyond the page cap")])
+        .await;
+    let mut prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     prior.comments_complete = false;
     h.storage
-        .blocking_upsert_sync_state(&h.tenant, &prior)
+        .upsert_sync_state(h.tenant.clone(), prior.clone())
+        .await
         .expect("partial comment coverage");
     let fake = Arc::new(FakeJira::with_pages(one_issue_pages(201)));
 
@@ -928,12 +962,12 @@ async fn truncated_sync_fetches_comments_only_for_issues_it_visited() {
         200,
         "comments for every issue it did reach"
     );
-    assert!(!h.state().expect("state").comments_complete);
+    assert!(!h.state().await.expect("state").comments_complete);
 }
 
 #[tokio::test]
 async fn truncated_sync_never_moves_the_watermark_to_the_clock() {
-    let h = harness();
+    let h = harness().await;
     let mut pages = one_issue_pages(201);
     // The mapping falls back to the current time when Jira's `updated` cannot be read.
     pages[0][0].updated_at = Utc::now() + Duration::minutes(1);
@@ -946,7 +980,7 @@ async fn truncated_sync_never_moves_the_watermark_to_the_clock() {
 
     assert!(report.truncated);
     assert_eq!(
-        h.state().expect("state").watermark,
+        h.state().await.expect("state").watermark,
         Some(ts("2026-02-01T10:00:00Z")),
         "a time at or after the sync started proves nothing about what was reached"
     );
@@ -954,7 +988,7 @@ async fn truncated_sync_never_moves_the_watermark_to_the_clock() {
 
 #[tokio::test]
 async fn truncated_sync_resumes_where_it_stopped_on_the_next_run() {
-    let h = harness();
+    let h = harness().await;
     let timeline = hourly_timeline(201);
     let fake = Arc::new(FakeJira {
         timeline: Some(timeline.clone()),
@@ -966,10 +1000,11 @@ async fn truncated_sync_resumes_where_it_stopped_on_the_next_run() {
         .await
         .expect("first sync");
     assert!(first.truncated);
-    let state = h.state().expect("state");
+    let state = h.state().await.expect("state");
     let committed: Vec<Issue> = h
         .storage
-        .blocking_list_issues(&h.tenant, None, None, 1000, 0)
+        .list_issues(h.tenant.clone(), None, None, 1000, 0)
+        .await
         .expect("cached");
     let newest_committed = committed.iter().map(|i| i.updated_at).max();
     assert_eq!(
@@ -989,17 +1024,22 @@ async fn truncated_sync_resumes_where_it_stopped_on_the_next_run() {
         keys.sort();
         keys
     };
-    assert_eq!(h.cached_keys(), expected, "the second run reaches the rest");
-    let state = h.state().expect("state");
+    assert_eq!(
+        h.cached_keys().await,
+        expected,
+        "the second run reaches the rest"
+    );
+    let state = h.state().await.expect("state");
     assert!(state.last_error.is_none());
     assert!(state.last_completed_at.is_some());
 }
 
 #[tokio::test]
 async fn traversal_ending_exactly_at_the_page_cap_is_complete() {
-    let h = harness();
-    h.seed(&[issue("999", "ARCH-999", "deleted on server")]);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = harness().await;
+    h.seed(&[issue("999", "ARCH-999", "deleted on server")])
+        .await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira::with_pages(one_issue_pages(200)));
 
     let report = h
@@ -1009,8 +1049,8 @@ async fn traversal_ending_exactly_at_the_page_cap_is_complete() {
 
     assert_eq!(fake.jqls().len(), 200);
     assert_eq!(report.issues_evicted, 1);
-    assert!(!h.cached_keys().contains(&"ARCH-999".to_owned()));
-    let state = h.state().expect("state");
+    assert!(!h.cached_keys().await.contains(&"ARCH-999".to_owned()));
+    let state = h.state().await.expect("state");
     assert!(state.watermark.expect("watermark") > prior.watermark.expect("prior"));
     assert!(state.last_error.is_none());
     assert!(state.comments_complete);
@@ -1018,8 +1058,8 @@ async fn traversal_ending_exactly_at_the_page_cap_is_complete() {
 
 #[tokio::test]
 async fn restart_after_failed_initial_sync_runs_a_full_traversal() {
-    let h = harness();
-    h.seed(&[issue("8", "ARCH-8", "stale cache entry")]);
+    let h = harness().await;
+    h.seed(&[issue("8", "ARCH-8", "stale cache entry")]).await;
     let failing = Arc::new(FakeJira {
         fail_issue_page: Some(0),
         ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "live")]])
@@ -1029,7 +1069,7 @@ async fn restart_after_failed_initial_sync_runs_a_full_traversal() {
             .await
             .is_err()
     );
-    let failed = h.state().expect("state recorded on failure");
+    let failed = h.state().await.expect("state recorded on failure");
     assert!(failed.watermark.is_none());
     assert!(failed.last_error.is_some());
 
@@ -1042,8 +1082,8 @@ async fn restart_after_failed_initial_sync_runs_a_full_traversal() {
         .expect("restart");
     assert!(!healthy.jqls()[0].contains("updated >="));
     assert_eq!(report.issues_evicted, 1);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
-    let state = h.state().expect("state");
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1"]);
+    let state = h.state().await.expect("state");
     assert!(state.watermark.is_some());
     assert!(state.last_error.is_none());
 }
@@ -1054,7 +1094,7 @@ async fn restart_after_failed_initial_sync_runs_a_full_traversal() {
 
 #[tokio::test]
 async fn comments_are_backfilled_across_pages() {
-    let h = harness();
+    let h = harness().await;
     let mut comments = HashMap::new();
     comments.insert(
         "ARCH-1".to_owned(),
@@ -1084,19 +1124,20 @@ async fn comments_are_backfilled_across_pages() {
     );
     assert_eq!(
         h.storage
-            .blocking_list_comments(&h.tenant, &IssueId::new("1"))
+            .list_comments(h.tenant.clone(), IssueId::new("1"))
+            .await
             .expect("comments")
             .len(),
         5
     );
-    let state = h.state().expect("state");
+    let state = h.state().await.expect("state");
     assert!(state.comments_complete);
     assert_eq!(state.indexed_comments, 5);
 }
 
 #[tokio::test]
 async fn comment_failure_marks_coverage_partial_without_failing_issue_sync() {
-    let h = harness();
+    let h = harness().await;
     let mut comments = HashMap::new();
     comments.insert("ARCH-1".to_owned(), vec![comment("c-1", "1", "fine")]);
     comments.insert(
@@ -1120,12 +1161,13 @@ async fn comment_failure_marks_coverage_partial_without_failing_issue_sync() {
         .expect("issue sync still succeeds");
     assert_eq!(report.issues_synced, 2);
     assert_eq!(report.comments_synced, 1);
-    let state = h.state().expect("state");
+    let state = h.state().await.expect("state");
     assert!(!state.comments_complete);
     assert!(state.watermark.is_some());
     let coverage = h
         .storage
-        .blocking_index_coverage(&h.tenant, FULL)
+        .index_coverage(h.tenant.clone(), FULL)
+        .await
         .expect("coverage");
     assert!(!coverage.comments_complete);
     assert_eq!(
@@ -1152,12 +1194,12 @@ async fn sync_with_failing_arch2_comments(h: &Harness) {
     h.sync(&fake, COMPLETE, &CancellationToken::new())
         .await
         .expect("first sync");
-    assert!(!h.state().expect("state").comments_complete);
+    assert!(!h.state().await.expect("state").comments_complete);
 }
 
 #[tokio::test]
 async fn partial_comment_coverage_is_not_reset_by_an_incremental_run() {
-    let h = harness();
+    let h = harness().await;
     sync_with_failing_arch2_comments(&h).await;
 
     // Only ARCH-1 changed; ARCH-2's comments are still unreachable.
@@ -1177,12 +1219,13 @@ async fn partial_comment_coverage_is_not_reset_by_an_incremental_run() {
 
     assert!(fake.jqls()[0].contains("updated >="));
     assert!(
-        !h.state().expect("state").comments_complete,
+        !h.state().await.expect("state").comments_complete,
         "missing comments are still missing"
     );
     assert_eq!(
         h.storage
-            .blocking_index_coverage(&h.tenant, FULL)
+            .index_coverage(h.tenant.clone(), FULL)
+            .await
             .expect("coverage")
             .project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::CommentsPartial)]
@@ -1191,7 +1234,7 @@ async fn partial_comment_coverage_is_not_reset_by_an_incremental_run() {
 
 #[tokio::test]
 async fn incremental_run_backfills_comments_for_every_cached_issue_after_partial_coverage() {
-    let h = harness();
+    let h = harness().await;
     sync_with_failing_arch2_comments(&h).await;
 
     // ARCH-2 has not changed, but its comments are reachable again.
@@ -1220,19 +1263,21 @@ async fn incremental_run_backfills_comments_for_every_cached_issue_after_partial
     assert_eq!(report.comments_synced, 2);
     assert_eq!(
         h.storage
-            .blocking_list_comments(&h.tenant, &IssueId::new("2"))
+            .list_comments(h.tenant.clone(), IssueId::new("2"))
+            .await
             .expect("comments")
             .len(),
         1
     );
-    assert!(h.state().expect("state").comments_complete);
+    assert!(h.state().await.expect("state").comments_complete);
 }
 
 #[tokio::test]
 async fn incremental_run_with_complete_coverage_only_refreshes_updated_issues() {
-    let h = harness();
-    h.seed(&[issue("1", "ARCH-1", "a"), issue("2", "ARCH-2", "b")]);
-    h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = harness().await;
+    h.seed(&[issue("1", "ARCH-1", "a"), issue("2", "ARCH-2", "b")])
+        .await;
+    h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
         "1", "ARCH-1", "a edited",
     )]]));
@@ -1245,23 +1290,24 @@ async fn incremental_run_with_complete_coverage_only_refreshes_updated_issues() 
         *fake.comment_requests.lock().expect("lock"),
         vec![("ARCH-1".to_owned(), 0)]
     );
-    assert!(h.state().expect("state").comments_complete);
+    assert!(h.state().await.expect("state").comments_complete);
 }
 
 #[tokio::test]
 async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
-    let h = harness();
+    let h = harness().await;
     let target = issue("1", "ARCH-1", "a");
-    h.seed(std::slice::from_ref(&target));
+    h.seed(std::slice::from_ref(&target)).await;
     h.storage
-        .blocking_replace_issue_comments(
-            &h.tenant,
+        .replace_issue_comments(
+            h.tenant.clone(),
             FULL,
-            &target.id,
-            &target.key,
-            &target.project_key,
-            &[comment("c-old", "1", "cached")],
+            target.id.clone(),
+            target.key.clone(),
+            target.project_key.clone(),
+            vec![comment("c-old", "1", "cached")],
         )
+        .await
         .expect("seed comments");
     let mut comments = HashMap::new();
     comments.insert(
@@ -1285,7 +1331,8 @@ async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
     assert!(result.is_err());
     let cached: Vec<String> = h
         .storage
-        .blocking_list_comments(&h.tenant, &target.id)
+        .list_comments(h.tenant.clone(), target.id.clone())
+        .await
         .expect("comments")
         .into_iter()
         .map(|c| c.id.as_str().to_owned())
@@ -1295,18 +1342,19 @@ async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
 
 #[tokio::test]
 async fn independent_comment_refresh_replaces_deleted_comments_and_pins_issue_id() {
-    let h = harness();
+    let h = harness().await;
     let target = issue("1", "ARCH-1", "a");
-    h.seed(std::slice::from_ref(&target));
+    h.seed(std::slice::from_ref(&target)).await;
     h.storage
-        .blocking_replace_issue_comments(
-            &h.tenant,
+        .replace_issue_comments(
+            h.tenant.clone(),
             FULL,
-            &target.id,
-            &target.key,
-            &target.project_key,
-            &[comment("c-old", "1", "removedremark")],
+            target.id.clone(),
+            target.key.clone(),
+            target.project_key.clone(),
+            vec![comment("c-old", "1", "removedremark")],
         )
+        .await
         .expect("seed comments");
     let mut comments = HashMap::new();
     // The server payload carries an unrelated issue id; the coordinator must pin it.
@@ -1328,23 +1376,19 @@ async fn independent_comment_refresh_replaces_deleted_comments_and_pins_issue_id
     assert_eq!(count, 1);
     let cached = h
         .storage
-        .blocking_list_comments(&h.tenant, &target.id)
+        .list_comments(h.tenant.clone(), target.id.clone())
+        .await
         .expect("comments");
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].id.as_str(), "c-new");
     assert_eq!(cached[0].issue_id, target.id);
-    let fts = |term: &str| {
-        h.storage
-            .search_fts(&h.tenant, term, &SearchFilter::default(), 10)
-            .expect("fts")
-    };
-    assert!(fts("\"removedremark\"").is_empty());
-    assert_eq!(fts("\"freshremark\"").len(), 1);
+    assert!(h.fts_hits("\"removedremark\"").await.is_empty());
+    assert_eq!(h.fts_hits("\"freshremark\"").await.len(), 1);
 }
 
 #[tokio::test]
 async fn skipping_comments_reports_partial_coverage() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
     let report = h
         .sync(
@@ -1359,12 +1403,12 @@ async fn skipping_comments_reports_partial_coverage() {
         .expect("sync");
     assert_eq!(report.comments_synced, 0);
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
-    assert!(!h.state().expect("state").comments_complete);
+    assert!(!h.state().await.expect("state").comments_complete);
 }
 
 #[tokio::test]
 async fn metadata_only_policy_never_fetches_comments() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
     let port: Arc<dyn JiraGateway> = fake.clone();
     h.coordinator
@@ -1379,12 +1423,12 @@ async fn metadata_only_policy_never_fetches_comments() {
         .await
         .expect("sync");
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
-    assert!(!h.state().expect("state").comments_complete);
+    assert!(!h.state().await.expect("state").comments_complete);
 }
 
 #[tokio::test]
 async fn disabled_policy_sync_records_no_checkpoint() {
-    let h = harness();
+    let h = harness().await;
     let port_for = |fake: &Arc<FakeJira>| -> Arc<dyn JiraGateway> { fake.clone() };
 
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
@@ -1400,7 +1444,7 @@ async fn disabled_policy_sync_records_no_checkpoint() {
         .await
         .expect("sync");
     assert_eq!(
-        h.state(),
+        h.state().await,
         None,
         "nothing is cached under Disabled, so a watermark would skip data later (#18)"
     );
@@ -1421,25 +1465,26 @@ async fn disabled_policy_sync_records_no_checkpoint() {
         )
         .await;
     assert!(matches!(result, Err(JiraError::Transient { .. })));
-    assert_eq!(h.state(), None);
+    assert_eq!(h.state().await, None);
 }
 
 #[tokio::test]
 async fn checkpoint_counts_only_the_synced_project() {
-    let h = harness();
+    let h = harness().await;
     let mut other = issue("90", "OPS-1", "another project");
     other.project_key = ProjectKey::new("OPS");
     other.project_id = ProjectId::new("p-OPS");
-    h.seed(std::slice::from_ref(&other));
+    h.seed(std::slice::from_ref(&other)).await;
     h.storage
-        .blocking_replace_issue_comments(
-            &h.tenant,
+        .replace_issue_comments(
+            h.tenant.clone(),
             FULL,
-            &other.id,
-            &other.key,
-            &other.project_key,
-            &[comment("c-ops", "90", "elsewhere")],
+            other.id.clone(),
+            other.key.clone(),
+            other.project_key.clone(),
+            vec![comment("c-ops", "90", "elsewhere")],
         )
+        .await
         .expect("other comments");
     let mut comments = HashMap::new();
     comments.insert("ARCH-1".to_owned(), vec![comment("c-1", "1", "note")]);
@@ -1455,7 +1500,7 @@ async fn checkpoint_counts_only_the_synced_project() {
         .await
         .expect("sync");
 
-    let state = h.state().expect("state");
+    let state = h.state().await.expect("state");
     assert_eq!(state.indexed_issues, 2, "ARCH issues only");
     assert_eq!(state.indexed_comments, 1, "ARCH comments only");
 }
@@ -1465,18 +1510,23 @@ async fn checkpoint_counts_only_the_synced_project() {
 // -----------------------------------------------------------------------------
 
 /// Caches projects P1 to P3 and an issue, sync record, recent and favourite in P3.
-fn seed_three_projects(h: &Harness) -> Issue {
+async fn seed_three_projects(h: &Harness) -> Issue {
     h.storage
-        .blocking_upsert_projects(&h.tenant, FULL, &(1..=3).map(project).collect::<Vec<_>>())
+        .upsert_projects(
+            h.tenant.clone(),
+            FULL,
+            (1..=3).map(project).collect::<Vec<_>>(),
+        )
+        .await
         .expect("projects");
     let mut in_p3 = issue("30", "P3-1", "project three issue");
     in_p3.project_id = ProjectId::new("p-3");
     in_p3.project_key = ProjectKey::new("P3");
-    h.seed(std::slice::from_ref(&in_p3));
+    h.seed(std::slice::from_ref(&in_p3)).await;
     h.storage
-        .blocking_upsert_sync_state(
-            &h.tenant,
-            &SyncState {
+        .upsert_sync_state(
+            h.tenant.clone(),
+            SyncState {
                 scope: "project:P3".into(),
                 watermark: Some(ts("2026-03-10T12:00:00Z")),
                 last_completed_at: Some(ts("2026-03-10T12:00:00Z")),
@@ -1486,20 +1536,23 @@ fn seed_three_projects(h: &Harness) -> Issue {
                 last_error: None,
             },
         )
+        .await
         .expect("sync record");
     h.storage
-        .blocking_record_recent_issue(&h.tenant, FULL, &in_p3)
+        .record_recent_issue(h.tenant.clone(), FULL, in_p3.clone())
+        .await
         .expect("recent");
     h.storage
-        .blocking_toggle_favourite_issue(&h.tenant, &in_p3.key)
+        .toggle_favourite_issue(h.tenant.clone(), in_p3.key.clone())
+        .await
         .expect("favourite");
     in_p3
 }
 
 #[tokio::test]
 async fn complete_project_listing_evicts_projects_no_longer_listed() {
-    let h = harness();
-    let gone = seed_three_projects(&h);
+    let h = harness().await;
+    let gone = seed_three_projects(&h).await;
     let fake = Arc::new(FakeJira {
         projects: (1..=2).map(project).collect(),
         project_page_size: 1,
@@ -1509,29 +1562,27 @@ async fn complete_project_listing_evicts_projects_no_longer_listed() {
     let listed = h.sync_projects(&fake).await.expect("sync projects");
 
     assert_eq!(listed.len(), 2);
-    assert_eq!(h.cached_project_keys(), vec!["P1", "P2"]);
-    assert!(h.cached_keys().is_empty(), "P3's issue goes with it");
+    assert_eq!(h.cached_project_keys().await, vec!["P1", "P2"]);
+    assert!(h.cached_keys().await.is_empty(), "P3's issue goes with it");
+    assert!(h.fts_hits("\"three\"").await.is_empty());
     assert!(
         h.storage
-            .search_fts(&h.tenant, "\"three\"", &SearchFilter::default(), 10)
-            .expect("fts")
-            .is_empty()
-    );
-    assert!(
-        h.storage
-            .blocking_get_sync_state(&h.tenant, "project:P3")
+            .get_sync_state(h.tenant.clone(), "project:P3".to_owned())
+            .await
             .expect("state")
             .is_none()
     );
     assert!(
         h.storage
-            .blocking_list_recent_issues(&h.tenant, 10)
+            .list_recent_issues(h.tenant.clone(), 10)
+            .await
             .expect("recents")
             .is_empty()
     );
     assert!(
         !h.storage
-            .blocking_list_favourite_issues(&h.tenant)
+            .list_favourite_issues(h.tenant.clone())
+            .await
             .expect("favourites")
             .contains(&gone.key)
     );
@@ -1563,17 +1614,22 @@ async fn failed_or_partial_project_listing_evicts_nothing() {
         ("no last page", unterminated),
         ("fewer than its total", short_of_its_total),
     ] {
-        let h = harness();
-        seed_three_projects(&h);
+        let h = harness().await;
+        seed_three_projects(&h).await;
         let fake = Arc::new(fake);
 
         let _ = h.sync_projects(&fake).await;
 
-        assert_eq!(h.cached_project_keys(), vec!["P1", "P2", "P3"], "{case}");
-        assert_eq!(h.cached_keys(), vec!["P3-1"], "{case}");
+        assert_eq!(
+            h.cached_project_keys().await,
+            vec!["P1", "P2", "P3"],
+            "{case}"
+        );
+        assert_eq!(h.cached_keys().await, vec!["P3-1"], "{case}");
         assert!(
             h.storage
-                .blocking_get_sync_state(&h.tenant, "project:P3")
+                .get_sync_state(h.tenant.clone(), "project:P3".to_owned())
+                .await
                 .expect("state")
                 .is_some(),
             "{case}"
@@ -1584,16 +1640,17 @@ async fn failed_or_partial_project_listing_evicts_nothing() {
 /// ARCH-1 and ARCH-2 were cached by an earlier scan, last reconciled at `reconciled_at`;
 /// ARCH-2 was since deleted on the server, so the delta returns ARCH-1 and a membership
 /// scan lists only ARCH-1.
-fn deleted_on_server(h: &Harness, reconciled_at: Option<DateTime<Utc>>) -> Arc<FakeJira> {
+async fn deleted_on_server(h: &Harness, reconciled_at: Option<DateTime<Utc>>) -> Arc<FakeJira> {
     h.seed(&[
         issue("1", "ARCH-1", "kept"),
         issue("2", "ARCH-2", "deleted upstream"),
-    ]);
+    ])
+    .await;
     let at = ts("2026-03-10T12:00:00Z");
     h.storage
-        .blocking_upsert_sync_state(
-            &h.tenant,
-            &SyncState {
+        .upsert_sync_state(
+            h.tenant.clone(),
+            SyncState {
                 scope: "project:ARCH".into(),
                 watermark: Some(at),
                 last_completed_at: Some(at),
@@ -1603,9 +1660,10 @@ fn deleted_on_server(h: &Harness, reconciled_at: Option<DateTime<Utc>>) -> Arc<F
                 last_error: None,
             },
         )
+        .await
         .expect("checkpoint");
     if let Some(reconciled_at) = reconciled_at {
-        h.seed_reconciled_at(reconciled_at);
+        h.seed_reconciled_at(reconciled_at).await;
     }
     Arc::new(FakeJira {
         membership_pages: Some(vec![vec![issue("1", "ARCH-1", "sparse id-only result")]]),
@@ -1624,9 +1682,9 @@ fn days_ago(days: i64) -> DateTime<Utc> {
 
 #[tokio::test]
 async fn incremental_sync_keeps_a_deleted_issue_until_a_reconcile_is_due() {
-    let h = harness();
+    let h = harness().await;
     let reconciled = days_ago(RECONCILE_INTERVAL_DAYS - 1);
-    let fake = deleted_on_server(&h, Some(reconciled));
+    let fake = deleted_on_server(&h, Some(reconciled)).await;
 
     let report = h
         .sync(&fake, INCREMENTAL, &CancellationToken::new())
@@ -1635,16 +1693,16 @@ async fn incremental_sync_keeps_a_deleted_issue_until_a_reconcile_is_due() {
 
     assert!(fake.membership_scans().is_empty());
     assert_eq!(report.issues_evicted, 0);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
-    assert_eq!(h.reconciled_at(), Some(reconciled));
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(h.reconciled_at().await, Some(reconciled));
 }
 
 #[tokio::test]
 async fn due_reconcile_evicts_an_issue_deleted_on_the_server() {
     // Never reconciled (a checkpoint from before reconcile times were kept), or too long ago.
     for last in [None, Some(days_ago(RECONCILE_INTERVAL_DAYS + 1))] {
-        let h = harness();
-        let fake = deleted_on_server(&h, last);
+        let h = harness().await;
+        let fake = deleted_on_server(&h, last).await;
         let before = Utc::now();
 
         let report = h
@@ -1661,29 +1719,27 @@ async fn due_reconcile_evicts_an_issue_deleted_on_the_server() {
             scans[0].jql
         );
         assert_eq!(report.issues_evicted, 1);
-        assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
+        assert_eq!(h.cached_keys().await, vec!["ARCH-1"]);
         assert!(
-            h.storage
-                .search_fts(&h.tenant, "\"upstream\"", &SearchFilter::default(), 10)
-                .expect("fts")
-                .is_empty(),
+            h.fts_hits("\"upstream\"").await.is_empty(),
             "the evicted issue leaves the index"
         );
         let kept = h
             .storage
-            .blocking_get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-1"))
+            .get_issue_by_key(h.tenant.clone(), IssueKey::new("ARCH-1"))
+            .await
             .expect("read")
             .expect("present");
         assert_eq!(kept.summary, "edited", "id-only results are never stored");
-        assert!(h.reconciled_at().expect("reconciled") >= before);
+        assert!(h.reconciled_at().await.expect("reconciled") >= before);
     }
 }
 
 #[tokio::test]
 async fn failed_reconcile_scan_evicts_nothing_and_keeps_the_reconcile_time() {
-    let h = harness();
+    let h = harness().await;
     let stale = days_ago(RECONCILE_INTERVAL_DAYS + 1);
-    deleted_on_server(&h, Some(stale));
+    deleted_on_server(&h, Some(stale)).await;
     let fake = Arc::new(FakeJira {
         membership_pages: Some(vec![
             vec![issue("1", "ARCH-1", "first page")],
@@ -1692,7 +1748,7 @@ async fn failed_reconcile_scan_evicts_nothing_and_keeps_the_reconcile_time() {
         fail_membership_page: Some(1),
         ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "edited")]])
     });
-    let prior = h.state().expect("state");
+    let prior = h.state().await.expect("state");
 
     let report = h
         .sync(&fake, INCREMENTAL, &CancellationToken::new())
@@ -1701,18 +1757,22 @@ async fn failed_reconcile_scan_evicts_nothing_and_keeps_the_reconcile_time() {
 
     assert_eq!(fake.membership_scans().len(), 2);
     assert_eq!(report.issues_evicted, 0);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
-    assert_eq!(h.reconciled_at(), Some(stale), "retried on the next sync");
-    let state = h.state().expect("state");
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(
+        h.reconciled_at().await,
+        Some(stale),
+        "retried on the next sync"
+    );
+    let state = h.state().await.expect("state");
     assert!(state.watermark > prior.watermark, "the delta was committed");
     assert!(state.last_error.is_none());
 }
 
 #[tokio::test]
 async fn truncated_reconcile_scan_evicts_nothing() {
-    let h = harness();
+    let h = harness().await;
     let stale = days_ago(RECONCILE_INTERVAL_DAYS + 1);
-    deleted_on_server(&h, Some(stale));
+    deleted_on_server(&h, Some(stale)).await;
     let fake = Arc::new(FakeJira {
         membership_pages: Some(one_issue_pages(201)),
         ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "edited")]])
@@ -1725,20 +1785,20 @@ async fn truncated_reconcile_scan_evicts_nothing() {
 
     assert_eq!(fake.membership_scans().len(), 200);
     assert_eq!(report.issues_evicted, 0);
-    assert!(h.cached_keys().contains(&"ARCH-2".to_owned()));
-    assert_eq!(h.reconciled_at(), Some(stale));
+    assert!(h.cached_keys().await.contains(&"ARCH-2".to_owned()));
+    assert_eq!(h.reconciled_at().await, Some(stale));
 }
 
 #[tokio::test]
 async fn a_complete_full_scan_records_the_reconcile_time() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
     let before = Utc::now();
 
     h.sync(&fake, INCREMENTAL, &CancellationToken::new())
         .await
         .expect("first sync is a full scan");
-    assert!(h.reconciled_at().expect("reconciled") >= before);
+    assert!(h.reconciled_at().await.expect("reconciled") >= before);
 
     // So the next incremental sync does not scan the membership again.
     h.sync(&fake, INCREMENTAL, &CancellationToken::new())
@@ -1749,7 +1809,7 @@ async fn a_complete_full_scan_records_the_reconcile_time() {
 
 #[tokio::test]
 async fn disabled_policy_never_runs_a_separate_membership_scan() {
-    let h = harness();
+    let h = harness().await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "a")]]));
     let port: Arc<dyn JiraGateway> = fake.clone();
     for _ in 0..2 {
@@ -1767,8 +1827,8 @@ async fn disabled_policy_never_runs_a_separate_membership_scan() {
     }
     assert!(fake.membership_scans().is_empty());
     assert_eq!(fake.jqls().len(), 2, "one full scan per sync");
-    assert_eq!(h.state(), None);
-    assert_eq!(h.reconciled_at(), None);
+    assert_eq!(h.state().await, None);
+    assert_eq!(h.reconciled_at().await, None);
 }
 
 // -----------------------------------------------------------------------------
@@ -1777,10 +1837,10 @@ async fn disabled_policy_never_runs_a_separate_membership_scan() {
 
 #[tokio::test]
 async fn a_clock_stepped_back_ten_minutes_still_queries_the_overlap_window() {
-    let h = harness();
+    let h = harness().await;
     // The watermark was recorded before the clock stepped back by ten minutes, so it now
     // lies ahead of the clock.
-    h.seed_checkpoint(Utc::now() + Duration::minutes(10));
+    h.seed_checkpoint(Utc::now() + Duration::minutes(10)).await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
         "1", "ARCH-1", "edited",
     )]]));
@@ -1815,9 +1875,10 @@ fn the_incremental_window_never_starts_after_now_less_the_overlap() {
 /// Runs an incremental sync of ARCH-1 and ARCH-2 that is cancelled while ARCH-1's comments
 /// are fetched, and checks the checkpoint is left exactly as it was.
 async fn assert_cancelled_backfill_keeps_the_checkpoint(arch1_comments: usize) {
-    let h = harness();
-    h.seed(&[issue("1", "ARCH-1", "a"), issue("2", "ARCH-2", "b")]);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = harness().await;
+    h.seed(&[issue("1", "ARCH-1", "a"), issue("2", "ARCH-2", "b")])
+        .await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let cancel = CancellationToken::new();
     let mut comments = HashMap::new();
     comments.insert(
@@ -1844,7 +1905,7 @@ async fn assert_cancelled_backfill_keeps_the_checkpoint(arch1_comments: usize) {
         "a cancelled backfill is reported as cancelled: {result:?}"
     );
     assert_eq!(
-        h.state(),
+        h.state().await,
         Some(prior),
         "the checkpoint is left where it was"
     );
@@ -2148,7 +2209,7 @@ async fn dropped_at_held_storage<F: std::future::Future + Unpin>(
 #[tokio::test]
 async fn a_full_sync_waits_for_each_held_storage_call_without_holding_the_thread() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let h = file_harness(&dir);
+    let h = file_harness(&dir).await;
     let mut comments = HashMap::new();
     comments.insert("ARCH-1".to_owned(), vec![comment("c-1", "1", "first")]);
     comments.insert("ARCH-2".to_owned(), vec![comment("c-2", "2", "second")]);
@@ -2180,20 +2241,20 @@ async fn a_full_sync_waits_for_each_held_storage_call_without_holding_the_thread
 
     assert_eq!(report.issues_synced, 2);
     assert_eq!(report.comments_synced, 2);
-    let state = h.state().expect("checkpoint");
+    let state = h.state().await.expect("checkpoint");
     assert!(state.watermark.is_some());
     assert!(state.comments_complete);
     assert_eq!(state.indexed_comments, 2);
-    assert!(h.reconciled_at().is_some());
+    assert!(h.reconciled_at().await.is_some());
 }
 
 #[tokio::test]
 async fn an_incremental_sync_waits_for_each_held_storage_call_without_holding_the_thread() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let h = file_harness(&dir);
+    let h = file_harness(&dir).await;
     // Never reconciled, and comment coverage left partial, so the run scans the membership
     // and backfills the comments of every cached issue.
-    let fake = deleted_on_server(&h, None);
+    let fake = deleted_on_server(&h, None).await;
     let cancel = CancellationToken::new();
 
     let report = steps_through_held_storage(
@@ -2215,16 +2276,16 @@ async fn an_incremental_sync_waits_for_each_held_storage_call_without_holding_th
     .expect("sync");
 
     assert_eq!(report.issues_evicted, 1);
-    assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
-    assert!(h.state().expect("checkpoint").comments_complete);
-    assert!(h.reconciled_at().is_some());
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1"]);
+    assert!(h.state().await.expect("checkpoint").comments_complete);
+    assert!(h.reconciled_at().await.is_some());
 }
 
 #[tokio::test]
 async fn a_failed_sync_records_its_error_waiting_for_a_held_write() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let h = file_harness(&dir);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = file_harness(&dir).await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira {
         fail_issue_page: Some(0),
         ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "one")]])
@@ -2245,7 +2306,7 @@ async fn a_failed_sync_records_its_error_waiting_for_a_held_write() {
         matches!(result, Err(JiraError::Transient { .. })),
         "{result:?}"
     );
-    let state = h.state().expect("checkpoint");
+    let state = h.state().await.expect("checkpoint");
     assert_eq!(state.watermark, prior.watermark, "the watermark stays");
     assert!(state.last_error.is_some(), "the error is recorded");
 }
@@ -2253,8 +2314,8 @@ async fn a_failed_sync_records_its_error_waiting_for_a_held_write() {
 #[tokio::test]
 async fn syncing_projects_waits_for_each_held_write_without_holding_the_thread() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let h = file_harness(&dir);
-    seed_three_projects(&h);
+    let h = file_harness(&dir).await;
+    seed_three_projects(&h).await;
     let fake = Arc::new(FakeJira {
         projects: vec![project(1), project(2)],
         ..FakeJira::with_pages(Vec::new())
@@ -2272,7 +2333,7 @@ async fn syncing_projects_waits_for_each_held_write_without_holding_the_thread()
     .expect("sync projects");
 
     assert_eq!(projects.len(), 2);
-    assert_eq!(h.cached_project_keys(), vec!["P1", "P2"]);
+    assert_eq!(h.cached_project_keys().await, vec!["P1", "P2"]);
 }
 
 /// A sync whose caller goes while a page of its traversal waits to be cached leaves the
@@ -2281,8 +2342,8 @@ async fn syncing_projects_waits_for_each_held_write_without_holding_the_thread()
 #[tokio::test]
 async fn a_sync_dropped_mid_traversal_keeps_its_checkpoint() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let h = file_harness(&dir);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = file_harness(&dir).await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira::with_pages(vec![
         vec![issue("1", "ARCH-1", "one")],
         vec![issue("2", "ARCH-2", "two")],
@@ -2302,11 +2363,11 @@ async fn a_sync_dropped_mid_traversal_keeps_its_checkpoint() {
     .await;
 
     assert_eq!(
-        h.state(),
+        h.state().await,
         Some(prior),
         "the checkpoint is left where it was"
     );
-    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1", "ARCH-2"]);
     assert_eq!(fake.tokens().len(), 2, "the third page is never fetched");
 }
 
@@ -2315,8 +2376,8 @@ async fn a_sync_dropped_mid_traversal_keeps_its_checkpoint() {
 #[tokio::test]
 async fn a_sync_dropped_before_its_checkpoint_is_written_keeps_it() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let h = file_harness(&dir);
-    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let h = file_harness(&dir).await;
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z")).await;
     let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
         "1", "ARCH-1", "one",
     )]]));
@@ -2335,9 +2396,9 @@ async fn a_sync_dropped_before_its_checkpoint_is_written_keeps_it() {
     .await;
 
     assert_eq!(
-        h.state(),
+        h.state().await,
         Some(prior),
         "the checkpoint is left where it was"
     );
-    assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
+    assert_eq!(h.cached_keys().await, vec!["ARCH-1"]);
 }

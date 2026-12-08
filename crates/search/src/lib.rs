@@ -467,8 +467,8 @@ mod tests {
             },
             created_at: Utc::now(),
         };
-        storage.blocking_upsert_account_site(&site).expect("site");
         let tenant = site.tenant_key();
+        storage.upsert_account_site(site).await.expect("site");
 
         let now = Utc::now();
         let make = |id: &str, key: &str, sum: &str, desc: &str| Issue {
@@ -507,10 +507,10 @@ mod tests {
         };
 
         storage
-            .blocking_upsert_issues(
-                &tenant,
+            .upsert_issues(
+                tenant.clone(),
                 CachePolicy::FullSelectedProjects,
-                &[
+                vec![
                     make("1", "ARCH-124", "Primary ticket", "Event integration"),
                     make(
                         "2",
@@ -520,6 +520,7 @@ mod tests {
                     ),
                 ],
             )
+            .await
             .expect("upsert");
 
         let svc = SearchService::new(storage);

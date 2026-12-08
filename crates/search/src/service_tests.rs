@@ -70,7 +70,7 @@ fn full_content() -> CacheConfig {
     }
 }
 
-fn fixture(issues: &[Issue]) -> Fixture {
+async fn fixture(issues: &[Issue]) -> Fixture {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let site = AccountSite {
         account_id: AccountId::new("acc"),
@@ -82,10 +82,15 @@ fn fixture(issues: &[Issue]) -> Fixture {
         cache_config: full_content(),
         created_at: ts("2026-01-01T00:00:00Z"),
     };
-    storage.blocking_upsert_account_site(&site).expect("site");
     let tenant = site.tenant_key();
+    storage.upsert_account_site(site).await.expect("site");
     storage
-        .blocking_upsert_issues(&tenant, CachePolicy::FullSelectedProjects, issues)
+        .upsert_issues(
+            tenant.clone(),
+            CachePolicy::FullSelectedProjects,
+            issues.to_vec(),
+        )
+        .await
         .expect("upsert");
     Fixture {
         service: SearchService::new(storage.clone()),
@@ -94,11 +99,11 @@ fn fixture(issues: &[Issue]) -> Fixture {
     }
 }
 
-fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
+async fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
     fx.storage
-        .blocking_upsert_sync_state(
-            &fx.tenant,
-            &SyncState {
+        .upsert_sync_state(
+            fx.tenant.clone(),
+            SyncState {
                 scope: "project:ARCH".into(),
                 watermark: Some(at),
                 last_completed_at: Some(at),
@@ -108,6 +113,7 @@ fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
                 last_error: None,
             },
         )
+        .await
         .expect("sync state");
 }
 
@@ -301,12 +307,12 @@ fn fts_sanitiser_skips_prefix_wildcard_for_single_chars_and_dotted_tokens() {
 
 #[test]
 fn unicode_edge_tokens_produce_executable_fts_queries() {
-    let fx = fixture(&[issue(
+    let fx = block_on(fixture(&[issue(
         "1",
         "ARCH-1",
         "Relay ⓐ ͅ ः Ⅻ ² 東京",
         Some("İstanbul ß ǅ"),
-    )]);
+    )]));
     // Characters Rust treats as alphanumeric but the unicode61 tokenizer may not.
     for raw in [
         "Ⓐ",
@@ -326,9 +332,14 @@ fn unicode_edge_tokens_produce_executable_fts_queries() {
         "ß",
     ] {
         if let Some(expr) = sanitize_fts_query(raw) {
-            let result = fx
-                .storage
-                .search_fts(&fx.tenant, &expr, &SearchFilter::default(), 10);
+            let result = block_on(fx.storage.search_page(
+                fx.tenant.clone(),
+                TextMatch::Fts(expr.clone()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                10,
+            ));
             assert!(result.is_ok(), "{raw:?} -> {expr:?}: {:?}", result.err());
         }
         let resp = block_on(fx.service.local_content_search(
@@ -344,9 +355,16 @@ fn unicode_edge_tokens_produce_executable_fts_queries() {
 proptest! {
     #[test]
     fn sanitised_queries_always_execute_against_a_populated_index(raw in "\\PC{0,40}") {
-        let fx = fixture(&[issue("1", "ARCH-1", "Résumé naïve café ARCH-1", Some("Unicode ü ß 東京 データ"))]);
+        let fx = block_on(fixture(&[issue("1", "ARCH-1", "Résumé naïve café ARCH-1", Some("Unicode ü ß 東京 データ"))]));
         if let Some(expr) = sanitize_fts_query(&raw) {
-            let result = fx.storage.search_fts(&fx.tenant, &expr, &SearchFilter::default(), 10);
+            let result = block_on(fx.storage.search_page(
+                fx.tenant.clone(),
+                TextMatch::Fts(expr.clone()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                10,
+            ));
             prop_assert!(result.is_ok(), "expr {:?} failed: {:?}", expr, result.err());
         }
         let resp = block_on(fx.service.local_content_search(
@@ -466,7 +484,7 @@ fn jql_builder_sorting_by_key_does_not_repeat_the_key_tiebreak() {
 
 #[test]
 fn blank_query_returns_no_hits_but_still_reports_coverage() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Anything", None)]);
+    let fx = block_on(fixture(&[issue("1", "ARCH-1", "Anything", None)]));
     let resp = search(&fx, "   ", &SearchFilter::default());
     assert!(resp.hits.is_empty());
     assert_eq!(resp.total_matched, 0);
@@ -477,7 +495,7 @@ fn blank_query_returns_no_hits_but_still_reports_coverage() {
 
 #[test]
 fn disabled_policy_never_returns_cached_hits() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Searchable", None)]);
+    let fx = block_on(fixture(&[issue("1", "ARCH-1", "Searchable", None)]));
     let cfg = CacheConfig {
         policy: CachePolicy::Disabled,
         ..CacheConfig::default()
@@ -497,36 +515,35 @@ fn disabled_policy_never_returns_cached_hits() {
 fn metadata_only_policy_never_returns_description_or_comment_hits() {
     // Content indexed under a fuller policy must not be served once the policy is
     // MetadataOnly, even before any purge has run.
-    let fx = fixture(&[issue(
+    let fx = block_on(fixture(&[issue(
         "1",
         "ARCH-1",
         "Visible headline",
         Some("confidential rollout"),
-    )]);
+    )]));
     let i = issue("1", "ARCH-1", "", None);
-    fx.storage
-        .blocking_replace_issue_comments(
-            &fx.tenant,
-            CachePolicy::FullSelectedProjects,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[Comment {
-                id: CommentId::new("c-1"),
-                issue_id: i.id.clone(),
-                author: UserRef {
-                    account_id: UserAccountId::new("u-1"),
-                    display_name: "Alice".into(),
-                    email_address: None,
-                    avatar_url: None,
-                },
-                body_adf: AdfDocument::from_plain_text("private remark").into_value(),
-                created_at: ts("2026-02-02T00:00:00Z"),
-                updated_at: ts("2026-02-02T00:00:00Z"),
-                fetched_at: ts("2026-02-02T00:00:00Z"),
-            }],
-        )
-        .expect("comments");
+    block_on(fx.storage.replace_issue_comments(
+        fx.tenant.clone(),
+        CachePolicy::FullSelectedProjects,
+        i.id.clone(),
+        i.key,
+        i.project_key,
+        vec![Comment {
+            id: CommentId::new("c-1"),
+            issue_id: i.id.clone(),
+            author: UserRef {
+                account_id: UserAccountId::new("u-1"),
+                display_name: "Alice".into(),
+                email_address: None,
+                avatar_url: None,
+            },
+            body_adf: AdfDocument::from_plain_text("private remark").into_value(),
+            created_at: ts("2026-02-02T00:00:00Z"),
+            updated_at: ts("2026-02-02T00:00:00Z"),
+            fetched_at: ts("2026-02-02T00:00:00Z"),
+        }],
+    ))
+    .expect("comments");
     let cfg = CacheConfig {
         policy: CachePolicy::MetadataOnly,
         ..CacheConfig::default()
@@ -565,10 +582,10 @@ fn metadata_only_policy_never_returns_description_or_comment_hits() {
 
 #[test]
 fn freshness_is_stale_until_a_sync_completes_within_max_age() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Freshness", None)]);
+    let fx = block_on(fixture(&[issue("1", "ARCH-1", "Freshness", None)]));
     assert!(search(&fx, "Freshness", &SearchFilter::default()).stale);
 
-    mark_synced(&fx, Utc::now() - Duration::minutes(5));
+    block_on(mark_synced(&fx, Utc::now() - Duration::minutes(5)));
     let fresh = search(&fx, "Freshness", &SearchFilter::default());
     assert!(!fresh.stale);
     assert!(fresh.coverage.last_sync_at.is_some());
@@ -578,32 +595,31 @@ fn freshness_is_stale_until_a_sync_completes_within_max_age() {
     );
 
     let max_age = i64::from(CacheConfig::default().max_age_hours);
-    mark_synced(&fx, Utc::now() - Duration::hours(max_age + 1));
+    block_on(mark_synced(&fx, Utc::now() - Duration::hours(max_age + 1)));
     assert!(search(&fx, "Freshness", &SearchFilter::default()).stale);
 }
 
 #[test]
 fn freshness_follows_the_searched_project_or_the_stalest_one() {
-    let fx = fixture(&[
+    let fx = block_on(fixture(&[
         issue("1", "ARCH-1", "Freshness", None),
         issue("2", "OPS-1", "Freshness", None),
-    ]);
+    ]));
     let max_age = i64::from(CacheConfig::default().max_age_hours);
     let synced_at = |scope: &str, at: DateTime<Utc>| {
-        fx.storage
-            .blocking_upsert_sync_state(
-                &fx.tenant,
-                &SyncState {
-                    scope: scope.into(),
-                    watermark: Some(at),
-                    last_completed_at: Some(at),
-                    indexed_issues: 0,
-                    indexed_comments: 0,
-                    comments_complete: true,
-                    last_error: None,
-                },
-            )
-            .expect("sync state");
+        block_on(fx.storage.upsert_sync_state(
+            fx.tenant.clone(),
+            SyncState {
+                scope: scope.into(),
+                watermark: Some(at),
+                last_completed_at: Some(at),
+                indexed_issues: 0,
+                indexed_comments: 0,
+                comments_complete: true,
+                last_error: None,
+            },
+        ))
+        .expect("sync state");
     };
     synced_at("project:ARCH", Utc::now() - Duration::minutes(5));
     synced_at("project:OPS", Utc::now() - Duration::hours(max_age + 1));
@@ -623,36 +639,35 @@ fn freshness_follows_the_searched_project_or_the_stalest_one() {
 
 #[test]
 fn hits_group_excerpts_per_issue_with_comment_provenance() {
-    let fx = fixture(&[issue(
+    let fx = block_on(fixture(&[issue(
         "1",
         "ARCH-1",
         "Deadlock in relay",
         Some("relay deadlock details"),
-    )]);
+    )]));
     let i = issue("1", "ARCH-1", "", None);
-    fx.storage
-        .blocking_replace_issue_comments(
-            &fx.tenant,
-            CachePolicy::FullSelectedProjects,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            &[Comment {
-                id: CommentId::new("c-5"),
-                issue_id: i.id.clone(),
-                author: UserRef {
-                    account_id: UserAccountId::new("u-1"),
-                    display_name: "Alice".into(),
-                    email_address: None,
-                    avatar_url: None,
-                },
-                body_adf: AdfDocument::from_plain_text("deadlock reproduced").into_value(),
-                created_at: ts("2026-02-02T00:00:00Z"),
-                updated_at: ts("2026-02-02T00:00:00Z"),
-                fetched_at: ts("2026-02-02T00:00:00Z"),
-            }],
-        )
-        .expect("comments");
+    block_on(fx.storage.replace_issue_comments(
+        fx.tenant.clone(),
+        CachePolicy::FullSelectedProjects,
+        i.id.clone(),
+        i.key,
+        i.project_key,
+        vec![Comment {
+            id: CommentId::new("c-5"),
+            issue_id: i.id.clone(),
+            author: UserRef {
+                account_id: UserAccountId::new("u-1"),
+                display_name: "Alice".into(),
+                email_address: None,
+                avatar_url: None,
+            },
+            body_adf: AdfDocument::from_plain_text("deadlock reproduced").into_value(),
+            created_at: ts("2026-02-02T00:00:00Z"),
+            updated_at: ts("2026-02-02T00:00:00Z"),
+            fetched_at: ts("2026-02-02T00:00:00Z"),
+        }],
+    ))
+    .expect("comments");
 
     let resp = search(&fx, "deadlock", &SearchFilter::default());
     assert_eq!(resp.total_matched, 1);
@@ -682,7 +697,7 @@ fn pagination_applies_offset_and_limit_after_grouping() {
             )
         })
         .collect();
-    let fx = fixture(&issues);
+    let fx = block_on(fixture(&issues));
     let first = search(
         &fx,
         "paged",
@@ -723,12 +738,12 @@ fn pagination_applies_offset_and_limit_after_grouping() {
 
 #[test]
 fn partial_dotted_identifier_falls_back_to_literal_search() {
-    let fx = fixture(&[issue(
+    let fx = block_on(fixture(&[issue(
         "1",
         "ARCH-1",
         "Crash",
         Some("Thrown from com.example.Service during start"),
-    )]);
+    )]));
     // The FTS token is `com.example.Service`, so a partial dotted name needs the literal path.
     let resp = search(&fx, "example.Service", &SearchFilter::default());
     assert_eq!(keys(&resp), vec!["ARCH-1"]);
@@ -741,7 +756,12 @@ fn partial_dotted_identifier_falls_back_to_literal_search() {
 
 #[test]
 fn literal_substring_mode_matches_inside_words() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Misconfigured ingress", None)]);
+    let fx = block_on(fixture(&[issue(
+        "1",
+        "ARCH-1",
+        "Misconfigured ingress",
+        None,
+    )]));
     assert!(
         search(&fx, "config", &SearchFilter::default())
             .hits
@@ -760,7 +780,12 @@ fn literal_substring_mode_matches_inside_words() {
 
 #[test]
 fn punctuation_only_query_uses_literal_search_without_error() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Rate is 100% (approx)", None)]);
+    let fx = block_on(fixture(&[issue(
+        "1",
+        "ARCH-1",
+        "Rate is 100% (approx)",
+        None,
+    )]));
     let resp = search(&fx, "%", &SearchFilter::default());
     assert_eq!(keys(&resp), vec!["ARCH-1"]);
     let none = search(&fx, "\"*(", &SearchFilter::default());
@@ -769,7 +794,7 @@ fn punctuation_only_query_uses_literal_search_without_error() {
 
 #[test]
 fn search_is_scoped_to_the_requesting_tenant() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Tenant scoped", None)]);
+    let fx = block_on(fixture(&[issue("1", "ARCH-1", "Tenant scoped", None)]));
     let other = TenantKey::new("acc", "other-site");
     let resp = block_on(fx.service.local_content_search(
         &other,
@@ -788,7 +813,7 @@ fn search_is_scoped_to_the_requesting_tenant() {
 
 #[tokio::test]
 async fn blank_quick_lookup_lists_cached_issues_without_remote_call() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Cached", None)]);
+    let fx = fixture(&[issue("1", "ARCH-1", "Cached", None)]).await;
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-9", "Remote", None)));
     let port = as_port(&gw);
     let found = fx
@@ -803,7 +828,7 @@ async fn blank_quick_lookup_lists_cached_issues_without_remote_call() {
 
 #[tokio::test]
 async fn exact_cached_key_is_served_locally() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Cached", None)]);
+    let fx = fixture(&[issue("1", "ARCH-1", "Cached", None)]).await;
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-1", "Remote copy", None)));
     let port = as_port(&gw);
     let found = fx
@@ -818,7 +843,7 @@ async fn exact_cached_key_is_served_locally() {
 
 #[tokio::test]
 async fn uncached_valid_key_falls_back_to_authoritative_server_lookup() {
-    let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]);
+    let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]).await;
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-1", "Remote only", None)));
     let port = as_port(&gw);
     let found = fx
@@ -840,7 +865,7 @@ async fn uncached_valid_key_falls_back_to_authoritative_server_lookup() {
 
 #[tokio::test]
 async fn failed_server_lookup_degrades_to_cached_results() {
-    let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]);
+    let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]).await;
     let gw = RecordingGateway::new(Err(JiraError::NotFound("ARCH-1".into())));
     let port = as_port(&gw);
     let found = fx
@@ -860,7 +885,7 @@ async fn rejected_credentials_on_server_lookup_are_surfaced_not_masked_by_the_ca
         JiraError::Unauthorized("token revoked".into()),
         JiraError::Forbidden("no browse permission".into()),
     ] {
-        let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]);
+        let fx = fixture(&[issue("1", "ARCH-12", "Prefix neighbour", None)]).await;
         let gw = RecordingGateway::new(Err(rejection.clone()));
         let port = as_port(&gw);
         let result = fx
@@ -877,7 +902,7 @@ async fn rejected_credentials_on_server_lookup_are_surfaced_not_masked_by_the_ca
 
 #[tokio::test]
 async fn free_text_and_offline_lookups_never_call_the_server() {
-    let fx = fixture(&[issue("1", "ARCH-1", "Relay design", None)]);
+    let fx = fixture(&[issue("1", "ARCH-1", "Relay design", None)]).await;
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-9", "Remote", None)));
     let port = as_port(&gw);
     for query in ["relay", "ARCH", "ARCH-", "project = ARCH", "%_%"] {
@@ -904,7 +929,7 @@ fn all_cached(found: &[QuickLookupHit]) -> bool {
 
 #[tokio::test]
 async fn live_jql_search_forwards_query_token_and_page_size() {
-    let fx = fixture(&[]);
+    let fx = fixture(&[]).await;
     let gw = RecordingGateway::new(unused());
     let port = as_port(&gw);
     let page = fx
@@ -941,17 +966,18 @@ fn comment(id: &str, issue_id: &IssueId, text: &str) -> Comment {
     }
 }
 
-fn add_comments(fx: &Fixture, issue_id: &str, key: &str, comments: &[Comment]) {
+async fn add_comments(fx: &Fixture, issue_id: &str, key: &str, comments: &[Comment]) {
     let i = issue(issue_id, key, "", None);
     fx.storage
-        .blocking_replace_issue_comments(
-            &fx.tenant,
+        .replace_issue_comments(
+            fx.tenant.clone(),
             CachePolicy::FullSelectedProjects,
-            &i.id,
-            &i.key,
-            &i.project_key,
-            comments,
+            i.id,
+            i.key,
+            i.project_key,
+            comments.to_vec(),
         )
+        .await
         .expect("comments");
 }
 
@@ -959,7 +985,7 @@ fn add_comments(fx: &Fixture, issue_id: &str, key: &str, comments: &[Comment]) {
 fn a_thousand_term_query_is_capped_before_the_fts_query_is_built() {
     // Every kept term must match, so the issue holds the first MAX_FTS_TERMS of them.
     let kept: Vec<String> = (1..=MAX_FTS_TERMS).map(|n| format!("term{n}")).collect();
-    let fx = fixture(&[issue("1", "ARCH-1", &kept.join(" "), None)]);
+    let fx = block_on(fixture(&[issue("1", "ARCH-1", &kept.join(" "), None)]));
     let raw: String = (1..=1000).map(|n| format!("term{n} ")).collect();
 
     let fts = build_fts_query(&raw).expect("expression");
@@ -1001,9 +1027,9 @@ fn punctuation_outside_the_tokenizer_token_characters_separates_terms() {
         Some("\"ARCH-124\"* AND \"snake_case\"*".to_owned())
     );
 
-    let fx = fixture(&[issue("1", "ARCH-1", "Mail relay", None)]);
+    let fx = block_on(fixture(&[issue("1", "ARCH-1", "Mail relay", None)]));
     let id = IssueId::new("1");
-    add_comments(
+    block_on(add_comments(
         &fx,
         "1",
         "ARCH-1",
@@ -1012,7 +1038,7 @@ fn punctuation_outside_the_tokenizer_token_characters_separates_terms() {
             &id,
             "Contact user@company.example for access",
         )],
-    );
+    ));
     let resp = search(&fx, "user@company", &SearchFilter::default());
     assert_eq!(keys(&resp), vec!["ARCH-1"]);
     assert_eq!(resp.hits[0].excerpts[0].field, SearchFieldKind::Comment);
@@ -1020,12 +1046,12 @@ fn punctuation_outside_the_tokenizer_token_characters_separates_terms() {
 
 #[test]
 fn literal_search_folds_non_ascii_case() {
-    let fx = fixture(&[issue(
+    let fx = block_on(fixture(&[issue(
         "1",
         "ARCH-1",
         "Pastry",
         Some("Bake the éclair at dawn"),
-    )]);
+    )]));
     // Literal mode, so the FTS tokenizer's own case folding cannot answer for it.
     let literal = SearchFilter {
         literal_substring: true,
@@ -1056,7 +1082,7 @@ fn an_exact_key_match_is_always_in_the_results_and_the_total_is_complete() {
         "Unrelated headline with several more words in it",
         None,
     ));
-    let fx = fixture(&issues);
+    let fx = block_on(fixture(&issues));
 
     for literal in [false, true] {
         let all = search(
@@ -1101,12 +1127,12 @@ fn a_full_page_is_returned_when_one_issue_has_many_matching_comments() {
         .map(|n| issue(&n.to_string(), &format!("ARCH-{n}"), "flood topic", None))
         .collect();
     issues.push(issue("99", "ARCH-99", "other", None));
-    let fx = fixture(&issues);
+    let fx = block_on(fixture(&issues));
     let id = IssueId::new("99");
     let comments: Vec<Comment> = (0..300)
         .map(|n| comment(&format!("c-{n}"), &id, "flood flood flood"))
         .collect();
-    add_comments(&fx, "99", "ARCH-99", &comments);
+    block_on(add_comments(&fx, "99", "ARCH-99", &comments));
 
     let resp = search(
         &fx,
@@ -1142,7 +1168,8 @@ async fn quick_lookup_never_exceeds_its_limit() {
         issue("1", "ARCH-10", "Neighbour", None),
         issue("2", "ARCH-11", "Neighbour", None),
         issue("3", "ARCH-12", "Neighbour", None),
-    ]);
+    ])
+    .await;
     let gw = RecordingGateway::new(Ok(issue("9", "ARCH-1", "Remote only", None)));
     let port = as_port(&gw);
     for limit in [0, 1, 3] {

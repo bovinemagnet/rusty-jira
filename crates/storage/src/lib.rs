@@ -4962,26 +4962,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn issues_are_read_by_key_in_one_query_for_the_tenant_only() {
+    #[tokio::test]
+    async fn issues_are_read_by_key_in_one_query_for_the_tenant_only() {
         let storage = SqliteStorage::open_in_memory().expect("open mem db");
         let mine = sample_site("acc-1", "site-1");
         let other = sample_site("acc-2", "site-1");
         for site in [&mine, &other] {
-            storage.blocking_upsert_account_site(site).expect("site");
+            storage
+                .upsert_account_site(site.clone())
+                .await
+                .expect("site");
         }
         let issues: Vec<Issue> = (1..=3)
             .map(|n| sample_issue("site-1", &format!("{n}"), &format!("ARCH-{n}"), "s", "d"))
             .collect();
         storage
-            .blocking_upsert_issues(&mine.tenant_key(), CachePolicy::MetadataOnly, &issues)
+            .upsert_issues(
+                mine.tenant_key(),
+                CachePolicy::MetadataOnly,
+                issues.to_vec(),
+            )
+            .await
             .expect("cache mine");
         storage
-            .blocking_upsert_issues(
-                &other.tenant_key(),
+            .upsert_issues(
+                other.tenant_key(),
                 CachePolicy::MetadataOnly,
-                &[sample_issue("site-1", "9", "ARCH-9", "s", "d")],
+                vec![sample_issue("site-1", "9", "ARCH-9", "s", "d")],
             )
+            .await
             .expect("cache another account's");
 
         let wanted = [
@@ -4991,7 +5000,8 @@ mod tests {
             IssueKey::new("ARCH-404"),
         ];
         let mut found: Vec<String> = storage
-            .blocking_get_issues_by_keys(&mine.tenant_key(), &wanted)
+            .get_issues_by_keys(mine.tenant_key(), wanted.to_vec())
+            .await
             .expect("read")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -5000,19 +5010,20 @@ mod tests {
         assert_eq!(found, vec!["ARCH-1", "ARCH-3"]);
         assert!(
             storage
-                .blocking_get_issues_by_keys(&mine.tenant_key(), &[])
+                .get_issues_by_keys(mine.tenant_key(), vec![])
+                .await
                 .expect("no keys")
                 .is_empty()
         );
     }
 
-    #[test]
-    fn fts5_transactional_index_comment_eviction_and_tenant_isolation() {
+    #[tokio::test]
+    async fn fts5_transactional_index_comment_eviction_and_tenant_isolation() {
         let storage = SqliteStorage::open_in_memory().expect("open mem db");
         let s1 = sample_site("acc-1", "site-1");
         let s2 = sample_site("acc-2", "site-2");
-        storage.blocking_upsert_account_site(&s1).expect("s1");
-        storage.blocking_upsert_account_site(&s2).expect("s2");
+        storage.upsert_account_site(s1.clone()).await.expect("s1");
+        storage.upsert_account_site(s2.clone()).await.expect("s2");
 
         let t1 = s1.tenant_key();
         let t2 = s2.tenant_key();
@@ -5033,14 +5044,16 @@ mod tests {
         );
 
         storage
-            .blocking_upsert_issues(
-                &t1,
+            .upsert_issues(
+                t1.clone(),
                 CachePolicy::FullSelectedProjects,
-                std::slice::from_ref(&issue1),
+                vec![issue1.clone()],
             )
+            .await
             .expect("upsert t1");
         storage
-            .blocking_upsert_issues(&t2, CachePolicy::FullSelectedProjects, &[issue2])
+            .upsert_issues(t2.clone(), CachePolicy::FullSelectedProjects, vec![issue2])
+            .await
             .expect("upsert t2");
 
         // Add comment and verify FTS finds it
@@ -5059,75 +5072,111 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .blocking_replace_issue_comments(
-                &t1,
+            .replace_issue_comments(
+                t1.clone(),
                 CachePolicy::FullSelectedProjects,
-                &issue1.id,
-                &issue1.key,
-                &issue1.project_key,
-                &[comment],
+                issue1.id.clone(),
+                issue1.key.clone(),
+                issue1.project_key.clone(),
+                vec![comment],
             )
+            .await
             .expect("replace comments");
 
         let hits = storage
-            .search_fts(&t1, "\"spring.graphql\"", &SearchFilter::default(), 20)
+            .search_page(
+                t1.clone(),
+                TextMatch::Fts("\"spring.graphql\"".to_owned()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                20,
+            )
+            .await
+            .map(|page| page.matches)
             .expect("fts comment hit");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_type, SearchFieldKind::Comment);
 
         // Tenant isolation: tenant 1 cannot see tenant 2's Confidential issue
         let leak = storage
-            .search_fts(&t1, "Confidential", &SearchFilter::default(), 20)
+            .search_page(
+                t1.clone(),
+                TextMatch::Fts("Confidential".to_owned()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                20,
+            )
+            .await
+            .map(|page| page.matches)
             .expect("fts isolation");
         assert!(leak.is_empty());
 
         // Deleting comment atomically removes it from FTS5
         storage
-            .blocking_replace_issue_comments(
-                &t1,
+            .replace_issue_comments(
+                t1.clone(),
                 CachePolicy::FullSelectedProjects,
-                &issue1.id,
-                &issue1.key,
-                &issue1.project_key,
-                &[],
+                issue1.id.clone(),
+                issue1.key.clone(),
+                issue1.project_key.clone(),
+                vec![],
             )
+            .await
             .expect("evict comment");
         let after_delete = storage
-            .search_fts(&t1, "\"spring.graphql\"", &SearchFilter::default(), 20)
+            .search_page(
+                t1.clone(),
+                TextMatch::Fts("\"spring.graphql\"".to_owned()),
+                String::new(),
+                SearchFilter::default(),
+                true,
+                20,
+            )
+            .await
+            .map(|page| page.matches)
             .expect("fts after delete");
         assert!(after_delete.is_empty());
 
         // Purge tenant 1 leaves tenant 2 intact
-        storage.blocking_purge_tenant(&t1, false).expect("purge t1");
+        storage
+            .purge_tenant(t1.clone(), false)
+            .await
+            .expect("purge t1");
         assert!(
             storage
-                .blocking_list_issues(&t1, None, None, 10, 0)
+                .list_issues(t1.clone(), None, None, 10, 0)
+                .await
                 .expect("list t1")
                 .is_empty()
         );
         assert_eq!(
             storage
-                .blocking_list_issues(&t2, None, None, 10, 0)
+                .list_issues(t2.clone(), None, None, 10, 0)
+                .await
                 .expect("list t2")
                 .len(),
             1
         );
     }
 
-    #[test]
-    fn cache_policy_disabled_never_writes_issues() {
+    #[tokio::test]
+    async fn cache_policy_disabled_never_writes_issues() {
         let storage = SqliteStorage::open_in_memory().expect("open");
         let s1 = sample_site("acc-1", "site-1");
-        storage.blocking_upsert_account_site(&s1).expect("site");
+        storage.upsert_account_site(s1.clone()).await.expect("site");
         let t1 = s1.tenant_key();
 
         let issue = sample_issue("site-1", "101", "ARCH-1", "Secret", "Body");
         storage
-            .blocking_upsert_issues(&t1, CachePolicy::Disabled, &[issue])
+            .upsert_issues(t1.clone(), CachePolicy::Disabled, vec![issue])
+            .await
             .expect("no-op");
         assert!(
             storage
-                .blocking_list_issues(&t1, None, None, 10, 0)
+                .list_issues(t1.clone(), None, None, 10, 0)
+                .await
                 .expect("empty")
                 .is_empty()
         );
