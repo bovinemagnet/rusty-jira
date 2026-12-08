@@ -2722,6 +2722,111 @@ fn drafts_upsert_by_id_and_preserve_kind() {
     );
 }
 
+/// The async issue, comment, draft and recent issue calls store and read what their blocking
+/// twins do, through the same query functions (ADR-011).
+#[tokio::test]
+async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let i = issue("1", "ARCH-1", "ARCH", "Summary", Some("Body"));
+    upsert(&storage, &t, std::slice::from_ref(&i));
+
+    assert_eq!(
+        storage
+            .get_issue_by_key(t.clone(), IssueKey::new("arch-1"))
+            .await
+            .expect("by key"),
+        storage
+            .blocking_get_issue_by_key(&t, &i.key)
+            .expect("by key")
+    );
+
+    let first = comment("c1", "1", "First", "ada", "2026-02-01T10:00:00Z");
+    let second = comment("c2", "1", "Second", "ada", "2026-02-01T11:00:00Z");
+    storage
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            i.id.clone(),
+            i.key.clone(),
+            i.project_key.clone(),
+            vec![first.clone()],
+        )
+        .await
+        .expect("replace comments");
+    storage
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            i.key.clone(),
+            i.project_key.clone(),
+            second.clone(),
+        )
+        .await
+        .expect("upsert comment");
+    let comments = storage
+        .list_comments(t.clone(), i.id.clone())
+        .await
+        .expect("comments");
+    assert_eq!(comments, vec![first, second]);
+    assert_eq!(
+        comments,
+        storage.blocking_list_comments(&t, &i.id).expect("comments")
+    );
+    assert_fts_consistent(&storage);
+
+    let draft = draft_for(&i, "unsent");
+    storage
+        .save_draft(t.clone(), FULL, draft.clone())
+        .await
+        .expect("save draft");
+    let drafts = storage
+        .list_drafts_for_issue(t.clone(), i.id.clone())
+        .await
+        .expect("drafts");
+    assert_eq!(drafts, vec![draft.clone()]);
+    assert_eq!(
+        drafts,
+        storage
+            .blocking_list_drafts_for_issue(&t, &i.id)
+            .expect("drafts")
+    );
+    storage
+        .delete_draft(t.clone(), draft.id.clone())
+        .await
+        .expect("delete draft");
+    assert!(
+        storage
+            .blocking_list_drafts_for_issue(&t, &i.id)
+            .expect("drafts")
+            .is_empty()
+    );
+
+    storage
+        .record_recent_issue(t.clone(), FULL, i.clone())
+        .await
+        .expect("record recent");
+    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1".to_owned()]);
+
+    // Under `Disabled` nothing is written.
+    let other = issue("2", "ARCH-2", "ARCH", "Other", None);
+    storage
+        .save_draft(t.clone(), CachePolicy::Disabled, draft_for(&other, "x"))
+        .await
+        .expect("disabled draft");
+    storage
+        .record_recent_issue(t.clone(), CachePolicy::Disabled, other.clone())
+        .await
+        .expect("disabled recent");
+    assert!(
+        storage
+            .blocking_list_drafts_for_issue(&t, &other.id)
+            .expect("drafts")
+            .is_empty()
+    );
+    assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1".to_owned()]);
+}
+
 /// A new issue's draft keeps its kind when read back (#107).
 #[test]
 fn a_new_issue_draft_keeps_its_kind() {

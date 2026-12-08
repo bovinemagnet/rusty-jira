@@ -12094,6 +12094,66 @@ mod tests {
         });
     }
 
+    /// An issue detail load superseded while it waits for storage is cancelled at once, and
+    /// ends without an error: the issue opened last is the one shown (ADR-011).
+    #[gpui::test]
+    fn an_issue_detail_load_superseded_while_it_waits_for_storage_is_cancelled_without_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        let keys: Vec<IssueKey> =
+            demo.read(|view| view.issues.iter().map(|i| i.key.clone()).collect());
+        let [superseded_key, latest_key, ..] = keys.as_slice() else {
+            panic!("need two listed issues");
+        };
+        // Offline, the issue is read from the cache, so it waits for the held readers.
+        demo.runtime.block_on(service.set_offline(true));
+        let errors_before = demo.read(|view| view.error_count);
+        let held = hold_storage_readers(&demo);
+
+        let superseded = demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(superseded_key.clone(), None, window, cx);
+            view.detail_task.clone()
+        });
+        let superseded = superseded.expect("detail load recorded");
+        // Queued after the load, so it runs once the load waits for the held readers, unless
+        // the load holds the runtime's only worker while it waits.
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        demo.runtime.spawn(async move {
+            let _ = ran_tx.send(());
+        });
+        ran_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("another task runs while the detail load waits for storage");
+        assert!(!superseded.is_finished(), "the load waits for storage");
+
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(latest_key.clone(), None, window, cx)
+        });
+        demo.run_until("the superseded detail load to end", |_| {
+            superseded.is_finished()
+        });
+        drop(held);
+
+        demo.run_until("the latest issue's detail", |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|detail| &detail.issue.key == latest_key)
+        });
+        demo.read(|view| {
+            assert_eq!(view.error_count, errors_before, "{:?}", view.error_banner);
+            assert_eq!(view.error_banner, None);
+            assert_eq!(
+                view.active_detail.as_ref().map(|d| d.source),
+                Some(DataSource::LocalCache)
+            );
+        });
+    }
+
     #[gpui::test]
     fn list_and_search_reads_record_their_in_flight_task(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);

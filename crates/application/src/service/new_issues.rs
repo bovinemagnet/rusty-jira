@@ -63,12 +63,15 @@ impl WorkspaceService {
         // Kept until Jira confirms the issue, so no failure loses what was typed.
         let draft = new_issue_draft(&request)?;
         if offline {
-            self.storage.blocking_save_draft(&tenant, policy, &draft)?;
+            self.storage.save_draft(tenant, policy, draft).await?;
             return Err(JiraError::Offline {
                 operation: format!("create an issue in {project} (draft saved locally)"),
             });
         }
-        let _ = self.storage.blocking_save_draft(&tenant, policy, &draft);
+        let _ = self
+            .storage
+            .save_draft(tenant.clone(), policy, draft.clone())
+            .await;
         let screen = match &request.issue_type_id {
             Some(id) => gateway.create_fields(&project, id).await?,
             // Without a type there is no screen, so no further field can be checked.
@@ -91,8 +94,8 @@ impl WorkspaceService {
             }
             Err(other) => return Err(other),
         };
-        let _ = self.storage.blocking_delete_draft(&tenant, &draft.id);
-        self.cache_confirmed_issue(&tenant, policy, &created);
+        let _ = self.storage.delete_draft(tenant.clone(), draft.id).await;
+        self.cache_confirmed_issue(&tenant, policy, &created).await;
         Ok(created)
     }
 
@@ -104,7 +107,8 @@ impl WorkspaceService {
         let tenant = self.active_tenant().await;
         let drafts = self
             .storage
-            .blocking_list_drafts_for_issue(&tenant, &new_issue_draft_id(project))?;
+            .list_drafts_for_issue(tenant, new_issue_draft_id(project))
+            .await?;
         Ok(drafts
             .into_iter()
             .find(|d| d.kind == DraftKind::NewIssue)
@@ -124,14 +128,16 @@ impl WorkspaceService {
             .create_session(session, site_id, &request.project_key)
             .await?;
         self.storage
-            .blocking_save_draft(&tenant, policy, &new_issue_draft(request)?)
+            .save_draft(tenant, policy, new_issue_draft(request)?)
+            .await
     }
 
     /// Discards `project`'s new issue draft.
     pub async fn discard_new_issue_draft(&self, project: &ProjectKey) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
         self.storage
-            .blocking_delete_draft(&tenant, &DraftId::new(new_issue_draft_id(project).as_str()))
+            .delete_draft(tenant, DraftId::new(new_issue_draft_id(project).as_str()))
+            .await
     }
 
     /// The active gateway, refusing `operation` offline.

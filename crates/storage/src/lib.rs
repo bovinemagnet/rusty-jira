@@ -888,39 +888,28 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// The tenant's cached issue `key`, matched without regard to case.
+    pub async fn get_issue_by_key(
+        &self,
+        tenant: TenantKey,
+        key: IssueKey,
+    ) -> Result<Option<Issue>, JiraError> {
+        self.read(move |conn| read_issue_by_key(conn, &tenant, &key))
+            .await
+    }
+
+    /// [`Self::get_issue_by_key`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_get_issue_by_key(
         &self,
         tenant: &TenantKey,
         key: &IssueKey,
     ) -> Result<Option<Issue>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
-                            description_adf_json, status_id, status_name, status_category,
-                            issue_type_json, priority_json, assignee_json, reporter_json,
-                            labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                            custom_fields_json, links_json, comment_count, capabilities_json,
-                            fix_versions_json
-                     FROM issues
-                     WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) = UPPER(?3)",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            stmt.query_row(
-                params![
-                    tenant.account_id.as_str(),
-                    tenant.site_id.as_str(),
-                    key.as_str()
-                ],
-                row_to_issue,
-            )
-            .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_issue_by_key(conn, tenant, key))
     }
 
     /// The cached issues among `keys`, matched without regard to case as
-    /// [`Self::blocking_get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
+    /// [`Self::get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
     /// the issues are in no particular order.
     pub async fn get_issues_by_keys(
         &self,
@@ -1215,7 +1204,35 @@ impl SqliteStorage {
     /// Replaces the cached comments for an issue when a full comment scan completes,
     /// ensuring deleted server comments are evicted from both `comments` and `search_fts`.
     /// Under `MetadataOnly` nothing is stored, but comments cached under a fuller policy
-    /// are still evicted.
+    /// are still evicted. Under `Disabled` nothing is written.
+    pub async fn replace_issue_comments(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        issue_id: IssueId,
+        issue_key: IssueKey,
+        project_key: ProjectKey,
+        comments: Vec<Comment>,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        self.write(move |tx| {
+            write_issue_comments(
+                tx,
+                &tenant,
+                policy,
+                &issue_id,
+                &issue_key,
+                &project_key,
+                &comments,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::replace_issue_comments`], blocking the calling thread, for callers that have
+    /// not moved to the async entry points yet (ADR-011).
     pub fn blocking_replace_issue_comments(
         &self,
         tenant: &TenantKey,
@@ -1228,43 +1245,41 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        let stores_comments = policy == CachePolicy::FullSelectedProjects;
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        // Remove stale comment search docs first
-        delete_comment_search_docs_for_issue_tx(&tx, tenant, issue_id.as_str())?;
-        tx.execute(
-            "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                issue_id.as_str()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        if stores_comments {
-            for c in comments {
-                upsert_comment_tx(&tx, tenant, issue_key, project_key, c)?;
-            }
-        }
-
-        tx.execute(
-            "UPDATE issues SET comment_count = ?1 WHERE account_id = ?2 AND site_id = ?3 AND issue_id = ?4",
-            params![
-                comments.len() as i64,
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                issue_id.as_str()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-
+        write_issue_comments(
+            &tx,
+            tenant,
+            policy,
+            issue_id,
+            issue_key,
+            project_key,
+            comments,
+        )?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         Ok(())
     }
 
+    /// Caches `comment`, which Jira has confirmed, with its search entry, in one transaction.
+    /// Under `MetadataOnly` it stores nothing, and removes any copy cached under a fuller
+    /// policy. Under `Disabled` nothing is written.
+    pub async fn upsert_comment(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        issue_key: IssueKey,
+        project_key: ProjectKey,
+        comment: Comment,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        self.write(move |tx| write_comment(tx, &tenant, policy, &issue_key, &project_key, &comment))
+            .await
+    }
+
+    /// [`Self::upsert_comment`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_upsert_comment(
         &self,
         tenant: &TenantKey,
@@ -1278,88 +1293,29 @@ impl SqliteStorage {
         }
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        if policy == CachePolicy::FullSelectedProjects {
-            upsert_comment_tx(&tx, tenant, issue_key, project_key, comment)?;
-        } else {
-            // MetadataOnly stores no comments; evict any copy cached under a fuller policy.
-            delete_search_doc_tx(
-                &tx,
-                tenant,
-                comment.issue_id.as_str(),
-                SearchFieldKind::Comment,
-                comment.id.as_str(),
-            )?;
-            tx.execute(
-                "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND comment_id = ?3",
-                params![
-                    tenant.account_id.as_str(),
-                    tenant.site_id.as_str(),
-                    comment.id.as_str()
-                ],
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-        }
+        write_comment(&tx, tenant, policy, issue_key, project_key, comment)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         Ok(())
     }
 
+    /// The comments cached for the tenant's issue `issue_id`, oldest first.
+    pub async fn list_comments(
+        &self,
+        tenant: TenantKey,
+        issue_id: IssueId,
+    ) -> Result<Vec<Comment>, JiraError> {
+        self.read(move |conn| read_comments(conn, &tenant, &issue_id))
+            .await
+    }
+
+    /// [`Self::list_comments`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_list_comments(
         &self,
         tenant: &TenantKey,
         issue_id: &IssueId,
     ) -> Result<Vec<Comment>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT comment_id, issue_id, author_json, body_adf_json, created_at, updated_at, fetched_at
-                     FROM comments
-                     WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3
-                     ORDER BY created_at ASC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        tenant.account_id.as_str(),
-                        tenant.site_id.as_str(),
-                        issue_id.as_str()
-                    ],
-                    |row| {
-                        let author_json: String = row.get(2)?;
-                        let body_json: String = row.get(3)?;
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            author_json,
-                            body_json,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, String>(5)?,
-                            row.get::<_, String>(6)?,
-                        ))
-                    },
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let mut out = Vec::new();
-            for r in rows {
-                let (id, iid, author_json, body_json, created, updated, fetched) =
-                    r.map_err(|e| JiraError::Storage(e.to_string()))?;
-                let author: UserRef = serde_json::from_str(&author_json)
-                    .map_err(|e| JiraError::Storage(e.to_string()))?;
-                let body_adf: serde_json::Value =
-                    serde_json::from_str(&body_json).map_err(|e| JiraError::Storage(e.to_string()))?;
-                out.push(Comment {
-                    id: CommentId::new(id),
-                    issue_id: IssueId::new(iid),
-                    author,
-                    body_adf,
-                    created_at: parse_rfc3339(&created)?,
-                    updated_at: parse_rfc3339(&updated)?,
-                    fetched_at: parse_rfc3339(&fetched)?,
-                });
-            }
-            Ok(out)
-        })
+        self.with_reader(|conn| read_comments(conn, tenant, issue_id))
     }
 
     // -------------------------------------------------------------------------
@@ -1934,6 +1890,25 @@ impl SqliteStorage {
         remove_saved_view(&*self.lock_conn()?, tenant, id)
     }
 
+    /// Keeps `draft`, replacing the tenant's draft with the same id. Under `Disabled` nothing
+    /// is kept.
+    ///
+    /// Like any queued write, it runs even if the caller goes once it is queued, so a draft is
+    /// not lost when the view that saved it is closed.
+    pub async fn save_draft(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        draft: Draft,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        self.write(move |tx| write_draft(tx, &tenant, &draft)).await
+    }
+
+    /// [`Self::save_draft`], blocking the calling thread, for callers that have not moved to
+    /// the async entry points yet (ADR-011).
     pub fn blocking_save_draft(
         &self,
         tenant: &TenantKey,
@@ -1943,92 +1918,47 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        let conn = self.lock_conn()?;
-        let kind = match draft.kind {
-            DraftKind::IssueEdit => "issue_edit",
-            DraftKind::Comment => "comment",
-            DraftKind::NewIssue => "new_issue",
-        };
-        conn.execute(
-            "INSERT INTO drafts
-             (account_id, site_id, draft_id, issue_id, issue_key, kind, payload_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(account_id, site_id, draft_id) DO UPDATE SET
-               payload_json = excluded.payload_json,
-               updated_at = excluded.updated_at",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                draft.id.as_str(),
-                draft.issue_id.as_str(),
-                draft.issue_key.as_str(),
-                kind,
-                &draft.payload_json,
-                draft.updated_at.to_rfc3339(),
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_draft(&*self.lock_conn()?, tenant, draft)
     }
 
+    /// The tenant's drafts kept for `issue_id`.
+    pub async fn list_drafts_for_issue(
+        &self,
+        tenant: TenantKey,
+        issue_id: IssueId,
+    ) -> Result<Vec<Draft>, JiraError> {
+        self.read(move |conn| read_drafts_for_issue(conn, &tenant, &issue_id))
+            .await
+    }
+
+    /// [`Self::list_drafts_for_issue`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_list_drafts_for_issue(
         &self,
         tenant: &TenantKey,
         issue_id: &IssueId,
     ) -> Result<Vec<Draft>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT draft_id, issue_id, issue_key, kind, payload_json, updated_at
-                     FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        tenant.account_id.as_str(),
-                        tenant.site_id.as_str(),
-                        issue_id.as_str()
-                    ],
-                    |row| {
-                        let kind_str: String = row.get(3)?;
-                        let kind = match kind_str.as_str() {
-                            "comment" => DraftKind::Comment,
-                            "new_issue" => DraftKind::NewIssue,
-                            _ => DraftKind::IssueEdit,
-                        };
-                        Ok(Draft {
-                            id: DraftId::new(row.get::<_, String>(0)?),
-                            issue_id: IssueId::new(row.get::<_, String>(1)?),
-                            issue_key: IssueKey::new(row.get::<_, String>(2)?),
-                            kind,
-                            payload_json: row.get(4)?,
-                            updated_at: time_at(row, 5)?,
-                        })
-                    },
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_drafts_for_issue(conn, tenant, issue_id))
     }
 
+    /// Removes the tenant's draft `draft_id`, if there is one.
+    pub async fn delete_draft(
+        &self,
+        tenant: TenantKey,
+        draft_id: DraftId,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| remove_draft(tx, &tenant, &draft_id))
+            .await
+    }
+
+    /// [`Self::delete_draft`], blocking the calling thread, for callers that have not moved to
+    /// the async entry points yet (ADR-011).
     pub fn blocking_delete_draft(
         &self,
         tenant: &TenantKey,
         draft_id: &DraftId,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND draft_id = ?3",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                draft_id.as_str()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        remove_draft(&*self.lock_conn()?, tenant, draft_id)
     }
 
     /// Stores the tenant's workspace preferences, replacing any stored before.
@@ -2220,6 +2150,23 @@ impl SqliteStorage {
         })
     }
 
+    /// Records that the tenant opened `issue` now, so it heads the recent issues
+    /// ([`Self::list_recent_issues`]). Under `Disabled` nothing is recorded.
+    pub async fn record_recent_issue(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        issue: Issue,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        self.write(move |tx| write_recent_issue(tx, &tenant, &issue))
+            .await
+    }
+
+    /// [`Self::record_recent_issue`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_record_recent_issue(
         &self,
         tenant: &TenantKey,
@@ -2229,27 +2176,7 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO recent_issues (account_id, site_id, issue_id, issue_key, summary, project_key, viewed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
-               issue_key = excluded.issue_key,
-               summary = excluded.summary,
-               project_key = excluded.project_key,
-               viewed_at = excluded.viewed_at",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                issue.id.as_str(),
-                issue.key.as_str(),
-                &issue.summary,
-                issue.project_key.as_str(),
-                Utc::now().to_rfc3339(),
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_recent_issue(&*self.lock_conn()?, tenant, issue)
     }
 
     /// The tenant's most recently opened issues, the latest first, at most `limit`.
@@ -2933,6 +2860,288 @@ fn remove_saved_view(
             tenant.account_id.as_str(),
             tenant.site_id.as_str(),
             id.as_str()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+/// The tenant's cached issue `key`, matched without regard to case.
+fn read_issue_by_key(
+    conn: &Connection,
+    tenant: &TenantKey,
+    key: &IssueKey,
+) -> Result<Option<Issue>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                    description_adf_json, status_id, status_name, status_category,
+                    issue_type_json, priority_json, assignee_json, reporter_json,
+                    labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                    custom_fields_json, links_json, comment_count, capabilities_json,
+                    fix_versions_json
+             FROM issues
+             WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) = UPPER(?3)",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    stmt.query_row(
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            key.as_str()
+        ],
+        row_to_issue,
+    )
+    .optional()
+    .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Replaces the comments cached for an issue with `comments`, with their search entries,
+/// as [`SqliteStorage::replace_issue_comments`] describes.
+fn write_issue_comments(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+    issue_id: &IssueId,
+    issue_key: &IssueKey,
+    project_key: &ProjectKey,
+    comments: &[Comment],
+) -> Result<(), JiraError> {
+    let stores_comments = policy == CachePolicy::FullSelectedProjects;
+    // Remove stale comment search docs first
+    delete_comment_search_docs_for_issue_tx(tx, tenant, issue_id.as_str())?;
+    tx.execute(
+        "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue_id.as_str()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    if stores_comments {
+        for c in comments {
+            upsert_comment_tx(tx, tenant, issue_key, project_key, c)?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE issues SET comment_count = ?1 WHERE account_id = ?2 AND site_id = ?3 AND issue_id = ?4",
+        params![
+            comments.len() as i64,
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue_id.as_str()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    Ok(())
+}
+
+/// Caches `comment` with its search entry under `FullSelectedProjects`. Under
+/// `MetadataOnly` it stores nothing, and removes any copy cached under a fuller policy.
+fn write_comment(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+    issue_key: &IssueKey,
+    project_key: &ProjectKey,
+    comment: &Comment,
+) -> Result<(), JiraError> {
+    if policy == CachePolicy::FullSelectedProjects {
+        upsert_comment_tx(tx, tenant, issue_key, project_key, comment)?;
+    } else {
+        // MetadataOnly stores no comments; evict any copy cached under a fuller policy.
+        delete_search_doc_tx(
+            tx,
+            tenant,
+            comment.issue_id.as_str(),
+            SearchFieldKind::Comment,
+            comment.id.as_str(),
+        )?;
+        tx.execute(
+            "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2 AND comment_id = ?3",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                comment.id.as_str()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The comments cached for the tenant's issue `issue_id`, oldest first.
+fn read_comments(
+    conn: &Connection,
+    tenant: &TenantKey,
+    issue_id: &IssueId,
+) -> Result<Vec<Comment>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT comment_id, issue_id, author_json, body_adf_json, created_at, updated_at, fetched_at
+             FROM comments
+             WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3
+             ORDER BY created_at ASC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id.as_str()
+            ],
+            |row| {
+                let author_json: String = row.get(2)?;
+                let body_json: String = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    author_json,
+                    body_json,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        let (id, iid, author_json, body_json, created, updated, fetched) =
+            r.map_err(|e| JiraError::Storage(e.to_string()))?;
+        let author: UserRef =
+            serde_json::from_str(&author_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+        let body_adf: serde_json::Value =
+            serde_json::from_str(&body_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+        out.push(Comment {
+            id: CommentId::new(id),
+            issue_id: IssueId::new(iid),
+            author,
+            body_adf,
+            created_at: parse_rfc3339(&created)?,
+            updated_at: parse_rfc3339(&updated)?,
+            fetched_at: parse_rfc3339(&fetched)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Stores `draft`, replacing the tenant's draft with the same id.
+fn write_draft(conn: &Connection, tenant: &TenantKey, draft: &Draft) -> Result<(), JiraError> {
+    let kind = match draft.kind {
+        DraftKind::IssueEdit => "issue_edit",
+        DraftKind::Comment => "comment",
+        DraftKind::NewIssue => "new_issue",
+    };
+    conn.execute(
+        "INSERT INTO drafts
+         (account_id, site_id, draft_id, issue_id, issue_key, kind, payload_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(account_id, site_id, draft_id) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            draft.id.as_str(),
+            draft.issue_id.as_str(),
+            draft.issue_key.as_str(),
+            kind,
+            &draft.payload_json,
+            draft.updated_at.to_rfc3339(),
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+/// The tenant's drafts kept for `issue_id`.
+fn read_drafts_for_issue(
+    conn: &Connection,
+    tenant: &TenantKey,
+    issue_id: &IssueId,
+) -> Result<Vec<Draft>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT draft_id, issue_id, issue_key, kind, payload_json, updated_at
+             FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                issue_id.as_str()
+            ],
+            |row| {
+                let kind_str: String = row.get(3)?;
+                let kind = match kind_str.as_str() {
+                    "comment" => DraftKind::Comment,
+                    "new_issue" => DraftKind::NewIssue,
+                    _ => DraftKind::IssueEdit,
+                };
+                Ok(Draft {
+                    id: DraftId::new(row.get::<_, String>(0)?),
+                    issue_id: IssueId::new(row.get::<_, String>(1)?),
+                    issue_key: IssueKey::new(row.get::<_, String>(2)?),
+                    kind,
+                    payload_json: row.get(4)?,
+                    updated_at: time_at(row, 5)?,
+                })
+            },
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Removes the tenant's draft `draft_id`, if there is one.
+fn remove_draft(
+    conn: &Connection,
+    tenant: &TenantKey,
+    draft_id: &DraftId,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "DELETE FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND draft_id = ?3",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            draft_id.as_str()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+/// Records that the tenant opened `issue` now, as its most recent issue.
+fn write_recent_issue(
+    conn: &Connection,
+    tenant: &TenantKey,
+    issue: &Issue,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "INSERT INTO recent_issues (account_id, site_id, issue_id, issue_key, summary, project_key, viewed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
+           issue_key = excluded.issue_key,
+           summary = excluded.summary,
+           project_key = excluded.project_key,
+           viewed_at = excluded.viewed_at",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue.id.as_str(),
+            issue.key.as_str(),
+            &issue.summary,
+            issue.project_key.as_str(),
+            Utc::now().to_rfc3339(),
         ],
     )
     .map_err(|e| JiraError::Storage(e.to_string()))?;
