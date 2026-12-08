@@ -55,6 +55,8 @@ actions!(
         OpenSelectedNotification,
         ToggleNotificationRead,
         MarkAllNotificationsRead,
+        NewIssue,
+        SubmitNewIssue,
     ]
 );
 
@@ -261,6 +263,18 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(OpenNotifications),
             "Workspace",
             "Notifications: what others changed on your issues",
+        ),
+        binding(
+            "secondary-n",
+            Box::new(NewIssue),
+            "Workspace",
+            "New issue in the current project",
+        ),
+        binding(
+            "secondary-enter",
+            Box::new(SubmitNewIssue),
+            "NewIssue",
+            "Create the new issue",
         ),
         binding(
             "down",
@@ -607,6 +621,28 @@ mod tests {
                 ("up", "Notifications"),
                 ("enter", "Notifications"),
                 ("r", "Notifications"),
+            ]
+        );
+    }
+
+    /// New issue opens from anywhere in the workspace, and the form submits with the same
+    /// keys as a comment, but only while the form has focus (#107).
+    #[test]
+    fn new_issue_keys_are_bound() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [&NewIssue as &dyn Action, &SubmitNewIssue]
+                    .iter()
+                    .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("secondary-n", "Workspace"),
+                ("secondary-enter", "NewIssue")
             ]
         );
     }

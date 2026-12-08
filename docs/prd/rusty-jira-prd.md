@@ -411,6 +411,7 @@ MVP acceptance: a user can authenticate to the approved Jira site, browse projec
 - [ADR-010 · Single running instance per data directory](../adr/ADR-010-single-running-instance.md)
 - [ADR-011 · Storage writer, read pool and blocking calls](../adr/ADR-011-storage-writer-read-pool-and-blocking-calls.md)
 - [ADR-012 · Notifications by polling Jira](../adr/ADR-012-notifications-by-polling.md)
+- [ADR-013 · Creating issues](../adr/ADR-013-creating-issues.md)
 
 ## 18. Research references
 

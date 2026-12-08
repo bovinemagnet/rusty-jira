@@ -67,7 +67,7 @@ pub fn plan_transition(transition: &Transition) -> TransitionPlan {
 /// The input for `field`, or `None` when the prompt cannot set it without guessing: no
 /// allowed value with an id, or a type other than single-line text. Multi-line text is
 /// excluded because REST v3 needs it as ADF.
-fn prompt_input(field: &FieldMeta) -> Option<FieldInput> {
+pub(crate) fn prompt_input(field: &FieldMeta) -> Option<FieldInput> {
     if !field.allowed_options.is_empty() {
         return Some(FieldInput::Choice {
             options: field.allowed_options.clone(),
@@ -101,20 +101,9 @@ pub fn transition_fields(
     let mut payload = BTreeMap::new();
     let mut missing = Vec::new();
     for field in fields {
-        let entered = values
+        let value = values
             .get(&field.key)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty());
-        let value = match (&field.input, entered) {
-            (FieldInput::Choice { options, list }, Some(id))
-                if options.iter().any(|o| o.id == id) =>
-            {
-                let chosen = json!({ "id": id });
-                Some(if *list { json!([chosen]) } else { chosen })
-            }
-            (FieldInput::Text, Some(text)) => Some(json!(text)),
-            _ => None,
-        };
+            .and_then(|entered| field_value(field, entered));
         match value {
             Some(value) => {
                 payload.insert(field.key.clone(), value);
@@ -129,6 +118,23 @@ pub fn transition_fields(
             "Fill in {} to make this transition.",
             missing.join(", ")
         ))
+    }
+}
+
+/// The value sent for `field` when `entered` was entered for it: an allowed value's id, or
+/// typed text. `None` when nothing was entered, or a choice is not one of the allowed values.
+pub(crate) fn field_value(field: &PromptField, entered: &str) -> Option<Value> {
+    let entered = entered.trim();
+    if entered.is_empty() {
+        return None;
+    }
+    match &field.input {
+        FieldInput::Choice { options, list } if options.iter().any(|o| o.id == entered) => {
+            let chosen = json!({ "id": entered });
+            Some(if *list { json!([chosen]) } else { chosen })
+        }
+        FieldInput::Choice { .. } => None,
+        FieldInput::Text => Some(json!(entered)),
     }
 }
 

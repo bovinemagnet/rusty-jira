@@ -2642,6 +2642,28 @@ fn drafts_upsert_by_id_and_preserve_kind() {
     );
 }
 
+/// A new issue's draft keeps its kind when read back (#107).
+#[test]
+fn a_new_issue_draft_keeps_its_kind() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    let draft = Draft {
+        id: DraftId::new("new-issue:ARCH"),
+        issue_id: IssueId::new("new-issue:ARCH"),
+        issue_key: IssueKey::new("ARCH"),
+        kind: DraftKind::NewIssue,
+        payload_json: "{}".into(),
+        updated_at: ts("2026-02-01T00:00:00Z"),
+    };
+    storage.save_draft(&t, FULL, &draft).expect("save");
+    assert_eq!(
+        storage
+            .list_drafts_for_issue(&t, &draft.issue_id)
+            .expect("list"),
+        vec![draft]
+    );
+}
+
 #[test]
 fn recent_issues_and_favourites_do_not_duplicate() {
     let storage = SqliteStorage::open_in_memory().expect("open");

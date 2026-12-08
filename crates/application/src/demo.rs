@@ -1612,6 +1612,24 @@ impl JiraGateway for DemoJiraGateway {
     }
 
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError> {
+        let issue_type = match &request.issue_type_id {
+            Some(id) => demo_issue_types()
+                .into_iter()
+                .find(|t| &t.id == id)
+                .ok_or_else(|| JiraError::Validation {
+                    message: "Unknown issue type".into(),
+                    field_errors: BTreeMap::from([(
+                        "issuetype".to_owned(),
+                        "Not an issue type of this project".to_owned(),
+                    )]),
+                })?,
+            None => IssueType {
+                id: request.issue_type_name.to_lowercase(),
+                hierarchy_level: Some(demo_hierarchy_level(&request.issue_type_name, false)),
+                name: request.issue_type_name.clone(),
+                subtask: false,
+            },
+        };
         let mut g = self
             .state
             .write()
@@ -1638,12 +1656,7 @@ impl JiraGateway for DemoJiraGateway {
                 name: "To Do".into(),
                 category: StatusCategory::ToDo,
             },
-            issue_type: IssueType {
-                id: "10002".into(),
-                hierarchy_level: Some(demo_hierarchy_level(&request.issue_type_name, false)),
-                name: request.issue_type_name,
-                subtask: false,
-            },
+            issue_type,
             priority: request.priority_name.map(|n| Priority {
                 id: n.to_lowercase(),
                 name: n,
@@ -1672,6 +1685,94 @@ impl JiraGateway for DemoJiraGateway {
         g.issues.insert(0, issue.clone());
         Ok(issue)
     }
+
+    async fn create_issue_types(
+        &self,
+        project: &ProjectKey,
+    ) -> Result<Vec<CreateIssueType>, JiraError> {
+        self.require_project(project)?;
+        Ok(demo_issue_types()
+            .into_iter()
+            .map(|t| CreateIssueType {
+                id: t.id,
+                name: t.name,
+                subtask: t.subtask,
+                hierarchy_level: t.hierarchy_level,
+            })
+            .collect())
+    }
+
+    async fn create_fields(
+        &self,
+        project: &ProjectKey,
+        issue_type_id: &str,
+    ) -> Result<Vec<FieldMeta>, JiraError> {
+        self.require_project(project)?;
+        if !demo_issue_types().iter().any(|t| t.id == issue_type_id) {
+            return Err(JiraError::NotFound(format!("issue type {issue_type_id}")));
+        }
+        let field = |key: &str, name: &str, required: bool, schema_type: &str| FieldMeta {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            required,
+            schema_type: Some(schema_type.to_owned()),
+            allowed_values: Vec::new(),
+            allowed_options: Vec::new(),
+            schema_system: Some(key.to_owned()),
+            schema_custom: None,
+        };
+        let mut priority = field("priority", "Priority", issue_type_id == "bug", "priority");
+        priority.allowed_values = ["Highest", "High", "Medium", "Low", "Lowest"]
+            .map(String::from)
+            .to_vec();
+        Ok(vec![
+            field("project", "Project", true, "project"),
+            field("issuetype", "Issue type", true, "issuetype"),
+            field("summary", "Summary", true, "string"),
+            field("description", "Description", false, "string"),
+            priority,
+            field("labels", "Labels", false, "array"),
+        ])
+    }
+
+    async fn can_create_issues(&self, project: &ProjectKey) -> Result<bool, JiraError> {
+        self.require_project(project)?;
+        Ok(true)
+    }
+}
+
+impl DemoJiraGateway {
+    /// Refuses a project the demo does not have, as Jira answers 404.
+    fn require_project(&self, project: &ProjectKey) -> Result<(), JiraError> {
+        let g = self
+            .state
+            .read()
+            .map_err(|_| JiraError::Internal("demo lock".into()))?;
+        if g.projects.iter().any(|p| &p.key == project) {
+            Ok(())
+        } else {
+            Err(JiraError::NotFound(project.as_str().to_owned()))
+        }
+    }
+}
+
+/// The issue types the demo's projects offer, with the ids and levels its seeded issues use.
+fn demo_issue_types() -> Vec<IssueType> {
+    [
+        ("Epic", false),
+        ("Story", false),
+        ("Task", false),
+        ("Bug", false),
+        ("Sub-task", true),
+    ]
+    .into_iter()
+    .map(|(name, subtask)| IssueType {
+        id: name.to_lowercase(),
+        name: name.to_owned(),
+        subtask,
+        hierarchy_level: Some(demo_hierarchy_level(name, subtask)),
+    })
+    .collect()
 }
 
 /// The hierarchy level Jira gives the demo's issue types: 1 for epics, -1 for sub-tasks and
@@ -1937,6 +2038,7 @@ mod tests {
             .create_issue(CreateIssueRequest {
                 project_key: ProjectKey::new("ARCH"),
                 issue_type_name: "Epic".into(),
+                issue_type_id: None,
                 summary: "Synthetic epic".into(),
                 description_adf: None,
                 priority_name: None,
@@ -2204,12 +2306,99 @@ mod tests {
         assert!(ok.valid && ok.errors.is_empty());
     }
 
+    /// The demo's create metadata offers its seeded issue types, with their ids and levels, and
+    /// each type's fields: a bug needs a priority as well as a summary (#107).
+    #[tokio::test]
+    async fn create_metadata_offers_the_seeded_types_and_their_fields() {
+        let gw = DemoJiraGateway::seeded();
+        let arch = ProjectKey::new("ARCH");
+        let types = gw.create_issue_types(&arch).await.expect("types");
+        let summary: Vec<_> = types
+            .iter()
+            .map(|t| (t.id.as_str(), t.name.as_str(), t.subtask, t.hierarchy_level))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("epic", "Epic", false, Some(1)),
+                ("story", "Story", false, Some(0)),
+                ("task", "Task", false, Some(0)),
+                ("bug", "Bug", false, Some(0)),
+                ("sub-task", "Sub-task", true, Some(-1)),
+            ]
+        );
+        assert!(matches!(
+            gw.create_issue_types(&ProjectKey::new("NOPE")).await,
+            Err(JiraError::NotFound(_))
+        ));
+
+        let required = |fields: Vec<FieldMeta>| {
+            fields
+                .into_iter()
+                .filter(|f| f.required)
+                .map(|f| f.key)
+                .collect::<Vec<_>>()
+        };
+        let bug = gw.create_fields(&arch, "bug").await.expect("bug fields");
+        assert!(
+            bug.iter()
+                .any(|f| f.key == "priority" && f.allowed_values.len() == 5)
+        );
+        assert_eq!(
+            required(bug),
+            ["project", "issuetype", "summary", "priority"]
+        );
+        let story = gw
+            .create_fields(&arch, "story")
+            .await
+            .expect("story fields");
+        assert_eq!(required(story), ["project", "issuetype", "summary"]);
+        assert!(matches!(
+            gw.create_fields(&arch, "nope").await,
+            Err(JiraError::NotFound(_))
+        ));
+        assert!(gw.can_create_issues(&arch).await.expect("permission"));
+    }
+
+    /// A new issue named by type id takes that type, with its level; an unknown id is refused.
+    #[tokio::test]
+    async fn create_issue_takes_the_type_named_by_id() {
+        let gw = DemoJiraGateway::seeded();
+        let request = |id: &str| CreateIssueRequest {
+            project_key: ProjectKey::new("ARCH"),
+            issue_type_name: "ignored".into(),
+            issue_type_id: Some(id.into()),
+            summary: "Synthetic sub-task".into(),
+            description_adf: None,
+            priority_name: None,
+            labels: Vec::new(),
+            fields: BTreeMap::new(),
+        };
+        let created = gw.create_issue(request("sub-task")).await.expect("created");
+        assert_eq!(
+            created.issue_type,
+            IssueType {
+                id: "sub-task".into(),
+                name: "Sub-task".into(),
+                subtask: true,
+                hierarchy_level: Some(-1),
+            }
+        );
+        let Err(JiraError::Validation { field_errors, .. }) =
+            gw.create_issue(request("nope")).await
+        else {
+            panic!("an unknown type is refused");
+        };
+        assert!(field_errors.contains_key("issuetype"));
+    }
+
     #[tokio::test]
     async fn create_issue_requires_known_project_and_is_retrievable() {
         let gw = DemoJiraGateway::seeded();
         let request = |project: &str| CreateIssueRequest {
             project_key: ProjectKey::new(project),
             issue_type_name: "Bug".into(),
+            issue_type_id: None,
             summary: "Synthetic bug".into(),
             description_adf: None,
             priority_name: Some("High".into()),

@@ -81,6 +81,11 @@ pub enum JiraError {
     #[error("{issue_key} belongs to a Jira site that is no longer active")]
     WrongSite { issue_key: String },
 
+    /// A new issue started on a site, or in a session, that is no longer the active one. It is
+    /// refused before anything is sent, as [`Self::WrongSite`] is for an existing issue.
+    #[error("the new {project_key} issue was started on a Jira site that is no longer active")]
+    WrongSiteForNewIssue { project_key: String },
+
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -152,6 +157,9 @@ impl JiraError {
             Self::Cancelled => "Request cancelled.".to_owned(),
             Self::WrongSite { issue_key } => format!(
                 "{issue_key} was loaded from a Jira site you are no longer signed in to, so nothing was sent. Open it again from the current site."
+            ),
+            Self::WrongSiteForNewIssue { project_key } => format!(
+                "The new {project_key} issue was started on a Jira site you are no longer signed in to, so nothing was sent. Start it again on the current site."
             ),
             Self::Internal(msg) => format!("Unexpected error: {msg}"),
         }

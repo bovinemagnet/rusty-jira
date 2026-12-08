@@ -310,6 +310,75 @@ impl FieldMetaDto {
     }
 }
 
+/// A page of `GET /issue/createmeta/{project}/issuetypes`. Jira names the list `issueTypes`
+/// or `createMetaIssueType`, so both are read.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMetaTypesPageDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub issue_types: Vec<CreateMetaTypeDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub create_meta_issue_type: Vec<CreateMetaTypeDto>,
+    pub total: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMetaTypeDto {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub subtask: bool,
+    pub hierarchy_level: Option<i32>,
+}
+
+impl CreateMetaTypeDto {
+    /// The domain type, or `None` when Jira gave no id to create it by.
+    pub fn into_domain(self) -> Option<CreateIssueType> {
+        let id = self.id?;
+        Some(CreateIssueType {
+            name: self.name.unwrap_or_else(|| id.clone()),
+            id,
+            subtask: self.subtask,
+            hierarchy_level: self.hierarchy_level,
+        })
+    }
+}
+
+/// A page of `GET /issue/createmeta/{project}/issuetypes/{id}`. Jira names the list `fields`
+/// or `results`, so both are read.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMetaFieldsPageDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub fields: Vec<CreateMetaFieldDto>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub results: Vec<CreateMetaFieldDto>,
+    pub total: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMetaFieldDto {
+    pub field_id: Option<String>,
+    pub key: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub has_default_value: bool,
+    #[serde(flatten)]
+    pub meta: FieldMetaDto,
+}
+
+impl CreateMetaFieldDto {
+    /// The domain field, or `None` without an id. A required field Jira fills by default
+    /// need not be filled in, so it is not reported as required.
+    pub fn into_domain(self) -> Option<FieldMeta> {
+        let key = self.field_id.or(self.key)?;
+        let mut field = self.meta.into_domain(key);
+        field.required &= !self.has_default_value;
+        Some(field)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommentsPageDto {

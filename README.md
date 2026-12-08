@@ -43,6 +43,7 @@ Rusty Jira keeps a SQLite cache, `cache.db`, in a `rusty-jira` folder in the pla
 - **The cache is not encrypted yet** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)).
 - The default cache policy is `MetadataOnly`: projects and issue details such as summary, status and assignee, without descriptions, comments or custom fields. Choosing `FullSelectedProjects` in Settings stores descriptions, comments and their search index on disk unencrypted. Sites that already had a policy keep it.
 - On Linux and macOS the folder is readable only by your user account (`0700`) and the database files only by you (`0600`).
+- New issue drafts are kept there too, one per project, until Jira confirms the issue; none are kept under `Disabled`.
 - Notifications are kept in the same database for each site and account: the issue key and summary, what changed, who changed it and when, never comment or description text. With the cache policy `Disabled` they are kept in memory only.
 - Deleted content is overwritten (`secure_delete`), and temporary tables stay in memory. Signing out, or lowering the cache policy, also rebuilds the database file and empties its write-ahead log, so purged content does not stay on disk.
 
@@ -95,6 +96,7 @@ git push origin vX.Y.Z
 |---|---|
 | `Ctrl/Cmd+K` | Global quick lookup |
 | `Ctrl/Cmd+Shift+F` | Content search (SQLite FTS5 & Live JQL) |
+| `Ctrl/Cmd+N` | New issue in the project on screen (also File › New issue…, or right-click a project in the sidebar); `Ctrl/Cmd+Enter` creates it |
 | `Ctrl/Cmd+Shift+N` | Notifications; in the panel, `Up` / `Down` move, `Enter` opens the issue and `R` marks it read or unread |
 | `Ctrl/Cmd+F` | Filter loaded ticket list |
 | `Up` / `Down` / `Enter` | Navigate & open focused issue |
@@ -127,6 +129,12 @@ Settings › Layout changes how the panes behave:
 - **Sidebar width:** *Same on every screen* (the default) or *Per screen*, where Issues, Releases and Hierarchy each keep their own sidebar width. Switching back to one width keeps the width on screen.
 - **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
 - **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
+
+### New issues
+
+Right-click a project in the sidebar and choose **New issue…**, or press `Ctrl/Cmd+N` for the project on screen. The form offers the project's issue types except sub-tasks, and asks for the summary and description, plus the priority and labels when the type has them. It also asks for any other required field it can set; a required field it cannot set yet, such as a user picker, is named instead. Missing fields, and Jira's own field errors, are shown against the fields. The new issue opens in a tab.
+
+`Esc` closes the form and keeps what you typed as that project's draft, which the form shows next time. Offline, or without permission to create issues in the project, the form says why nothing can be created. If Jira does not answer whether it created the issue, Rusty Jira does not send it again: it looks for the issue among your recent ones in the project, and if it is not there yet, says so and keeps the draft. See [ADR-013](docs/adr/ADR-013-creating-issues.md).
 
 ### Notifications
 

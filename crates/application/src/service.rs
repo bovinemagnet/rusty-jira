@@ -19,6 +19,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+mod new_issues;
 mod notification_checks;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
@@ -1505,18 +1506,6 @@ impl WorkspaceService {
         {
             warn!(issue_key = %issue.key, "could not cache comment after Jira accepted it");
         }
-        Ok(created)
-    }
-
-    pub async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError> {
-        let (tenant, policy, offline, _, gateway) = self.session_parts().await;
-        if offline {
-            return Err(JiraError::Offline {
-                operation: "create issue".into(),
-            });
-        }
-        let created = gateway.create_issue(request).await?;
-        self.cache_confirmed_issue(&tenant, policy, &created);
         Ok(created)
     }
 
@@ -4032,15 +4021,20 @@ mod tests {
             Err(JiraError::Offline { .. })
         ));
         assert!(matches!(
-            svc.create_issue(CreateIssueRequest {
-                project_key: ProjectKey::new("ARCH"),
-                issue_type_name: "Task".into(),
-                summary: "Offline".into(),
-                description_adf: None,
-                priority_name: None,
-                labels: Vec::new(),
-                fields: Default::default(),
-            })
+            svc.create_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                CreateIssueRequest {
+                    project_key: ProjectKey::new("ARCH"),
+                    issue_type_name: "Task".into(),
+                    issue_type_id: None,
+                    summary: "Offline".into(),
+                    description_adf: None,
+                    priority_name: None,
+                    labels: Vec::new(),
+                    fields: Default::default(),
+                }
+            )
             .await,
             Err(JiraError::Offline { .. })
         ));
@@ -7266,19 +7260,282 @@ mod tests {
         .await;
 
         let created = svc
-            .create_issue(CreateIssueRequest {
-                project_key: ProjectKey::new("ARCH"),
-                issue_type_name: "Task".into(),
-                summary: "Live ticket".into(),
-                description_adf: None,
-                priority_name: None,
-                labels: Vec::new(),
-                fields: Default::default(),
-            })
+            .create_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                CreateIssueRequest {
+                    project_key: ProjectKey::new("ARCH"),
+                    issue_type_name: "Task".into(),
+                    issue_type_id: None,
+                    summary: "Live ticket".into(),
+                    description_adf: None,
+                    priority_name: None,
+                    labels: Vec::new(),
+                    fields: Default::default(),
+                },
+            )
             .await
             .expect("Jira created the issue");
         assert_eq!(created.key.as_str(), LIVE_KEY);
         server.verify().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Creating issues (#107)
+    // ---------------------------------------------------------------------
+
+    fn new_issue(project: &str, type_id: &str, summary: &str) -> CreateIssueRequest {
+        CreateIssueRequest {
+            project_key: ProjectKey::new(project),
+            issue_type_name: String::new(),
+            issue_type_id: Some(type_id.into()),
+            summary: summary.into(),
+            description_adf: None,
+            priority_name: None,
+            labels: Vec::new(),
+            fields: Default::default(),
+        }
+    }
+
+    async fn site_id(svc: &WorkspaceService) -> SiteId {
+        svc.connection_snapshot().await.site.site_id
+    }
+
+    /// A new issue is checked against its type's create screen before anything is sent: a
+    /// required field left empty or a field the type does not offer is refused, by field.
+    #[tokio::test]
+    async fn a_new_issue_is_checked_against_its_types_fields() {
+        let (svc, _, _) = demo_service().await;
+        let site = site_id(&svc).await;
+        let mut bug = new_issue("ARCH", "bug", "Login fails");
+        let Err(JiraError::Validation { field_errors, .. }) = svc
+            .create_issue(session(&svc).await, &site, bug.clone())
+            .await
+        else {
+            panic!("a bug needs a priority");
+        };
+        assert!(field_errors.contains_key("priority"), "{field_errors:?}");
+
+        bug.priority_name = Some("High".into());
+        let mut sneaky = bug.clone();
+        sneaky.fields.insert("customfield_99999".into(), json!("x"));
+        let Err(JiraError::Validation { field_errors, .. }) =
+            svc.create_issue(session(&svc).await, &site, sneaky).await
+        else {
+            panic!("a field the type does not offer is refused");
+        };
+        assert!(field_errors.contains_key("customfield_99999"));
+
+        let created = svc
+            .create_issue(session(&svc).await, &site, bug)
+            .await
+            .expect("created");
+        assert_eq!(created.issue_type.name, "Bug");
+        assert_eq!(created.summary, "Login fails");
+    }
+
+    /// Without a type id there is nothing to check `fields` against, so any are refused.
+    #[tokio::test]
+    async fn a_new_issue_without_a_type_id_sets_no_extra_fields() {
+        let (svc, _, _) = demo_service().await;
+        let mut request = new_issue("ARCH", "task", "Untyped");
+        request.issue_type_id = None;
+        request.issue_type_name = "Task".into();
+        request
+            .fields
+            .insert("customfield_10010".into(), json!("x"));
+        let result = svc
+            .create_issue(session(&svc).await, &site_id(&svc).await, request)
+            .await;
+        assert!(
+            matches!(&result, Err(JiraError::Validation { field_errors, .. }) if field_errors.contains_key("customfield_10010")),
+            "{result:?}"
+        );
+    }
+
+    /// A new issue started before the site changed is refused, and nothing reaches the new
+    /// site.
+    #[tokio::test]
+    async fn a_new_issue_from_an_earlier_session_is_refused() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _) = demo_service().await;
+        let demo_session = session(&svc).await;
+        let demo_site = site_id(&svc).await;
+        connect_to(&svc, &server).await;
+        let before = request_count(&server).await;
+
+        let result = svc
+            .create_issue(demo_session, &demo_site, new_issue("ARCH", "task", "Stray"))
+            .await;
+        assert!(
+            matches!(&result, Err(JiraError::WrongSiteForNewIssue { project_key }) if project_key == "ARCH"),
+            "{result:?}"
+        );
+        assert_eq!(request_count(&server).await, before, "nothing was sent");
+        let message = JiraError::WrongSiteForNewIssue {
+            project_key: "ARCH".into(),
+        }
+        .actionable_message();
+        assert!(message.contains("nothing was sent"), "{message}");
+    }
+
+    /// Offline, a new issue is not sent but kept as the project's draft, which can be read
+    /// back, replaced and discarded.
+    #[tokio::test]
+    async fn an_offline_new_issue_is_kept_as_a_draft() {
+        let (svc, _, _) = full_content_demo_service().await;
+        let site = site_id(&svc).await;
+        let arch = ProjectKey::new("ARCH");
+        assert_eq!(svc.new_issue_draft(&arch).await.expect("none yet"), None);
+        svc.set_offline(true).await;
+        let request = new_issue("ARCH", "story", "Typed on the train");
+        let result = svc
+            .create_issue(session(&svc).await, &site, request.clone())
+            .await;
+        assert!(
+            matches!(result, Err(JiraError::Offline { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            svc.new_issue_draft(&arch).await.expect("draft"),
+            Some(request.clone())
+        );
+        assert_eq!(
+            svc.new_issue_draft(&ProjectKey::new("PLAT"))
+                .await
+                .expect("other project"),
+            None,
+            "drafts are kept per project"
+        );
+
+        svc.set_offline(false).await;
+        svc.create_issue(session(&svc).await, &site, request)
+            .await
+            .expect("created once online");
+        assert_eq!(
+            svc.new_issue_draft(&arch).await.expect("read"),
+            None,
+            "a created issue's draft is removed"
+        );
+
+        let typed = new_issue("ARCH", "task", "Half typed");
+        svc.save_new_issue_draft(session(&svc).await, &site, &typed)
+            .await
+            .expect("save");
+        assert!(
+            svc.save_new_issue_draft(Generation(u64::MAX), &site, &typed)
+                .await
+                .is_err(),
+            "a draft from an earlier session is not kept"
+        );
+        assert_eq!(svc.new_issue_draft(&arch).await.expect("read"), Some(typed));
+        svc.discard_new_issue_draft(&arch).await.expect("discard");
+        assert_eq!(svc.new_issue_draft(&arch).await.expect("read"), None);
+    }
+
+    /// Answers `POST /issue` with a gateway timeout, which leaves it unknown whether Jira
+    /// created the issue, and `search` with `found` for the reconciling search, which asks for
+    /// the user's recent issues in the project.
+    async fn mount_ambiguous_create(server: &MockServer, found: Value) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(504))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_string_contains(
+                "creator = currentUser()",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [found],
+                "isLast": true
+            })))
+            .with_priority(1)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn reconciled_issue_json(summary: &str, type_id: &str) -> Value {
+        json!({
+            "id": "50777",
+            "key": "ARCH-777",
+            "fields": {
+                "summary": summary,
+                "project": { "id": "10001", "key": "ARCH" },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": type_id, "name": "Task", "subtask": false },
+                "labels": []
+            }
+        })
+    }
+
+    /// When Jira does not say whether it created the issue, the create is not sent again: a
+    /// search for the user's recent issues in the project finds the one it did create.
+    #[tokio::test]
+    async fn an_ambiguous_create_finds_the_issue_jira_created() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_ambiguous_create(&server, reconciled_issue_json("Created once", "10")).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_create_fields(&server).await;
+
+        let created = svc
+            .create_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                new_issue("ARCH", "10", "Created once"),
+            )
+            .await
+            .expect("the issue Jira created is found");
+        assert_eq!(created.key.as_str(), "ARCH-777");
+        server.verify().await;
+    }
+
+    /// When the search finds no matching issue, the outcome stays unknown: nothing is sent
+    /// again, the draft is kept and the user is told to check before submitting again.
+    #[tokio::test]
+    async fn an_ambiguous_create_not_found_keeps_the_draft_and_says_so() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        mount_ambiguous_create(&server, reconciled_issue_json("Something else", "10")).await;
+        let (svc, _, _, _) = connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
+        mount_create_fields(&server).await;
+
+        let request = new_issue("ARCH", "10", "Maybe created");
+        let result = svc
+            .create_issue(session(&svc).await, &site_id(&svc).await, request.clone())
+            .await;
+        let Err(JiraError::AmbiguousMutation(message)) = &result else {
+            panic!("the outcome is unknown: {result:?}");
+        };
+        assert!(message.contains("ARCH"), "{message}");
+        assert_eq!(
+            svc.new_issue_draft(&ProjectKey::new("ARCH"))
+                .await
+                .expect("draft"),
+            Some(request)
+        );
+        server.verify().await;
+    }
+
+    /// Create fields for type `10` in ARCH: only the summary is required.
+    async fn mount_create_fields(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes/10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0, "maxResults": 50, "total": 3,
+                "fields": [
+                    { "fieldId": "project", "name": "Project", "required": true },
+                    { "fieldId": "issuetype", "name": "Issue type", "required": true },
+                    { "fieldId": "summary", "name": "Summary", "required": true }
+                ]
+            })))
+            .mount(server)
+            .await;
     }
 
     // ---------------------------------------------------------------------
