@@ -169,7 +169,7 @@ fn reopening_file_database_reapplies_migration_idempotently() {
     let storage = SqliteStorage::open_file(&path).expect("second open");
     let t = site("acc", "site").tenant_key();
     let found = storage
-        .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
         .expect("read");
     assert_eq!(
         found.map(|i| i.summary),
@@ -300,7 +300,7 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
         )
         .expect("projects");
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &i.id,
@@ -344,7 +344,7 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
         )
         .expect("view");
     storage
-        .save_draft(
+        .blocking_save_draft(
             &t,
             FULL,
             &Draft {
@@ -382,7 +382,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     let summary = format!("{} summary", s.word);
 
     let by_key = storage
-        .get_issue_by_key(t, &key)
+        .blocking_get_issue_by_key(t, &key)
         .expect("by key")
         .expect("present");
     assert_eq!(by_key.summary, summary);
@@ -410,7 +410,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].name, format!("{} project", s.word));
 
-    let comments = storage.list_comments(t, &id).expect("comments");
+    let comments = storage.blocking_list_comments(t, &id).expect("comments");
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].author.display_name, s.word);
 
@@ -426,7 +426,9 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     let views = storage.blocking_list_saved_views(t).expect("views");
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].name, format!("{} view", s.word));
-    let drafts = storage.list_drafts_for_issue(t, &id).expect("drafts");
+    let drafts = storage
+        .blocking_list_drafts_for_issue(t, &id)
+        .expect("drafts");
     assert_eq!(drafts.len(), 1);
     assert!(drafts[0].payload_json.contains(s.word));
     let prefs = storage.blocking_load_preferences(t).expect("prefs");
@@ -498,7 +500,7 @@ fn every_repository_is_partitioned_by_account_and_site() {
         .blocking_delete_saved_view(&a1.tenant, &SavedViewId::new("v-1"))
         .expect("delete view");
     storage
-        .delete_draft(&a1.tenant, &DraftId::new("d-1"))
+        .blocking_delete_draft(&a1.tenant, &DraftId::new("d-1"))
         .expect("delete draft");
     // The eviction took the issue's favourite with it, so toggling adds it back.
     assert!(
@@ -696,13 +698,13 @@ fn moved_issue_is_found_only_by_its_new_key() {
 
     assert!(
         storage
-            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
             .expect("old")
             .is_none()
     );
     assert!(
         storage
-            .get_issue_by_key(&t, &IssueKey::new("ops-7"))
+            .blocking_get_issue_by_key(&t, &IssueKey::new("ops-7"))
             .expect("new")
             .is_some()
     );
@@ -842,7 +844,7 @@ fn metadata_only_comment_writes_remove_previously_cached_comments() {
     let old = comment("c-1", "1", "stalecomment", "Alice", "2026-02-02T00:00:00Z");
     let other = comment("c-2", "1", "othercomment", "Bob", "2026-02-02T01:00:00Z");
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &i.id,
@@ -851,11 +853,17 @@ fn metadata_only_comment_writes_remove_previously_cached_comments() {
             &[old, other.clone()],
         )
         .expect("full comments");
-    assert_eq!(storage.list_comments(&t, &i.id).expect("comments").len(), 2);
+    assert_eq!(
+        storage
+            .blocking_list_comments(&t, &i.id)
+            .expect("comments")
+            .len(),
+        2
+    );
 
     // A single comment write under MetadataOnly removes that comment's cached copy.
     storage
-        .upsert_comment(
+        .blocking_upsert_comment(
             &t,
             CachePolicy::MetadataOnly,
             &i.key,
@@ -864,13 +872,19 @@ fn metadata_only_comment_writes_remove_previously_cached_comments() {
         )
         .expect("metadata upsert");
     assert!(hits(&storage, &t, "\"othercomment\"").is_empty());
-    assert_eq!(storage.list_comments(&t, &i.id).expect("comments").len(), 1);
+    assert_eq!(
+        storage
+            .blocking_list_comments(&t, &i.id)
+            .expect("comments")
+            .len(),
+        1
+    );
     assert_fts_consistent(&storage);
 
     // A complete comment scan under MetadataOnly removes everything cached for the issue.
     let fresh = comment("c-3", "1", "freshcomment", "Carol", "2026-02-03T00:00:00Z");
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             CachePolicy::MetadataOnly,
             &i.id,
@@ -881,7 +895,7 @@ fn metadata_only_comment_writes_remove_previously_cached_comments() {
         .expect("metadata replace");
     assert!(
         storage
-            .list_comments(&t, &i.id)
+            .blocking_list_comments(&t, &i.id)
             .expect("comments")
             .is_empty()
     );
@@ -921,7 +935,7 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
     storage.purge_issue_content(t).expect("purge content");
 
     let stored = storage
-        .get_issue_by_key(t, &IssueKey::new("ARCH-1"))
+        .blocking_get_issue_by_key(t, &IssueKey::new("ARCH-1"))
         .expect("read")
         .expect("issue metadata remains");
     assert!(stored.description_adf.is_none());
@@ -932,7 +946,12 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
         stored.assignee.map(|a| a.account_id),
         Some(UserAccountId::new("u-shared"))
     );
-    assert!(storage.list_comments(t, &stored.id).expect("c").is_empty());
+    assert!(
+        storage
+            .blocking_list_comments(t, &stored.id)
+            .expect("c")
+            .is_empty()
+    );
     assert_eq!(
         storage.blocking_list_projects(t).expect("projects").len(),
         1
@@ -953,7 +972,7 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
     // The other tenant keeps its content.
     assert_sees_only_own_data(&storage, &a2, &["alpha"]);
     let other = storage
-        .get_issue_by_key(&a2.tenant, &IssueKey::new("ARCH-1"))
+        .blocking_get_issue_by_key(&a2.tenant, &IssueKey::new("ARCH-1"))
         .expect("read")
         .expect("present");
     assert!(other.description_adf.is_some());
@@ -992,7 +1011,7 @@ fn metadata_only_policy_stores_neither_description_nor_comments() {
         "2026-02-02T00:00:00Z",
     );
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             CachePolicy::MetadataOnly,
             &i.id,
@@ -1002,11 +1021,11 @@ fn metadata_only_policy_stores_neither_description_nor_comments() {
         )
         .expect("replace no-op");
     storage
-        .upsert_comment(&t, CachePolicy::MetadataOnly, &i.key, &i.project_key, &c)
+        .blocking_upsert_comment(&t, CachePolicy::MetadataOnly, &i.key, &i.project_key, &c)
         .expect("upsert no-op");
     assert!(
         storage
-            .list_comments(&t, &i.id)
+            .blocking_list_comments(&t, &i.id)
             .expect("comments")
             .is_empty()
     );
@@ -1034,7 +1053,7 @@ fn disabled_policy_skips_projects_drafts_and_recents() {
         )
         .expect("projects");
     storage
-        .save_draft(
+        .blocking_save_draft(
             &t,
             CachePolicy::Disabled,
             &Draft {
@@ -1053,7 +1072,7 @@ fn disabled_policy_skips_projects_drafts_and_recents() {
     assert!(storage.blocking_list_projects(&t).expect("p").is_empty());
     assert!(
         storage
-            .list_drafts_for_issue(&t, &i.id)
+            .blocking_list_drafts_for_issue(&t, &i.id)
             .expect("d")
             .is_empty()
     );
@@ -1090,7 +1109,7 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
     );
     upsert(&storage, &t, &[keep.clone(), gone.clone(), other.clone()]);
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &gone.id,
@@ -1120,7 +1139,7 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
     );
     assert!(
         storage
-            .list_comments(&t, &gone.id)
+            .blocking_list_comments(&t, &gone.id)
             .expect("comments")
             .is_empty()
     );
@@ -1234,7 +1253,9 @@ fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
         );
     }
     let draft = draft_for(&gone, "unsent reply");
-    storage.save_draft(&t, FULL, &draft).expect("draft");
+    storage
+        .blocking_save_draft(&t, FULL, &draft)
+        .expect("draft");
 
     let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
     let evicted = storage
@@ -1246,7 +1267,9 @@ fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
     assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
     // A draft is the user's unsent text: it outlives the cached copy of its issue.
     assert_eq!(
-        storage.list_drafts_for_issue(&t, &gone.id).expect("drafts"),
+        storage
+            .blocking_list_drafts_for_issue(&t, &gone.id)
+            .expect("drafts"),
         vec![draft]
     );
 }
@@ -1279,7 +1302,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     let gone = issue("2", "OPS-1", "OPS", "Gone ticket", Some("vanished body"));
     upsert(&storage, &t, &[kept.clone(), gone.clone()]);
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &gone.id,
@@ -1316,7 +1339,9 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
             .expect("fav")
     );
     let draft = draft_for(&gone, "unsent reply");
-    storage.save_draft(&t, FULL, &draft).expect("draft");
+    storage
+        .blocking_save_draft(&t, FULL, &draft)
+        .expect("draft");
 
     let evicted = storage
         .evict_projects_missing_from(&t, &[project_record("ARCH")])
@@ -1333,7 +1358,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     assert_eq!(all_cached_keys(&storage, &t), vec!["ARCH-1"]);
     assert!(
         storage
-            .list_comments(&t, &gone.id)
+            .blocking_list_comments(&t, &gone.id)
             .expect("comments")
             .is_empty()
     );
@@ -1355,7 +1380,9 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1"]);
     assert_eq!(favourite_keys(&storage, &t), vec!["ARCH-1"]);
     assert_eq!(
-        storage.list_drafts_for_issue(&t, &gone.id).expect("drafts"),
+        storage
+            .blocking_list_drafts_for_issue(&t, &gone.id)
+            .expect("drafts"),
         vec![draft]
     );
     assert_fts_consistent(&storage);
@@ -1467,7 +1494,7 @@ fn replacing_comments_reindexes_edits_and_drops_deletions() {
         comment("c-2", "1", "soon deleted", "Bob", "2026-02-03T00:00:00Z"),
     ];
     storage
-        .replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &first)
+        .blocking_replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &first)
         .expect("first");
     assert_eq!(
         storage
@@ -1486,12 +1513,12 @@ fn replacing_comments_reindexes_edits_and_drops_deletions() {
         "2026-02-02T00:00:00Z",
     )];
     storage
-        .replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &edited)
+        .blocking_replace_issue_comments(&t, FULL, &i.id, &i.key, &i.project_key, &edited)
         .expect("second");
     assert!(hits(&storage, &t, "\"original\"").is_empty());
     assert!(hits(&storage, &t, "\"deleted\"").is_empty());
     assert_eq!(hits(&storage, &t, "\"revised\"").len(), 1);
-    let comments = storage.list_comments(&t, &i.id).expect("comments");
+    let comments = storage.blocking_list_comments(&t, &i.id).expect("comments");
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].body_adf, edited[0].body_adf);
     assert_eq!(
@@ -1515,11 +1542,11 @@ fn single_comment_upsert_is_idempotent_and_ordered_by_creation() {
     let earlier = comment("c-1", "1", "first remark", "Alice", "2026-02-04T00:00:00Z");
     for c in [&later, &earlier, &later] {
         storage
-            .upsert_comment(&t, FULL, &i.key, &i.project_key, c)
+            .blocking_upsert_comment(&t, FULL, &i.key, &i.project_key, c)
             .expect("upsert comment");
     }
     let ids: Vec<String> = storage
-        .list_comments(&t, &i.id)
+        .blocking_list_comments(&t, &i.id)
         .expect("comments")
         .into_iter()
         .map(|c| c.id.as_str().to_owned())
@@ -1546,7 +1573,7 @@ fn search_matches_reference_their_source_document() {
     );
     upsert(&storage, &t, std::slice::from_ref(&i));
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &i.id,
@@ -1661,7 +1688,7 @@ fn cached_issue_types_keep_their_hierarchy_level_and_older_rows_still_read() {
 
     let read = |key: &str| {
         storage
-            .get_issue_by_key(&t, &IssueKey::new(key))
+            .blocking_get_issue_by_key(&t, &IssueKey::new(key))
             .expect("read")
             .expect("cached")
             .issue_type
@@ -2576,7 +2603,7 @@ fn project_index_counts_cover_only_that_project() {
         ],
     );
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &arch.id,
@@ -2586,7 +2613,7 @@ fn project_index_counts_cover_only_that_project() {
         )
         .expect("arch comments");
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &ops.id,
@@ -2672,20 +2699,24 @@ fn drafts_upsert_by_id_and_preserve_kind() {
         payload_json: "{\"v\":1}".into(),
         updated_at: ts("2026-02-01T00:00:00Z"),
     };
-    storage.save_draft(&t, FULL, &draft).expect("save");
+    storage.blocking_save_draft(&t, FULL, &draft).expect("save");
     draft.payload_json = "{\"v\":2}".into();
     draft.updated_at = ts("2026-02-02T00:00:00Z");
-    storage.save_draft(&t, FULL, &draft).expect("update");
+    storage
+        .blocking_save_draft(&t, FULL, &draft)
+        .expect("update");
     assert_eq!(
         storage
-            .list_drafts_for_issue(&t, &draft.issue_id)
+            .blocking_list_drafts_for_issue(&t, &draft.issue_id)
             .expect("list"),
         vec![draft.clone()]
     );
-    storage.delete_draft(&t, &draft.id).expect("delete");
+    storage
+        .blocking_delete_draft(&t, &draft.id)
+        .expect("delete");
     assert!(
         storage
-            .list_drafts_for_issue(&t, &draft.issue_id)
+            .blocking_list_drafts_for_issue(&t, &draft.issue_id)
             .expect("list")
             .is_empty()
     );
@@ -2704,10 +2735,10 @@ fn a_new_issue_draft_keeps_its_kind() {
         payload_json: "{}".into(),
         updated_at: ts("2026-02-01T00:00:00Z"),
     };
-    storage.save_draft(&t, FULL, &draft).expect("save");
+    storage.blocking_save_draft(&t, FULL, &draft).expect("save");
     assert_eq!(
         storage
-            .list_drafts_for_issue(&t, &draft.issue_id)
+            .blocking_list_drafts_for_issue(&t, &draft.issue_id)
             .expect("list"),
         vec![draft]
     );
@@ -3051,7 +3082,7 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
         "2026-02-02T00:00:00Z",
     );
     storage
-        .upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
+        .blocking_upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
         .expect("first");
     assert_eq!(hits(&storage, &t, "\"superseded\"").len(), 1);
 
@@ -3060,10 +3091,10 @@ fn comment_edited_to_no_text_is_removed_from_the_index() {
         {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "m-1"}}]}
     ]});
     storage
-        .upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
+        .blocking_upsert_comment(&t, FULL, &i.key, &i.project_key, &c)
         .expect("edit");
     assert_eq!(
-        storage.list_comments(&t, &i.id).expect("list")[0].body_adf,
+        storage.blocking_list_comments(&t, &i.id).expect("list")[0].body_adf,
         c.body_adf
     );
     assert!(
@@ -3137,7 +3168,7 @@ fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::P
     );
     upsert(&storage, &t, std::slice::from_ref(&i));
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &i.id,
@@ -3202,7 +3233,7 @@ fn purging_issue_content_leaves_no_trace_in_the_database_files() {
     assert_sees_only_own_data(&storage, &other, &[SENTINEL]);
     assert!(
         storage
-            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
             .expect("read")
             .is_some(),
         "issue metadata remains"
@@ -3415,7 +3446,7 @@ fn moved_issue_comment_documents_are_found_under_the_new_key_only() {
     let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
     upsert(&storage, &t, std::slice::from_ref(&i));
     storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &t,
             FULL,
             &i.id,
@@ -3521,7 +3552,7 @@ fn a_batch_with_a_reused_key_stores_the_other_issues() {
         vec!["ARCH-1", "ARCH-2", "ARCH-4"]
     );
     let holder = storage
-        .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
         .expect("read")
         .expect("present");
     assert_eq!(holder.id.as_str(), "3");
@@ -3560,7 +3591,7 @@ fn issues_swapping_keys_in_one_batch_are_both_stored() {
 
     let id_of = |key: &str| {
         storage
-            .get_issue_by_key(&t, &IssueKey::new(key))
+            .blocking_get_issue_by_key(&t, &IssueKey::new(key))
             .expect("read")
             .map(|i| i.id.as_str().to_owned())
     };
@@ -3620,7 +3651,7 @@ fn a_corrupt_issue_timestamp_is_not_read_as_now() {
         &format!("UPDATE issues SET updated_at = '{CORRUPT}' WHERE issue_id = '1'"),
     );
 
-    assert_corrupt_timestamp_error(storage.get_issue_by_key(&t, &IssueKey::new("ARCH-1")));
+    assert_corrupt_timestamp_error(storage.blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1")));
     assert_corrupt_timestamp_error(storage.blocking_list_issues(&t, None, None, 10, 0));
 }
 
@@ -3855,7 +3886,7 @@ fn a_second_open_of_a_data_directory_in_use_is_refused_and_leaves_the_database_u
     );
     assert_eq!(
         first
-            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
             .expect("read")
             .map(|i| i.key),
         Some(IssueKey::new("ARCH-1")),
@@ -4073,7 +4104,7 @@ fn connections_to_a_memory_database_see_each_others_committed_writes() {
         .expect("update from the second connection");
     assert_eq!(
         storage
-            .get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+            .blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
             .expect("read")
             .map(|i| i.summary),
         Some("Changed elsewhere".to_owned())
@@ -4094,7 +4125,7 @@ fn separate_memory_databases_do_not_share_data() {
 
     assert!(two.blocking_list_account_sites().expect("sites").is_empty());
     assert_eq!(
-        two.get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
+        two.blocking_get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
             .expect("read")
             .map(|i| i.key),
         None

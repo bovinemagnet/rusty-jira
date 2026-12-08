@@ -625,7 +625,7 @@ async fn incremental_sync_queries_overlapping_window_and_never_evicts() {
     assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
     let edited = h
         .storage
-        .get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-2"))
+        .blocking_get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-2"))
         .expect("read")
         .expect("present");
     assert_eq!(edited.summary, "edited again");
@@ -1054,7 +1054,7 @@ async fn comments_are_backfilled_across_pages() {
     );
     assert_eq!(
         h.storage
-            .list_comments(&h.tenant, &IssueId::new("1"))
+            .blocking_list_comments(&h.tenant, &IssueId::new("1"))
             .expect("comments")
             .len(),
         5
@@ -1187,7 +1187,7 @@ async fn incremental_run_backfills_comments_for_every_cached_issue_after_partial
     assert_eq!(report.comments_synced, 2);
     assert_eq!(
         h.storage
-            .list_comments(&h.tenant, &IssueId::new("2"))
+            .blocking_list_comments(&h.tenant, &IssueId::new("2"))
             .expect("comments")
             .len(),
         1
@@ -1221,7 +1221,7 @@ async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
     let target = issue("1", "ARCH-1", "a");
     h.seed(std::slice::from_ref(&target));
     h.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &h.tenant,
             FULL,
             &target.id,
@@ -1252,7 +1252,7 @@ async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
     assert!(result.is_err());
     let cached: Vec<String> = h
         .storage
-        .list_comments(&h.tenant, &target.id)
+        .blocking_list_comments(&h.tenant, &target.id)
         .expect("comments")
         .into_iter()
         .map(|c| c.id.as_str().to_owned())
@@ -1266,7 +1266,7 @@ async fn independent_comment_refresh_replaces_deleted_comments_and_pins_issue_id
     let target = issue("1", "ARCH-1", "a");
     h.seed(std::slice::from_ref(&target));
     h.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &h.tenant,
             FULL,
             &target.id,
@@ -1295,7 +1295,7 @@ async fn independent_comment_refresh_replaces_deleted_comments_and_pins_issue_id
     assert_eq!(count, 1);
     let cached = h
         .storage
-        .list_comments(&h.tenant, &target.id)
+        .blocking_list_comments(&h.tenant, &target.id)
         .expect("comments");
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].id.as_str(), "c-new");
@@ -1399,7 +1399,7 @@ async fn checkpoint_counts_only_the_synced_project() {
     other.project_id = ProjectId::new("p-OPS");
     h.seed(std::slice::from_ref(&other));
     h.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &h.tenant,
             FULL,
             &other.id,
@@ -1638,7 +1638,7 @@ async fn due_reconcile_evicts_an_issue_deleted_on_the_server() {
         );
         let kept = h
             .storage
-            .get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-1"))
+            .blocking_get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-1"))
             .expect("read")
             .expect("present");
         assert_eq!(kept.summary, "edited", "id-only results are never stored");

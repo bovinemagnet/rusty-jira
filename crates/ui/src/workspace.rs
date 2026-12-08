@@ -16803,7 +16803,7 @@ mod tests {
         );
         assert!(
             demo.storage
-                .get_issue_by_key(&live_tenant, &IssueKey::new(LIVE_ISSUE))
+                .blocking_get_issue_by_key(&live_tenant, &IssueKey::new(LIVE_ISSUE))
                 .expect("lookup")
                 .is_none(),
             "the site's cached issues are purged"

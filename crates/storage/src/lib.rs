@@ -888,7 +888,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn get_issue_by_key(
+    pub fn blocking_get_issue_by_key(
         &self,
         tenant: &TenantKey,
         key: &IssueKey,
@@ -920,7 +920,7 @@ impl SqliteStorage {
     }
 
     /// The cached issues among `keys`, matched without regard to case as
-    /// [`Self::get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
+    /// [`Self::blocking_get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
     /// the issues are in no particular order.
     pub async fn get_issues_by_keys(
         &self,
@@ -1216,7 +1216,7 @@ impl SqliteStorage {
     /// ensuring deleted server comments are evicted from both `comments` and `search_fts`.
     /// Under `MetadataOnly` nothing is stored, but comments cached under a fuller policy
     /// are still evicted.
-    pub fn replace_issue_comments(
+    pub fn blocking_replace_issue_comments(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -1265,7 +1265,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn upsert_comment(
+    pub fn blocking_upsert_comment(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -1303,7 +1303,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn list_comments(
+    pub fn blocking_list_comments(
         &self,
         tenant: &TenantKey,
         issue_id: &IssueId,
@@ -1934,7 +1934,7 @@ impl SqliteStorage {
         remove_saved_view(&*self.lock_conn()?, tenant, id)
     }
 
-    pub fn save_draft(
+    pub fn blocking_save_draft(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -1971,7 +1971,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn list_drafts_for_issue(
+    pub fn blocking_list_drafts_for_issue(
         &self,
         tenant: &TenantKey,
         issue_id: &IssueId,
@@ -2013,7 +2013,11 @@ impl SqliteStorage {
         })
     }
 
-    pub fn delete_draft(&self, tenant: &TenantKey, draft_id: &DraftId) -> Result<(), JiraError> {
+    pub fn blocking_delete_draft(
+        &self,
+        tenant: &TenantKey,
+        draft_id: &DraftId,
+    ) -> Result<(), JiraError> {
         let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM drafts WHERE account_id = ?1 AND site_id = ?2 AND draft_id = ?3",
@@ -4317,7 +4321,7 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 &t1,
                 CachePolicy::FullSelectedProjects,
                 &issue1.id,
@@ -4341,7 +4345,7 @@ mod tests {
 
         // Deleting comment atomically removes it from FTS5
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 &t1,
                 CachePolicy::FullSelectedProjects,
                 &issue1.id,

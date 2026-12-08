@@ -481,7 +481,7 @@ fn metadata_only_policy_never_returns_description_or_comment_hits() {
     )]);
     let i = issue("1", "ARCH-1", "", None);
     fx.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &fx.tenant,
             CachePolicy::FullSelectedProjects,
             &i.id,
@@ -605,7 +605,7 @@ fn hits_group_excerpts_per_issue_with_comment_provenance() {
     )]);
     let i = issue("1", "ARCH-1", "", None);
     fx.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &fx.tenant,
             CachePolicy::FullSelectedProjects,
             &i.id,
@@ -920,7 +920,7 @@ fn comment(id: &str, issue_id: &IssueId, text: &str) -> Comment {
 fn add_comments(fx: &Fixture, issue_id: &str, key: &str, comments: &[Comment]) {
     let i = issue(issue_id, key, "", None);
     fx.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &fx.tenant,
             CachePolicy::FullSelectedProjects,
             &i.id,

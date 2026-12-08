@@ -1171,10 +1171,12 @@ impl WorkspaceService {
             }
             let issue = self
                 .storage
-                .get_issue_by_key(&tenant, key)?
+                .blocking_get_issue_by_key(&tenant, key)?
                 .ok_or_else(|| JiraError::NotFound(key.as_str().to_owned()))?;
-            let comments = self.storage.list_comments(&tenant, &issue.id)?;
-            let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
+            let comments = self.storage.blocking_list_comments(&tenant, &issue.id)?;
+            let drafts = self
+                .storage
+                .blocking_list_drafts_for_issue(&tenant, &issue.id)?;
             return Ok(IssueDetailBundle {
                 issue,
                 comments,
@@ -1215,7 +1217,7 @@ impl WorkspaceService {
                 }
                 // Only a complete list may replace the cached one.
                 if complete {
-                    let _ = self.storage.replace_issue_comments(
+                    let _ = self.storage.blocking_replace_issue_comments(
                         &tenant,
                         policy,
                         &issue.id,
@@ -1232,7 +1234,7 @@ impl WorkspaceService {
             {
                 warn!(error = %e, "comments unavailable; showing cached comments");
                 (
-                    self.storage.list_comments(&tenant, &issue.id)?,
+                    self.storage.blocking_list_comments(&tenant, &issue.id)?,
                     DataSource::LocalCache,
                 )
             }
@@ -1251,7 +1253,9 @@ impl WorkspaceService {
             Ok(history) => (history.entries, history.complete),
             Err(_) => (Vec::new(), false),
         };
-        let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
+        let drafts = self
+            .storage
+            .blocking_list_drafts_for_issue(&tenant, &issue.id)?;
 
         Ok(IssueDetailBundle {
             issue,
@@ -1396,7 +1400,7 @@ impl WorkspaceService {
 
         // Jira confirmed the edit, so nothing below may turn it into an error.
         let draft_id = DraftId::new(format!("edit:{}", baseline.id.as_str()));
-        let _ = self.storage.delete_draft(&tenant, &draft_id);
+        let _ = self.storage.blocking_delete_draft(&tenant, &draft_id);
         match gateway.issue(baseline.key.as_str()).await {
             Ok(refreshed) => {
                 self.cache_confirmed_issue(&tenant, policy, &refreshed);
@@ -1455,7 +1459,7 @@ impl WorkspaceService {
         let to_status = chosen.to_status.clone();
         // Keep a copy to report if the issue cannot be re-read after the transition.
         // Without a cached one, read it now, while a failure still sends nothing.
-        let mut fallback = match self.storage.get_issue_by_key(&tenant, issue_key) {
+        let mut fallback = match self.storage.blocking_get_issue_by_key(&tenant, issue_key) {
             Ok(Some(cached)) => cached,
             _ => gateway.issue(issue_key.as_str()).await?,
         };
@@ -1507,14 +1511,14 @@ impl WorkspaceService {
         };
 
         if offline {
-            self.storage.save_draft(&tenant, policy, &draft)?;
+            self.storage.blocking_save_draft(&tenant, policy, &draft)?;
             return Err(JiraError::Offline {
                 operation: format!("add comment to {} (draft saved locally)", issue.key),
             });
         }
 
         // Persist draft before submit so any failure preserves the user's writing
-        let _ = self.storage.save_draft(&tenant, policy, &draft);
+        let _ = self.storage.blocking_save_draft(&tenant, policy, &draft);
 
         let body_adf = AdfDocument::from_plain_text(trimmed).into_value();
         let mut created = gateway.add_comment(issue.key.as_str(), body_adf).await?;
@@ -1522,10 +1526,10 @@ impl WorkspaceService {
 
         // Jira confirmed the comment: keeping the draft or reporting an error now
         // would invite a duplicate, so a cache failure is only logged.
-        let _ = self.storage.delete_draft(&tenant, &draft_id);
+        let _ = self.storage.blocking_delete_draft(&tenant, &draft_id);
         if self
             .storage
-            .upsert_comment(&tenant, policy, &issue.key, &issue.project_key, &created)
+            .blocking_upsert_comment(&tenant, policy, &issue.key, &issue.project_key, &created)
             .is_err()
         {
             warn!(issue_key = %issue.key, "could not cache comment after Jira accepted it");
@@ -1630,7 +1634,11 @@ impl WorkspaceService {
         }
         let mut missing = Vec::new();
         for key in keys {
-            if self.storage.get_issue_by_key(&tenant, key)?.is_none() {
+            if self
+                .storage
+                .blocking_get_issue_by_key(&tenant, key)?
+                .is_none()
+            {
                 missing.push(key.clone());
             }
         }
@@ -1854,7 +1862,7 @@ impl WorkspaceService {
                 .map_err(|e| JiraError::Storage(e.to_string()))?,
             updated_at: Utc::now(),
         };
-        self.storage.save_draft(tenant, policy, &draft)
+        self.storage.blocking_save_draft(tenant, policy, &draft)
     }
 
     /// The source of data just read from the active gateway.
@@ -2328,7 +2336,7 @@ mod tests {
         let tenant = svc.active_tenant().await;
         assert!(
             svc.storage
-                .list_drafts_for_issue(&tenant, &transitioned.id)
+                .blocking_list_drafts_for_issue(&tenant, &transitioned.id)
                 .expect("drafts")
                 .is_empty()
         );
@@ -4019,7 +4027,7 @@ mod tests {
         live_baseline(&svc).await;
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("lookup")
                 .is_some()
         );
@@ -4034,7 +4042,7 @@ mod tests {
         );
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("lookup")
                 .is_none()
         );
@@ -4098,7 +4106,7 @@ mod tests {
         let tenant = svc.connection_snapshot().await.site.tenant_key();
         let issue = live_baseline(&svc).await;
         storage
-            .save_draft(
+            .blocking_save_draft(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 &Draft {
@@ -4121,7 +4129,7 @@ mod tests {
         assert!(message.contains("may remain"), "{message}");
         assert!(
             storage
-                .get_issue_by_key(&tenant, &issue.key)
+                .blocking_get_issue_by_key(&tenant, &issue.key)
                 .expect("lookup")
                 .is_none(),
             "the cached issue is purged"
@@ -4134,7 +4142,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &issue.id)
+                .blocking_list_drafts_for_issue(&tenant, &issue.id)
                 .expect("drafts")
                 .is_empty()
         );
@@ -4178,7 +4186,7 @@ mod tests {
 
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("lookup")
                 .is_none(),
             "the late read cached the purged site's issue"
@@ -4346,7 +4354,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_drafts_for_issue(&live_tenant, &demo_issue.id)
+                .blocking_list_drafts_for_issue(&live_tenant, &demo_issue.id)
                 .expect("drafts")
                 .is_empty(),
             "no draft is stored under the live site"
@@ -4598,7 +4606,7 @@ mod tests {
         );
 
         let drafts = storage
-            .list_drafts_for_issue(&tenant, &baseline.id)
+            .blocking_list_drafts_for_issue(&tenant, &baseline.id)
             .expect("drafts");
         assert!(
             drafts.iter().any(
@@ -4956,7 +4964,7 @@ mod tests {
         assert_eq!(page.source, DataSource::Mixed);
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new("ARCH-9"))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new("ARCH-9"))
                 .expect("read")
                 .is_some(),
             "the fetched issue is cached"
@@ -5135,7 +5143,7 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 tenant,
                 CachePolicy::FullSelectedProjects,
                 &issue.id,
@@ -5284,7 +5292,7 @@ mod tests {
         assert!(detail.comments_complete);
         assert_eq!(detail.comments.last().map(|c| c.id.as_str()), Some("150"));
         let cached = storage
-            .list_comments(&tenant, &detail.issue.id)
+            .blocking_list_comments(&tenant, &detail.issue.id)
             .expect("cached comments");
         assert_eq!(cached.len(), 150, "a complete traversal replaces the cache");
     }
@@ -5426,7 +5434,7 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 &issue.id,
@@ -5461,7 +5469,7 @@ mod tests {
         assert_eq!(comment_reads, MAX_COMMENT_PAGES);
         assert_eq!(
             storage
-                .list_comments(&tenant, &issue.id)
+                .blocking_list_comments(&tenant, &issue.id)
                 .expect("cached comments"),
             vec![cached],
             "a partial list never replaces the cache"
@@ -5820,7 +5828,7 @@ mod tests {
             .iter()
             .map(|i| {
                 storage
-                    .list_comments(tenant, &i.id)
+                    .blocking_list_comments(tenant, &i.id)
                     .expect("comments")
                     .len()
             })
@@ -5861,7 +5869,7 @@ mod tests {
     ) -> TenantKey {
         let demo = svc.active_tenant().await;
         let mut issue = storage
-            .get_issue_by_key(&demo, &IssueKey::new("ARCH-124"))
+            .blocking_get_issue_by_key(&demo, &IssueKey::new("ARCH-124"))
             .expect("read")
             .expect("seeded issue");
         assert!(
@@ -5871,7 +5879,9 @@ mod tests {
         issue
             .custom_fields
             .insert("customfield_10050".into(), json!({ "value": "Platform" }));
-        let comments = storage.list_comments(&demo, &issue.id).expect("comments");
+        let comments = storage
+            .blocking_list_comments(&demo, &issue.id)
+            .expect("comments");
         assert!(!comments.is_empty(), "demo issue has comments");
         let full = CachePolicy::FullSelectedProjects;
         storage
@@ -5887,7 +5897,7 @@ mod tests {
             .blocking_upsert_issues(&other, full, std::slice::from_ref(&issue))
             .expect("other issue");
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 &other,
                 full,
                 &issue.id,
@@ -5996,7 +6006,7 @@ mod tests {
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let issue = storage
-            .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
             .expect("read")
             .expect("cached live issue");
         let mut with_content = issue.clone();
@@ -6026,7 +6036,7 @@ mod tests {
         assert_eq!(cached_content(&storage, &tenant), (0, 0, 0, 0));
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("read")
                 .is_some(),
             "issue metadata remains"
@@ -6041,7 +6051,7 @@ mod tests {
         let _ = live_baseline(&svc).await;
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("read")
                 .is_some()
         );
@@ -6059,7 +6069,7 @@ mod tests {
         reconnect().await.expect("reconnect disabled");
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("read")
                 .is_none(),
             "lowering the policy to Disabled must purge cached issues"
@@ -6144,7 +6154,7 @@ mod tests {
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let mut with_content = storage
-            .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
             .expect("read")
             .expect("cached live issue");
         with_content.description_adf = Some(AdfDocument::from_plain_text("live body").into_value());
@@ -6248,7 +6258,7 @@ mod tests {
         assert_eq!(cached_content(&storage, &other), (0, 0, 0, 0));
         assert!(
             storage
-                .get_issue_by_key(&other, &IssueKey::new("ARCH-124"))
+                .blocking_get_issue_by_key(&other, &IssueKey::new("ARCH-124"))
                 .expect("read")
                 .is_some(),
             "issue metadata remains"
@@ -6358,7 +6368,7 @@ mod tests {
         assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
         assert!(
             storage
-                .get_issue_by_key(&tenant, &ops_issue)
+                .blocking_get_issue_by_key(&tenant, &ops_issue)
                 .expect("read")
                 .is_some()
         );
@@ -6371,7 +6381,7 @@ mod tests {
         assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH"]);
         assert!(
             storage
-                .get_issue_by_key(&tenant, &ops_issue)
+                .blocking_get_issue_by_key(&tenant, &ops_issue)
                 .expect("read")
                 .is_none()
         );
@@ -6754,7 +6764,7 @@ mod tests {
             other => panic!("expected conflict, got {other:?}"),
         }
         let drafts = storage
-            .list_drafts_for_issue(&tenant, &stale.id)
+            .blocking_list_drafts_for_issue(&tenant, &stale.id)
             .expect("drafts");
         assert!(
             drafts
@@ -6771,7 +6781,7 @@ mod tests {
         assert_eq!(saved.priority.map(|p| p.name).as_deref(), Some("Highest"));
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &stale.id)
+                .blocking_list_drafts_for_issue(&tenant, &stale.id)
                 .expect("drafts")
                 .iter()
                 .all(|d| d.kind != DraftKind::IssueEdit)
@@ -6874,7 +6884,7 @@ mod tests {
         }
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Mine")),
@@ -6947,7 +6957,7 @@ mod tests {
         }
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .is_empty(),
             "a patch that can never be sent is not kept as a draft"
@@ -7044,7 +7054,7 @@ mod tests {
         }
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Green")),
@@ -7187,7 +7197,7 @@ mod tests {
         assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Unverified"))
@@ -7278,7 +7288,7 @@ mod tests {
         assert!(matches!(err, JiraError::AmbiguousMutation(_)), "{err:?}");
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Keep me"))
@@ -7328,7 +7338,7 @@ mod tests {
         assert!(matches!(err, JiraError::AmbiguousMutation(_)));
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Maybe applied"))
@@ -7439,7 +7449,7 @@ mod tests {
         assert_eq!(comment.issue_id, issue.id);
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &issue.id)
+                .blocking_list_drafts_for_issue(&tenant, &issue.id)
                 .expect("drafts")
                 .iter()
                 .all(|d| d.kind != DraftKind::Comment)
@@ -7466,7 +7476,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("Unsent reply"))
@@ -7524,7 +7534,7 @@ mod tests {
         kind: DraftKind,
     ) -> bool {
         storage
-            .list_drafts_for_issue(tenant, &issue.id)
+            .blocking_list_drafts_for_issue(tenant, &issue.id)
             .expect("drafts")
             .iter()
             .any(|d| d.kind == kind)
@@ -8181,7 +8191,10 @@ mod tests {
         issue_rows.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         let mut comments = Vec::new();
         for issue in &issue_rows {
-            for c in storage.list_comments(&tenant, &issue.id).expect("comments") {
+            for c in storage
+                .blocking_list_comments(&tenant, &issue.id)
+                .expect("comments")
+            {
                 comments.push((
                     issue.key.as_str().to_owned(),
                     c.id.as_str().to_owned(),
@@ -8246,11 +8259,11 @@ mod tests {
             .map(|p| p.key.as_str().to_owned())
             .collect();
         let arch_124 = storage
-            .get_issue_by_key(&tenant, &IssueKey::new("ARCH-124"))
+            .blocking_get_issue_by_key(&tenant, &IssueKey::new("ARCH-124"))
             .expect("lookup")
             .expect("ARCH-124 cached");
         let drafts = storage
-            .list_drafts_for_issue(&tenant, &arch_124.id)
+            .blocking_list_drafts_for_issue(&tenant, &arch_124.id)
             .expect("drafts")
             .into_iter()
             .map(|d| (d.kind, d.payload_json))
@@ -8496,13 +8509,13 @@ mod tests {
         // The cache is checked first: loading the detail rewrites it from the gateway.
         let tenant = demo_tenant();
         let cached = storage
-            .get_issue_by_key(&tenant, &key)
+            .blocking_get_issue_by_key(&tenant, &key)
             .expect("lookup")
             .expect("cached");
         assert_eq!(cached.status.name, "Done", "cached status");
         assert!(
             storage
-                .list_comments(&tenant, &cached.id)
+                .blocking_list_comments(&tenant, &cached.id)
                 .expect("comments")
                 .iter()
                 .any(|c| c.body_adf.to_string().contains("must survive switching")),
