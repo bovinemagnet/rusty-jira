@@ -10809,6 +10809,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
             .on_action(cx.listener(Self::on_focus_projects))
+            .on_action(cx.listener(Self::on_next_new_issue_field))
+            .on_action(cx.listener(Self::on_prev_new_issue_field))
+            .on_action(cx.listener(Self::on_next_new_issue_choice))
+            .on_action(cx.listener(Self::on_prev_new_issue_choice))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_next_link_relation))
             .on_action(cx.listener(Self::on_prev_link_relation))
@@ -13582,6 +13586,93 @@ mod tests {
                 .as_ref()
                 .is_some_and(|f| matches!(f.types, Some(Ok(_))) && matches!(f.plan, Some(Ok(_))))
         });
+    }
+
+    /// The New issue form's summary, description and labels as typed.
+    fn new_issue_texts(demo: &mut DemoWorkspace) -> (String, String, String) {
+        let mut texts = Default::default();
+        demo.update_in(|view, _, cx| {
+            let form = view.new_issue.as_ref().expect("form open");
+            texts = (
+                form.summary_input.read(cx).value().to_string(),
+                form.description_input.read(cx).value().to_string(),
+                form.labels_input.read(cx).value().to_string(),
+            );
+        });
+        texts
+    }
+
+    /// Tab moves from the summary to the description and labels, and round again; Shift+Tab
+    /// goes back. Tab in the description moves on rather than typing a tab (#107).
+    #[gpui::test]
+    fn tab_moves_through_the_new_issue_form(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        demo.cx.simulate_input("Title");
+        demo.press("tab");
+        demo.cx.simulate_input("Steps");
+        demo.press("tab");
+        demo.cx.simulate_input("ui");
+        demo.press("tab");
+        demo.cx.simulate_input("!");
+        demo.press("shift-tab");
+        demo.cx.simulate_input(" web");
+        assert_eq!(
+            new_issue_texts(&mut demo),
+            ("Title!".to_owned(), "Steps".to_owned(), "ui web".to_owned())
+        );
+    }
+
+    /// An extra required choice field takes focus with Tab, and Left and Right choose among
+    /// its values, so an issue of any type can be created from the keyboard (#107).
+    #[gpui::test]
+    fn a_choice_field_is_set_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        let team = FieldMeta {
+            allowed_options: vec![
+                AllowedValue {
+                    id: "7".into(),
+                    name: "Platform".into(),
+                },
+                AllowedValue {
+                    id: "8".into(),
+                    name: "Security".into(),
+                },
+            ],
+            ..required_field("customfield_10020", "Team", "option")
+        };
+        demo.update_in(|view, window, cx| {
+            view.apply_new_issue_fields(Ok(vec![team]), window, cx);
+        });
+        demo.cx.run_until_parked();
+        let chosen = |demo: &mut DemoWorkspace| {
+            demo.read(|view| {
+                view.new_issue
+                    .as_ref()
+                    .and_then(|f| f.choices.get("customfield_10020").cloned())
+            })
+        };
+        demo.press("right");
+        assert_eq!(
+            chosen(&mut demo),
+            None,
+            "Right in the summary chooses nothing"
+        );
+        demo.press("tab tab");
+        demo.press("right");
+        assert_eq!(chosen(&mut demo).as_deref(), Some("7"));
+        demo.press("right");
+        assert_eq!(chosen(&mut demo).as_deref(), Some("8"));
+        demo.press("left");
+        assert_eq!(chosen(&mut demo).as_deref(), Some("7"));
+        demo.press("tab");
+        demo.cx.simulate_input("Back");
+        assert_eq!(new_issue_texts(&mut demo).0, "Back", "round to the summary");
     }
 
     fn type_new_issue_summary(demo: &mut DemoWorkspace, text: &str) {

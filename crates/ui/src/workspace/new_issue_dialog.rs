@@ -5,9 +5,9 @@
 
 use super::*;
 use crate::new_issue::{
-    FormValues, NewIssueParent, NewIssuePlan, blocked_message, child_types, cycle,
-    new_issue_menu_item, new_issue_request, overlay_draft, place_field_errors, plan_new_issue,
-    top_level_types, values_from_draft,
+    FormField, FormValues, NewIssueParent, NewIssuePlan, blocked_message, child_types, cycle,
+    form_fields, new_issue_menu_item, new_issue_request, overlay_draft, place_field_errors,
+    plan_new_issue, step_field, top_level_types, values_from_draft,
 };
 
 /// The New issue form, open for one project, at its top or under a parent.
@@ -33,6 +33,8 @@ pub(super) struct NewIssueForm {
     pub(super) choices: BTreeMap<String, String>,
     /// The input for each extra text field.
     pub(super) text_inputs: BTreeMap<String, Entity<InputState>>,
+    /// Keyboard focus for each extra choice field, whose value Left and Right then choose.
+    pub(super) choice_focus: BTreeMap<String, FocusHandle>,
     /// Jira's or the service's errors shown against the fields they name.
     pub(super) field_errors: BTreeMap<String, String>,
     /// An error not tied to a field shown.
@@ -254,6 +256,108 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(super) fn on_next_new_issue_field(
+        &mut self,
+        _: &NextNewIssueField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_field(true, window, cx);
+    }
+
+    pub(super) fn on_prev_new_issue_field(
+        &mut self,
+        _: &PrevNewIssueField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_field(false, window, cx);
+    }
+
+    pub(super) fn on_next_new_issue_choice(
+        &mut self,
+        _: &NextNewIssueChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_choice(true, window, cx);
+    }
+
+    pub(super) fn on_prev_new_issue_choice(
+        &mut self,
+        _: &PrevNewIssueChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_choice(false, window, cx);
+    }
+
+    /// Moves keyboard focus to the form's next field, or the previous one, going round.
+    fn step_new_issue_field(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.new_issue else {
+            return;
+        };
+        let plan = match &form.plan {
+            Some(Ok(plan)) => Some(plan),
+            _ => None,
+        };
+        let fields = form_fields(plan);
+        let focus_of = |field: &FormField| -> Option<FocusHandle> {
+            match field {
+                FormField::Summary => Some(form.summary_input.focus_handle(cx)),
+                FormField::Description => Some(form.description_input.focus_handle(cx)),
+                FormField::Labels => Some(form.labels_input.focus_handle(cx)),
+                FormField::Extra(key) => form
+                    .text_inputs
+                    .get(key)
+                    .map(|input| input.focus_handle(cx))
+                    .or_else(|| form.choice_focus.get(key).cloned()),
+            }
+        };
+        let current = fields
+            .iter()
+            .find(|f| focus_of(f).is_some_and(|h| h.contains_focused(window, cx)));
+        if let Some(next) = step_field(&fields, current, forward).and_then(|f| focus_of(&f)) {
+            window.focus(&next, cx);
+            cx.notify();
+        }
+    }
+
+    /// Chooses the next value of the choice field with focus, or the previous one, going
+    /// round.
+    fn step_new_issue_choice(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.new_issue.as_mut().filter(|f| !f.submitting) else {
+            return;
+        };
+        let Some(key) = form
+            .choice_focus
+            .iter()
+            .find(|(_, focus)| focus.is_focused(window))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        let Some(Ok(plan)) = &form.plan else {
+            return;
+        };
+        let Some(FieldInput::Choice { options, .. }) =
+            plan.extra.iter().find(|f| f.key == key).map(|f| &f.input)
+        else {
+            return;
+        };
+        let ids: Vec<String> = options.iter().map(|o| o.id.clone()).collect();
+        if let Some(next) = cycle(&ids, form.choices.get(&key).map(String::as_str), forward) {
+            form.choices.insert(key.clone(), next.clone());
+            form.field_errors.remove(&key);
+            cx.notify();
+        }
+    }
+
     pub(super) fn on_submit_new_issue(
         &mut self,
         _: &SubmitNewIssue,
@@ -308,6 +412,7 @@ impl WorkspaceView {
             priority: None,
             choices: BTreeMap::new(),
             text_inputs: BTreeMap::new(),
+            choice_focus: BTreeMap::new(),
             field_errors: BTreeMap::new(),
             error: None,
             submitting: false,
@@ -500,7 +605,7 @@ impl WorkspaceView {
     }
 
     /// Builds the form for the chosen type's fields, filling in a restored draft's values.
-    fn apply_new_issue_fields(
+    pub(super) fn apply_new_issue_fields(
         &mut self,
         fields: Result<Vec<FieldMeta>, JiraError>,
         window: &mut Window,
@@ -525,6 +630,7 @@ impl WorkspaceView {
         let entered = form.values(cx).extra;
         form.text_inputs.clear();
         form.choices.clear();
+        form.choice_focus.clear();
         for field in &plan.extra {
             let value = entered
                 .get(&field.key)
@@ -542,6 +648,8 @@ impl WorkspaceView {
                     if let Some(value) = value {
                         form.choices.insert(field.key.clone(), value);
                     }
+                    form.choice_focus
+                        .insert(field.key.clone(), cx.focus_handle());
                 }
             }
         }
@@ -971,7 +1079,32 @@ impl WorkspaceView {
                                     )),
                             );
                         }
-                        row = row.child(chips);
+                        // Tab gives the row focus; Left and Right then choose a value.
+                        row = match form.choice_focus.get(&field.key) {
+                            Some(focus) => {
+                                let selector = format!("new-issue-choice-{}", field.key);
+                                let accent = pal.accent;
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(selector.clone()))
+                                        .debug_selector(move || selector.clone())
+                                        .track_focus(focus)
+                                        .key_context("NewIssueChoice")
+                                        .p(px(3.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(gpui::Rgba {
+                                            r: 0.0,
+                                            g: 0.0,
+                                            b: 0.0,
+                                            a: 0.0,
+                                        })
+                                        .focus(move |style| style.border_color(accent))
+                                        .child(chips),
+                                )
+                            }
+                            None => row.child(chips),
+                        };
                     }
                     FieldInput::Text => {
                         if let Some(input) = form.text_inputs.get(&field.key) {
@@ -1086,7 +1219,8 @@ impl WorkspaceView {
                             .text_size(px(11.0))
                             .text_color(pal.text_muted)
                             .child(format!(
-                                "{} / {} issue type · {} / {} priority · {} create",
+                                "Tab / Shift+Tab field · Left / Right choice · {} / {} issue \
+                                 type · {} / {} priority · {} create",
                                 shortcut_label("secondary-alt-up"),
                                 shortcut_label("secondary-alt-down"),
                                 shortcut_label("secondary-alt-left"),
