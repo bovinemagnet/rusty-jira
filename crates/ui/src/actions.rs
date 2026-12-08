@@ -72,6 +72,8 @@ actions!(
         PrevNewIssueChoice,
         FocusHierarchyLinks,
         FocusHierarchyTree,
+        GraphCursorLeft,
+        GraphCursorRight,
     ]
 );
 
@@ -147,13 +149,25 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             "tab",
             Box::new(FocusHierarchyLinks),
             "HierarchyTree",
-            "Move from the hierarchy tree to the selected issue's links",
+            "Move from the hierarchy tree to the graph: the issue's cards, or an epic's links",
         ),
         binding(
             "shift-tab",
             Box::new(FocusHierarchyTree),
             "HierarchyLinks",
-            "Move from the issue's links back to the hierarchy tree",
+            "Move from the graph back to the hierarchy tree",
+        ),
+        binding(
+            "left",
+            Box::new(GraphCursorLeft),
+            "HierarchyLinks",
+            "Move to the graph card on the left, or the previous link",
+        ),
+        binding(
+            "right",
+            Box::new(GraphCursorRight),
+            "HierarchyLinks",
+            "Move to the graph card on the right, or the next link",
         ),
         binding(
             "secondary-t",
@@ -779,6 +793,36 @@ mod tests {
                 ("secondary-alt-down", "LinkIssue"),
                 ("secondary-alt-up", "LinkIssue"),
                 ("secondary-enter", "LinkIssue"),
+            ]
+        );
+    }
+
+    /// In the Hierarchy's graph pane, Left and Right move between the connection graph's
+    /// cards, or along an epic's link rows, only while the pane has focus; Tab and Shift+Tab
+    /// move between it and the tree (#128).
+    #[test]
+    fn hierarchy_graph_keys_are_bound_to_the_graph_pane() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [
+                    &FocusHierarchyLinks as &dyn Action,
+                    &FocusHierarchyTree,
+                    &GraphCursorLeft,
+                    &GraphCursorRight,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("tab", "HierarchyTree"),
+                ("shift-tab", "HierarchyLinks"),
+                ("left", "HierarchyLinks"),
+                ("right", "HierarchyLinks"),
             ]
         );
     }

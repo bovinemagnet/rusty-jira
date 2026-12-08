@@ -114,6 +114,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   links, `Up`/`Down` step through them, `Enter` opens one, `Shift+F10` or the Menu key opens the
   linked issue's node menu when it is in the hierarchy, and `Shift+Tab` goes back to the tree.
   Links to issues in another project are marked.
+- **The Hierarchy graph shows how any issue is connected**
+  ([#128](https://github.com/bovinemagnet/rusty-jira/issues/128)). When the selected issue is not
+  an epic, the graph pane draws it in the middle, its parent chain above it as far up as is known,
+  its children (and theirs) below, and its links of every type beside it, grouped by relation and
+  labelled in Jira's words from its side: what blocks it on the left, what it blocks on the right.
+  This replaces the "no epic graph" note. Issues the hierarchy has not loaded are drawn from what
+  the issue carries, and cards say in words when an issue is not loaded, why a parent was not, and
+  when it is in another project. A relation shows at most five cards and all relations at most
+  fifteen; the rest are collapsed into an "N more" card that says how many and of which relation,
+  and opens the issue, whose tab lists them all. A click or `Enter` opens a card's issue in a tab,
+  and a right-click, `Shift+F10` or the Menu key its node menu. `Tab` from the tree puts the
+  keyboard on the issue's own card, the arrow keys move between cards by where they are, and
+  `Shift+Tab` goes back. An epic still gets the epic graph, and its links stay listed as rows under
+  it; the links of other issues are the graph's cards rather than rows.
 
 ### Changed
 

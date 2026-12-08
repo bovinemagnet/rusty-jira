@@ -23,6 +23,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod connection_graph;
+pub use connection_graph::*;
+
 #[derive(Debug, Clone, Default)]
 pub struct HierarchyState {
     pub project_key: Option<ProjectKey>,
@@ -59,11 +62,66 @@ pub struct HierarchyState {
     /// Set by [`HierarchyState::reveal`]; the next render scrolls the selected row into view and
     /// clears it.
     pub scroll_to_selected: Cell<bool>,
-    /// The link the keyboard is on among the links of the issue named, in the order
-    /// [`LinkGroups::in_order`] lists them. Only counts while that issue is selected.
-    link_cursor: Option<(IssueKey, usize)>,
-    /// Where the link at the cursor was drawn, for a menu opened on it from the keyboard.
+    /// What the keyboard is on in the graph pane, for the issue named: a card of its connection
+    /// graph, or a row of its links under the epic graph. Only counts while that issue is
+    /// selected and the graph it belongs to is drawn.
+    graph_cursor: Option<(IssueKey, GraphCursor)>,
+    /// Set when the graph cursor moves; the next render scrolls its card into view and clears
+    /// it.
+    pub scroll_to_cursor: Cell<bool>,
+    /// Where the card or link at the graph cursor was drawn, for a menu opened on it from the
+    /// keyboard.
     pub link_menu_anchor: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
+/// Where the graph cursor is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GraphCursor {
+    /// A row of the selected epic's links under the epic graph, in the order
+    /// [`LinkGroups::in_order`] lists them.
+    Row(usize),
+    /// The connection graph card with this id.
+    Card(String),
+}
+
+/// What Enter, a click or the menu key acts on at the graph cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphTarget {
+    /// The issue it opens.
+    pub key: IssueKey,
+    /// Its summary, when known.
+    pub summary: Option<String>,
+    /// For an "N more" card, what it stands for, as "7 more relates to links": it opens `key`,
+    /// whose tab lists them all, and has no menu of its own.
+    pub stands_for: Option<String>,
+}
+
+impl GraphTarget {
+    /// The issue `key`, as a tree row or an epic graph card names it.
+    pub fn of(key: IssueKey) -> Self {
+        Self {
+            key,
+            summary: None,
+            stands_for: None,
+        }
+    }
+}
+
+/// What a connection graph card says, in words: colour only repeats it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardText {
+    /// The issue's key; `None` on an "N more" card.
+    pub key: Option<IssueKey>,
+    /// The issue's type, when loaded.
+    pub issue_type: Option<IssueType>,
+    pub summary: String,
+    /// The status's name, when known, and its category, when loaded.
+    pub status: Option<String>,
+    pub category: Option<StatusCategory>,
+    /// "not loaded", why a parent was not loaded, and "other project", as apply.
+    pub marks: Vec<String>,
+    /// What assistive technology announces for the card.
+    pub aria_label: String,
 }
 
 /// Where [`HierarchyState::reveal`] found an issue.
@@ -182,39 +240,6 @@ impl HierarchyState {
         self.selected_node_key = Some(key.clone());
         self.scroll_to_selected.set(true);
         outcome
-    }
-
-    /// Why the graph draws no epic, when none is selected because the selected issue has
-    /// none here, as after [`HierarchyState::reveal`] finds it in the "No epic" or "Parent in
-    /// another project" group.
-    pub fn graph_note(&self) -> Option<String> {
-        if self.selected_epic_key.is_some() {
-            return None;
-        }
-        let key = self.selected_node_key.as_ref()?;
-        if let Some(parent) = self.other_project_parent(key) {
-            return Some(match self.missing_parent(parent) {
-                Some(why) => format!(
-                    "{key} is under {parent}, which is in another project and was not loaded \
-                     ({}), so its epic is not drawn here.",
-                    missing_parent_short(why)
-                ),
-                None => format!(
-                    "{key} is under {parent}, which is in another project, so its epic is not \
-                     drawn here."
-                ),
-            });
-        }
-        if let Some(parent) = self.unloaded_parent(key) {
-            return Some(format!(
-                "{key} is under {parent}, which was not loaded, so its epic is not drawn."
-            ));
-        }
-        let at = *self.index.by_key.get(key)?;
-        self.index
-            .no_epic
-            .contains(&at)
-            .then(|| format!("{key} has no epic, so no epic graph is drawn."))
     }
 
     /// The issue in another project that loaded `key` sits under, directly or through its
@@ -421,47 +446,303 @@ impl HierarchyState {
             .unwrap_or_default()
     }
 
-    /// Puts the link cursor on the selected issue's first link. Says whether it has one.
-    pub fn start_link_cursor(&mut self) -> bool {
+    /// The issue the graph pane draws the connection graph for: the selected issue, when it is
+    /// loaded and is not an epic. An epic gets the epic graph.
+    pub fn connection_subject(&self) -> Option<&Issue> {
+        self.selected_node_key
+            .as_ref()
+            .and_then(|key| self.issue(key))
+            .filter(|issue| !is_epic(issue))
+    }
+
+    /// What the connection graph of `focus` is drawn from: its parent chain as far up as is
+    /// loaded (the first parent not loaded ends it), its children and theirs, and its links.
+    pub fn connection_input(&self, focus: &Issue) -> ConnectionInput {
+        let mut parents: Vec<IssueKey> = Vec::new();
+        let mut next = focus.parent_key.as_ref();
+        while let Some(key) = next {
+            if parents.len() == PARENT_CHAIN_MAX || key == &focus.key || parents.contains(key) {
+                break;
+            }
+            parents.push(key.clone());
+            next = self
+                .issue(key)
+                .and_then(|parent| parent.parent_key.as_ref());
+        }
+        let children = self
+            .children_of(&focus.key)
+            .into_iter()
+            .map(|child| {
+                let theirs = self
+                    .children_of(&child.key)
+                    .into_iter()
+                    .map(|c| c.key.clone())
+                    .collect();
+                (child.key.clone(), theirs)
+            })
+            .collect();
+        let links = group_links(&focus.links)
+            .in_order()
+            .into_iter()
+            .map(|link| LinkInput {
+                id: link.id.clone(),
+                relation: link_label(link).to_owned(),
+                target: link.target_key.clone(),
+            })
+            .collect();
+        ConnectionInput {
+            focus: focus.key.clone(),
+            parents,
+            children,
+            links,
+        }
+    }
+
+    /// The connection graph's subject and layout, when the connection graph is drawn.
+    pub fn connection_layout(&self) -> Option<(&Issue, ConnectionLayout)> {
+        let focus = self.connection_subject()?;
+        Some((
+            focus,
+            compute_connection_graph_layout(&self.connection_input(focus)),
+        ))
+    }
+
+    /// Whether `key` is in another project than the hierarchy's: by where it was loaded from,
+    /// or, for an issue not loaded, by its key.
+    fn in_other_project(&self, key: &IssueKey) -> bool {
+        match self.issue(key) {
+            Some(_) => self.is_from_other_project(key),
+            None => self
+                .project_key
+                .as_ref()
+                .is_some_and(|project| key.project_key().is_some_and(|p| p != *project)),
+        }
+    }
+
+    /// What `card` of `focus`'s connection graph says: from the hierarchy's issue when it is
+    /// loaded, and otherwise from what `focus` carries about it.
+    pub fn card_text(&self, focus: &Issue, card: &ConnectionCard) -> CardText {
+        let (key, relation) = match &card.role {
+            CardRole::More { of, count } => {
+                let (what, opens) = match of {
+                    MoreOf::Links(relation) => {
+                        (format!("{count} more {relation} links"), &focus.key)
+                    }
+                    MoreOf::Children => (format!("{count} more children"), &focus.key),
+                    MoreOf::ChildrenOf(child) => {
+                        (format!("{count} more children of {child}"), child)
+                    }
+                };
+                return CardText {
+                    key: None,
+                    issue_type: None,
+                    aria_label: format!(
+                        "{what}, not drawn. Opens {opens} in a tab, which lists them all."
+                    ),
+                    summary: what,
+                    status: None,
+                    category: None,
+                    marks: Vec::new(),
+                };
+            }
+            CardRole::Focus(key) => (key, "Selected issue"),
+            CardRole::Parent { key, .. } => (key, "parent"),
+            CardRole::Child(key) | CardRole::Grandchild { key, .. } => (key, "child"),
+            CardRole::Link {
+                target, relation, ..
+            } => (target, relation.as_str()),
+        };
+        let link = match &card.role {
+            CardRole::Link { id, .. } => focus.links.iter().find(|l| &l.id == id),
+            _ => None,
+        };
+        let loaded = self.issue(key);
+        let mut marks = Vec::new();
+        if loaded.is_none() {
+            marks.push("not loaded".to_owned());
+            if matches!(card.role, CardRole::Parent { .. })
+                && let Some(why) = self.missing_parent(key)
+            {
+                marks.push(missing_parent_short(why).to_owned());
+            }
+        }
+        if self.in_other_project(key) {
+            marks.push(OTHER_PROJECT_MARK.to_owned());
+        }
+        let summary = match (loaded, link) {
+            (Some(issue), _) => issue.summary.clone(),
+            (None, Some(link)) => link.target_summary.clone(),
+            (None, None) => String::new(),
+        };
+        let status = match (loaded, link) {
+            (Some(issue), _) => Some(issue.status.name.clone()),
+            (None, Some(link)) => link.target_status.clone(),
+            (None, None) => None,
+        };
+        let named = if summary.is_empty() {
+            format!("{relation} {key}")
+        } else {
+            format!("{relation} {key}: {summary}")
+        };
+        let aria_label = if marks.is_empty() {
+            format!("{named}. Opens in a tab.")
+        } else {
+            format!("{named} ({}). Opens in a tab.", marks.join(", "))
+        };
+        CardText {
+            key: Some(key.clone()),
+            issue_type: loaded.map(|issue| issue.issue_type.clone()),
+            summary,
+            status,
+            category: loaded.map(|issue| issue.status.category),
+            marks,
+            aria_label,
+        }
+    }
+
+    /// Puts the graph cursor on the connection graph's focus card, or under the epic graph on
+    /// the selected epic's first link. Says whether there is anything to be on.
+    pub fn start_graph_cursor(&mut self) -> bool {
         let Some(key) = self.selected_node_key.clone() else {
             return false;
         };
-        if self.selected_links().is_empty() {
+        let cursor = if let Some((_, layout)) = self.connection_layout() {
+            match layout.cards.first() {
+                Some(card) => GraphCursor::Card(card.id.clone()),
+                None => return false,
+            }
+        } else if self.selected_links().is_empty() {
             return false;
-        }
-        self.link_cursor = Some((key, 0));
+        } else {
+            GraphCursor::Row(0)
+        };
+        self.graph_cursor = Some((key, cursor));
+        self.scroll_to_cursor.set(true);
         true
     }
 
-    /// Where the link cursor is among the selected issue's links, if it is on them.
-    fn link_cursor_index(&self) -> Option<usize> {
-        self.link_cursor
-            .as_ref()
-            .filter(|(key, _)| self.selected_node_key.as_ref() == Some(key))
-            .map(|(_, at)| *at)
-    }
-
-    /// Moves the link cursor to the next or previous of the selected issue's links, stopping
-    /// at either end.
-    pub fn step_link_cursor(&mut self, forward: bool) {
-        let Some(at) = self.link_cursor_index() else {
-            return;
-        };
-        let last = self.selected_links().len().saturating_sub(1);
-        let next = if forward {
-            (at + 1).min(last)
-        } else {
-            at.saturating_sub(1)
-        };
-        if let Some((_, at)) = &mut self.link_cursor {
-            *at = next;
+    /// Where the graph cursor is, if it is on the selected issue's graph as drawn.
+    fn graph_cursor(&self) -> Option<&GraphCursor> {
+        let (key, cursor) = self.graph_cursor.as_ref()?;
+        if self.selected_node_key.as_ref() != Some(key) {
+            return None;
+        }
+        let on_cards = self.connection_subject().is_some();
+        match cursor {
+            GraphCursor::Card(_) if on_cards => Some(cursor),
+            GraphCursor::Row(_) if !on_cards => Some(cursor),
+            _ => None,
         }
     }
 
-    /// The selected issue's link the cursor is on, if the cursor is on one of its links.
-    pub fn link_at_cursor(&self) -> Option<&IssueLink> {
-        let at = self.link_cursor_index()?;
-        self.selected_links().get(at).copied()
+    /// The row of the selected epic's links the graph cursor is on, if it is on one.
+    fn graph_cursor_row(&self) -> Option<usize> {
+        match self.graph_cursor()? {
+            GraphCursor::Row(at) => Some(*at),
+            GraphCursor::Card(_) => None,
+        }
+    }
+
+    /// The id of the connection graph card the graph cursor is on, if it is on one.
+    pub fn graph_cursor_card(&self) -> Option<&str> {
+        match self.graph_cursor()? {
+            GraphCursor::Card(id) => Some(id),
+            GraphCursor::Row(_) => None,
+        }
+    }
+
+    /// Moves the graph cursor: between cards by direction, or along the link rows, down and
+    /// right to the next and up and left to the previous, stopping at either end.
+    pub fn step_graph_cursor(&mut self, step: CardStep) {
+        let next = match self.graph_cursor() {
+            Some(GraphCursor::Card(id)) => {
+                let Some((_, layout)) = self.connection_layout() else {
+                    return;
+                };
+                let Some(at) = layout.position(id) else {
+                    return;
+                };
+                GraphCursor::Card(layout.cards[step_card(&layout.cards, at, step)].id.clone())
+            }
+            Some(GraphCursor::Row(at)) => {
+                let last = self.selected_links().len().saturating_sub(1);
+                GraphCursor::Row(match step {
+                    CardStep::Down | CardStep::Right => (at + 1).min(last),
+                    CardStep::Up | CardStep::Left => at.saturating_sub(1),
+                })
+            }
+            None => return,
+        };
+        if let Some((_, cursor)) = &mut self.graph_cursor {
+            *cursor = next;
+        }
+        self.scroll_to_cursor.set(true);
+    }
+
+    /// What the graph cursor is on, if it is on something.
+    pub fn graph_target_at_cursor(&self) -> Option<GraphTarget> {
+        match self.graph_cursor()? {
+            GraphCursor::Row(at) => {
+                let link = *self.selected_links().get(*at)?;
+                Some(GraphTarget {
+                    key: link.target_key.clone(),
+                    summary: Some(link.target_summary.clone()),
+                    stands_for: None,
+                })
+            }
+            GraphCursor::Card(id) => {
+                let (focus, layout) = self.connection_layout()?;
+                let card = layout.cards.iter().find(|card| &card.id == id)?;
+                Some(self.card_target(focus, card))
+            }
+        }
+    }
+
+    /// What `card` of `focus`'s connection graph opens: its issue, or for an "N more" card the
+    /// issue whose tab lists what it stands for.
+    pub fn card_target(&self, focus: &Issue, card: &ConnectionCard) -> GraphTarget {
+        let summary_of = |key: &IssueKey| self.issue(key).map(|issue| issue.summary.clone());
+        match &card.role {
+            CardRole::More { of, .. } => {
+                let opens = match of {
+                    MoreOf::ChildrenOf(child) => child,
+                    MoreOf::Links(_) | MoreOf::Children => &focus.key,
+                };
+                GraphTarget {
+                    key: opens.clone(),
+                    summary: summary_of(opens),
+                    stands_for: Some(self.card_text(focus, card).summary),
+                }
+            }
+            CardRole::Link { id, target, .. } => GraphTarget {
+                key: target.clone(),
+                summary: summary_of(target).or_else(|| {
+                    focus
+                        .links
+                        .iter()
+                        .find(|l| &l.id == id)
+                        .map(|l| l.target_summary.clone())
+                }),
+                stands_for: None,
+            },
+            CardRole::Focus(key)
+            | CardRole::Parent { key, .. }
+            | CardRole::Child(key)
+            | CardRole::Grandchild { key, .. } => GraphTarget {
+                key: key.clone(),
+                summary: summary_of(key),
+                stands_for: None,
+            },
+        }
+    }
+
+    /// The epic the epic graph draws: the selected issue when it is an epic, as when its node
+    /// menu was opened from a card, otherwise the epic kept for the graph, otherwise the first.
+    pub fn epic_drawn(&self) -> Option<&Issue> {
+        let epic = |key: Option<&IssueKey>| key.and_then(|k| self.issue(k)).filter(|i| is_epic(i));
+        epic(self.selected_node_key.as_ref())
+            .or_else(|| epic(self.selected_epic_key.as_ref()))
+            .or_else(|| self.epics().first().copied())
     }
 
     /// The epics, in load order.
@@ -1227,15 +1508,14 @@ pub fn render_hierarchy_panes<V: 'static>(
     on_toggle_other_project: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_expand_all: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
-    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
+    on_node_menu: impl Fn(GraphTarget, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
     + Clone
     + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
-    let epics = state.epics();
     let links_focus = LinksFocus {
         handle: links_focus_handle,
-        cursor: links_focused.then(|| state.link_cursor_index()).flatten(),
+        cursor: links_focused.then(|| state.graph_cursor_row()).flatten(),
         project: state.project_key.as_ref(),
         menu_anchor: state.link_menu_anchor.clone(),
     };
@@ -1286,7 +1566,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
-                    node_menu_listener(epic.key.clone(), on_node_menu.clone(), cx),
+                    node_menu_listener(GraphTarget::of(epic.key.clone()), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         tog_epic_cb(ek.clone(), this, window, cx);
                         sel_epic_cb(ek.clone(), this, window, cx);
@@ -1310,7 +1590,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
-                    node_menu_listener(kid.key.clone(), on_node_menu.clone(), cx),
+                    node_menu_listener(GraphTarget::of(kid.key.clone()), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         if has_subs {
                             tog_child_cb(kk.clone(), this, window, cx);
@@ -1332,7 +1612,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
-                    node_menu_listener(sub.key.clone(), on_node_menu.clone(), cx),
+                    node_menu_listener(GraphTarget::of(sub.key.clone()), on_node_menu.clone(), cx),
                     cx.listener(move |this, _, window, cx| {
                         sel_sub_cb(sk.clone(), this, window, cx);
                     }),
@@ -1365,7 +1645,11 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
-                    node_menu_listener(issue.key.clone(), on_node_menu.clone(), cx),
+                    node_menu_listener(
+                        GraphTarget::of(issue.key.clone()),
+                        on_node_menu.clone(),
+                        cx,
+                    ),
                     cx.listener(move |this, _, window, cx| {
                         sel_cb(ik.clone(), this, window, cx);
                     }),
@@ -1397,7 +1681,11 @@ pub fn render_hierarchy_panes<V: 'static>(
                     pal,
                     dark,
                     &mono,
-                    node_menu_listener(issue.key.clone(), on_node_menu.clone(), cx),
+                    node_menu_listener(
+                        GraphTarget::of(issue.key.clone()),
+                        on_node_menu.clone(),
+                        cx,
+                    ),
                     cx.listener(move |this, _, window, cx| {
                         sel_cb(ik.clone(), this, window, cx);
                     }),
@@ -1510,55 +1798,22 @@ pub fn render_hierarchy_panes<V: 'static>(
     // -------------------------------------------------------------------------
     // Right Epic Graph + Bottom Detail Panel
     // -------------------------------------------------------------------------
-    let active_epic = state
-        .selected_epic_key
-        .as_ref()
-        .and_then(|k| epics.iter().copied().find(|e| &e.key == k))
-        .or_else(|| epics.first().copied());
+    let active_epic = state.epic_drawn();
 
-    let graph_note = state.graph_note().map(|note| {
-        // The selected issue is loaded, as the note is only given for one.
-        let selected = state
-            .selected_node_key
-            .as_ref()
-            .and_then(|key| state.issue(key));
-        (note, selected)
-    });
-    let graph_pane = match (graph_note, active_epic) {
-        (Some((note, selected)), _) => div()
-            .debug_selector(|| "hierarchy-graph-pane".to_owned())
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(pal.bg_graph)
-            .child(
-                div()
-                    .debug_selector(|| "hierarchy-graph-note".to_owned())
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px_4()
-                    .text_size(px(13.0))
-                    .text_color(pal.text_muted)
-                    .child(note),
-            )
-            .when_some(selected, |pane, issue| {
-                pane.child(selected_issue_panel(
-                    issue,
-                    None,
-                    &links_focus,
-                    pal,
-                    dark,
-                    &mono,
-                    on_open_in_tab.clone(),
-                    on_node_menu.clone(),
-                    cx,
-                ))
-            })
-            .into_any_element(),
+    let graph_pane = match (state.connection_layout(), active_epic) {
+        (Some((focus, layout)), _) => connection_graph_pane(
+            state,
+            focus,
+            &layout,
+            &links_focus,
+            links_focused,
+            pal,
+            dark,
+            &mono,
+            on_open_in_tab.clone(),
+            on_node_menu.clone(),
+            cx,
+        ),
         (None, None) => div()
             .flex_1()
             .h_full()
@@ -1738,7 +1993,11 @@ pub fn render_hierarchy_panes<V: 'static>(
                         })
                         .on_mouse_down(
                             gpui::MouseButton::Right,
-                            node_menu_listener(epic.key.clone(), on_node_menu.clone(), cx),
+                            node_menu_listener(
+                                GraphTarget::of(epic.key.clone()),
+                                on_node_menu.clone(),
+                                cx,
+                            ),
                         )
                         .absolute()
                         .left(px(layout.epic_left))
@@ -1835,7 +2094,11 @@ pub fn render_hierarchy_panes<V: 'static>(
                         })
                         .on_mouse_down(
                             gpui::MouseButton::Right,
-                            node_menu_listener(issue.key.clone(), on_node_menu.clone(), cx),
+                            node_menu_listener(
+                                GraphTarget::of(issue.key.clone()),
+                                on_node_menu.clone(),
+                                cx,
+                            ),
                         )
                         .absolute()
                         .left(px(cpos.left))
@@ -1956,7 +2219,11 @@ pub fn render_hierarchy_panes<V: 'static>(
                         })
                         .on_mouse_down(
                             gpui::MouseButton::Right,
-                            node_menu_listener(sub.key.clone(), on_node_menu.clone(), cx),
+                            node_menu_listener(
+                                GraphTarget::of(sub.key.clone()),
+                                on_node_menu.clone(),
+                                cx,
+                            ),
                         )
                         .absolute()
                         .left(px(spos.left))
@@ -2013,7 +2280,7 @@ pub fn render_hierarchy_panes<V: 'static>(
             let detail_panel = selected_issue_panel(
                 selected_issue,
                 Some(&epic_member_keys),
-                &links_focus,
+                Some(&links_focus),
                 pal,
                 dark,
                 &mono,
@@ -2159,20 +2426,467 @@ pub fn render_hierarchy_panes<V: 'static>(
     (tree_pane, graph_pane)
 }
 
-/// The bottom panel (§2.5) for `selected_issue`: its key, type, status, assignee, summary,
-/// what blocks it, what it blocks and its other links, and Open in tab. With `epic_members`,
-/// the epic drawn above, dependencies outside that epic are marked. Each link opens its issue
-/// on a click, and on Enter at the keyboard's link cursor.
+/// The graph pane for an issue that is not an epic (#128): how `focus` is connected, as the
+/// cards and labelled edges [`compute_connection_graph_layout`] places, with the issue's
+/// details and Open in tab below. Tab from the tree puts the keyboard on the cards, which the
+/// arrow keys move between; a card opens its issue on a click or Enter, and its node menu on
+/// a right-click, Shift+F10 or the Menu key.
 #[allow(clippy::too_many_arguments)]
-fn selected_issue_panel<V: 'static>(
-    selected_issue: &Issue,
-    epic_members: Option<&HashSet<&IssueKey>>,
+fn connection_graph_pane<V: 'static>(
+    state: &HierarchyState,
+    focus: &Issue,
+    layout: &ConnectionLayout,
     links_focus: &LinksFocus<'_>,
+    links_focused: bool,
     pal: &Palette,
     dark: bool,
     mono: &SharedString,
     on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
-    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
+    on_node_menu: impl Fn(GraphTarget, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let cursor = if links_focused {
+        state.graph_cursor_card()
+    } else {
+        None
+    };
+    // Brings the card the keyboard moved to into view.
+    if let Some(card) = cursor.and_then(|id| layout.cards.iter().find(|c| c.id == id))
+        && state.scroll_to_cursor.replace(false)
+    {
+        let view = state.graph_scroll.bounds().size;
+        let offset = state.graph_scroll.offset();
+        let (x, y) = offset_to_show(
+            card,
+            (f32::from(view.width), f32::from(view.height)),
+            (f32::from(offset.x), f32::from(offset.y)),
+        );
+        state.graph_scroll.set_offset(point(px(x), px(y)));
+    }
+
+    // Lines, then the dot grid behind them, painted on one canvas.
+    let edges = layout.edges.clone();
+    let (gw, gh) = (layout.width, layout.height);
+    let (dot_color, tree_color, link_color, warn_color) = (
+        pal.bg_graph_dot,
+        pal.graph_tree_line,
+        pal.text_caption,
+        pal.warning,
+    );
+    let lines = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            let min_x = f32::from(visible.origin.x) - ox;
+            let min_y = f32::from(visible.origin.y) - oy;
+            let max = (
+                min_x + f32::from(visible.size.width),
+                min_y + f32::from(visible.size.height),
+            );
+            for (gx, gy) in visible_grid_dots(gw, gh, (min_x, min_y), max) {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(ox + gx), px(oy + gy)), size(px(1.5), px(1.5))),
+                    dot_color,
+                ));
+            }
+            // Parent and child lines solid, as the epic graph's tree lines; links thinner, and
+            // dashed in the warning colour when they block, as the epic graph's block arrows.
+            let mut tree = PathBuilder::stroke(px(1.5));
+            let mut links = PathBuilder::stroke(px(1.0));
+            let mut blocks = PathBuilder::stroke(px(2.0));
+            for edge in &edges {
+                let blocking = is_blocks(&edge.label) || is_blocked_by(&edge.label);
+                for pair in edge.points.windows(2) {
+                    let ((x1, y1), (x2, y2)) = (pair[0], pair[1]);
+                    match (edge.kind, blocking) {
+                        (EdgeKind::Link, true) => {
+                            add_dashed_segment(&mut blocks, ox + x1, oy + y1, ox + x2, oy + y2)
+                        }
+                        (EdgeKind::Link, false) => {
+                            links.move_to(point(px(ox + x1), px(oy + y1)));
+                            links.line_to(point(px(ox + x2), px(oy + y2)));
+                        }
+                        (EdgeKind::Parent | EdgeKind::Child, _) => {
+                            tree.move_to(point(px(ox + x1), px(oy + y1)));
+                            tree.line_to(point(px(ox + x2), px(oy + y2)));
+                        }
+                    }
+                }
+            }
+            for (path, color) in [
+                (tree, tree_color),
+                (links, link_color),
+                (blocks, warn_color),
+            ] {
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .w(px(gw))
+    .h(px(gh));
+
+    let mut host = div().relative().w(px(gw)).h(px(gh)).mx_auto().child(lines);
+    for label in &layout.labels {
+        host = host.child(
+            div()
+                .absolute()
+                .left(px(label.left))
+                .top(px(label.top))
+                .w(px(label.width))
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(pal.text_muted)
+                .child(label.text.clone()),
+        );
+    }
+    for card in &layout.cards {
+        host = host.child(connection_card(
+            card,
+            state.card_text(focus, card),
+            state.card_target(focus, card),
+            cursor == Some(card.id.as_str()),
+            links_focus.menu_anchor.clone(),
+            pal,
+            dark,
+            mono,
+            on_open_in_tab.clone(),
+            on_node_menu.clone(),
+            cx,
+        ));
+    }
+
+    div()
+        .debug_selector(|| "hierarchy-graph-pane".to_owned())
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(pal.bg_graph)
+        .child(connection_header(state, focus, pal, mono))
+        .child(
+            // Reached from the tree with Tab; the arrows move between the cards.
+            div()
+                .id("hierarchy-graph-scroll")
+                .debug_selector(|| "hierarchy-connection-graph".to_owned())
+                .key_context("HierarchyLinks")
+                .track_focus(links_focus.handle)
+                .flex_1()
+                .min_h_0()
+                .overflow_scroll()
+                .track_scroll(&state.graph_scroll)
+                .child(host),
+        )
+        .child(selected_issue_panel(
+            focus,
+            None,
+            None,
+            pal,
+            dark,
+            mono,
+            on_open_in_tab,
+            on_node_menu,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// The connection graph's header: the issue's type, key and summary, and a key to its lines,
+/// in words.
+fn connection_header(
+    state: &HierarchyState,
+    focus: &Issue,
+    pal: &Palette,
+    mono: &SharedString,
+) -> AnyElement {
+    let swatch = |line: gpui::Div, words: &'static str| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(line)
+            .child(words)
+    };
+    div()
+        .min_h(px(48.0))
+        .px_4()
+        .py_2()
+        .border_b_1()
+        .border_color(pal.border)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(issue_type_icon(
+                    &focus.issue_type.name,
+                    focus.issue_type.subtask,
+                    16.0,
+                    pal.dark,
+                ))
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(12.0))
+                        .text_color(pal.text_secondary)
+                        .child(focus.key.as_str().to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_strong)
+                        .child(focus.summary.clone()),
+                )
+                .when(state.is_from_other_project(&focus.key), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.text_muted)
+                            .child(format!("({OTHER_PROJECT_MARK})")),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child("· how it is connected"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .text_size(px(11.5))
+                .text_color(pal.text_muted)
+                .child(swatch(
+                    div().w(px(18.0)).h(px(2.0)).bg(pal.graph_tree_line),
+                    "parent · child",
+                ))
+                .child(swatch(
+                    div().w(px(18.0)).h(px(1.0)).bg(pal.text_caption),
+                    "link",
+                ))
+                .child(swatch(
+                    div()
+                        .w(px(18.0))
+                        .h(px(2.0))
+                        .border_t_2()
+                        .border_dashed()
+                        .border_color(pal.warning),
+                    "blocks",
+                )),
+        )
+        .into_any_element()
+}
+
+/// One card of the connection graph, as a button labelled for assistive technology: its key,
+/// summary, status and marks in words; outlined, with its key preceded by `›`, while the
+/// keyboard is on it, when it also records where a menu opened from the keyboard goes.
+#[allow(clippy::too_many_arguments)]
+fn connection_card<V: 'static>(
+    card: &ConnectionCard,
+    text: CardText,
+    target: GraphTarget,
+    at_cursor: bool,
+    menu_anchor: Rc<Cell<Option<Point<Pixels>>>>,
+    pal: &Palette,
+    dark: bool,
+    mono: &SharedString,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    on_node_menu: impl Fn(GraphTarget, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let id = card.id.clone();
+    let small = card.height < CG_CARD_H;
+    let is_focus = matches!(card.role, CardRole::Focus(_));
+    let colours = text
+        .category
+        .map(|category| status_pill_colors(category, dark));
+    let (open_key, open_summary) = (
+        target.key.clone(),
+        target
+            .summary
+            .clone()
+            .unwrap_or_else(|| target.key.as_str().to_owned()),
+    );
+    let key_line = {
+        let shown = match &text.key {
+            Some(key) => key.as_str().to_owned(),
+            None => "More".to_owned(),
+        };
+        let shown = if at_cursor {
+            format!("› {shown}")
+        } else {
+            shown
+        };
+        let selector = if at_cursor {
+            format!("cg-cursor-{id}")
+        } else {
+            format!("cg-key-{id}")
+        };
+        div()
+            .debug_selector(move || selector)
+            .flex_shrink_0()
+            .font_family(mono.clone())
+            .text_size(px(11.0))
+            .text_color(if at_cursor {
+                pal.accent
+            } else {
+                pal.text_secondary
+            })
+            .child(shown)
+    };
+    let status_line = {
+        let mut words: Vec<String> = text.status.iter().cloned().collect();
+        words.extend(text.marks.iter().cloned());
+        let marks_selector = format!("cg-marks-{id}");
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .min_w_0()
+            .text_size(px(10.5))
+            .text_color(colours.map_or(pal.text_muted, |c| c.text))
+            .when_some(colours, |row, c| {
+                row.child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(c.dot))
+            })
+            .when(!words.is_empty(), |row| {
+                row.child(
+                    div()
+                        .when(!text.marks.is_empty(), |marks| {
+                            marks.debug_selector(move || marks_selector)
+                        })
+                        .truncate()
+                        .child(words.join(" · ")),
+                )
+            })
+    };
+    let selector = id.clone();
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || selector)
+        .role(gpui::Role::Button)
+        .aria_label(text.aria_label.clone())
+        .absolute()
+        .left(px(card.left))
+        .top(px(card.top))
+        .w(px(card.width))
+        .h(px(card.height))
+        .px(px(if small { 8.0 } else { 10.0 }))
+        .py(px(if small { 0.0 } else { 6.0 }))
+        .rounded(px(if small { 7.0 } else { 9.0 }))
+        .bg(if is_focus {
+            pal.bg_selected
+        } else {
+            pal.bg_raised
+        })
+        .border_2()
+        .when(text.key.is_none(), |card| card.border_dashed())
+        .border_color(if at_cursor {
+            pal.accent
+        } else if is_focus {
+            pal.epic_border
+        } else {
+            pal.border_control
+        })
+        .cursor_pointer()
+        .flex()
+        .map(|card| {
+            if small {
+                card.flex_row().items_center().gap(px(6.0))
+            } else {
+                card.flex_col().justify_between()
+            }
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_open_in_tab(open_key.clone(), open_summary.clone(), this, window, cx);
+        }))
+        .on_mouse_down(
+            gpui::MouseButton::Right,
+            node_menu_listener(target, on_node_menu, cx),
+        )
+        .map(|el| {
+            if small {
+                // A child's child: its key and summary on one line.
+                el.child(key_line).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_secondary)
+                        .child(text.summary.clone()),
+                )
+            } else {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when_some(text.issue_type.as_ref(), |row, kind| {
+                            row.child(issue_type_icon(&kind.name, kind.subtask, 13.0, pal.dark))
+                        })
+                        .child(key_line),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_primary)
+                        .truncate()
+                        .child(text.summary.clone()),
+                )
+                .child(status_line)
+            }
+        })
+        .when(at_cursor, |el| {
+            el.child(
+                canvas(
+                    move |bounds, _, _| menu_anchor.set(Some(bounds.bottom_left())),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+        })
+        .into_any_element()
+}
+
+/// The bottom panel (§2.5) for `selected_issue`: its key, type, status, assignee, summary,
+/// with `links_focus` what blocks it, what it blocks and its other links, and Open in tab.
+/// With `epic_members`, the epic drawn above, dependencies outside that epic are marked. Each
+/// link opens its issue on a click, and on Enter at the keyboard's link cursor. Without
+/// `links_focus`, as under the connection graph, whose cards are the links, none are listed.
+#[allow(clippy::too_many_arguments)]
+fn selected_issue_panel<V: 'static>(
+    selected_issue: &Issue,
+    epic_members: Option<&HashSet<&IssueKey>>,
+    links_focus: Option<&LinksFocus<'_>>,
+    pal: &Palette,
+    dark: bool,
+    mono: &SharedString,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_node_menu: impl Fn(GraphTarget, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
     + Clone
     + 'static,
     cx: &mut Context<V>,
@@ -2186,7 +2900,7 @@ fn selected_issue_panel<V: 'static>(
     let outside = |key: &IssueKey| epic_members.is_some_and(|members| !members.contains(key));
     let other_project = |key: &IssueKey| {
         links_focus
-            .project
+            .and_then(|focus| focus.project)
             .is_some_and(|project| key.project_key().is_some_and(|p| p != *project))
     };
 
@@ -2198,6 +2912,9 @@ fn selected_issue_panel<V: 'static>(
         ("Blocks", &groups.blocks, false),
         ("Other links", &groups.others, true),
     ] {
+        let Some(links_focus) = links_focus else {
+            break;
+        };
         if links.is_empty() && show_relation {
             continue;
         }
@@ -2279,20 +2996,22 @@ fn selected_issue_panel<V: 'static>(
                         .text_color(pal.text_strong)
                         .child(selected_issue.summary.clone()),
                 )
-                .child(
-                    // Reached from the tree with Tab; the arrows step through the links.
-                    div()
-                        .debug_selector(|| "hierarchy-links".to_owned())
-                        .key_context("HierarchyLinks")
-                        .track_focus(links_focus.handle)
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_4()
-                        .mt_1()
-                        .text_size(px(12.0))
-                        .children(columns),
-                ),
+                .when_some(links_focus, |panel, links_focus| {
+                    panel.child(
+                        // Reached from the tree with Tab; the arrows step through the links.
+                        div()
+                            .debug_selector(|| "hierarchy-links".to_owned())
+                            .key_context("HierarchyLinks")
+                            .track_focus(links_focus.handle)
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_4()
+                            .mt_1()
+                            .text_size(px(12.0))
+                            .children(columns),
+                    )
+                }),
         )
         .child(
             div()
@@ -2376,7 +3095,7 @@ pub(crate) fn link_row<V: 'static>(
     pal: &Palette,
     mono: &SharedString,
     on_open: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
-    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
+    on_node_menu: impl Fn(GraphTarget, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let selector = format!("g-link-{}", link.id);
@@ -2412,7 +3131,7 @@ pub(crate) fn link_row<V: 'static>(
         }))
         .on_mouse_down(
             gpui::MouseButton::Right,
-            node_menu_listener(link.target_key.clone(), on_node_menu, cx),
+            node_menu_listener(GraphTarget::of(link.target_key.clone()), on_node_menu, cx),
         )
         .when(marks.show_relation, |row| {
             row.child(
@@ -2469,15 +3188,15 @@ pub(crate) fn link_row<V: 'static>(
         .into_any_element()
 }
 
-/// A right-click handler that opens `key`'s node menu where the pointer is.
+/// A right-click handler that opens `target`'s node menu where the pointer is.
 fn node_menu_listener<V: 'static>(
-    key: IssueKey,
-    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
+    target: GraphTarget,
+    on_node_menu: impl Fn(GraphTarget, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
         cx.stop_propagation();
-        on_node_menu(key.clone(), event.position, this, window, cx);
+        on_node_menu(target.clone(), event.position, this, window, cx);
     })
 }
 
@@ -2834,7 +3553,6 @@ mod tests {
     #[test]
     fn revealing_an_issue_without_an_epic_opens_the_no_epic_group() {
         let mut state = loaded_state();
-        assert_eq!(state.graph_note(), None, "the seeded epic is drawn");
 
         let outcome = state.reveal(&IssueKey::new("ARCH-20"));
 
@@ -2845,12 +3563,10 @@ mod tests {
             state.selected_epic_key, None,
             "the graph no longer shows an epic the issue is not under"
         );
-        let note = state
-            .graph_note()
-            .expect("the graph says why it shows no epic");
-        assert!(
-            note.contains("ARCH-20") && note.contains("no epic"),
-            "{note}"
+        assert_eq!(
+            subject(&state).as_deref(),
+            Some("ARCH-20"),
+            "the graph shows how it is connected"
         );
     }
 
@@ -2865,7 +3581,7 @@ mod tests {
 
         assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
         assert_eq!(state.selected_epic_key, None);
-        assert!(state.graph_note().is_some());
+        assert_eq!(subject(&state).as_deref(), Some("ARCH-20"));
     }
 
     /// `loaded_state`, with a story whose parent is in another project and a sub-task under
@@ -2968,14 +3684,11 @@ mod tests {
         assert!(!state.expand_no_epic, "No epic is not opened for it");
         assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-30")));
         assert_eq!(state.selected_epic_key, None, "no unrelated epic is drawn");
-        let note = state
-            .graph_note()
-            .expect("the graph says why it shows no epic");
-        assert!(
-            note.contains("PLAT-5") && note.contains("another project"),
-            "{note}"
+        assert_eq!(
+            parents_drawn(&state),
+            vec!["PLAT-5"],
+            "its parent is drawn above it"
         );
-        assert!(!note.contains("no epic"), "{note}");
 
         assert_eq!(
             state.reveal(&IssueKey::new("ARCH-31")),
@@ -3009,12 +3722,12 @@ mod tests {
             state.unloaded_parent(&IssueKey::new("ARCH-40")),
             Some(&IssueKey::new("ARCH-999"))
         );
-        let note = state.graph_note().expect("the graph says why");
-        assert!(
-            note.contains("ARCH-999") && note.contains("not loaded"),
-            "{note}"
+        assert_eq!(parents_drawn(&state), vec!["ARCH-999"]);
+        assert_eq!(
+            parent_marks(&state, "ARCH-999"),
+            vec!["not loaded"],
+            "its card says so, and nothing of another project"
         );
-        assert!(!note.contains("has no epic"), "{note}");
 
         assert_eq!(state.reveal(&IssueKey::new("ARCH-20")), Reveal::NoEpic);
         assert_eq!(state.unloaded_parent(&IssueKey::new("ARCH-20")), None);
@@ -3246,7 +3959,11 @@ mod tests {
         assert_eq!(state.selected_epic_key, Some(IssueKey::new("PLAT-5")));
         assert!(state.expanded_epics.contains(&IssueKey::new("PLAT-5")));
         assert!(state.expanded_children.contains(&IssueKey::new("ARCH-30")));
-        assert_eq!(state.graph_note(), None, "its epic is drawn");
+        assert_eq!(
+            parents_drawn(&state),
+            vec!["ARCH-30", "PLAT-5"],
+            "its story and that story's epic are drawn above it"
+        );
 
         assert_eq!(state.reveal(&IssueKey::new("ARCH-2")), Reveal::InEpic);
         assert_eq!(
@@ -3256,10 +3973,11 @@ mod tests {
                 via: None
             }
         );
-        let note = state.graph_note().expect("no epic is drawn");
-        assert!(
-            note.contains("OPS-2") && note.contains("another project") && note.contains("not"),
-            "{note}"
+        state.project_key = Some(ProjectKey::new("ARCH"));
+        assert_eq!(parents_drawn(&state), vec!["OPS-2"]);
+        assert_eq!(
+            parent_marks(&state, "OPS-2"),
+            vec!["not loaded", "not found", "other project"]
         );
     }
 
@@ -3321,6 +4039,288 @@ mod tests {
         links.iter().map(|l| l.id.clone()).collect()
     }
 
+    /// The key of the issue the connection graph is drawn for, if it is drawn.
+    fn subject(state: &HierarchyState) -> Option<String> {
+        state
+            .connection_subject()
+            .map(|issue| issue.key.as_str().to_owned())
+    }
+
+    /// The parent chain the selected issue's connection graph draws, nearest first.
+    fn parents_drawn(state: &HierarchyState) -> Vec<String> {
+        let focus = state.connection_subject().expect("a connection graph");
+        state
+            .connection_input(focus)
+            .parents
+            .iter()
+            .map(|k| k.as_str().to_owned())
+            .collect()
+    }
+
+    /// What the connection graph's card for `id` says, in words.
+    fn text_of(state: &HierarchyState, id: &str) -> CardText {
+        let (focus, layout) = state.connection_layout().expect("a connection graph");
+        let card = layout
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("{id} is drawn"));
+        state.card_text(focus, card)
+    }
+
+    /// The marks on the card of the parent `key` in the connection graph.
+    fn parent_marks(state: &HierarchyState, key: &str) -> Vec<String> {
+        text_of(state, &format!("cg-parent-{key}")).marks
+    }
+
+    #[test]
+    fn the_connection_graph_is_drawn_for_a_selected_issue_that_is_not_an_epic() {
+        let mut state = loaded_state();
+        assert_eq!(
+            state.selected_node_key,
+            Some(IssueKey::new("ARCH-2")),
+            "seeded"
+        );
+        assert_eq!(subject(&state).as_deref(), Some("ARCH-2"), "a story");
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-12"));
+        assert_eq!(subject(&state).as_deref(), Some("ARCH-12"), "a sub-task");
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-10"));
+        assert_eq!(subject(&state), None, "an epic");
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-999"));
+        assert_eq!(subject(&state), None, "not loaded");
+        assert!(state.connection_layout().is_none());
+
+        state.selected_node_key = None;
+        assert_eq!(subject(&state), None, "nothing selected");
+    }
+
+    #[test]
+    fn the_epic_graph_draws_the_selected_epic_before_the_one_kept_for_the_graph() {
+        let mut state = loaded_state();
+        let drawn = |state: &HierarchyState| state.epic_drawn().map(|e| e.key.as_str().to_owned());
+        assert_eq!(drawn(&state).as_deref(), Some("ARCH-1"), "seeded");
+
+        // As when an epic's menu is opened from its card, which selects only the node.
+        state.selected_node_key = Some(IssueKey::new("ARCH-10"));
+        assert_eq!(drawn(&state).as_deref(), Some("ARCH-10"));
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-20"));
+        assert_eq!(
+            drawn(&state).as_deref(),
+            Some("ARCH-1"),
+            "kept for the graph"
+        );
+
+        state.selected_epic_key = None;
+        state.selected_node_key = None;
+        assert_eq!(drawn(&state).as_deref(), Some("ARCH-1"), "the first epic");
+    }
+
+    #[test]
+    fn the_connection_graph_follows_the_parent_chain_children_and_links() {
+        let mut story = issue("ARCH-11", "Story", Some("ARCH-10"));
+        story.links = vec![
+            link("1", "relates to", "ARCH-20"),
+            link("2", "is blocked by", "PLAT-4"),
+        ];
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![
+            issue("ARCH-10", "Epic", Some("ARCH-5")),
+            story,
+            issue("ARCH-12", "Sub-task", Some("ARCH-11")),
+            issue("ARCH-13", "Sub-task", Some("ARCH-11")),
+            issue("ARCH-20", "Story", None),
+        ]);
+        let input = |state: &HierarchyState, key: &str| {
+            let focus = state.issue(&IssueKey::new(key)).expect("loaded");
+            state.connection_input(focus)
+        };
+        let keys = |keys: &[IssueKey]| -> Vec<String> {
+            keys.iter().map(|k| k.as_str().to_owned()).collect()
+        };
+
+        let story = input(&state, "ARCH-11");
+        assert_eq!(
+            keys(&story.parents),
+            vec!["ARCH-10", "ARCH-5"],
+            "up through the epic, to the parent it names that was not loaded"
+        );
+        let children: Vec<String> = story
+            .children
+            .iter()
+            .map(|(k, _)| k.as_str().to_owned())
+            .collect();
+        assert_eq!(children, vec!["ARCH-12", "ARCH-13"]);
+        let links: Vec<(&str, &str)> = story
+            .links
+            .iter()
+            .map(|l| (l.relation.as_str(), l.target.as_str()))
+            .collect();
+        assert_eq!(
+            links,
+            vec![("is blocked by", "PLAT-4"), ("relates to", "ARCH-20")],
+            "in the order the links are listed"
+        );
+        assert_eq!(
+            keys(&input(&state, "ARCH-12").parents),
+            vec!["ARCH-11", "ARCH-10", "ARCH-5"]
+        );
+
+        // A loop in the chain ends where it comes back round.
+        state.set_issues(vec![
+            issue("ARCH-1", "Story", Some("ARCH-2")),
+            issue("ARCH-2", "Story", Some("ARCH-3")),
+            issue("ARCH-3", "Story", Some("ARCH-1")),
+        ]);
+        assert_eq!(
+            keys(&input(&state, "ARCH-1").parents),
+            vec!["ARCH-2", "ARCH-3"]
+        );
+
+        // A long chain is cut off at its bound.
+        let chain: Vec<Issue> = (1..=9)
+            .map(|n| {
+                let parent = format!("ARCH-{}", n + 1);
+                issue(&format!("ARCH-{n}"), "Story", Some(parent.as_str()))
+            })
+            .collect();
+        state.set_issues(chain);
+        assert_eq!(input(&state, "ARCH-1").parents.len(), PARENT_CHAIN_MAX);
+    }
+
+    /// Cards for issues not loaded are drawn from what the issue carries about them, and say
+    /// in words that they are not loaded, why a parent was not, and which are in another
+    /// project.
+    #[test]
+    fn connection_cards_say_in_words_what_is_not_loaded_or_in_another_project() {
+        let mut state = state_with_relatives();
+        state.project_key = Some(ProjectKey::new("ARCH"));
+        let mut arch_40 = issue("ARCH-40", "Story", Some("OPS-2"));
+        let mut far = link("8", "is blocked by", "PLAT-77");
+        far.target_status = Some("In Progress".into());
+        arch_40.links = vec![far, link("9", "relates to", "ARCH-2")];
+        state.replace_issue(arch_40);
+        state.selected_node_key = Some(IssueKey::new("ARCH-40"));
+
+        let parent = text_of(&state, "cg-parent-OPS-2");
+        assert_eq!(parent.key, Some(IssueKey::new("OPS-2")));
+        assert_eq!(
+            parent.marks,
+            vec!["not loaded", "not found", "other project"]
+        );
+        assert_eq!(parent.status, None, "nothing is known of it but its key");
+        assert_eq!(
+            parent.aria_label,
+            "parent OPS-2 (not loaded, not found, other project). Opens in a tab."
+        );
+
+        let far = text_of(&state, "cg-link-8");
+        assert_eq!(far.summary, "Summary of PLAT-77", "the link's own summary");
+        assert_eq!(far.status.as_deref(), Some("In Progress"), "and status");
+        assert_eq!(far.category, None);
+        assert_eq!(far.marks, vec!["not loaded", "other project"]);
+        assert_eq!(
+            far.aria_label,
+            "is blocked by PLAT-77: Summary of PLAT-77 (not loaded, other project). Opens in a \
+             tab."
+        );
+
+        let near = text_of(&state, "cg-link-9");
+        assert_eq!(near.summary, "ARCH-2 summary", "the loaded issue's summary");
+        assert_eq!(near.status.as_deref(), Some("To Do"));
+        assert_eq!(near.category, Some(StatusCategory::ToDo));
+        assert!(near.marks.is_empty(), "{:?}", near.marks);
+        assert_eq!(
+            near.aria_label,
+            "relates to ARCH-2: ARCH-2 summary. Opens in a tab."
+        );
+
+        let focus = text_of(&state, "cg-focus-ARCH-40");
+        assert_eq!(
+            focus.aria_label,
+            "Selected issue ARCH-40: ARCH-40 summary. Opens in a tab."
+        );
+
+        // A loaded relative in another project: from the hierarchy, marked.
+        state.selected_node_key = Some(IssueKey::new("ARCH-30"));
+        let epic = text_of(&state, "cg-parent-PLAT-5");
+        assert_eq!(epic.summary, "PLAT-5 summary");
+        assert_eq!(epic.marks, vec!["other project"]);
+        assert_eq!(epic.issue_type.map(|t| t.name).as_deref(), Some("Epic"));
+    }
+
+    #[test]
+    fn the_graph_cursor_moves_between_cards_and_says_what_each_opens() {
+        let mut story = issue("ARCH-11", "Story", Some("ARCH-10"));
+        story.links = (0..7)
+            .map(|n| link(&n.to_string(), "relates to", &format!("ARCH-{}", 30 + n)))
+            .collect();
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![
+            issue("ARCH-10", "Epic", None),
+            story,
+            issue("ARCH-12", "Sub-task", Some("ARCH-11")),
+        ]);
+        state.selected_node_key = Some(IssueKey::new("ARCH-11"));
+        let target = |state: &HierarchyState| state.graph_target_at_cursor();
+
+        assert_eq!(target(&state), None, "not until the graph is entered");
+        assert!(state.start_graph_cursor());
+        assert_eq!(state.graph_cursor_card(), Some("cg-focus-ARCH-11"));
+        assert!(state.scroll_to_cursor.replace(false), "brought into view");
+        assert_eq!(
+            target(&state),
+            Some(GraphTarget {
+                key: IssueKey::new("ARCH-11"),
+                summary: Some("ARCH-11 summary".into()),
+                stands_for: None,
+            })
+        );
+
+        state.step_graph_cursor(CardStep::Up);
+        assert_eq!(state.graph_cursor_card(), Some("cg-parent-ARCH-10"));
+        assert!(state.scroll_to_cursor.get());
+        state.step_graph_cursor(CardStep::Down);
+        state.step_graph_cursor(CardStep::Down);
+        assert_eq!(state.graph_cursor_card(), Some("cg-child-ARCH-12"));
+        state.step_graph_cursor(CardStep::Up);
+        state.step_graph_cursor(CardStep::Left);
+        assert_eq!(state.graph_cursor_card(), Some("cg-link-0"));
+        assert_eq!(
+            target(&state).map(|t| t.key),
+            Some(IssueKey::new("ARCH-30"))
+        );
+        for _ in 0..4 {
+            state.step_graph_cursor(CardStep::Down);
+        }
+        // Seven links: four cards and "3 more", which opens the issue, whose tab lists them.
+        assert_eq!(state.graph_cursor_card(), Some("cg-more-links-relates to"));
+        assert_eq!(
+            target(&state),
+            Some(GraphTarget {
+                key: IssueKey::new("ARCH-11"),
+                summary: Some("ARCH-11 summary".into()),
+                stands_for: Some("3 more relates to links".into()),
+            })
+        );
+        assert_eq!(
+            text_of(&state, "cg-more-links-relates to").aria_label,
+            "3 more relates to links, not drawn. Opens ARCH-11 in a tab, which lists them all."
+        );
+
+        // Another issue selected: the cursor was not on its graph.
+        state.selected_node_key = Some(IssueKey::new("ARCH-12"));
+        assert_eq!(target(&state), None);
+        assert_eq!(state.graph_cursor_card(), None);
+        // An epic selected: the epic graph is drawn, and its links have no cards.
+        state.selected_node_key = Some(IssueKey::new("ARCH-10"));
+        assert!(!state.start_graph_cursor(), "it has no links");
+        assert_eq!(state.graph_cursor_card(), None);
+    }
+
     #[test]
     fn links_are_listed_blocked_by_then_blocks_then_the_rest_in_jiras_words() {
         let links = vec![
@@ -3344,8 +4344,8 @@ mod tests {
     }
 
     #[test]
-    fn the_link_cursor_steps_through_the_selected_issues_links_only() {
-        let mut first = issue("ARCH-1", "Story", None);
+    fn the_graph_cursor_steps_through_a_selected_epics_link_rows_only() {
+        let mut first = issue("ARCH-1", "Epic", None);
         first.links = vec![
             link("1", "blocks", "ARCH-2"),
             link("2", "relates to", "ARCH-3"),
@@ -3353,24 +4353,31 @@ mod tests {
         let mut state = HierarchyState::default();
         state.set_issues(vec![first, issue("ARCH-2", "Story", None)]);
         state.selected_node_key = Some(IssueKey::new("ARCH-1"));
-        let at = |state: &HierarchyState| state.link_at_cursor().map(|l| l.id.clone());
+        let at = |state: &HierarchyState| {
+            state
+                .graph_target_at_cursor()
+                .map(|t| t.key.as_str().to_owned())
+        };
 
         assert_eq!(at(&state), None, "no link until the links are entered");
-        assert!(state.start_link_cursor());
-        assert_eq!(at(&state).as_deref(), Some("1"));
-        state.step_link_cursor(true);
-        assert_eq!(at(&state).as_deref(), Some("2"));
-        state.step_link_cursor(true);
-        assert_eq!(at(&state).as_deref(), Some("2"), "stays on the last");
-        state.step_link_cursor(false);
-        state.step_link_cursor(false);
-        assert_eq!(at(&state).as_deref(), Some("1"), "stays on the first");
+        assert!(state.start_graph_cursor());
+        assert_eq!(at(&state).as_deref(), Some("ARCH-2"));
+        assert_eq!(state.graph_cursor_row(), Some(0));
+        state.step_graph_cursor(CardStep::Down);
+        assert_eq!(at(&state).as_deref(), Some("ARCH-3"));
+        state.step_graph_cursor(CardStep::Right);
+        assert_eq!(at(&state).as_deref(), Some("ARCH-3"), "stays on the last");
+        state.step_graph_cursor(CardStep::Up);
+        state.step_graph_cursor(CardStep::Left);
+        assert_eq!(at(&state).as_deref(), Some("ARCH-2"), "stays on the first");
 
         state.selected_node_key = Some(IssueKey::new("ARCH-2"));
         assert_eq!(at(&state), None, "another issue's links are not stepped");
+        state.set_issues(vec![issue("ARCH-1", "Epic", None)]);
+        state.selected_node_key = Some(IssueKey::new("ARCH-1"));
         assert!(
-            !state.start_link_cursor(),
-            "an issue without links has none"
+            !state.start_graph_cursor(),
+            "an epic without links has none"
         );
     }
 
@@ -3417,7 +4424,7 @@ mod tests {
 
         assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-10")));
         assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-10")));
-        assert_eq!(state.graph_note(), None);
+        assert_eq!(subject(&state), None, "an epic gets the epic graph");
     }
 
     fn keys(rows: &[&str]) -> Vec<IssueKey> {

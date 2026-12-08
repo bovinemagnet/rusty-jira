@@ -112,7 +112,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+,` | Open Settings |
 | `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |
 | `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link, Link issue…), on Hierarchy for the selected node (New child issue… or Add sub-issue…, Open, Link issue…), or on the sidebar's projects for the highlighted project (New issue…); right-click opens it too |
-| `Tab` / `Shift+Tab` | On Hierarchy: move from the tree to the selected issue's links under the graph and back; there `Up` / `Down` step through the links, `Enter` opens one in a tab and `Shift+F10` opens the linked issue's node menu |
+| `Tab` / `Shift+Tab` | On Hierarchy: move from the tree to the graph and back. For an issue that is not an epic the graph shows how it is connected, and `Up` / `Down` / `Left` / `Right` move between its cards by where they are; for an epic they step through its links under the graph. `Enter` opens the card's or link's issue in a tab and `Shift+F10` opens its node menu |
 | `Ctrl/Cmd+Shift+E` | Focus the sidebar's projects (also Go › Projects): `Up` / `Down` move, `Enter` opens the project, `Shift+F10` opens its menu and `Esc` goes back |
 | `Ctrl/Cmd+=` / `Ctrl/Cmd+-` | On Releases: zoom the timeline in or out (Year, Quarter, Month) |
 | `Ctrl/Cmd+0` | On Releases: fit the timeline to every release |
