@@ -1815,8 +1815,8 @@ fn selected_issue_panel<V: 'static>(
                         .gap_4()
                         .mt_1()
                         .text_size(px(12.0))
-                        .child(dep_list_column("Blocked by", &blocked_by_list, pal, &mono))
-                        .child(dep_list_column("Blocks", &blocks_list, pal, &mono)),
+                        .child(dep_list_column("Blocked by", &blocked_by_list, pal, mono))
+                        .child(dep_list_column("Blocks", &blocks_list, pal, mono)),
                 ),
         )
         .child(

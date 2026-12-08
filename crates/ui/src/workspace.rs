@@ -22981,7 +22981,7 @@ mod tests {
         use wiremock::{Mock, ResponseTemplate};
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
-        let server = mock_live_site(&mut demo, LiveSite::default());
+        let server = mock_live_site(&demo, LiveSite::default());
         connect_from_settings(&mut demo, &server);
         demo.runtime.block_on(async {
             // ALPHA-3's parent, PLAT-5, is in a project whose issues the hierarchy does not load.
