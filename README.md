@@ -135,6 +135,12 @@ Settings › Layout changes how the panes behave:
 - **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
 - **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
 
+### Sorting the issue list
+
+Choose a column heading to sort a project's issue list or My Work by that column; choose it again to reverse the order. KEY, SUMMARY, the type (**T**), STATUS and the assignee (**A**) start ascending, and the priority (**P**) and UPD. descending, with the highest and the newest first. Jira decides how each column orders: status, priority and type follow its site's settings rather than their names. The sorted heading shows ▲ or ▼, and each heading's tooltip says how it sorts. The list is read again from Jira in the new order, keeping the selected issue, and later pages continue in that order. Ties are broken by the issue key. From the keyboard, use View › Sort by key, type, summary, status, priority, assignee or updated; choosing the sorted column again reverses it. The **Sort** button on a project list steps through Updated, Priority and Key, and shows the heading's sort when one is chosen.
+
+The cache does not have those settings, so offline the status, priority and type headings are unavailable, and a list sorted by one of them is listed by updated, newest first, with a message. Offline, assignees are sorted by name with unassigned issues last. Saved views, typed JQL queries, Recent and Favourites keep their own order for now.
+
 ### Favourites
 
 #### Favourite projects

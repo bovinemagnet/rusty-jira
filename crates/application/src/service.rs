@@ -1108,16 +1108,16 @@ impl WorkspaceService {
         }
     }
 
-    /// Lists the signed-in user's unresolved issues, most recently updated first.
+    /// Lists the signed-in user's unresolved issues in the order `sort` gives.
     ///
     /// Offline, the cache has no resolution column, so "unresolved" is approximated as a status
     /// whose category is not Done. The two differ only for issues resolved without reaching a
     /// Done status, or in a Done status without a resolution.
     pub async fn load_my_work(
         &self,
+        sort: (SortField, SortDirection),
         next_page_token: Option<String>,
     ) -> Result<IssuePage, JiraError> {
-        let sort = (SortField::Updated, SortDirection::Desc);
         let jql = JqlBuilder::new()
             .assigned_to_current_user()
             .order_by(sort.0, sort.1)
@@ -5715,7 +5715,7 @@ mod tests {
         for res in [
             svc.load_project_issues(&arch, None, false, updated_desc, None)
                 .await,
-            svc.load_my_work(None).await,
+            svc.load_my_work(updated_desc, None).await,
             svc.load_issues_by_jql("project = ARCH", None).await,
         ] {
             match res {
@@ -5783,7 +5783,8 @@ mod tests {
                 None,
             )
             .await,
-            svc.load_my_work(None).await,
+            svc.load_my_work((SortField::Updated, SortDirection::Desc), None)
+                .await,
             svc.load_issues_by_jql("project = ARCH", None).await,
         ] {
             match res {
@@ -7616,10 +7617,45 @@ mod tests {
         assert!(!expected.is_empty());
 
         svc.set_offline(true).await;
-        let page = svc.load_my_work(None).await.expect("offline my work");
+        let page = svc
+            .load_my_work((SortField::Updated, SortDirection::Desc), None)
+            .await
+            .expect("offline my work");
 
         assert_eq!(page.source, DataSource::LocalCache);
         assert_eq!(key_set(&page.issues), expected);
+    }
+
+    /// My Work lists in the order the issue list chose, from Jira and from the cache (#4).
+    #[tokio::test]
+    async fn my_work_lists_in_the_chosen_order_online_and_offline() {
+        let (svc, _, _) = demo_service().await;
+        let summaries = |page: &IssuePage| -> Vec<String> {
+            page.issues
+                .iter()
+                .map(|i| i.summary.to_lowercase())
+                .collect()
+        };
+        let online = svc
+            .load_my_work((SortField::Summary, SortDirection::Asc), None)
+            .await
+            .expect("my work");
+        assert!(online.issues.len() > 2);
+        let mut ascending = summaries(&online);
+        ascending.sort();
+        assert_eq!(summaries(&online), ascending);
+
+        svc.set_offline(true).await;
+        let offline = svc
+            .load_my_work((SortField::Summary, SortDirection::Desc), None)
+            .await
+            .expect("offline my work");
+        assert_eq!(offline.source, DataSource::LocalCache);
+        // The cache leaves out Done issues, so only the order is compared.
+        let mut descending = summaries(&offline);
+        assert!(descending.len() > 2);
+        descending.sort_by(|a, b| b.cmp(a));
+        assert_eq!(summaries(&offline), descending);
     }
 
     #[tokio::test]

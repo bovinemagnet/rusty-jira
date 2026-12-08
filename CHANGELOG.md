@@ -9,6 +9,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Sort the issue list by its column headings** ([#4](https://github.com/bovinemagnet/rusty-jira/issues/4)):
+  choose a heading to sort a project's issue list or My Work by key, type, summary, status,
+  priority, assignee or updated, and choose it again to reverse it. The sorted heading shows ▲ or
+  ▼, and View › Sort by offers the same from the keyboard. The list is read again from Jira in
+  that order, keeping the selected issue, and the **Sort** button stays in step. Offline, status,
+  priority and type cannot be sorted from the cache, so their headings are unavailable and a list
+  sorted by one is listed by updated instead, with a message. The type, priority and assignee
+  columns have headings (**T**, **P** and **A**) and are slightly wider.
 - **Favourite projects** ([#3](https://github.com/bovinemagnet/rusty-jira/issues/3)): right-click
   a project in the sidebar, or press `Shift+F10` on it, to add it to or remove it from the
   favourites, which are listed under a new **Favourites** section above **Projects** and marked
@@ -137,6 +145,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The demo workspace orders search results as the query's `ORDER BY` asks, as Jira does,
+  rather than always by last update. Hierarchy, which is read in key order, now opens on the
+  first epic by key.
 - The sidebar lists projects by name, as favourites now have a section of their own; with no
   last view to reopen, start-up still opens the first favourite. `Ctrl/Cmd+R` now also reads
   the project list again, for Jira's stars, names and new projects, without removing any;

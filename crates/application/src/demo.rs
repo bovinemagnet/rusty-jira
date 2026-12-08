@@ -1254,7 +1254,7 @@ impl JiraGateway for DemoJiraGateway {
             .cloned()
             .collect();
 
-        matched.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        sort_demo_results(&mut matched, &jql_lower);
 
         let offset: usize = query
             .next_page_token
@@ -2016,6 +2016,85 @@ fn extract_clause_value(jql_lower: &str, prefix: &str) -> Option<String> {
     }
 }
 
+/// Orders `issues` by the first field of the `ORDER BY` in lower-cased `jql_lower`, as Jira
+/// would, with the key breaking ties; most recently updated first when there is none. Status
+/// follows the demo's status IDs, standing in for a site's workflow order, and priority and
+/// issue type the order Jira's administrators would give them.
+fn sort_demo_results(issues: &mut [Issue], jql_lower: &str) {
+    use std::cmp::Ordering;
+
+    let mut terms = jql_lower
+        .rfind("order by ")
+        .map(|idx| &jql_lower[idx + "order by ".len()..])
+        .and_then(|order| order.split(',').next())
+        .unwrap_or("updated desc")
+        .split_whitespace();
+    let field = terms.next().unwrap_or("updated").to_owned();
+    let descending = terms.next() == Some("desc");
+
+    let key_order = |a: &Issue, b: &Issue| {
+        let number = |i: &Issue| -> u64 {
+            i.key
+                .as_str()
+                .rsplit('-')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        a.project_key
+            .as_str()
+            .cmp(b.project_key.as_str())
+            .then(number(a).cmp(&number(b)))
+    };
+    let rank = |names: &[&str], name: &str| {
+        names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .unwrap_or(names.len())
+    };
+    let priority_rank = |i: &Issue| {
+        // Lowest first, so that descending lists the highest priority first.
+        let names = ["Lowest", "Low", "Medium", "High", "Highest"];
+        i.priority.as_ref().map(|p| rank(&names, &p.name))
+    };
+    let type_rank = |i: &Issue| {
+        rank(
+            &["Epic", "Story", "Task", "Bug", "Sub-task"],
+            &i.issue_type.name,
+        )
+    };
+    let status_rank = |i: &Issue| i.status.id.as_str().parse::<u64>().unwrap_or(u64::MAX);
+    let assignee = |i: &Issue| i.assignee.as_ref().map(|a| a.display_name.to_lowercase());
+    // Missing values sort after every value, as Jira lists them last in ascending order.
+    fn missing_last<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    }
+
+    issues.sort_by(|a, b| {
+        let by_field = match field.as_str() {
+            "key" => key_order(a, b),
+            "summary" => a.summary.to_lowercase().cmp(&b.summary.to_lowercase()),
+            "status" => status_rank(a).cmp(&status_rank(b)),
+            "priority" => missing_last(priority_rank(a), priority_rank(b)),
+            "issuetype" | "type" => type_rank(a).cmp(&type_rank(b)),
+            "assignee" => missing_last(assignee(a), assignee(b)),
+            "created" => a.created_at.cmp(&b.created_at),
+            _ => a.updated_at.cmp(&b.updated_at),
+        };
+        let by_field = if descending {
+            by_field.reverse()
+        } else {
+            by_field
+        };
+        by_field.then_with(|| key_order(a, b))
+    });
+}
+
 /// The values of a list clause such as `key in (` in lower-cased JQL, quoted or bare, up to
 /// its closing bracket.
 fn extract_clause_list(jql_lower: &str, prefix: &str) -> Option<Vec<String>> {
@@ -2227,6 +2306,121 @@ mod tests {
             .await
             .expect("none");
         assert!(none.issues.is_empty() && none.is_last);
+    }
+
+    /// The demo orders results by the JQL's first `ORDER BY` field, as Jira does, so sorting the
+    /// issue list can be seen and tested in the demo workspace (#4).
+    #[tokio::test]
+    async fn search_orders_by_the_first_order_by_field() {
+        let gw = DemoJiraGateway::seeded();
+        let sorted = async |order: &str| -> Vec<Issue> {
+            gw.search(all_issues_query(&format!(
+                "project = ARCH ORDER BY {order}"
+            )))
+            .await
+            .expect("sorted")
+            .issues
+        };
+        let is_ordered = |issues: &[Issue], rank: &dyn Fn(&Issue) -> (i64, String)| {
+            issues.windows(2).all(|w| rank(&w[0]) <= rank(&w[1]))
+        };
+        let key_number = |i: &Issue| -> i64 {
+            i.key
+                .as_str()
+                .rsplit('-')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+
+        let by_key = sorted("key ASC").await;
+        assert!(by_key.len() > 3);
+        assert!(is_ordered(&by_key, &|i| (key_number(i), String::new())));
+        let by_key_desc = sorted("key DESC").await;
+        assert!(is_ordered(&by_key_desc, &|i| (
+            -key_number(i),
+            String::new()
+        )));
+
+        let by_summary = sorted("summary ASC, key ASC").await;
+        assert!(is_ordered(&by_summary, &|i| (0, i.summary.to_lowercase())));
+
+        // Status in its workflow order, which the demo's status IDs follow.
+        let status_rank = |i: &Issue| i.status.id.as_str().parse::<i64>().unwrap_or(0);
+        let by_status = sorted("status ASC, key ASC").await;
+        assert!(is_ordered(&by_status, &|i| (status_rank(i), String::new())));
+        assert_ne!(
+            by_status.first().map(|i| &i.status.name),
+            by_status.last().map(|i| &i.status.name)
+        );
+
+        // Priority DESC lists the highest priority first.
+        let by_priority = sorted("priority DESC, key ASC").await;
+        assert_eq!(
+            by_priority
+                .first()
+                .and_then(|i| i.priority.as_ref())
+                .map(|p| p.name.as_str()),
+            Some("Highest")
+        );
+        let by_priority_asc = sorted("priority ASC, key ASC").await;
+        assert_ne!(
+            by_priority_asc
+                .first()
+                .and_then(|i| i.priority.as_ref())
+                .map(|p| p.name.as_str()),
+            Some("Highest")
+        );
+
+        let by_type = sorted("issuetype ASC, key ASC").await;
+        assert_eq!(
+            by_type.first().map(|i| i.issue_type.name.as_str()),
+            Some("Epic")
+        );
+
+        // Assignees by name, unassigned last when ascending and first when descending.
+        let by_assignee = sorted("assignee ASC, key ASC").await;
+        let name = |i: &Issue| i.assignee.as_ref().map(|a| a.display_name.to_lowercase());
+        assert!(is_ordered(&by_assignee, &|i| match name(i) {
+            Some(n) => (0, n),
+            None => (1, String::new()),
+        }));
+        let by_assignee_desc = sorted("assignee DESC, key ASC").await;
+        assert!(
+            by_assignee_desc
+                .first()
+                .is_some_and(|i| i.assignee.is_none())
+        );
+
+        // Ties are broken by the key, ascending.
+        let ties = by_summary
+            .windows(2)
+            .filter(|w| w[0].summary.to_lowercase() == w[1].summary.to_lowercase());
+        assert!(
+            ties.into_iter()
+                .all(|w| key_number(&w[0]) < key_number(&w[1]))
+        );
+    }
+
+    /// Later pages carry on in the same order, so "Load next page" keeps a sorted list sorted.
+    #[tokio::test]
+    async fn sorted_pages_continue_in_order() {
+        let gw = DemoJiraGateway::seeded();
+        let mut query = IssueQuery::for_jql("project = ARCH ORDER BY summary DESC, key ASC");
+        query.max_results = 3;
+        let mut summaries = Vec::new();
+        loop {
+            let page = gw.search(query.clone()).await.expect("page");
+            summaries.extend(page.issues.iter().map(|i| i.summary.to_lowercase()));
+            if page.is_last {
+                break;
+            }
+            query.next_page_token = page.next_page_token;
+        }
+        assert!(summaries.len() > 6);
+        let mut expected = summaries.clone();
+        expected.sort_by(|a, b| b.cmp(a));
+        assert_eq!(summaries, expected);
     }
 
     #[tokio::test]

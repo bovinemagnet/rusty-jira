@@ -2613,7 +2613,7 @@ async fn cached_query_sorts_by_created_and_updated_with_a_numeric_key_tiebreak()
 }
 
 #[tokio::test]
-async fn cached_query_refuses_priority_and_status_sort() {
+async fn cached_query_refuses_priority_status_and_type_sort() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site").await;
     upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "S", None)]).await;
@@ -2621,6 +2621,7 @@ async fn cached_query_refuses_priority_and_status_sort() {
     for (field, operation) in [
         (SortField::Priority, "sort by priority"),
         (SortField::Status, "sort by status"),
+        (SortField::IssueType, "sort by type"),
     ] {
         let query = CachedIssueQuery {
             sort: (field, SortDirection::Asc),
@@ -2634,6 +2635,66 @@ async fn cached_query_refuses_priority_and_status_sort() {
             other => panic!("{field:?} sort must be refused offline, got {other:?}"),
         }
     }
+}
+
+/// Summaries sort alphabetically ignoring case, with the key breaking ties (#4).
+#[tokio::test]
+async fn cached_query_sorts_by_summary_ignoring_case() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-10", "ARCH", "beta", None),
+            issue("2", "ARCH-2", "ARCH", "Alpha", None),
+            issue("3", "ARCH-9", "ARCH", "beta", None),
+            issue("4", "ARCH-4", "ARCH", "Gamma", None),
+        ],
+    )
+    .await;
+
+    let by = |dir| CachedIssueQuery {
+        sort: (SortField::Summary, dir),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(
+        query_keys(&storage, &t, &by(SortDirection::Asc), 50).await,
+        vec!["ARCH-2", "ARCH-9", "ARCH-10", "ARCH-4"]
+    );
+    assert_eq!(
+        query_keys(&storage, &t, &by(SortDirection::Desc), 50).await,
+        vec!["ARCH-4", "ARCH-9", "ARCH-10", "ARCH-2"]
+    );
+}
+
+/// Assignees sort by name, as Jira shows them; unassigned issues come last in ascending order
+/// and first in descending order, and the key breaks ties (#4).
+#[tokio::test]
+async fn cached_query_sorts_by_assignee_name_with_unassigned_last() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    let mut zed = issue("1", "ARCH-1", "ARCH", "S", None);
+    zed.assignee = Some(user("user:a", "Zed Quinn"));
+    let unassigned = issue("2", "ARCH-2", "ARCH", "S", None);
+    let mut ana = issue("3", "ARCH-30", "ARCH", "S", None);
+    ana.assignee = Some(user("user:z", "ana Ruiz"));
+    let mut ana_too = issue("4", "ARCH-4", "ARCH", "S", None);
+    ana_too.assignee = Some(user("user:z", "ana Ruiz"));
+    upsert(&storage, &t, &[zed, unassigned, ana, ana_too]).await;
+
+    let by = |dir| CachedIssueQuery {
+        sort: (SortField::Assignee, dir),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(
+        query_keys(&storage, &t, &by(SortDirection::Asc), 50).await,
+        vec!["ARCH-4", "ARCH-30", "ARCH-1", "ARCH-2"]
+    );
+    assert_eq!(
+        query_keys(&storage, &t, &by(SortDirection::Desc), 50).await,
+        vec!["ARCH-2", "ARCH-1", "ARCH-4", "ARCH-30"]
+    );
 }
 
 #[tokio::test]
