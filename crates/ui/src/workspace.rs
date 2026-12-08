@@ -11,7 +11,8 @@ use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
 use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{
-    HierarchyState, Reveal, link_label, missing_parent_reason, render_hierarchy_panes,
+    CardStep, GraphTarget, HierarchyState, Reveal, link_label, missing_parent_reason,
+    render_hierarchy_panes,
 };
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
@@ -4499,7 +4500,7 @@ impl WorkspaceView {
             return;
         }
         if self.hierarchy_links_have_focus(window) {
-            self.hierarchy_state.step_link_cursor(true);
+            self.hierarchy_state.step_graph_cursor(CardStep::Down);
             cx.notify();
             return;
         }
@@ -4544,7 +4545,7 @@ impl WorkspaceView {
             return;
         }
         if self.hierarchy_links_have_focus(window) {
-            self.hierarchy_state.step_link_cursor(false);
+            self.hierarchy_state.step_graph_cursor(CardStep::Up);
             cx.notify();
             return;
         }
@@ -4586,8 +4587,8 @@ impl WorkspaceView {
             return;
         }
         if self.hierarchy_links_have_focus(window) {
-            if let Some(link) = self.hierarchy_state.link_at_cursor().cloned() {
-                self.open_linked_issue(&link, window, cx);
+            if let Some(target) = self.hierarchy_state.graph_target_at_cursor() {
+                self.open_linked_issue(target, window, cx);
             }
             return;
         }
@@ -4623,14 +4624,16 @@ impl WorkspaceView {
         .any(|input| input.focus_handle(cx).is_focused(window))
     }
 
-    /// Whether the keyboard is in the Hierarchy graph's list of the selected issue's links.
+    /// Whether the keyboard is in the Hierarchy graph pane: on the connection graph's cards, or
+    /// on the selected epic's links under the epic graph.
     fn hierarchy_links_have_focus(&self, window: &Window) -> bool {
         matches!(self.active_view, ActiveView::Hierarchy(_))
             && self.links_focus_handle.is_focused(window)
     }
 
-    /// Tab in the Hierarchy tree: moves to the selected issue's links, on the first, or says
-    /// it has none.
+    /// Tab in the Hierarchy tree: moves to the graph pane, on the connection graph's card for
+    /// the selected issue, or under the epic graph on the epic's first link, or says it has
+    /// none.
     fn on_focus_hierarchy_links(
         &mut self,
         _: &FocusHierarchyLinks,
@@ -4640,7 +4643,7 @@ impl WorkspaceView {
         if !matches!(self.active_view, ActiveView::Hierarchy(_)) {
             return;
         }
-        if self.hierarchy_state.start_link_cursor() {
+        if self.hierarchy_state.start_graph_cursor() {
             window.focus(&self.links_focus_handle, cx);
         } else if let Some(key) = &self.hierarchy_state.selected_node_key {
             self.toast_banner = Some(format!("{key} has no linked issues."));
@@ -4648,7 +4651,35 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Shift+Tab in the selected issue's links: back to the Hierarchy tree.
+    /// Left in the graph pane: to the connection graph's card on the left, or the epic's
+    /// previous link.
+    fn on_graph_cursor_left(
+        &mut self,
+        _: &GraphCursorLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hierarchy_links_have_focus(window) {
+            self.hierarchy_state.step_graph_cursor(CardStep::Left);
+            cx.notify();
+        }
+    }
+
+    /// Right in the graph pane: to the connection graph's card on the right, or the epic's
+    /// next link.
+    fn on_graph_cursor_right(
+        &mut self,
+        _: &GraphCursorRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hierarchy_links_have_focus(window) {
+            self.hierarchy_state.step_graph_cursor(CardStep::Right);
+            cx.notify();
+        }
+    }
+
+    /// Shift+Tab in the graph pane: back to the Hierarchy tree.
     fn on_focus_hierarchy_tree(
         &mut self,
         _: &FocusHierarchyTree,
@@ -4659,37 +4690,58 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Opens the issue at the other end of `link` in a tab, as a click on its row or Enter on
-    /// it does.
-    fn open_linked_issue(&mut self, link: &IssueLink, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_issue_in_tab(
-            link.target_key.clone(),
-            Some(link.target_summary.clone()),
-            window,
-            cx,
-        );
+    /// Opens the issue `target` names in a tab, as Enter on its card or link does.
+    fn open_linked_issue(
+        &mut self,
+        target: GraphTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_issue_in_tab(target.key, target.summary, window, cx);
     }
 
-    /// Shift+F10 or the Menu key on a link: the linked issue's node menu, under the link, when
-    /// the issue is in the hierarchy; otherwise the status bar says why there is none.
+    /// Shift+F10 or the Menu key in the graph pane: the node menu of the card or link at the
+    /// graph cursor, under it.
     fn open_linked_issue_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(link) = self.hierarchy_state.link_at_cursor().cloned() else {
+        let Some(target) = self.hierarchy_state.graph_target_at_cursor() else {
             return;
         };
-        if self.hierarchy_state.issue(&link.target_key).is_none() {
-            self.toast_banner = Some(format!(
-                "{} is not in this hierarchy, so it has no menu here; Enter opens it in a tab.",
-                link.target_key
-            ));
-            cx.notify();
-            return;
-        }
         let position = self
             .hierarchy_state
             .link_menu_anchor
             .get()
             .unwrap_or_else(|| gpui::point(px(24.0), px(24.0)));
-        self.open_hierarchy_menu(link.target_key, position, window, cx);
+        self.open_graph_target_menu(target, position, window, cx);
+    }
+
+    /// Opens the node menu of `target`'s issue at `position` when the issue is in the
+    /// hierarchy; otherwise, as for an issue not loaded or an "N more" card, the status bar
+    /// says why there is none and what Enter does instead.
+    fn open_graph_target_menu(
+        &mut self,
+        target: GraphTarget,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(what) = &target.stands_for {
+            self.toast_banner = Some(format!(
+                "The {what} are not drawn, so they have no menu here; Enter opens {}, which \
+                 lists them all.",
+                target.key
+            ));
+            cx.notify();
+            return;
+        }
+        if self.hierarchy_state.issue(&target.key).is_none() {
+            self.toast_banner = Some(format!(
+                "{} is not in this hierarchy, so it has no menu here; Enter opens it in a tab.",
+                target.key
+            ));
+            cx.notify();
+            return;
+        }
+        self.open_hierarchy_menu(target.key, position, window, cx);
     }
 
     fn on_tree_collapse(
@@ -10997,7 +11049,7 @@ impl Render for WorkspaceView {
         // selected, goes back to the tree.
         if matches!(self.active_view, ActiveView::Hierarchy(_))
             && self.links_focus_handle.is_focused(window)
-            && self.hierarchy_state.link_at_cursor().is_none()
+            && self.hierarchy_state.graph_target_at_cursor().is_none()
         {
             cx.defer_in(window, |this, window, cx| {
                 window.focus(this.home_focus(), cx);
@@ -11120,8 +11172,8 @@ impl Render for WorkspaceView {
                     |key, sum, this, window, cx| {
                         this.open_issue_in_tab(key, Some(sum), window, cx);
                     },
-                    |key, position, this, window, cx| {
-                        this.open_hierarchy_menu(key, position, window, cx);
+                    |target, position, this, window, cx| {
+                        this.open_graph_target_menu(target, position, window, cx);
                     },
                 )
             }
@@ -11173,6 +11225,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_tree_collapse))
             .on_action(cx.listener(Self::on_tree_expand))
             .on_action(cx.listener(Self::on_focus_hierarchy_links))
+            .on_action(cx.listener(Self::on_graph_cursor_left))
+            .on_action(cx.listener(Self::on_graph_cursor_right))
             .on_action(cx.listener(Self::on_focus_hierarchy_tree))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_close_active_tab))
@@ -15230,7 +15284,7 @@ mod tests {
     fn escape_from_a_hierarchy_menu_returns_to_the_tree(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         open_hierarchy_from_the_sidebar(&mut demo);
-        right_click(&mut demo, "g-epic-ARCH-125");
+        right_click(&mut demo, "cg-parent-ARCH-125");
         demo.read(|view| {
             assert!(
                 view.hierarchy_menu.is_some(),
@@ -15908,8 +15962,8 @@ mod tests {
             );
         }
         assert!(
-            rendered(&mut demo, "hierarchy-graph-note"),
-            "the graph pane should say why no epic is drawn"
+            rendered(&mut demo, "cg-focus-ARCH-118"),
+            "the graph pane draws how ARCH-118 is connected"
         );
         assert!(
             rendered(&mut demo, "hierarchy-open-tab"),
@@ -24066,7 +24120,11 @@ mod tests {
             !rendered(&mut demo, "g-epic-ALPHA-1"),
             "ALPHA-1 is not ALPHA-3's epic"
         );
-        assert!(rendered(&mut demo, "hierarchy-graph-note"));
+        assert!(
+            rendered(&mut demo, "cg-parent-PLAT-5"),
+            "its parent in another project is drawn above it"
+        );
+        assert!(rendered(&mut demo, "cg-marks-cg-parent-PLAT-5"));
 
         click(&mut demo, "tr-other-project-toggle".to_owned());
         assert!(!demo.read(|view| view.hierarchy_state.expand_other_project));
@@ -24138,6 +24196,20 @@ mod tests {
             "marked in words"
         );
         assert!(rendered(&mut demo, "tr-kid-ARCH-150"));
+        assert!(
+            rendered(&mut demo, "cg-parent-PLAT-5"),
+            "its epic, above it"
+        );
+        assert!(rendered(&mut demo, "cg-marks-cg-parent-PLAT-5"));
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("PLAT-5"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
         assert!(rendered(&mut demo, "g-epic-PLAT-5"));
         assert!(rendered(&mut demo, "g-epic-other-project"));
         assert!(
@@ -24156,6 +24228,16 @@ mod tests {
         demo.cx.run_until_parked();
         assert!(rendered(&mut demo, "tr-kid-PLAT-12"), "a child from PLAT");
         assert!(rendered(&mut demo, "tr-kid-PLAT-12-note"));
+        assert!(rendered(&mut demo, "cg-marks-cg-focus-PLAT-12"));
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
         assert!(rendered(&mut demo, "g-child-PLAT-12"));
         assert!(rendered(&mut demo, "g-child-other-project-PLAT-12"));
     }
@@ -24302,69 +24384,215 @@ mod tests {
             .update(|window, cx| view.read(cx).links_focus_handle.is_focused(window))
     }
 
+    /// Whether the connection graph's keyboard cursor is on the card `id`, as drawn.
+    fn cursor_on(demo: &mut DemoWorkspace, id: &str) -> bool {
+        rendered(demo, format!("cg-cursor-{id}").leak())
+    }
+
+    /// Focuses the hierarchy tree and presses Tab, into the graph pane.
+    fn tab_into_the_graph(demo: &mut DemoWorkspace) {
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        demo.press("tab");
+    }
+
+    /// The issue a story with no epic, ARCH-118, is given links to: ARCH-124 in this project,
+    /// which is loaded, and PLAT-77, which is not.
+    fn give_arch_118_links(demo: &mut DemoWorkspace) {
+        demo.update(|view| {
+            let mut issue = view
+                .hierarchy_state
+                .issue(&IssueKey::new("ARCH-118"))
+                .expect("ARCH-118 is in the hierarchy")
+                .clone();
+            let link = |id: &str, relation: &str, key: &str, summary: &str| IssueLink {
+                id: id.into(),
+                relation: relation.into(),
+                target_key: IssueKey::new(key),
+                target_summary: summary.into(),
+                target_status: Some("In Progress".into()),
+                link_type_id: None,
+                direction: None,
+            };
+            issue.links = vec![
+                link(
+                    "lnk-3-rev",
+                    "relates to",
+                    "ARCH-124",
+                    "Design event integration for the order lifecycle",
+                ),
+                link(
+                    "lnk-8",
+                    "is blocked by",
+                    "PLAT-77",
+                    "Connection pool exhaustion during failover",
+                ),
+            ];
+            view.hierarchy_state.replace_issue(issue);
+        });
+    }
+
     #[gpui::test]
-    fn clicking_a_dependency_row_opens_its_issue_in_a_tab(cx: &mut TestAppContext) {
+    fn revealing_a_story_without_an_epic_draws_its_connections_instead_of_a_note(
+        cx: &mut TestAppContext,
+    ) {
         let mut demo = DemoWorkspace::open(cx);
-        hierarchy_on_arch_124(&mut demo);
-        assert!(rendered(&mut demo, "g-link-lnk-1"), "blocks ARCH-121");
+        open_hierarchy_from_the_sidebar(&mut demo);
+        give_arch_118_links(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-118"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+
         assert!(
-            rendered(&mut demo, "g-link-lnk-3"),
-            "relates to ARCH-118 is listed with the other links"
+            !rendered(&mut demo, "hierarchy-graph-note"),
+            "no note in place of a graph"
         );
-
-        click(&mut demo, "g-link-lnk-2".to_owned());
-
-        assert_eq!(
-            demo.read(|view| view.active_tab_key.clone()),
-            Some(IssueKey::new("INT-42"))
+        assert!(rendered(&mut demo, "hierarchy-connection-graph"));
+        assert!(rendered(&mut demo, "cg-focus-ARCH-118"));
+        assert!(
+            rendered(&mut demo, "cg-link-lnk-3-rev"),
+            "relates to ARCH-124"
+        );
+        assert!(
+            rendered(&mut demo, "cg-link-lnk-8"),
+            "is blocked by PLAT-77"
+        );
+        assert!(
+            rendered(&mut demo, "cg-marks-cg-link-lnk-8"),
+            "PLAT-77 is marked, in words, as not loaded and in another project"
+        );
+        assert!(
+            !rendered(&mut demo, "cg-marks-cg-link-lnk-3-rev"),
+            "ARCH-124 is loaded, in this project"
+        );
+        assert!(!rendered(&mut demo, "g-epic-ARCH-125"), "no epic graph");
+        assert!(
+            rendered(&mut demo, "hierarchy-open-tab"),
+            "the issue's details and Open in tab are still shown"
+        );
+        assert!(
+            !rendered(&mut demo, "hierarchy-links"),
+            "its links are cards, not rows as well"
         );
     }
 
     #[gpui::test]
-    fn dependency_rows_are_reached_stepped_and_opened_from_the_keyboard(cx: &mut TestAppContext) {
+    fn clicking_a_connection_card_opens_its_issue_in_a_tab(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         hierarchy_on_arch_124(&mut demo);
-        let tree = demo.read(|view| view.tree_focus_handle.clone());
-        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        assert!(rendered(&mut demo, "cg-link-lnk-1"), "blocks ARCH-121");
+        assert!(rendered(&mut demo, "cg-link-lnk-3"), "relates to ARCH-118");
+        assert!(rendered(&mut demo, "cg-parent-ARCH-125"));
+        assert!(rendered(&mut demo, "cg-child-ARCH-140"), "a sub-task");
 
-        demo.press("tab");
+        click(&mut demo, "cg-link-lnk-2".to_owned());
+
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("INT-42")),
+            "an issue not loaded opens too"
+        );
+
+        hierarchy_on_arch_124(&mut demo);
+        click(&mut demo, "cg-parent-ARCH-125".to_owned());
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("ARCH-125"))
+        );
+    }
+
+    #[gpui::test]
+    fn connection_cards_are_reached_stepped_and_opened_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+
+        tab_into_the_graph(&mut demo);
         assert!(
             links_focused(&mut demo),
-            "Tab moves from the tree to the links"
+            "Tab moves from the tree to the graph"
         );
         assert!(
-            rendered(&mut demo, "g-link-cursor-lnk-1"),
-            "the first is shown as current"
+            cursor_on(&mut demo, "cg-focus-ARCH-124"),
+            "on the issue's own card first"
         );
+        demo.press("right");
+        assert!(cursor_on(&mut demo, "cg-link-lnk-1"), "what it blocks");
         demo.press("down");
-        assert!(rendered(&mut demo, "g-link-cursor-lnk-2"));
+        assert!(cursor_on(&mut demo, "cg-link-lnk-2"));
+        assert!(!cursor_on(&mut demo, "cg-link-lnk-1"), "one card at a time");
         assert_eq!(
             demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
             Some(IssueKey::new("ARCH-124")),
-            "the arrows move through the links, not the tree"
+            "the arrows move through the cards, not the tree"
         );
 
         demo.press("shift-tab");
         assert!(tree_focused(&mut demo), "Shift+Tab goes back to the tree");
-        assert!(!rendered(&mut demo, "g-link-cursor-lnk-2"));
+        assert!(!cursor_on(&mut demo, "cg-link-lnk-2"));
 
         demo.press("tab");
+        demo.press("right");
         demo.press("down");
         demo.press("enter");
         assert_eq!(
             demo.read(|view| view.active_tab_key.clone()),
             Some(IssueKey::new("INT-42")),
-            "Enter opens the link's issue"
+            "Enter opens the card's issue"
         );
     }
 
     #[gpui::test]
-    fn the_menu_key_on_a_dependency_row_opens_its_issues_node_menu(cx: &mut TestAppContext) {
+    fn the_arrow_keys_move_between_connection_cards_by_where_they_are(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         hierarchy_on_arch_124(&mut demo);
-        let tree = demo.read(|view| view.tree_focus_handle.clone());
-        demo.cx.update(|window, cx| window.focus(&tree, cx));
-        demo.press("tab");
+        tab_into_the_graph(&mut demo);
+
+        demo.press("up");
+        assert!(
+            cursor_on(&mut demo, "cg-parent-ARCH-125"),
+            "its epic, above"
+        );
+        demo.press("down");
+        demo.press("left");
+        assert!(
+            cursor_on(&mut demo, "cg-link-lnk-3"),
+            "relates to, on the left"
+        );
+        demo.press("right");
+        assert!(cursor_on(&mut demo, "cg-focus-ARCH-124"));
+        demo.press("down");
+        assert!(
+            cursor_on(&mut demo, "cg-child-ARCH-141"),
+            "the sub-task below it"
+        );
+        // The sub-tasks are in the hierarchy's order: ARCH-142, ARCH-141, ARCH-140.
+        demo.press("left");
+        assert!(cursor_on(&mut demo, "cg-child-ARCH-142"));
+        demo.press("down");
+        assert!(
+            cursor_on(&mut demo, "cg-child-ARCH-142"),
+            "nothing further down: it stays"
+        );
+        demo.press("enter");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("ARCH-142"))
+        );
+    }
+
+    #[gpui::test]
+    fn the_menu_key_on_a_connection_card_opens_its_issues_node_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        tab_into_the_graph(&mut demo);
+        demo.press("right");
 
         demo.press("shift-f10");
         assert!(
@@ -24378,18 +24606,11 @@ mod tests {
         );
         demo.press("escape");
 
-        // INT-42 is not in the hierarchy, so it has no node menu here; the status bar says so.
-        demo.update_in(|view, window, cx| {
-            view.reveal_in_hierarchy(
-                &IssueKey::new("ARCH-124"),
-                &ProjectKey::new("ARCH"),
-                window,
-                cx,
-            )
-        });
-        let tree = demo.read(|view| view.tree_focus_handle.clone());
-        demo.cx.update(|window, cx| window.focus(&tree, cx));
-        demo.press("tab");
+        // INT-42 is not in the hierarchy, so it has no node menu here; the status bar says so,
+        // from the keyboard or a right-click.
+        hierarchy_on_arch_124(&mut demo);
+        tab_into_the_graph(&mut demo);
+        demo.press("right");
         demo.press("down");
         demo.press("shift-f10");
         assert!(demo.read(|view| view.hierarchy_menu.is_none()));
@@ -24400,6 +24621,171 @@ mod tests {
             toast.contains("INT-42") && toast.contains("Enter"),
             "{toast}"
         );
+        demo.update(|view| view.toast_banner = None);
+        right_click(&mut demo, "cg-link-lnk-2");
+        assert!(demo.read(|view| view.hierarchy_menu.is_none()));
+        let toast = demo
+            .read(|view| view.toast_banner.clone())
+            .unwrap_or_default();
+        assert!(toast.contains("INT-42"), "{toast}");
+    }
+
+    #[gpui::test]
+    fn the_epic_graph_is_drawn_as_before_when_an_epic_is_selected(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+
+        assert!(rendered(&mut demo, "g-epic-ARCH-125"));
+        for child in ["ARCH-124", "ARCH-121", "ARCH-119", "ARCH-126", "ARCH-112"] {
+            assert!(
+                rendered(&mut demo, format!("g-child-{child}").leak()),
+                "{child}'s card"
+            );
+        }
+        for sub in ["ARCH-140", "ARCH-141", "ARCH-142", "ARCH-143"] {
+            assert!(
+                rendered(&mut demo, format!("g-sub-{sub}").leak()),
+                "{sub}'s card"
+            );
+        }
+        assert!(
+            !rendered(&mut demo, "hierarchy-connection-graph"),
+            "no connection graph"
+        );
+        assert!(!rendered(&mut demo, "cg-focus-ARCH-125"));
+        assert!(
+            rendered(&mut demo, "hierarchy-links"),
+            "the epic's link rows"
+        );
+    }
+
+    /// Under the epic graph, an epic's links are rows the keyboard steps through, as before.
+    #[gpui::test]
+    fn an_epics_link_rows_are_reached_stepped_and_opened_from_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.update(|view| {
+            let mut epic = view
+                .hierarchy_state
+                .issue(&IssueKey::new("ARCH-125"))
+                .expect("loaded")
+                .clone();
+            let link = |id: &str, relation: &str, key: &str| IssueLink {
+                id: id.into(),
+                relation: relation.into(),
+                target_key: IssueKey::new(key),
+                target_summary: format!("Linked {key}"),
+                target_status: None,
+                link_type_id: None,
+                direction: None,
+            };
+            epic.links = vec![
+                link("e-1", "blocks", "ARCH-116"),
+                link("e-2", "relates to", "PLAT-5"),
+            ];
+            view.hierarchy_state.replace_issue(epic);
+        });
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+
+        tab_into_the_graph(&mut demo);
+        assert!(links_focused(&mut demo));
+        assert!(rendered(&mut demo, "g-link-cursor-e-1"), "on the first row");
+        demo.press("right");
+        assert!(
+            rendered(&mut demo, "g-link-cursor-e-2"),
+            "Right steps on as Down does"
+        );
+        demo.press("left");
+        assert!(rendered(&mut demo, "g-link-cursor-e-1"));
+        demo.press("down");
+        demo.press("enter");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("PLAT-5"))
+        );
+    }
+
+    #[gpui::test]
+    fn no_connection_graph_is_left_after_a_site_switch(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        assert!(rendered(&mut demo, "cg-focus-ARCH-124"));
+
+        demo.update_in(|view, window, cx| {
+            view.leave_site(window, cx);
+            // As its callers do, before the next site loads.
+            cx.notify();
+        });
+        demo.cx.run_until_parked();
+
+        assert!(!rendered(&mut demo, "cg-focus-ARCH-124"));
+        assert!(!rendered(&mut demo, "cg-link-lnk-1"));
+    }
+
+    #[gpui::test]
+    fn a_superseded_hierarchy_load_draws_no_connection_graph_of_its_own(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| {
+                let reveal = (key.as_str() == "ARCH").then(|| IssueKey::new("ARCH-124"));
+                view.open_hierarchy(key, reveal, window, cx)
+            },
+            |view| {
+                view.active_view == ActiveView::Hierarchy(ProjectKey::new("PLAT"))
+                    && view.hierarchy_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                view.hierarchy_state
+                    .issues()
+                    .iter()
+                    .any(|i| i.project_key.as_str() == "ARCH")
+            },
+        );
+        demo.cx.run_until_parked();
+
+        let (drawn_for, issues_from_arch) = demo.read(|view| {
+            let state = &view.hierarchy_state;
+            (
+                state.connection_subject().map(|i| i.key.clone()),
+                state
+                    .issues()
+                    .iter()
+                    .filter(|i| i.project_key.as_str() == "ARCH")
+                    .count(),
+            )
+        });
+        assert_eq!(issues_from_arch, 0, "ARCH's late load was applied");
+        assert_ne!(
+            drawn_for,
+            Some(IssueKey::new("ARCH-124")),
+            "the graph is of PLAT's selection, not the issue ARCH's load was to reveal"
+        );
+        assert!(!rendered(&mut demo, "cg-focus-ARCH-124"));
+        assert!(!rendered(&mut demo, "cg-link-lnk-1"));
     }
 
     #[gpui::test]

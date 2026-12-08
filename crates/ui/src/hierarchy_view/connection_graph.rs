@@ -584,6 +584,30 @@ fn bounded<T>(items: &[T], places: usize) -> (&[T], usize) {
     }
 }
 
+/// The scroll offset that brings `card` into a `viewport` (width, height) scrolled to
+/// `offset`, moving as little as it can; offsets are zero or negative, as the graph is moved
+/// up and left to scroll it. Leaves `offset` as it is when the card is in view.
+pub fn offset_to_show(
+    card: &ConnectionCard,
+    viewport: (f32, f32),
+    offset: (f32, f32),
+) -> (f32, f32) {
+    // Along one axis: where the card starts, its size, the view's size and the offset.
+    let axis = |near: f32, size: f32, view: f32, offset: f32| {
+        if near < -offset || size > view {
+            -near
+        } else if near + size > view - offset {
+            view - (near + size)
+        } else {
+            offset
+        }
+    };
+    (
+        axis(card.left, card.width, viewport.0, offset.0),
+        axis(card.top, card.height, viewport.1, offset.1),
+    )
+}
+
 /// The card the arrow key `step` moves to from `cards[from]`: the nearest whose centre lies
 /// that way, counting distance across the way twice, so the card straight ahead wins over one
 /// nearer but off to the side. Stays put when there is none.
@@ -1003,6 +1027,44 @@ mod tests {
                 of: MoreOf::ChildrenOf(key("KID-0")),
                 count: 3
             }));
+    }
+
+    #[test]
+    fn the_graph_scrolls_only_as_far_as_brings_a_card_into_view() {
+        let card = ConnectionCard {
+            id: "c".into(),
+            role: CardRole::Focus(key("ARCH-1")),
+            left: 500.0,
+            top: 300.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let viewport = (400.0, 200.0);
+
+        assert_eq!(
+            offset_to_show(&card, viewport, (-300.0, -200.0)),
+            (-300.0, -200.0),
+            "in view already"
+        );
+        assert_eq!(
+            offset_to_show(&card, viewport, (0.0, 0.0)),
+            (-(600.0 - 400.0), -(350.0 - 200.0)),
+            "beyond the bottom right: its far edges come into view"
+        );
+        assert_eq!(
+            offset_to_show(&card, viewport, (-700.0, -400.0)),
+            (-500.0, -300.0),
+            "above and left: its near edges come into view"
+        );
+        let wide = ConnectionCard {
+            width: 600.0,
+            ..card
+        };
+        assert_eq!(
+            offset_to_show(&wide, viewport, (0.0, -300.0)).0,
+            -500.0,
+            "wider than the view: its start is shown"
+        );
     }
 
     #[test]
