@@ -15,6 +15,7 @@ use crate::hierarchy_view::{
     render_hierarchy_panes,
 };
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
+use crate::list_sort::SortColumn;
 use crate::menus::AppMenu;
 use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
 use crate::notification_schedule::{CheckOutcome, CheckSchedule};
@@ -61,6 +62,7 @@ mod command_palette_dialog;
 mod favourite_issues;
 mod hierarchy_menu;
 mod link_issue_dialog;
+mod list_headings;
 mod new_issue_dialog;
 mod sidebar_projects;
 use command_palette_dialog::PaletteState;
@@ -2179,27 +2181,14 @@ impl WorkspaceView {
             preset,
         };
         self.remember_view();
-        let (st, it, only_open) = match preset {
-            ProjectPreset::All => ("All", "All", false),
-            ProjectPreset::InProgress => ("In Progress", "All", false),
-            ProjectPreset::OpenBugs => ("All", "Bug", true),
+        let (st, it) = match preset {
+            ProjectPreset::All => ("All", "All"),
+            ProjectPreset::InProgress => ("In Progress", "All"),
+            ProjectPreset::OpenBugs => ("All", "Bug"),
         };
         self.status_filter = st.to_owned();
         self.type_filter = it.to_owned();
-
-        let mut b = rusty_jira_search::JqlBuilder::new().project(&project_key);
-        if only_open {
-            b = b.status_not_done();
-        }
-        if st != "All" {
-            b = b.status(st);
-        }
-        if it != "All" {
-            b = b.issue_type(it);
-        }
-        let jql = b.order_by(self.sort.0, self.sort.1).build();
-        self.jql_input
-            .update(cx, |s, cx| s.set_value(jql, window, cx));
+        self.show_list_jql(window, cx);
         self.load_active_view(None, window, cx);
     }
 
@@ -2212,13 +2201,7 @@ impl WorkspaceView {
     /// project to fall back on.
     fn show_my_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::MyWork;
-        self.jql_input.update(cx, |s, cx| {
-            s.set_value(
-                "assignee = currentUser() AND resolution IS EMPTY ORDER BY updated DESC",
-                window,
-                cx,
-            )
-        });
+        self.show_list_jql(window, cx);
         self.load_active_view(None, window, cx);
     }
 
@@ -2469,8 +2452,11 @@ impl WorkspaceView {
             _ => {}
         }
 
-        let req_gen = self.list_generation.bump();
         let append = next_page_token.is_some();
+        if !append {
+            self.sort_readable_offline(window, cx);
+        }
+        let req_gen = self.list_generation.bump();
         self.busy_label = Some("Loading tickets…".into());
         self.error_banner = None;
         cx.notify();
@@ -2513,7 +2499,7 @@ impl WorkspaceView {
                     )
                     .await
                 }
-                ActiveView::MyWork => svc.load_my_work(next_page_token).await,
+                ActiveView::MyWork => svc.load_my_work(sort, next_page_token).await,
                 ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => {
                     svc.load_issues_by_jql(&jql, next_page_token).await
                 }
@@ -6593,11 +6579,14 @@ impl WorkspaceView {
             format_loaded_summary(row_count, self.total_approx, self.next_page_token.is_some());
         // Where the listed rows came from, when not all were just read from Jira.
         let source_note = list_source_note(self.issues_source).filter(|_| !self.issues.is_empty());
-        let sort_label = match self.sort {
-            (SortField::Updated, SortDirection::Desc) => "Sort: Updated ↓",
-            (SortField::Priority, SortDirection::Desc) => "Sort: Priority ↓",
-            (SortField::Key, SortDirection::Asc) => "Sort: Key ↑",
-            _ => "Sort: Updated ↓",
+        let sort_label = crate::list_sort::sort_button_label(self.sort);
+        let sort_state = {
+            let column = SortColumn::of(self.sort.0).map_or("created", SortColumn::name);
+            let direction = match self.sort.1 {
+                SortDirection::Asc => "asc",
+                SortDirection::Desc => "desc",
+            };
+            format!("sort-cycle-{column}-{direction}")
         };
         let chips_reason = list_chips_unavailable_reason(&self.active_view);
 
@@ -6689,7 +6678,7 @@ impl WorkspaceView {
                             // KEY (mono, accent when selected)
                             .child(
                                 div()
-                                    .w(px(74.0))
+                                    .w(px(width_of(SortColumn::Key)))
                                     .flex_shrink_0()
                                     .font_family(row_mono.clone())
                                     .text_size(px(12.0))
@@ -6701,12 +6690,17 @@ impl WorkspaceView {
                                     .child(issue.key.as_str().to_owned()),
                             )
                             // Type icon
-                            .child(issue_type_icon(
-                                &issue.issue_type.name,
-                                issue.issue_type.subtask,
-                                15.0,
-                                pal_copy.dark,
-                            ))
+                            .child(
+                                div()
+                                    .w(px(width_of(SortColumn::Type)))
+                                    .flex_shrink_0()
+                                    .child(issue_type_icon(
+                                        &issue.issue_type.name,
+                                        issue.issue_type.subtask,
+                                        15.0,
+                                        pal_copy.dark,
+                                    )),
+                            )
                             // Summary (truncated)
                             .child(
                                 div()
@@ -6723,31 +6717,43 @@ impl WorkspaceView {
                             )
                             // Status pill (dot + label + colour — §1.3)
                             .child(
-                                div().w(px(104.0)).flex_shrink_0().child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .h(px(22.0))
-                                        .px(px(8.0))
-                                        .rounded(px(11.0))
-                                        .bg(sc.bg)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(sc.text)
-                                        .child(
-                                            div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot),
-                                        )
-                                        .child(issue.status.name.clone()),
-                                ),
+                                div()
+                                    .w(px(width_of(SortColumn::Status)))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .h(px(22.0))
+                                            .px(px(8.0))
+                                            .rounded(px(11.0))
+                                            .bg(sc.bg)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(sc.text)
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(sc.dot),
+                                            )
+                                            .child(issue.status.name.clone()),
+                                    ),
                             )
                             // Priority stroke icon
-                            .child(priority_icon(prio_name, 14.0, pal_copy.dark))
+                            .child(
+                                div()
+                                    .w(px(width_of(SortColumn::Priority)))
+                                    .flex_shrink_0()
+                                    .child(priority_icon(prio_name, 14.0, pal_copy.dark)),
+                            )
                             // Assignee initials circle
                             .child(
                                 div()
-                                    .w(px(24.0))
+                                    .w(px(width_of(SortColumn::Assignee)))
                                     .h(px(24.0))
                                     .flex_shrink_0()
                                     .rounded(px(12.0))
@@ -6763,7 +6769,7 @@ impl WorkspaceView {
                             // Updated relative age (§3)
                             .child(
                                 div()
-                                    .w(px(36.0))
+                                    .w(px(width_of(SortColumn::Updated)))
                                     .flex_shrink_0()
                                     .text_right()
                                     .text_size(px(12.0))
@@ -6956,23 +6962,19 @@ impl WorkspaceView {
                                         .items_center()
                                         .text_size(px(12.0))
                                         .text_color(pal.text_secondary)
-                                        .child(sort_label)
+                                        .child(
+                                            div()
+                                                .debug_selector(move || sort_state)
+                                                .child(sort_label),
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             if list_chips_unavailable_reason(&this.active_view)
                                                 .is_some()
                                             {
                                                 return;
                                             }
-                                            this.sort = match this.sort {
-                                                (SortField::Updated, _) => {
-                                                    (SortField::Priority, SortDirection::Desc)
-                                                }
-                                                (SortField::Priority, _) => {
-                                                    (SortField::Key, SortDirection::Asc)
-                                                }
-                                                _ => (SortField::Updated, SortDirection::Desc),
-                                            };
-                                            this.load_active_view(None, window, cx);
+                                            let next = crate::list_sort::next_preset(this.sort);
+                                            this.set_list_sort(next, window, cx);
                                         })),
                                 )
                             })
@@ -7052,28 +7054,9 @@ impl WorkspaceView {
                         )
                     }),
             )
-            // Column header row (§2.1: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.)
-            .child(
-                div()
-                    .h(px(30.0))
-                    .px_4()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.text_caption)
-                    .child(div().w(px(74.0)).child("KEY"))
-                    .child(div().w(px(15.0)))
-                    .child(div().flex_1().child("SUMMARY"))
-                    .child(div().w(px(104.0)).child("STATUS"))
-                    .child(div().w(px(14.0)))
-                    .child(div().w(px(24.0)))
-                    .child(div().w(px(36.0)).text_right().child("UPD.")),
-            )
+            // Column heading row (§2.1: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.),
+            // each heading sorting the list (#4)
+            .child(self.render_list_headings(pal, cx))
             // Virtualised list body
             .child(if row_count == 0 {
                 let empty = div()
@@ -11364,6 +11347,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_copy_issue_link))
             .on_action(cx.listener(Self::on_toggle_favourite_issue))
             .on_action(cx.listener(Self::on_remove_unavailable_favourites))
+            .on_action(cx.listener(Self::on_sort_by_key))
+            .on_action(cx.listener(Self::on_sort_by_type))
+            .on_action(cx.listener(Self::on_sort_by_summary))
+            .on_action(cx.listener(Self::on_sort_by_status))
+            .on_action(cx.listener(Self::on_sort_by_priority))
+            .on_action(cx.listener(Self::on_sort_by_assignee))
+            .on_action(cx.listener(Self::on_sort_by_updated))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
@@ -12005,6 +11995,12 @@ fn local_filter_placeholder() -> String {
     format!("Filter ({})", shortcut_label("secondary-f"))
 }
 
+/// The width of a fixed-width column of the issue list, in pixels, the same in the heading row
+/// and every row (#4). The summary takes the width left over, so it is never asked for.
+fn width_of(column: SortColumn) -> f32 {
+    crate::list_sort::column_width(column).unwrap_or(0.0)
+}
+
 /// Why the Status, Type and Sort chips do not apply to `view`, or `None` on a project list,
 /// the only list they narrow and order. My Work, saved views and custom JQL are read with
 /// their own JQL, whose clauses and `ORDER BY` are not rewritten; Recent and Favourites are
@@ -12012,7 +12008,11 @@ fn local_filter_placeholder() -> String {
 fn list_chips_unavailable_reason(view: &ActiveView) -> Option<&'static str> {
     match view {
         ActiveView::Project { .. } | ActiveView::Releases(_) | ActiveView::Hierarchy(_) => None,
-        ActiveView::MyWork | ActiveView::SavedView { .. } | ActiveView::CustomJql(_) => Some(
+        ActiveView::MyWork => Some(
+            "Status and type apply to project lists only. My Work is read with its own JQL \
+             query; sort it with the column headings.",
+        ),
+        ActiveView::SavedView { .. } | ActiveView::CustomJql(_) => Some(
             "Status, type and sort apply to project lists only. This list is read with its own \
              JQL query, which sets what it shows and its order.",
         ),
@@ -15803,10 +15803,7 @@ mod tests {
     #[gpui::test]
     fn shift_f10_on_a_story_offers_a_sub_issue(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
-        open_hierarchy_from_the_sidebar(&mut demo);
-        demo.update(|view| {
-            view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-124"));
-        });
+        hierarchy_on_arch_124(&mut demo);
         demo.press("shift-f10");
         let row = demo
             .cx
@@ -18137,6 +18134,16 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         click(&mut demo, "rail-hierarchy".to_owned());
         wait_for_hierarchy(&mut demo, "ARCH");
+        // ARCH-125's epic graph, the widest, overflows the pane.
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
         let graph = demo.read(|view| view.hierarchy_state.graph_scroll.clone());
         let overflow = graph.max_offset().x;
         assert!(
@@ -25244,18 +25251,18 @@ mod tests {
             cursor_on(&mut demo, "cg-child-ARCH-141"),
             "the sub-task below it"
         );
-        // The sub-tasks are in the hierarchy's order: ARCH-142, ARCH-141, ARCH-140.
+        // The sub-tasks are in the hierarchy's order, by key: ARCH-140, ARCH-141, ARCH-142.
         demo.press("left");
-        assert!(cursor_on(&mut demo, "cg-child-ARCH-142"));
+        assert!(cursor_on(&mut demo, "cg-child-ARCH-140"));
         demo.press("down");
         assert!(
-            cursor_on(&mut demo, "cg-child-ARCH-142"),
+            cursor_on(&mut demo, "cg-child-ARCH-140"),
             "nothing further down: it stays"
         );
         demo.press("enter");
         assert_eq!(
             demo.read(|view| view.active_tab_key.clone()),
-            Some(IssueKey::new("ARCH-142"))
+            Some(IssueKey::new("ARCH-140"))
         );
     }
 
@@ -25448,7 +25455,7 @@ mod tests {
     #[gpui::test]
     fn an_epic_selected_from_a_connection_card_gets_its_own_epic_graph(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
-        open_hierarchy_from_the_sidebar(&mut demo);
+        hierarchy_on_arch_124(&mut demo);
         demo.update_in(|view, _, cx| {
             view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-131"));
             cx.notify();
@@ -25457,7 +25464,7 @@ mod tests {
         assert_eq!(
             demo.read(|view| view.hierarchy_state.selected_epic_key.clone()),
             Some(IssueKey::new("ARCH-125")),
-            "the epic seeded on opening"
+            "ARCH-124's epic, selected before"
         );
 
         right_click(&mut demo, "cg-parent-ARCH-116");
@@ -25882,5 +25889,276 @@ mod tests {
             demo.read(|view| view.priority_choices.clone()),
             PriorityChoices::Loaded(vec!["Beta".into()])
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Sorting the issue list by its column headings (#4)
+    // -----------------------------------------------------------------------------------------
+
+    fn listed_summaries(demo: &mut DemoWorkspace) -> Vec<String> {
+        demo.read(|view| {
+            (0..view.filtered_len())
+                .filter_map(|pos| view.filtered_issue(pos))
+                .map(|issue| issue.summary.to_lowercase())
+                .collect()
+        })
+    }
+
+    /// Waits for the list to be read again in `sort`.
+    fn wait_for_sorted_list(demo: &mut DemoWorkspace, sort: (SortField, SortDirection)) {
+        demo.run_until("the list to be read in the chosen order", |view| {
+            view.busy_label.is_none()
+                && view.listed_request.as_ref().is_some_and(|r| r.sort == sort)
+        });
+    }
+
+    fn assert_summaries_sorted(demo: &mut DemoWorkspace, direction: SortDirection) {
+        let listed = listed_summaries(demo);
+        assert!(listed.len() > 2, "too few rows to see an order: {listed:?}");
+        let mut expected = listed.clone();
+        expected.sort();
+        if direction == SortDirection::Desc {
+            expected.reverse();
+        }
+        assert_eq!(
+            listed, expected,
+            "the rows are not in {direction:?} summary order"
+        );
+    }
+
+    #[gpui::test]
+    fn choosing_a_heading_sorts_the_list_and_choosing_it_again_reverses_it(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(rendered(&mut demo, "sort-heading-updated-desc"));
+        assert!(rendered(&mut demo, "sort-heading-summary-off"));
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Asc));
+        assert_summaries_sorted(&mut demo, SortDirection::Asc);
+        assert!(rendered(&mut demo, "sort-heading-summary-asc"));
+        assert!(rendered(&mut demo, "sort-heading-updated-off"));
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Desc));
+        assert_summaries_sorted(&mut demo, SortDirection::Desc);
+        assert!(rendered(&mut demo, "sort-heading-summary-desc"));
+    }
+
+    #[gpui::test]
+    fn every_column_heading_can_be_chosen(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        for column in crate::list_sort::SortColumn::ALL {
+            let selector = format!("sort-heading-{}", column.name());
+            click(&mut demo, selector);
+            let sort = demo.read(|view| view.sort);
+            assert_eq!(sort.0, column.field(), "{column:?}");
+            wait_for_sorted_list(&mut demo, sort);
+        }
+    }
+
+    #[gpui::test]
+    fn a_heading_sort_keeps_the_selected_issue_and_the_inspector(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let picked = demo.read(|view| view.filtered_issue(2).map(|i| i.key.clone()));
+        let picked = picked.expect("a third row");
+        click(&mut demo, format!("issue-row-{picked}"));
+        demo.run_until("the picked issue to load", |view| {
+            view.active_detail
+                .as_ref()
+                .is_some_and(|d| d.issue.key == picked)
+        });
+        let detail_generation = demo.read(|view| view.detail_generation);
+
+        click(&mut demo, "sort-heading-key".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Key, SortDirection::Asc));
+
+        demo.read(|view| {
+            let selected = view
+                .selected_index
+                .and_then(|pos| view.filtered_issue(pos))
+                .map(|i| i.key.clone());
+            assert_eq!(
+                selected,
+                Some(picked.clone()),
+                "the selection follows its issue"
+            );
+            assert_eq!(view.active_tab_key, Some(picked.clone()));
+            assert_eq!(
+                view.detail_generation, detail_generation,
+                "the inspector is not reloaded"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_sort_button_and_the_headings_stay_in_step(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(rendered(&mut demo, "sort-cycle-updated-desc"));
+
+        click(&mut demo, "sort-cycle".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Priority, SortDirection::Desc));
+        assert!(rendered(&mut demo, "sort-heading-priority-desc"));
+        assert!(rendered(&mut demo, "sort-heading-updated-off"));
+
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Asc));
+        assert!(
+            rendered(&mut demo, "sort-cycle-status-asc"),
+            "the Sort button names the heading's sort"
+        );
+        assert!(rendered(&mut demo, "sort-heading-priority-off"));
+    }
+
+    #[gpui::test]
+    fn rapid_heading_choices_leave_the_list_in_the_last_order(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.choose_sort_heading(crate::list_sort::SortColumn::Summary, window, cx);
+            view.choose_sort_heading(crate::list_sort::SortColumn::Summary, window, cx);
+        });
+        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Desc));
+        drain_tokio(&demo);
+        demo.cx.run_until_parked();
+        assert_summaries_sorted(&mut demo, SortDirection::Desc);
+    }
+
+    #[gpui::test]
+    fn my_work_sorts_by_its_headings(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| view.select_my_work(window, cx));
+        demo.run_until("My Work to be listed", |view| {
+            view.busy_label.is_none()
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::MyWork)
+        });
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Asc));
+        assert_summaries_sorted(&mut demo, SortDirection::Asc);
+        assert!(demo.read(|view| view.active_view == ActiveView::MyWork));
+        let mut jql = String::new();
+        demo.update_in(|view, _, cx| jql = view.jql_input.read(cx).value().to_string());
+        assert!(jql.ends_with("ORDER BY summary ASC, key ASC"), "{jql}");
+    }
+
+    #[gpui::test]
+    fn lists_in_their_own_order_do_not_sort_by_heading(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "nav-recent".to_owned());
+        demo.run_until("Recent to be listed", |view| {
+            view.busy_label.is_none()
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::Recent)
+        });
+        assert!(rendered(&mut demo, "sort-heading-summary-unavailable"));
+        let (generation, sort) = demo.read(|view| (view.list_generation, view.sort));
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+
+        assert_eq!(
+            demo.read(|view| (view.list_generation, view.sort)),
+            (generation, sort),
+            "the list is not read again in another order"
+        );
+    }
+
+    #[gpui::test]
+    fn offline_only_headings_the_cache_can_sort_are_offered(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        switch_offline(&mut demo);
+        for unavailable in ["status", "priority", "type"] {
+            let selector: &'static str = format!("sort-heading-{unavailable}-unavailable").leak();
+            assert!(rendered(&mut demo, selector), "{selector}");
+        }
+        let generation = demo.read(|view| view.list_generation);
+        click(&mut demo, "sort-heading-status".to_owned());
+        assert_eq!(demo.read(|view| view.list_generation), generation);
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Asc));
+        assert_summaries_sorted(&mut demo, SortDirection::Asc);
+        assert!(demo.read(|view| view.list_error.is_none()));
+    }
+
+    #[gpui::test]
+    fn going_offline_with_a_sort_the_cache_cannot_order_falls_back_and_says_so(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Asc));
+
+        switch_offline(&mut demo);
+        wait_for_sorted_list(&mut demo, crate::list_sort::DEFAULT_SORT);
+
+        demo.read(|view| {
+            assert_eq!(view.sort, crate::list_sort::DEFAULT_SORT);
+            assert!(!view.issues.is_empty(), "the cached rows are listed");
+            assert!(view.list_error.is_none());
+            let toast = view.toast_banner.clone().unwrap_or_default();
+            assert!(toast.contains("status"), "{toast}");
+        });
+    }
+
+    #[gpui::test]
+    fn the_view_menu_sorts_by_each_column(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.cx.dispatch_action(SortByStatus);
+        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Asc));
+        demo.cx.dispatch_action(SortByStatus);
+        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Desc));
+        let actions: [(Box<dyn gpui::Action>, SortField); 7] = [
+            (Box::new(SortByKey), SortField::Key),
+            (Box::new(SortByType), SortField::IssueType),
+            (Box::new(SortBySummary), SortField::Summary),
+            (Box::new(SortByStatus), SortField::Status),
+            (Box::new(SortByPriority), SortField::Priority),
+            (Box::new(SortByAssignee), SortField::Assignee),
+            (Box::new(SortByUpdated), SortField::Updated),
+        ];
+        for (action, field) in actions {
+            demo.update_in(|_, window, cx| window.dispatch_action(action, cx));
+            let sort = demo.read(|view| view.sort);
+            assert_eq!(sort.0, field);
+            wait_for_sorted_list(&mut demo, sort);
+        }
+    }
+
+    #[gpui::test]
+    fn the_view_menu_says_why_a_list_cannot_be_sorted(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "nav-recent".to_owned());
+        demo.run_until("Recent to be listed", |view| {
+            view.busy_label.is_none()
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::Recent)
+        });
+        let sort = demo.read(|view| view.sort);
+
+        demo.cx.dispatch_action(SortBySummary);
+
+        demo.read(|view| {
+            assert_eq!(view.sort, sort);
+            assert!(view.toast_banner.is_some(), "the reason is shown");
+        });
     }
 }

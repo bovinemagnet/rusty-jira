@@ -2589,6 +2589,21 @@ fn read_cached_issues(
                 operation: "sort by status".into(),
             });
         }
+        SortField::IssueType => {
+            return Err(JiraError::Offline {
+                operation: "sort by type".into(),
+            });
+        }
+        SortField::Summary => {
+            format!("summary COLLATE NOCASE {dir}, project_key ASC, {KEY_NUMBER} ASC")
+        }
+        // Unassigned issues sort as if after every name, as Jira puts them last in ascending
+        // order.
+        SortField::Assignee => format!(
+            "assignee_json IS NULL {dir}, \
+             json_extract(assignee_json, '$.display_name') COLLATE NOCASE {dir}, \
+             project_key ASC, {KEY_NUMBER} ASC"
+        ),
     };
 
     let mut sql = String::from(

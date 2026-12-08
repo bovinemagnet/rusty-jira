@@ -133,6 +133,9 @@ impl JqlBuilder {
             SortField::Priority => "priority",
             SortField::Key => "key",
             SortField::Status => "status",
+            SortField::IssueType => "issuetype",
+            SortField::Summary => "summary",
+            SortField::Assignee => "assignee",
         };
         let d = match dir {
             SortDirection::Asc => "ASC",
@@ -466,6 +469,33 @@ mod tests {
         assert!(jql.contains("statusCategory != Done"));
         assert!(jql.contains("text ~ \"quote \\\"test\\\" \\\\ slash\""));
         assert!(jql.ends_with("ORDER BY updated DESC, key ASC"));
+    }
+
+    /// Each column the issue list sorts by is named as JQL knows it, with the key as the
+    /// tiebreak (#4).
+    #[test]
+    fn list_columns_sort_by_their_jql_field_with_the_key_as_tiebreak() {
+        let order = |field, dir| JqlBuilder::new().order_by(field, dir).build();
+        assert_eq!(
+            order(SortField::IssueType, SortDirection::Asc),
+            "ORDER BY issuetype ASC, key ASC"
+        );
+        assert_eq!(
+            order(SortField::Summary, SortDirection::Desc),
+            "ORDER BY summary DESC, key ASC"
+        );
+        assert_eq!(
+            order(SortField::Assignee, SortDirection::Asc),
+            "ORDER BY assignee ASC, key ASC"
+        );
+        assert_eq!(
+            order(SortField::Status, SortDirection::Desc),
+            "ORDER BY status DESC, key ASC"
+        );
+        assert_eq!(
+            order(SortField::Key, SortDirection::Desc),
+            "ORDER BY key DESC"
+        );
     }
 
     #[test]

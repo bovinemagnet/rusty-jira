@@ -706,6 +706,11 @@ pub enum SortField {
     Priority,
     Key,
     Status,
+    /// In the order Jira's administrators gave the issue types.
+    IssueType,
+    Summary,
+    /// By the assignee's name; unassigned issues come last in ascending order.
+    Assignee,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

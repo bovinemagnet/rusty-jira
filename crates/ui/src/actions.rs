@@ -76,6 +76,13 @@ actions!(
         GraphCursorRight,
         ToggleFavouriteIssue,
         RemoveUnavailableFavourites,
+        SortByKey,
+        SortByType,
+        SortBySummary,
+        SortByStatus,
+        SortByPriority,
+        SortByAssignee,
+        SortByUpdated,
     ]
 );
 
