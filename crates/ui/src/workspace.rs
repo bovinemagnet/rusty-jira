@@ -23407,6 +23407,31 @@ mod tests {
         assert!(rendered(&mut demo, "g-child-other-project-PLAT-12"));
     }
 
+    /// Offline, the issues from other projects come from the cache, and the note says how old
+    /// they are.
+    #[gpui::test]
+    fn offline_the_hierarchy_shows_cached_issues_from_other_projects_with_their_age(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime.block_on(service.set_offline(true));
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.cx.run_until_parked();
+
+        assert!(
+            rendered(&mut demo, "tr-epic-PLAT-5"),
+            "the cached epic is shown"
+        );
+        let note = demo.read(|view| view.hierarchy_state.relatives_note(Utc::now()));
+        let note = note.expect("a note gives their age");
+        assert!(note.contains("Offline") && note.contains("old"), "{note}");
+        assert!(rendered(&mut demo, "hierarchy-relatives-note"));
+        assert_eq!(demo.read(|view| view.error_banner.clone()), None);
+    }
+
     #[gpui::test]
     fn a_failed_lookup_in_other_projects_keeps_the_tree_with_a_note(cx: &mut TestAppContext) {
         use wiremock::matchers::{body_string_contains, method, path};

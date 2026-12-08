@@ -20,7 +20,7 @@ use gpui_component::input::{Input, InputState};
 use rusty_jira_application::{CrossProjectRelatives, MissingParent, RelativesLookup};
 use rusty_jira_domain::*;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
@@ -33,10 +33,8 @@ pub struct HierarchyState {
     /// Issues in other projects that `issues` refer to: parents they name and children of
     /// their epics. Set with [`HierarchyState::set_hierarchy`].
     relatives: Vec<Issue>,
-    /// The parents in other projects that `issues` name and that are not in `relatives`,
-    /// with why.
-    missing_parents: BTreeMap<IssueKey, MissingParent>,
-    /// How the relatives' lookups went, without their issues.
+    /// How the relatives' lookups went, without their issues: with the parents in other
+    /// projects that `issues` name and that are not in `relatives`, and why.
     relatives_lookup: CrossProjectRelatives,
     /// Parent and child lookups for `issues` followed by `relatives`.
     index: HierarchyIndex,
@@ -316,7 +314,6 @@ impl HierarchyState {
     /// newly loaded hierarchy, building the lookups once.
     pub fn set_hierarchy(&mut self, issues: Vec<Issue>, mut relatives: CrossProjectRelatives) {
         self.relatives = std::mem::take(&mut relatives.issues);
-        self.missing_parents = std::mem::take(&mut relatives.missing_parents);
         self.relatives_lookup = relatives;
         self.set_issues(issues);
     }
@@ -358,7 +355,7 @@ impl HierarchyState {
     /// Why `parent`, a parent in another project named by the project's issues, was not
     /// loaded, if it was looked up and not found.
     pub fn missing_parent(&self, parent: &IssueKey) -> Option<MissingParent> {
-        self.missing_parents.get(parent).copied()
+        self.relatives_lookup.missing_parents.get(parent).copied()
     }
 
     /// How many epics and issues of its own the project has, and how many issues from other
@@ -985,16 +982,18 @@ pub fn missing_parent_reason(why: MissingParent) -> &'static str {
 pub fn relatives_note(relatives: &CrossProjectRelatives, now: DateTime<Utc>) -> Option<String> {
     let mut parts = Vec::new();
     if relatives.from_cache {
-        parts.push(match relatives.cached_as_of {
-            Some(as_of) => format!(
+        match relatives.cached_as_of {
+            Some(as_of) => parts.push(format!(
                 "Offline: issues from other projects are from this device's cache, {} old; \
                  any not cached are named only.",
                 format_relative_age(as_of, now)
+            )),
+            // Said only when the hierarchy names one: most projects refer to none.
+            None if !relatives.missing_parents.is_empty() => parts.push(
+                "Offline: parents in other projects are named only, as none is cached.".to_owned(),
             ),
-            None => {
-                "Offline: issues from other projects are named only, as none is cached.".to_owned()
-            }
-        });
+            None => {}
+        }
     }
     for (what, lookup) in [
         ("parents", &relatives.parents),
@@ -3077,6 +3076,41 @@ mod tests {
         );
         state.seed_defaults();
         state
+    }
+
+    /// Offline, the note speaks only of issues from other projects the hierarchy refers to.
+    #[test]
+    fn offline_the_relatives_note_is_only_shown_when_other_projects_are_referred_to() {
+        let now = Utc::now();
+        let offline = |missing: &[(&str, MissingParent)]| CrossProjectRelatives {
+            missing_parents: missing
+                .iter()
+                .map(|(key, why)| (IssueKey::new(*key), *why))
+                .collect(),
+            parents: if missing.is_empty() {
+                RelativesLookup::NotNeeded
+            } else {
+                RelativesLookup::Complete
+            },
+            children: RelativesLookup::Complete,
+            from_cache: true,
+            ..CrossProjectRelatives::default()
+        };
+        let mut state = HierarchyState::default();
+
+        state.set_hierarchy(vec![issue("ARCH-1", "Epic", None)], offline(&[]));
+        assert_eq!(
+            state.relatives_note(now),
+            None,
+            "nothing from other projects"
+        );
+
+        state.set_hierarchy(
+            vec![issue("ARCH-2", "Story", Some("OPS-2"))],
+            offline(&[("OPS-2", MissingParent::NotCached)]),
+        );
+        let note = state.relatives_note(now).expect("a parent is not cached");
+        assert!(note.contains("Offline"), "{note}");
     }
 
     #[test]
