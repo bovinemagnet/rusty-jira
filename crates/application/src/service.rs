@@ -3508,18 +3508,38 @@ mod tests {
     impl HeldStorage {
         /// Holds every read connection of `storage`.
         async fn readers(storage: &SqliteStorage) -> Self {
-            Self::hold(READERS, |gate| {
-                let storage = storage.clone();
-                tokio::spawn(async move {
-                    storage
-                        .read(move |_| {
-                            gate.pass();
-                            Ok(())
-                        })
-                        .await
-                })
+            Self::hold(READERS, |gate| Self::read_at(storage, gate)).await
+        }
+
+        /// Starts holding every read connection of `storage`, and returns once all but one
+        /// are held. The last waits in line for a reader, so it takes the next one given
+        /// back, ahead of any read that asks later.
+        async fn readers_but_one(storage: &SqliteStorage) -> Self {
+            let held = Self::start(READERS, |gate| Self::read_at(storage, gate));
+            held.arrived(READERS - 1).await;
+            held
+        }
+
+        /// Waits until all the work `self` started is held.
+        async fn all_held(self) -> Self {
+            self.arrived(self.held.len()).await;
+            self
+        }
+
+        /// A read of `storage` that waits at `gate`.
+        fn read_at(
+            storage: &SqliteStorage,
+            gate: Arc<StorageGate>,
+        ) -> tokio::task::JoinHandle<Result<(), JiraError>> {
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                storage
+                    .read(move |_| {
+                        gate.pass();
+                        Ok(())
+                    })
+                    .await
             })
-            .await
         }
 
         /// Holds the writer of `storage`.
@@ -3542,14 +3562,28 @@ mod tests {
             count: usize,
             start: impl Fn(Arc<StorageGate>) -> tokio::task::JoinHandle<Result<(), JiraError>>,
         ) -> Self {
+            let held = Self::start(count, start);
+            held.arrived(count).await;
+            held
+        }
+
+        /// Starts `count` pieces of storage work that wait at one gate.
+        fn start(
+            count: usize,
+            start: impl Fn(Arc<StorageGate>) -> tokio::task::JoinHandle<Result<(), JiraError>>,
+        ) -> Self {
             let gate = StorageGate::new();
             let held = (0..count).map(|_| start(Arc::clone(&gate))).collect();
-            let mut arrived = gate.arrived.subscribe();
+            Self { gate, held }
+        }
+
+        /// Waits until `count` of the pieces of work have reached the gate.
+        async fn arrived(&self, count: usize) {
+            let mut arrived = self.gate.arrived.subscribe();
             tokio::time::timeout(HANG_GUARD, arrived.wait_for(|n| *n >= count))
                 .await
                 .expect("the storage is held")
                 .expect("gate");
-            Self { gate, held }
         }
 
         /// Opens the gate and waits for the held work to end. Fails if it gave up waiting,
@@ -3954,16 +3988,19 @@ mod tests {
     }
 
     /// Lets the read `call` was waiting for run to its end, and returns once every reader is
-    /// held again, which can only happen after that read has given its reader back.
+    /// held again, which can only happen after that read has given its reader back. The
+    /// last reader is taken in line before the call's read runs, so a read the call makes
+    /// next waits behind it.
     async fn read_ended<F: std::future::Future + Unpin>(
         storage: &SqliteStorage,
         call: &mut F,
     ) -> HeldStorage {
+        let held = HeldStorage::readers_but_one(storage).await;
         assert!(
             poll_once(call).await.is_pending(),
             "the call's read runs off the runtime's thread"
         );
-        HeldStorage::readers(storage).await
+        held.all_held().await
     }
 
     #[tokio::test]
@@ -4062,14 +4099,16 @@ mod tests {
             },
         ));
 
-        // Reading the cached issue to fall back on.
+        // Reading the cached issue to fall back on. The writer is held before that read ends,
+        // so the call cannot reach its write before it is held.
         passes_held_storage(HeldStorage::readers(&storage).await, &mut transitioning).await;
+        let writer = HeldStorage::writer(&storage).await;
         read_ended(&storage, &mut transitioning)
             .await
             .release()
             .await;
         // Caching the issue as Jira now has it.
-        let moved = waits_for_held_storage(HeldStorage::writer(&storage).await, transitioning)
+        let moved = waits_for_held_storage(writer, transitioning)
             .await
             .expect("transitioned");
 
