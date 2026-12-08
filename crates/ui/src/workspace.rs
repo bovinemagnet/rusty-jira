@@ -3806,7 +3806,9 @@ impl WorkspaceView {
                 Vec::new()
             };
             let cov = svc.index_coverage().await.ok();
-            (listing, report, removed, cov)
+            // Removing an issue removes its favourite too, so the sidebar's count is read again.
+            let favourites = svc.list_favourite_issues().await.ok();
+            (listing, report, removed, cov, favourites)
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -3820,11 +3822,15 @@ impl WorkspaceView {
                     this.drop_stale_read();
                     return;
                 }
-                let Some((listing, report, removed, cov)) = this.task_output(joined) else {
+                let Some((listing, report, removed, cov, favourites)) = this.task_output(joined)
+                else {
                     return;
                 };
                 this.busy_label = None;
                 this.coverage = cov;
+                if let Some(favourites) = favourites {
+                    this.favourite_keys = favourites;
+                }
                 match listing {
                     Some(Ok((projects, source))) => {
                         this.projects = projects;
@@ -15058,6 +15064,10 @@ mod tests {
 
         demo.cx.dispatch_action(RemoveUnavailableFavourites);
         drain_tokio(&demo);
+        let said = demo
+            .read(|view| view.toast_banner.clone())
+            .unwrap_or_default();
+        assert!(said.contains("could not be read"), "{said}");
         let service = demo.read(|view| view.service.clone());
         let stored = demo
             .runtime
@@ -15065,6 +15075,88 @@ mod tests {
             .expect("favourites");
         assert!(stored.iter().any(|k| k.as_str() == "ARCH-999"));
         assert!(rendered(&mut demo, "fav-unavail-ARCH-999"));
+    }
+
+    /// After connecting to a live site, favourites are stored for it, not refused as set
+    /// for a site no longer active (#3).
+    #[gpui::test]
+    fn favourites_are_stored_on_a_connected_site(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &server);
+        let errors = demo.read(|view| view.error_count);
+
+        demo.update_in(|view, window, cx| {
+            view.set_project_favourite(ProjectKey::new("ARCH"), true, window, cx);
+            view.set_issue_favourite(IssueKey::new("ARCH-1"), true, window, cx);
+        });
+        demo.run_until("both favourites to be shown", |view| {
+            is_favourite_issue(view, "ARCH-1")
+                && view
+                    .projects
+                    .iter()
+                    .any(|p| p.key.as_str() == "ARCH" && p.is_favourite)
+        });
+        assert_eq!(demo.read(|view| view.error_count), errors);
+        let service = demo.read(|view| view.service.clone());
+        let stored = demo
+            .runtime
+            .block_on(service.list_favourite_issues())
+            .expect("favourites");
+        assert_eq!(
+            stored,
+            [IssueKey::new("ARCH-1")],
+            "stored for the live site"
+        );
+    }
+
+    /// Favourites send the service's session, as issue writes do, not the workspace's own
+    /// count of site changes, which need not match it (#3).
+    #[gpui::test]
+    fn favourites_send_the_services_session(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.session_generation.bump();
+            view.set_project_favourite(ProjectKey::new("INT"), true, window, cx);
+            view.set_issue_favourite(IssueKey::new("ARCH-124"), true, window, cx);
+        });
+        demo.run_until("both favourites to be shown", |view| {
+            is_favourite_issue(view, "ARCH-124")
+                && view
+                    .projects
+                    .iter()
+                    .any(|p| p.key.as_str() == "INT" && p.is_favourite)
+        });
+    }
+
+    /// A sync reads the favourites again, so the sidebar's count follows a favourite removed
+    /// with its issue, or added elsewhere (#3).
+    #[gpui::test]
+    fn a_sync_reads_the_favourite_count_again(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let count = demo.read(|view| view.favourite_keys.len());
+        store_favourite(&mut demo, "ARCH-131");
+
+        demo.press("secondary-r");
+        demo.run_until("the count to follow", move |view| {
+            view.favourite_keys.len() == count + 1
+        });
+    }
+
+    /// Outside Favourites the menu's removal says where to look rather than that Jira
+    /// returned every favourite (#3).
+    #[gpui::test]
+    fn removing_unavailable_favourites_elsewhere_says_where_to_look(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.cx.dispatch_action(RemoveUnavailableFavourites);
+        let said = demo
+            .read(|view| view.toast_banner.clone())
+            .unwrap_or_default();
+        assert!(said.contains("My Work › Favourites"), "{said}");
     }
 
     /// The project the New issue form is open for, if it is open.
