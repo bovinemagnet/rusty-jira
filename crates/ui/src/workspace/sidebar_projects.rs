@@ -74,10 +74,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let session = self.session_generation;
+        let service_session = self.service_session;
         let svc = self.service.clone();
         let key = project.clone();
-        let handle = self
-            .run_write(async move { svc.toggle_project_favourite(session, &key, favourite).await });
+        let handle = self.run_write(async move {
+            svc.toggle_project_favourite(service_session, &key, favourite)
+                .await
+        });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {

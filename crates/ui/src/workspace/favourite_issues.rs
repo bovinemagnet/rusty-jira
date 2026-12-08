@@ -22,10 +22,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let session = self.session_generation;
+        let service_session = self.service_session;
         let svc = self.service.clone();
         let stored = key.clone();
-        let handle = self
-            .run_write(async move { svc.set_issue_favourite(session, &stored, favourite).await });
+        let handle = self.run_write(async move {
+            svc.set_issue_favourite(service_session, &stored, favourite)
+                .await
+        });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -112,7 +115,15 @@ impl WorkspaceView {
             .map(|(key, _)| key.clone())
             .collect();
         if gone.is_empty() {
-            self.toast_banner = Some("No favourites to remove: Jira returned them all.".into());
+            let why = if self.active_view != ActiveView::Favourites {
+                "Open My Work › Favourites to see which favourites Jira no longer has."
+            } else if self.unavailable_favourites.is_empty() {
+                "No favourites to remove: Jira returned them all."
+            } else {
+                "No favourites removed: those not available could not be read from Jira, so \
+                 they are kept."
+            };
+            self.toast_banner = Some(why.into());
             cx.notify();
             return;
         }
@@ -132,8 +143,11 @@ impl WorkspaceView {
         if self.active_view != ActiveView::Favourites || self.unavailable_favourites.is_empty() {
             return None;
         }
+        // Up to 100 can be listed, so the section scrolls rather than squeezing the rows.
         let mut section = div()
             .id("fav-unavailable")
+            .max_h(px(160.0))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.0))
