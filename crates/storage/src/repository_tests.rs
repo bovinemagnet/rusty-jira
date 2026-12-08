@@ -2785,38 +2785,41 @@ fn site_ids(sites: &[AccountSite]) -> Vec<&str> {
     sites.iter().map(|s| s.site_id.as_str()).collect()
 }
 
-#[test]
-fn sites_are_listed_most_recently_used_first() {
+#[tokio::test]
+async fn sites_are_listed_most_recently_used_first() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let oldest = site_created("acc", "oldest", "2026-01-01T00:00:00Z");
     let never_used = site_created("acc", "never-used", "2026-01-02T00:00:00Z");
     let newest = site_created("acc", "newest", "2026-01-03T00:00:00Z");
     for s in [&oldest, &never_used, &newest] {
         storage
-            .blocking_upsert_account_site(s)
+            .upsert_account_site(s.clone())
+            .await
             .expect("register site");
     }
     storage
-        .blocking_mark_site_used(&newest.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .mark_site_used(newest.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .await
         .expect("mark used");
     storage
-        .blocking_mark_site_used(&oldest.tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .mark_site_used(oldest.tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .await
         .expect("mark used");
 
     // A site never used counts from when it was created.
     assert_eq!(
-        site_ids(&storage.blocking_sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["oldest", "newest", "never-used"]
     );
     // The full listing keeps its order.
     assert_eq!(
-        site_ids(&storage.blocking_list_account_sites().expect("list")),
+        site_ids(&storage.list_account_sites().await.expect("list")),
         ["oldest", "never-used", "newest"]
     );
 }
 
-#[test]
-fn updating_a_site_keeps_when_it_was_last_used() {
+#[tokio::test]
+async fn updating_a_site_keeps_when_it_was_last_used() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let other = site_created("acc", "other", "2026-01-01T00:00:00Z");
     let used = site_created("acc", "used", "2026-01-02T00:00:00Z");
@@ -2827,10 +2830,12 @@ fn updating_a_site_keeps_when_it_was_last_used() {
     }
     // Ordered by creation alone, `other` would now come first.
     storage
-        .blocking_mark_site_used(&other.tenant_key(), ts("2026-01-05T00:00:00Z"))
+        .mark_site_used(other.tenant_key(), ts("2026-01-05T00:00:00Z"))
+        .await
         .expect("mark used");
     storage
-        .blocking_mark_site_used(&used.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .mark_site_used(used.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .await
         .expect("mark used");
 
     let mut changed = used.clone();
@@ -2840,13 +2845,13 @@ fn updating_a_site_keeps_when_it_was_last_used() {
         .expect("update");
 
     assert_eq!(
-        site_ids(&storage.blocking_sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["used", "other"]
     );
 }
 
-#[test]
-fn reopening_a_database_from_before_last_use_times_adds_the_column() {
+#[tokio::test]
+async fn reopening_a_database_from_before_last_use_times_adds_the_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     {
@@ -2867,16 +2872,64 @@ fn reopening_a_database_from_before_last_use_times_adds_the_column() {
 
     let storage = SqliteStorage::open_file(&path).expect("second open");
     assert_eq!(
-        site_ids(&storage.blocking_sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["b", "a"]
     );
     storage
-        .blocking_mark_site_used(&site("acc", "a").tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .mark_site_used(site("acc", "a").tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .await
         .expect("mark used");
     assert_eq!(
-        site_ids(&storage.blocking_sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["a", "b"]
     );
+}
+
+/// The async site and preference calls and their blocking twins share one query each, so
+/// either sees what the other stored.
+#[tokio::test]
+async fn async_site_and_preference_calls_agree_with_the_blocking_ones() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let first = site_created("acc", "first", "2026-01-01T00:00:00Z");
+    let second = site_created("acc", "second", "2026-01-02T00:00:00Z");
+    storage
+        .upsert_account_site(first.clone())
+        .await
+        .expect("register site");
+    storage
+        .blocking_upsert_account_site(&second)
+        .expect("register site");
+    let listed = storage.list_account_sites().await.expect("list");
+    assert_eq!(site_ids(&listed), ["first", "second"]);
+    assert_eq!(
+        listed,
+        storage.blocking_list_account_sites().expect("list"),
+        "both listings read the same sites"
+    );
+
+    let t = first.tenant_key();
+    assert_eq!(
+        storage.load_preferences(t.clone()).await.expect("load"),
+        WorkspacePreferences::default()
+    );
+    let saved = WorkspacePreferences {
+        sidebar_collapsed: true,
+        selected_project_key: Some(ProjectKey::new("ARCH")),
+        ..WorkspacePreferences::default()
+    };
+    storage
+        .save_preferences(t.clone(), saved.clone())
+        .await
+        .expect("save");
+    assert_eq!(storage.blocking_load_preferences(&t).expect("load"), saved);
+    let resaved = WorkspacePreferences {
+        theme: ThemePreference::Light,
+        ..saved
+    };
+    storage
+        .blocking_save_preferences(&t, &resaved)
+        .expect("save");
+    assert_eq!(storage.load_preferences(t).await.expect("load"), resaved);
 }
 
 #[test]
@@ -3422,7 +3475,7 @@ fn a_corrupt_recent_issue_time_is_not_read_as_now() {
 
 /// Stores sites `healthy` (created 30 days ago, used 2 hours ago) and `damaged` (created a
 /// day ago, used an hour ago, so it would sort first), then corrupts `column` of `damaged`.
-fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, TenantKey) {
+async fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, TenantKey) {
     let now = Utc::now();
     let healthy = AccountSite {
         created_at: now - chrono::Duration::days(30),
@@ -3435,7 +3488,8 @@ fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, 
     for (s, used) in [(&healthy, 2), (&damaged, 1)] {
         storage.blocking_upsert_account_site(s).expect("site");
         storage
-            .blocking_mark_site_used(&s.tenant_key(), now - chrono::Duration::hours(used))
+            .mark_site_used(s.tenant_key(), now - chrono::Duration::hours(used))
+            .await
             .expect("mark used");
     }
     corrupt(
@@ -3445,14 +3499,15 @@ fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, 
     (healthy.tenant_key(), damaged.tenant_key())
 }
 
-#[test]
-fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
+#[tokio::test]
+async fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
     for column in ["last_used_at", "created_at"] {
         let storage = SqliteStorage::open_in_memory().expect("open");
-        let (healthy, damaged) = sites_with_one_damaged(&storage, column);
+        let (healthy, damaged) = sites_with_one_damaged(&storage, column).await;
 
         let by_use: Vec<TenantKey> = storage
-            .blocking_sites_by_last_use()
+            .sites_by_last_use()
+            .await
             .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"))
             .iter()
             .map(AccountSite::tenant_key)
@@ -3460,7 +3515,8 @@ fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
         assert_eq!(by_use, vec![healthy.clone(), damaged.clone()], "{column}");
 
         let listed = storage
-            .blocking_list_account_sites()
+            .list_account_sites()
+            .await
             .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"));
         assert_eq!(listed.len(), 2, "{column}");
         let damaged_site = listed

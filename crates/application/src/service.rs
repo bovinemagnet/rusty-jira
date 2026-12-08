@@ -203,9 +203,9 @@ impl WorkspaceService {
 
         let demo_gateway: Arc<dyn JiraGateway> = Arc::new(DemoJiraGateway::seeded());
         let demo_identity = demo_gateway.myself().await?;
-        let demo_site = Self::demo_site(&storage);
-        storage.blocking_upsert_account_site(&demo_site)?;
-        let sites = storage.blocking_sites_by_last_use()?;
+        let demo_site = Self::demo_site(&storage).await;
+        storage.upsert_account_site(demo_site.clone()).await?;
+        let sites = storage.sites_by_last_use().await?;
         // Content cached before MetadataOnly held to ADR-004 must not outlive an upgrade.
         for site in &sites {
             if site.cache_config.policy == CachePolicy::MetadataOnly {
@@ -243,7 +243,7 @@ impl WorkspaceService {
     /// The demo site record. A previously stored demo site keeps its cache settings and
     /// creation time, so returning to the demo workspace does not reset them. If the stored
     /// sites cannot be read, the defaults are used so the demo workspace still opens.
-    fn demo_site(storage: &SqliteStorage) -> AccountSite {
+    async fn demo_site(storage: &SqliteStorage) -> AccountSite {
         let mut site = AccountSite {
             account_id: AccountId::new("demo-account"),
             site_id: SiteId::new("demo-site"),
@@ -255,7 +255,7 @@ impl WorkspaceService {
             created_at: Utc::now(),
         };
         let tenant = site.tenant_key();
-        match storage.blocking_list_account_sites() {
+        match storage.list_account_sites().await {
             Ok(sites) => {
                 if let Some(stored) = sites.into_iter().find(|s| s.tenant_key() == tenant) {
                     site.cache_config = stored.cache_config;
@@ -443,7 +443,7 @@ impl WorkspaceService {
                 session: Generation(guard.site_changes),
             }
         };
-        self.mark_site_used(&snapshot.site.tenant_key());
+        self.mark_site_used(snapshot.site.tenant_key()).await;
         match error {
             Some(error) => StartupOutcome::Offline { snapshot, error },
             None => StartupOutcome::Restored(snapshot),
@@ -508,8 +508,8 @@ impl WorkspaceService {
 
     /// Records that `tenant`'s site is in use now, so the next start restores it. Failing to
     /// record it only affects which site the next start opens, so it is logged, not returned.
-    fn mark_site_used(&self, tenant: &TenantKey) {
-        if let Err(e) = self.storage.blocking_mark_site_used(tenant, Utc::now()) {
+    async fn mark_site_used(&self, tenant: TenantKey) {
+        if let Err(e) = self.storage.mark_site_used(tenant, Utc::now()).await {
             warn!(error = %e, "could not record when the Jira site was last used");
         }
     }
@@ -547,7 +547,8 @@ impl WorkspaceService {
 
         let stored_config = self
             .storage
-            .blocking_list_account_sites()?
+            .list_account_sites()
+            .await?
             .into_iter()
             .find(|s| s.tenant_key() == tenant)
             .map(|s| s.cache_config);
@@ -566,7 +567,7 @@ impl WorkspaceService {
             cache_config,
             created_at: Utc::now(),
         };
-        self.storage.blocking_upsert_account_site(&site)?;
+        self.storage.upsert_account_site(site.clone()).await?;
         // Reconnecting a cached site with another policy must not keep what it disallows.
         if let Some(previous) = previous_policy
             && previous != site.cache_config.policy
@@ -586,7 +587,7 @@ impl WorkspaceService {
             guard.site_changes += 1;
             Generation(guard.site_changes)
         };
-        self.mark_site_used(&tenant);
+        self.mark_site_used(tenant.clone()).await;
 
         let cancel = CancellationToken::new();
         let _ = self
@@ -648,8 +649,8 @@ impl WorkspaceService {
     pub async fn switch_to_demo(&self) -> Result<ConnectionSnapshot, JiraError> {
         let demo_gateway = self.demo_gateway.clone();
         let identity = demo_gateway.myself().await?;
-        let site = Self::demo_site(&self.storage);
-        self.storage.blocking_upsert_account_site(&site)?;
+        let site = Self::demo_site(&self.storage).await;
+        self.storage.upsert_account_site(site.clone()).await?;
         let session = {
             let mut guard = self.session.write().await;
             guard.site = site.clone();
@@ -691,7 +692,7 @@ impl WorkspaceService {
             let mut s = self.session.write().await;
             let previous_policy = s.site.cache_config.policy;
             s.site.cache_config = config.clone();
-            self.storage.blocking_upsert_account_site(&s.site)?;
+            self.storage.upsert_account_site(s.site.clone()).await?;
             (s.site.tenant_key(), previous_policy)
         };
         self.purge_content_disallowed_by(&tenant, config.policy)?;
@@ -1776,12 +1777,12 @@ impl WorkspaceService {
 
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.blocking_load_preferences(&tenant)
+        self.storage.load_preferences(tenant).await
     }
 
     pub async fn save_preferences(&self, prefs: &WorkspacePreferences) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.blocking_save_preferences(&tenant, prefs)
+        self.storage.save_preferences(tenant, prefs.clone()).await
     }
 
     /// Stores the MCP settings of the active tenant (account and site). They apply to that
@@ -2167,7 +2168,7 @@ mod tests {
     #[tokio::test]
     async fn full_mvp_workflow_browse_edit_transition_comment_search_offline() {
         let storage = SqliteStorage::open_in_memory().expect("db");
-        store_full_content_demo_site(&storage);
+        store_full_content_demo_site(&storage).await;
         let creds = Arc::new(InMemoryCredentialStore::new());
         let svc = WorkspaceService::bootstrap(storage, creds)
             .await
@@ -2423,11 +2424,12 @@ mod tests {
     /// Stores the demo site with `FullSelectedProjects` before bootstrap, as an install that
     /// chose it would have, so the seeded demo caches descriptions, comments and their
     /// search entries.
-    fn store_full_content_demo_site(storage: &SqliteStorage) {
-        let mut site = WorkspaceService::demo_site(storage);
+    async fn store_full_content_demo_site(storage: &SqliteStorage) {
+        let mut site = WorkspaceService::demo_site(storage).await;
         site.cache_config = full_content_config();
         storage
-            .blocking_upsert_account_site(&site)
+            .upsert_account_site(site)
+            .await
             .expect("full-content demo site");
     }
 
@@ -2438,7 +2440,7 @@ mod tests {
         Arc<InMemoryCredentialStore>,
     ) {
         let storage = SqliteStorage::open_in_memory().expect("db");
-        store_full_content_demo_site(&storage);
+        store_full_content_demo_site(&storage).await;
         let creds = Arc::new(InMemoryCredentialStore::new());
         let svc = WorkspaceService::bootstrap(storage.clone(), creds.clone())
             .await
@@ -3085,16 +3087,18 @@ mod tests {
         save_site(&storage, &creds, &recent_site);
         save_site(&storage, &creds, &older_site);
         storage
-            .blocking_mark_site_used(
-                &older_site.tenant_key(),
+            .mark_site_used(
+                older_site.tenant_key(),
                 Utc::now() - chrono::Duration::hours(2),
             )
+            .await
             .expect("mark used");
         storage
-            .blocking_mark_site_used(
-                &recent_site.tenant_key(),
+            .mark_site_used(
+                recent_site.tenant_key(),
                 Utc::now() - chrono::Duration::hours(1),
             )
+            .await
             .expect("mark used");
 
         let svc = WorkspaceService::bootstrap(storage, creds)
@@ -3148,7 +3152,8 @@ mod tests {
         };
         save_site(&storage, &creds, &other);
         storage
-            .blocking_mark_site_used(&site.tenant_key(), Utc::now() - chrono::Duration::hours(2))
+            .mark_site_used(site.tenant_key(), Utc::now() - chrono::Duration::hours(2))
+            .await
             .expect("mark used");
 
         let svc = WorkspaceService::bootstrap(storage.clone(), creds)
@@ -3161,10 +3166,11 @@ mod tests {
 
         // Used after the restored site's previous use, but before the restore.
         storage
-            .blocking_mark_site_used(&other.tenant_key(), Utc::now() - chrono::Duration::hours(1))
+            .mark_site_used(other.tenant_key(), Utc::now() - chrono::Duration::hours(1))
+            .await
             .expect("mark used");
         assert_eq!(
-            storage.blocking_sites_by_last_use().expect("sites")[0].tenant_key(),
+            storage.sites_by_last_use().await.expect("sites")[0].tenant_key(),
             site.tenant_key()
         );
     }
@@ -3219,10 +3225,11 @@ mod tests {
             for (site, hours) in [(&healthy, 2), (&damaged, 1)] {
                 save_site(&storage, &creds, site);
                 storage
-                    .blocking_mark_site_used(
-                        &site.tenant_key(),
+                    .mark_site_used(
+                        site.tenant_key(),
                         Utc::now() - chrono::Duration::hours(hours),
                     )
+                    .await
                     .expect("mark used");
             }
             corrupt_stored_time(
@@ -3380,6 +3387,276 @@ mod tests {
         let session = svc.connection_snapshot().await;
         assert_eq!(session.site.base_url, other.uri());
         assert_eq!(session.identity.display_name, "Live Developer");
+    }
+
+    // ---------------------------------------------------------------------
+    // Start-up and site calls wait for storage without holding a thread (ADR-011)
+    //
+    // `#[tokio::test]` runs each test on a runtime with one thread, so a storage call that
+    // blocked it would stop every other task, the test's included, until the held storage
+    // gave up waiting.
+    // ---------------------------------------------------------------------
+
+    /// How long held storage waits for the test to release it before giving up, so a call
+    /// that blocks the runtime's only thread fails the test rather than hanging it.
+    const HANG_GUARD: Duration = Duration::from_secs(10);
+
+    /// How many read connections a storage has (ADR-011).
+    const READERS: usize = 4;
+
+    /// A point that held storage calls wait at until the test opens it.
+    struct StorageGate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+        arrived: tokio::sync::watch::Sender<usize>,
+        gave_up: std::sync::atomic::AtomicBool,
+    }
+
+    impl StorageGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: std::sync::Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+                arrived: tokio::sync::watch::Sender::new(0),
+                gave_up: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        /// Arrives, then waits until the gate opens or the hang guard runs out.
+        fn pass(&self) {
+            self.arrived.send_modify(|n| *n += 1);
+            let open = self.open.lock().expect("gate");
+            let (_open, waited) = self
+                .opened
+                .wait_timeout_while(open, HANG_GUARD, |open| !*open)
+                .expect("gate");
+            if waited.timed_out() {
+                self.gave_up
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Storage work held at a gate, through the storage's public async entry points.
+    struct HeldStorage {
+        gate: Arc<StorageGate>,
+        held: Vec<tokio::task::JoinHandle<Result<(), JiraError>>>,
+    }
+
+    impl HeldStorage {
+        /// Holds every read connection of `storage`.
+        async fn readers(storage: &SqliteStorage) -> Self {
+            Self::hold(READERS, |gate| {
+                let storage = storage.clone();
+                tokio::spawn(async move {
+                    storage
+                        .read(move |_| {
+                            gate.pass();
+                            Ok(())
+                        })
+                        .await
+                })
+            })
+            .await
+        }
+
+        /// Holds the writer of `storage`.
+        async fn writer(storage: &SqliteStorage) -> Self {
+            Self::hold(1, |gate| {
+                let storage = storage.clone();
+                tokio::spawn(async move {
+                    storage
+                        .write(move |_| {
+                            gate.pass();
+                            Ok(())
+                        })
+                        .await
+                })
+            })
+            .await
+        }
+
+        async fn hold(
+            count: usize,
+            start: impl Fn(Arc<StorageGate>) -> tokio::task::JoinHandle<Result<(), JiraError>>,
+        ) -> Self {
+            let gate = StorageGate::new();
+            let held = (0..count).map(|_| start(Arc::clone(&gate))).collect();
+            let mut arrived = gate.arrived.subscribe();
+            tokio::time::timeout(HANG_GUARD, arrived.wait_for(|n| *n >= count))
+                .await
+                .expect("the storage is held")
+                .expect("gate");
+            Self { gate, held }
+        }
+
+        /// Opens the gate and waits for the held work to end. Fails if it gave up waiting,
+        /// which means something held the runtime's only thread until then.
+        async fn release(self) {
+            self.gate.open();
+            for held in self.held {
+                held.await.expect("held task").expect("held storage call");
+            }
+            assert!(
+                !self.gate.gave_up.load(std::sync::atomic::Ordering::SeqCst),
+                "a storage call held the runtime's only thread until the held storage gave up"
+            );
+        }
+    }
+
+    /// Polls `future` once.
+    async fn poll_once<F: std::future::Future + Unpin>(
+        future: &mut F,
+    ) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx)))
+            .await
+    }
+
+    /// Asserts that another task runs to its end within the hang guard.
+    async fn assert_other_tasks_run() {
+        let other = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
+            .await
+            .expect("another task runs while the call waits for storage");
+        assert_eq!(other.expect("other task"), 8);
+    }
+
+    /// Asserts that `call`, which needs the storage `held` holds, waits for it without
+    /// holding the runtime's only thread, and finishes once the storage is released.
+    async fn waits_for_held_storage<F: std::future::Future + Unpin>(
+        held: HeldStorage,
+        mut call: F,
+    ) -> F::Output {
+        assert!(
+            poll_once(&mut call).await.is_pending(),
+            "the call waits for the held storage"
+        );
+        assert_other_tasks_run().await;
+        held.release().await;
+        tokio::time::timeout(HANG_GUARD, call)
+            .await
+            .expect("the call finishes once the storage is released")
+    }
+
+    #[tokio::test]
+    async fn bootstrap_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, _) = file_storage(&dir);
+        let held = HeldStorage::readers(&storage).await;
+
+        let booted = waits_for_held_storage(
+            held,
+            Box::pin(WorkspaceService::bootstrap(
+                storage.clone(),
+                Arc::new(InMemoryCredentialStore::new()),
+            )),
+        )
+        .await
+        .expect("bootstrap");
+        assert!(booted.connection_snapshot().await.is_demo);
+    }
+
+    #[tokio::test]
+    async fn switching_to_the_demo_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, _) = file_storage(&dir);
+        let svc =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
+                .await
+                .expect("bootstrap");
+        let held = HeldStorage::readers(&storage).await;
+
+        let snap = waits_for_held_storage(held, Box::pin(svc.switch_to_demo()))
+            .await
+            .expect("switch to the demo");
+        assert!(snap.is_demo);
+    }
+
+    #[tokio::test]
+    async fn restoring_waits_for_a_held_write_without_holding_the_thread() {
+        let server = MockServer::start().await;
+        mount_myself(&server, LIVE_ACCOUNT, "Live Developer", Duration::ZERO).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, _) = file_storage(&dir);
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let site = live_site_record(&server.uri());
+        save_site(&storage, &creds, &site);
+        let svc = WorkspaceService::bootstrap(storage.clone(), creds)
+            .await
+            .expect("bootstrap");
+        let held = HeldStorage::writer(&storage).await;
+
+        let restoring = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.restore_saved_site().await }
+        });
+        // The session moves to the saved site just before the restore records its use.
+        tokio::time::timeout(HANG_GUARD, async {
+            while svc.connection_snapshot().await.is_demo {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the restore opens the saved site");
+        assert!(
+            !restoring.is_finished(),
+            "the restore waits for the held writer to record the site's use"
+        );
+        assert_other_tasks_run().await;
+        held.release().await;
+
+        let outcome = tokio::time::timeout(HANG_GUARD, restoring)
+            .await
+            .expect("the restore finishes once the writer is released")
+            .expect("restore task");
+        assert!(
+            matches!(outcome, StartupOutcome::Restored(_)),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_cache_settings_waits_for_a_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, _) = file_storage(&dir);
+        let svc =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
+                .await
+                .expect("bootstrap");
+        let mut config = svc.connection_snapshot().await.site.cache_config;
+        config.allow_offline_reads = !config.allow_offline_reads;
+        let held = HeldStorage::writer(&storage).await;
+
+        waits_for_held_storage(held, Box::pin(svc.update_cache_config(config.clone())))
+            .await
+            .expect("update the cache settings");
+        assert_eq!(svc.connection_snapshot().await.site.cache_config, config);
+    }
+
+    #[tokio::test]
+    async fn preferences_wait_for_held_storage_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, _) = file_storage(&dir);
+        let svc =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
+                .await
+                .expect("bootstrap");
+        let mut prefs = svc.load_preferences().await.expect("preferences");
+        prefs.sidebar_collapsed = !prefs.sidebar_collapsed;
+
+        let held = HeldStorage::writer(&storage).await;
+        waits_for_held_storage(held, Box::pin(svc.save_preferences(&prefs)))
+            .await
+            .expect("save the preferences");
+        let held = HeldStorage::readers(&storage).await;
+        let loaded = waits_for_held_storage(held, Box::pin(svc.load_preferences()))
+            .await
+            .expect("load the preferences");
+        assert_eq!(loaded, prefs);
     }
 
     // ---------------------------------------------------------------------
