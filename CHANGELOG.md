@@ -104,6 +104,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Quick lookup and content search wait for typing to pause (250 ms, as the assignee picker
+  already did) before searching, so typing a word sends one search rather than one a letter. In
+  live JQL mode that was a Jira request per keystroke. Enter, and changing a filter, search at
+  once; Enter in quick lookup before the lookup of what was typed has answered opens what that
+  lookup finds, not a hit listed for the earlier text. Both say **Searching…** until the results
+  for the text in the box arrive ([#120](https://github.com/bovinemagnet/rusty-jira/issues/120)).
 - The default cache policy is now `MetadataOnly`, so new sites, and a new demo workspace, keep no
   descriptions, comments or custom fields on disk. Sites that already had a policy keep it. The
   local cache is not encrypted yet
