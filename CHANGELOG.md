@@ -21,6 +21,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   right-click a tree row or graph card, or press `Shift+F10` or the Menu key on the selected
   node. Only the types one hierarchy level down are offered, the parent is sent with the issue,
   and the new issue is selected under its parent. Drafts are kept per parent.
+- **The New issue form from the keyboard** ([#107](https://github.com/bovinemagnet/rusty-jira/issues/107)):
+  `Tab`/`Shift+Tab` move between its fields, including out of the description, and `Left`/`Right`
+  choose a value in an extra required choice field, so an issue of any type can be created
+  without the mouse.
 - **The sidebar's projects from the keyboard** (`Ctrl/Cmd+Shift+E`, Go › Projects,
   [#107](https://github.com/bovinemagnet/rusty-jira/issues/107)): `Up`/`Down` move between
   projects, `Enter` opens one, `Shift+F10` or the Menu key opens its menu (New issue…), and `Esc`

@@ -255,6 +255,51 @@ pub fn cycle<'a>(items: &'a [String], current: Option<&str>, forward: bool) -> O
     items.get(next)
 }
 
+/// A field of the New issue form that takes keyboard focus. The type and priority are
+/// chosen with keys of their own wherever focus is, so they are not among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormField {
+    Summary,
+    Description,
+    Labels,
+    /// An extra required field, by key.
+    Extra(String),
+}
+
+/// The fields `Tab` moves through, in the order shown: the summary and description, the
+/// labels when the type has them, then each extra field. Until the type's fields load (`plan`
+/// is `None`), only the summary and description.
+pub fn form_fields(plan: Option<&NewIssuePlan>) -> Vec<FormField> {
+    let mut fields = vec![FormField::Summary, FormField::Description];
+    if let Some(plan) = plan {
+        if plan.labels.is_some() {
+            fields.push(FormField::Labels);
+        }
+        fields.extend(plan.extra.iter().map(|f| FormField::Extra(f.key.clone())));
+    }
+    fields
+}
+
+/// The field after `current` in `fields`, or before it when `forward` is false, going round
+/// at either end. With none focused, the first, or going back, the last.
+pub fn step_field(
+    fields: &[FormField],
+    current: Option<&FormField>,
+    forward: bool,
+) -> Option<FormField> {
+    let len = fields.len();
+    if len == 0 {
+        return None;
+    }
+    let next = match current.and_then(|c| fields.iter().position(|f| f == c)) {
+        Some(at) if forward => (at + 1) % len,
+        Some(at) => (at + len - 1) % len,
+        None if forward => 0,
+        None => len - 1,
+    };
+    fields.get(next).cloned()
+}
+
 /// The draft to keep for a form whose type's fields have not loaded: the draft it restored,
 /// `restored`, with the summary, description and labels in `values` laid over it, and the
 /// priority if one was chosen. The type and extra fields stay as they were.
@@ -500,6 +545,62 @@ mod tests {
         let plan = plan_new_issue(&[field("parent", "Parent", true)]);
         assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
         assert!(plan.extra.is_empty());
+    }
+
+    /// Tab goes summary, description, labels when the type has them, then each extra field in
+    /// order, and round again; Shift+Tab goes back. Before the fields load, only the summary
+    /// and description are offered.
+    #[test]
+    fn tab_steps_through_the_fields_shown() {
+        use FormField::*;
+        let plan = NewIssuePlan {
+            labels: Some(false),
+            extra: plan_new_issue(&[
+                team(),
+                FieldMeta {
+                    schema_custom: Some(
+                        "com.atlassian.jira.plugin.system.customfieldtypes:textfield".into(),
+                    ),
+                    ..field("customfield_10031", "Ref", true)
+                },
+            ])
+            .extra,
+            ..NewIssuePlan::default()
+        };
+        assert_eq!(plan.extra.len(), 2, "{:?}", plan.extra);
+        let order = form_fields(Some(&plan));
+        assert_eq!(
+            order,
+            [
+                Summary,
+                Description,
+                Labels,
+                Extra("customfield_10020".into()),
+                Extra("customfield_10031".into()),
+            ]
+        );
+        assert_eq!(form_fields(None), [Summary, Description]);
+        assert_eq!(
+            form_fields(Some(&NewIssuePlan::default())),
+            [Summary, Description],
+            "no labels"
+        );
+        assert_eq!(step_field(&order, Some(&Summary), true), Some(Description));
+        assert_eq!(
+            step_field(&order, Some(&Labels), true),
+            Some(order[3].clone())
+        );
+        assert_eq!(
+            step_field(&order, Some(&order[4]), true),
+            Some(Summary),
+            "round"
+        );
+        assert_eq!(
+            step_field(&order, Some(&Summary), false),
+            Some(order[4].clone())
+        );
+        assert_eq!(step_field(&order, None, true), Some(Summary));
+        assert_eq!(step_field(&order, None, false), Some(order[4].clone()));
     }
 
     /// The request names the type by id, turns the description into ADF, sends labels and
