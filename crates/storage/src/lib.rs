@@ -824,6 +824,19 @@ impl SqliteStorage {
             .await
     }
 
+    /// The tenant's cached issues outside `excluding` whose parent is one of `parents`,
+    /// matched without regard to case, by key, at most `limit` of them.
+    pub async fn cached_children(
+        &self,
+        tenant: TenantKey,
+        parents: Vec<IssueKey>,
+        excluding: ProjectKey,
+        limit: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        self.read(move |conn| read_cached_children(conn, &tenant, &parents, &excluding, limit))
+            .await
+    }
+
     /// The tenant's cached issues, optionally only one project's or one assignee's, most
     /// recently updated first.
     pub async fn list_issues(
@@ -2118,6 +2131,52 @@ fn read_issues_by_keys(
         tenant.site_id.as_str().to_owned().into(),
     ];
     values.extend(keys.iter().map(|k| k.as_str().to_owned().into()));
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// The cached children of `parents` outside `excluding`; see
+/// [`SqliteStorage::cached_children`].
+fn read_cached_children(
+    conn: &Connection,
+    tenant: &TenantKey,
+    parents: &[IssueKey],
+    excluding: &ProjectKey,
+    limit: usize,
+) -> Result<Vec<Issue>, JiraError> {
+    if parents.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..parents.len())
+        .map(|n| format!("UPPER(?{})", n + 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                description_adf_json, status_id, status_name, status_category,
+                issue_type_json, priority_json, assignee_json, reporter_json,
+                labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                custom_fields_json, links_json, comment_count, capabilities_json,
+                fix_versions_json
+         FROM issues
+         WHERE account_id = ?1 AND site_id = ?2 AND project_key != ?3
+           AND UPPER(parent_key) IN ({placeholders})
+         ORDER BY issue_key ASC
+         LIMIT ?4"
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        tenant.account_id.as_str().to_owned().into(),
+        tenant.site_id.as_str().to_owned().into(),
+        excluding.as_str().to_owned().into(),
+        i64::try_from(limit).unwrap_or(i64::MAX).into(),
+    ];
+    values.extend(parents.iter().map(|k| k.as_str().to_owned().into()));
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| JiraError::Storage(e.to_string()))?;

@@ -82,6 +82,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kinds raise one, whether they show the issue key only, the key and summary, or also who made the
   change, and pauses notifications for an hour, until 08:00 or until resumed, which stops
   checks too. On macOS they need Rusty Jira to run from an app bundle.
+- **Parents and children in other projects** in the Hierarchy
+  ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124), ADR-002, ADR-004). Loading a
+  project's hierarchy also looks up, in bounded searches that ask only for the fields the tree
+  needs, the parents its issues name in other projects, the epic above such a parent when it is
+  not an epic itself (a sub-task's parent story, say), and the children its epics have in other
+  projects. An epic from another project is shown in the tree with this project's issues under
+  it, and a child from another project under this project's epic; both are marked "other project"
+  in words, and the header counts them. Parents that could not be loaded stay under **Parent in
+  another project**, saying why: not found, Jira would not look it up, over the limit, the lookup
+  failed, or not cached. A failed or slow lookup never hides the hierarchy: the tree is shown with
+  a note saying what was not loaded. Offline, only issues already cached are shown, with their age;
+  the rest are named. These issues are not written to the cache.
+- **Links in the Hierarchy graph's panel open their issues**
+  ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)). The panel under the graph lists
+  what blocks the selected issue, what it blocks and, in Jira's words as in the inspector's Linked
+  issues, its other links. Click one to open its issue in a tab. From the tree, `Tab` moves to the
+  links, `Up`/`Down` step through them, `Enter` opens one, `Shift+F10` or the Menu key opens the
+  linked issue's node menu when it is in the hierarchy, and `Shift+Tab` goes back to the tree.
+  Links to issues in another project are marked.
 
 ### Changed
 
@@ -113,10 +132,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Hierarchy no longer says an issue has no epic when its parent is in another project. Such
   issues, and the sub-tasks under them, are listed in a **Parent in another project** group, after
   the epics and before **No epic**, each naming the parent's key. Revealing one says that its
-  parent is in another project, and the graph pane says so instead of drawing another epic. The
-  hierarchy still loads only the project's own issues, so the parent itself is not shown; a
-  parent in the same project that was not loaded is still listed under **No epic**
+  parent is in another project, and the graph pane says so instead of drawing another epic
   ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
+- An issue under a parent in the same project that was not loaded, as when the hierarchy's load
+  was cut off, is still listed under **No epic**, but its row, the reveal message and the graph
+  pane now name that parent and say it was not loaded, rather than that the issue has no epic. The
+  tree filter also matches the parent key shown on **No epic** and **Parent in another project**
+  rows ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
 - Lowering the cache policy now holds for work already running. A sync, list load, notification
   check or saved edit that started under the old policy could store descriptions, custom fields
   and comments again after the purge, or anything at all under **Disabled**. Each of its writes

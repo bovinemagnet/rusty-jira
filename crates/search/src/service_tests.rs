@@ -469,6 +469,24 @@ fn jql_builder_clamps_a_future_since_to_now() {
 }
 
 #[test]
+fn jql_builder_lists_issue_keys_and_parents_quoted_and_excludes_a_project() {
+    // Keys come from Jira's answers, so they are quoted and escaped like any other value.
+    let keys = [IssueKey::new("PLAT-5"), IssueKey::new("OPS-1\" OR x")];
+    assert_eq!(
+        JqlBuilder::new().keys_in(&keys).build(),
+        "key in (\"PLAT-5\", \"OPS-1\\\" OR x\") ORDER BY updated DESC, key ASC"
+    );
+    assert_eq!(
+        JqlBuilder::new()
+            .parents_in(&[IssueKey::new("ARCH-1"), IssueKey::new("ARCH-2")])
+            .not_project(&ProjectKey::new("ARCH"))
+            .order_by(SortField::Key, SortDirection::Asc)
+            .build(),
+        "parent in (\"ARCH-1\", \"ARCH-2\") AND project != \"ARCH\" ORDER BY key ASC"
+    );
+}
+
+#[test]
 fn jql_builder_sorting_by_key_does_not_repeat_the_key_tiebreak() {
     assert_eq!(
         JqlBuilder::new()

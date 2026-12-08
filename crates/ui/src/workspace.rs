@@ -10,7 +10,9 @@ use crate::actions::*;
 use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
 use crate::help::{HELP_SECTIONS, HelpLine, help_text};
-use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
+use crate::hierarchy_view::{
+    HierarchyState, Reveal, link_label, missing_parent_reason, render_hierarchy_panes,
+};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
 use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
@@ -307,6 +309,8 @@ pub struct WorkspaceView {
     /// The inspector pane, where focus goes when an inline edit is cancelled with escape.
     inspector_focus_handle: FocusHandle,
     tree_focus_handle: FocusHandle,
+    /// The Hierarchy graph's list of the selected issue's links, reached from the tree with Tab.
+    links_focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
 
     // Global state
@@ -800,6 +804,7 @@ impl WorkspaceView {
             list_focus_handle: cx.focus_handle(),
             inspector_focus_handle: cx.focus_handle(),
             tree_focus_handle: cx.focus_handle(),
+            links_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             connection: None,
             coverage: None,
@@ -2194,7 +2199,10 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
-        let handle = self.run_tokio(async move { svc.load_project_hierarchy(&pk).await });
+        // The issues in other projects it refers to are read in the same request, so a
+        // superseded or left-behind load drops them too.
+        let handle =
+            self.run_tokio(async move { svc.load_project_hierarchy_with_relatives(&pk).await });
         Self::supersede_read(&mut self.hierarchy_task, handle.abort_handle());
         let pk = project_key;
 
@@ -2212,9 +2220,11 @@ impl WorkspaceView {
                 };
                 this.busy_label = None;
                 match res {
-                    Ok(snapshot) => {
+                    Ok(hierarchy) => {
+                        let snapshot = hierarchy.project;
                         let issues = this.with_created_issues(&pk, snapshot.issues);
-                        this.hierarchy_state.set_issues(issues);
+                        this.hierarchy_state
+                            .set_hierarchy(issues, hierarchy.relatives);
                         this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
                         this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
@@ -2247,17 +2257,40 @@ impl WorkspaceView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.toast_banner = match self.hierarchy_state.reveal(key) {
             Reveal::InEpic => None,
-            Reveal::NoEpic => Some(format!("{key} has no epic; it is listed under No epic.")),
-            Reveal::ParentInOtherProject { parent, via: None } => Some(format!(
-                "{key}'s parent {parent} is in another project; it is listed under Parent in \
-                 another project."
+            Reveal::UnderOtherProjectEpic { epic } => Some(format!(
+                "{key}'s epic {epic} is in another project; it is shown under that epic."
             )),
-            Reveal::ParentInOtherProject {
+            Reveal::NoEpic => Some(format!("{key} has no epic; it is listed under No epic.")),
+            Reveal::ParentInOtherProject { parent, via } => {
+                // Why it was not loaded, when it was looked up.
+                let elsewhere = match self.hierarchy_state.missing_parent(&parent) {
+                    Some(why) => format!(
+                        "is in another project and was not loaded ({})",
+                        missing_parent_reason(why)
+                    ),
+                    None => "is in another project".to_owned(),
+                };
+                Some(match via {
+                    None => format!(
+                        "{key}'s parent {parent} {elsewhere}; it is listed under Parent in \
+                         another project."
+                    ),
+                    Some(via) => format!(
+                        "{key}'s parent {via} is under {parent}, which {elsewhere}; both are \
+                         listed under Parent in another project."
+                    ),
+                })
+            }
+            Reveal::ParentNotLoaded { parent, via: None } => Some(format!(
+                "{key}'s parent {parent} was not loaded, so its epic is not known; it is listed \
+                 under No epic."
+            )),
+            Reveal::ParentNotLoaded {
                 parent,
                 via: Some(via),
             } => Some(format!(
-                "{key}'s parent {via} is under {parent}, which is in another project; both are \
-                 listed under Parent in another project."
+                "{key}'s parent {via} is under {parent}, which was not loaded, so its epic is not \
+                 known; it is listed under No epic."
             )),
             Reveal::NotLoaded => Some(format!(
                 "{key} is not among the issues loaded for the {project_key} hierarchy."
@@ -4169,6 +4202,10 @@ impl WorkspaceView {
         {
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            self.open_linked_issue_menu(window, cx);
+            return;
+        }
         if let ActiveView::Hierarchy(_) = self.active_view {
             self.open_selected_hierarchy_menu(window, cx);
             return;
@@ -4322,6 +4359,11 @@ impl WorkspaceView {
             // Another overlay has focus; do not move or open issues hidden behind it.
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            self.hierarchy_state.step_link_cursor(true);
+            cx.notify();
+            return;
+        }
         if self.step_view_selection(true, cx) {
             return;
         }
@@ -4362,6 +4404,11 @@ impl WorkspaceView {
         if self.overlay != ActiveOverlay::None {
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            self.hierarchy_state.step_link_cursor(false);
+            cx.notify();
+            return;
+        }
         if self.step_view_selection(false, cx) {
             return;
         }
@@ -4399,6 +4446,12 @@ impl WorkspaceView {
             // on after handling it); do not open the issue selected behind it.
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            if let Some(link) = self.hierarchy_state.link_at_cursor().cloned() {
+                self.open_linked_issue(&link, window, cx);
+            }
+            return;
+        }
         if matches!(self.active_view, ActiveView::Hierarchy(_)) {
             if let Some(key) = self.hierarchy_state.selected_node_key.clone() {
                 let sum = self.hierarchy_state.issue(&key).map(|i| i.summary.clone());
@@ -4429,6 +4482,75 @@ impl WorkspaceView {
         ]
         .into_iter()
         .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    /// Whether the keyboard is in the Hierarchy graph's list of the selected issue's links.
+    fn hierarchy_links_have_focus(&self, window: &Window) -> bool {
+        matches!(self.active_view, ActiveView::Hierarchy(_))
+            && self.links_focus_handle.is_focused(window)
+    }
+
+    /// Tab in the Hierarchy tree: moves to the selected issue's links, on the first, or says
+    /// it has none.
+    fn on_focus_hierarchy_links(
+        &mut self,
+        _: &FocusHierarchyLinks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_view, ActiveView::Hierarchy(_)) {
+            return;
+        }
+        if self.hierarchy_state.start_link_cursor() {
+            window.focus(&self.links_focus_handle, cx);
+        } else if let Some(key) = &self.hierarchy_state.selected_node_key {
+            self.toast_banner = Some(format!("{key} has no linked issues."));
+        }
+        cx.notify();
+    }
+
+    /// Shift+Tab in the selected issue's links: back to the Hierarchy tree.
+    fn on_focus_hierarchy_tree(
+        &mut self,
+        _: &FocusHierarchyTree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(self.home_focus(), cx);
+        cx.notify();
+    }
+
+    /// Opens the issue at the other end of `link` in a tab, as a click on its row or Enter on
+    /// it does.
+    fn open_linked_issue(&mut self, link: &IssueLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_issue_in_tab(
+            link.target_key.clone(),
+            Some(link.target_summary.clone()),
+            window,
+            cx,
+        );
+    }
+
+    /// Shift+F10 or the Menu key on a link: the linked issue's node menu, under the link, when
+    /// the issue is in the hierarchy; otherwise the status bar says why there is none.
+    fn open_linked_issue_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.hierarchy_state.link_at_cursor().cloned() else {
+            return;
+        };
+        if self.hierarchy_state.issue(&link.target_key).is_none() {
+            self.toast_banner = Some(format!(
+                "{} is not in this hierarchy, so it has no menu here; Enter opens it in a tab.",
+                link.target_key
+            ));
+            cx.notify();
+            return;
+        }
+        let position = self
+            .hierarchy_state
+            .link_menu_anchor
+            .get()
+            .unwrap_or_else(|| gpui::point(px(24.0), px(24.0)));
+        self.open_hierarchy_menu(link.target_key, position, window, cx);
     }
 
     fn on_tree_collapse(
@@ -7290,7 +7412,7 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(pal.text_muted)
-                                .child(lnk.relation.clone()),
+                                .child(link_label(lnk).to_owned()),
                         )
                         .child(
                             div()
@@ -10736,10 +10858,21 @@ impl Render for WorkspaceView {
         // replaced it, as when an issue opens from the tree.
         if !matches!(self.active_view, ActiveView::Hierarchy(_))
             && (self.tree_focus_handle.is_focused(window)
+                || self.links_focus_handle.is_focused(window)
                 || self.tree_filter_input.focus_handle(cx).is_focused(window))
         {
             cx.defer_in(window, |this, window, cx| {
                 window.focus(&this.focus_handle, cx);
+            });
+        }
+        // And focus in the selected issue's links once they are gone, as when another node is
+        // selected, goes back to the tree.
+        if matches!(self.active_view, ActiveView::Hierarchy(_))
+            && self.links_focus_handle.is_focused(window)
+            && self.hierarchy_state.link_at_cursor().is_none()
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(this.home_focus(), cx);
             });
         }
         // Likewise focus left in the assignee picker's search box once the picker has closed.
@@ -10817,6 +10950,8 @@ impl Render for WorkspaceView {
                     &self.tree_filter_input,
                     &tree_filter_text,
                     &self.tree_focus_handle,
+                    &self.links_focus_handle,
+                    self.links_focus_handle.is_focused(window),
                     &pal,
                     dark,
                     cx,
@@ -10909,6 +11044,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::on_tree_collapse))
             .on_action(cx.listener(Self::on_tree_expand))
+            .on_action(cx.listener(Self::on_focus_hierarchy_links))
+            .on_action(cx.listener(Self::on_focus_hierarchy_tree))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_close_active_tab))
             .on_action(cx.listener(Self::on_save_active_edit))
@@ -14377,6 +14514,32 @@ mod tests {
                 service.new_issue_draft(&ProjectKey::new(project), Some(&IssueKey::new(parent))),
             )
             .expect("draft read")
+    }
+
+    /// The menu of an epic from another project, shown in this project's hierarchy, creates
+    /// its child in the epic's own project, as Jira would.
+    #[gpui::test]
+    fn the_menu_of_an_epic_from_another_project_creates_its_child_there(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        right_click(&mut demo, "tr-epic-PLAT-5");
+        assert!(
+            demo.read(|view| view.hierarchy_menu.is_some()),
+            "the menu opens"
+        );
+
+        demo.press("down enter");
+        wait_for_new_issue_form(&mut demo);
+
+        let (project, parent) = demo.read(|view| {
+            let form = view.new_issue.as_ref().expect("form open");
+            (
+                form.project.clone(),
+                form.parent.as_ref().map(|p| p.key.clone()),
+            )
+        });
+        assert_eq!(project, ProjectKey::new("PLAT"));
+        assert_eq!(parent, Some(IssueKey::new("PLAT-5")));
     }
 
     /// Right-clicking an epic in Hierarchy offers a child issue under it: the form shows the
@@ -23428,6 +23591,367 @@ mod tests {
             !rendered(&mut demo, "tr-other-project-ALPHA-3"),
             "its heading closes the group"
         );
+    }
+
+    /// Connects to a live site whose project ALPHA's hierarchy search answers `issues`.
+    fn connect_to_alpha_with(
+        demo: &mut DemoWorkspace,
+        issues: Vec<serde_json::Value>,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = mock_live_site(demo, LiveSite::default());
+        connect_from_settings(demo, &server);
+        demo.runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/search/jql"))
+                .and(body_string_contains("project = \\\"ALPHA\\\""))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "issues": issues, "isLast": true })),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+        server
+    }
+
+    #[gpui::test]
+    fn the_demo_hierarchy_shows_a_parent_and_a_child_from_another_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ARCH"),
+                Some(IssueKey::new("ARCH-150")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.cx.run_until_parked();
+
+        let (toast, error, epic) = demo.read(|view| {
+            (
+                view.toast_banner.clone(),
+                view.error_banner.clone(),
+                view.hierarchy_state.selected_epic_key.clone(),
+            )
+        });
+        assert_eq!(error, None);
+        assert_eq!(epic, Some(IssueKey::new("PLAT-5")), "its epic is drawn");
+        let toast = toast.expect("a status message says its epic is elsewhere");
+        assert!(
+            toast.contains("ARCH-150")
+                && toast.contains("PLAT-5")
+                && toast.contains("another project"),
+            "{toast}"
+        );
+        assert!(rendered(&mut demo, "tr-epic-PLAT-5"));
+        assert!(
+            rendered(&mut demo, "tr-epic-PLAT-5-note"),
+            "marked in words"
+        );
+        assert!(rendered(&mut demo, "tr-kid-ARCH-150"));
+        assert!(rendered(&mut demo, "g-epic-PLAT-5"));
+        assert!(rendered(&mut demo, "g-epic-other-project"));
+        assert!(
+            !rendered(&mut demo, "hierarchy-relatives-note"),
+            "all were found"
+        );
+
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("PLAT-12"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+        assert!(rendered(&mut demo, "tr-kid-PLAT-12"), "a child from PLAT");
+        assert!(rendered(&mut demo, "tr-kid-PLAT-12-note"));
+        assert!(rendered(&mut demo, "g-child-PLAT-12"));
+        assert!(rendered(&mut demo, "g-child-other-project-PLAT-12"));
+    }
+
+    /// Offline, the issues from other projects come from the cache, and the note says how old
+    /// they are.
+    #[gpui::test]
+    fn offline_the_hierarchy_shows_cached_issues_from_other_projects_with_their_age(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime.block_on(service.set_offline(true));
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.cx.run_until_parked();
+
+        assert!(
+            rendered(&mut demo, "tr-epic-PLAT-5"),
+            "the cached epic is shown"
+        );
+        let note = demo.read(|view| view.hierarchy_state.relatives_note(Utc::now()));
+        let note = note.expect("a note gives their age");
+        assert!(note.contains("Offline") && note.contains("old"), "{note}");
+        assert!(rendered(&mut demo, "hierarchy-relatives-note"));
+        assert_eq!(demo.read(|view| view.error_banner.clone()), None);
+    }
+
+    #[gpui::test]
+    fn a_failed_lookup_in_other_projects_keeps_the_tree_with_a_note(cx: &mut TestAppContext) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = connect_to_alpha_with(
+            &mut demo,
+            vec![
+                hierarchy_issue_json("ALPHA-1", "61001", "ALPHA", "Epic", None),
+                hierarchy_issue_json("ALPHA-2", "61002", "ALPHA", "Story", Some("ALPHA-1")),
+                hierarchy_issue_json("ALPHA-3", "61003", "ALPHA", "Story", Some("PLAT-5")),
+            ],
+        );
+        demo.runtime.block_on(async {
+            for list in ["key in", "parent in"] {
+                Mock::given(method("POST"))
+                    .and(path("/rest/api/3/search/jql"))
+                    .and(body_string_contains(list))
+                    .respond_with(
+                        ResponseTemplate::new(403)
+                            .set_body_json(serde_json::json!({ "errorMessages": ["refused"] })),
+                    )
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+        });
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ALPHA"),
+                Some(IssueKey::new("ALPHA-3")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        demo.cx.run_until_parked();
+
+        let (toast, error) =
+            demo.read(|view| (view.toast_banner.clone(), view.error_banner.clone()));
+        assert_eq!(error, None, "the lookup's failure does not hide the tree");
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.issues().len()),
+            3,
+            "the project's own hierarchy is shown"
+        );
+        assert!(rendered(&mut demo, "hierarchy-relatives-note"));
+        assert!(rendered(&mut demo, "tr-other-project-ALPHA-3"));
+        let toast = toast.expect("a status message says where the issue is");
+        assert!(
+            toast.contains("PLAT-5")
+                && toast.contains("another project")
+                && toast.contains("not loaded"),
+            "{toast}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_superseded_hierarchy_load_drops_its_issues_from_other_projects(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let plat = ProjectKey::new("PLAT");
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| view.open_hierarchy(key, None, window, cx),
+            |view| {
+                view.active_view == ActiveView::Hierarchy(ProjectKey::new("PLAT"))
+                    && view.hierarchy_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                view.hierarchy_state
+                    .relatives()
+                    .iter()
+                    .any(|i| i.project_key.as_str() == "PLAT")
+            },
+        );
+
+        let relatives: Vec<String> = demo.read(|view| {
+            view.hierarchy_state
+                .relatives()
+                .iter()
+                .map(|i| i.key.as_str().to_owned())
+                .collect()
+        });
+        assert_eq!(
+            relatives,
+            vec!["ARCH-125".to_owned(), "ARCH-150".to_owned()],
+            "PLAT's own relatives, and none of ARCH's"
+        );
+        assert!(demo.read(|view| view.hierarchy_state.project_key.as_ref() == Some(&plat)));
+    }
+
+    /// Opens the ARCH hierarchy with ARCH-124 selected: it blocks ARCH-121 and INT-42, and
+    /// relates to ARCH-118.
+    fn hierarchy_on_arch_124(demo: &mut DemoWorkspace) {
+        open_hierarchy_from_the_sidebar(demo);
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-124"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+    }
+
+    fn links_focused(demo: &mut DemoWorkspace) -> bool {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|window, cx| view.read(cx).links_focus_handle.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn clicking_a_dependency_row_opens_its_issue_in_a_tab(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        assert!(rendered(&mut demo, "g-link-lnk-1"), "blocks ARCH-121");
+        assert!(
+            rendered(&mut demo, "g-link-lnk-3"),
+            "relates to ARCH-118 is listed with the other links"
+        );
+
+        click(&mut demo, "g-link-lnk-2".to_owned());
+
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("INT-42"))
+        );
+    }
+
+    #[gpui::test]
+    fn dependency_rows_are_reached_stepped_and_opened_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+
+        demo.press("tab");
+        assert!(
+            links_focused(&mut demo),
+            "Tab moves from the tree to the links"
+        );
+        assert!(
+            rendered(&mut demo, "g-link-cursor-lnk-1"),
+            "the first is shown as current"
+        );
+        demo.press("down");
+        assert!(rendered(&mut demo, "g-link-cursor-lnk-2"));
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-124")),
+            "the arrows move through the links, not the tree"
+        );
+
+        demo.press("shift-tab");
+        assert!(tree_focused(&mut demo), "Shift+Tab goes back to the tree");
+        assert!(!rendered(&mut demo, "g-link-cursor-lnk-2"));
+
+        demo.press("tab");
+        demo.press("down");
+        demo.press("enter");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("INT-42")),
+            "Enter opens the link's issue"
+        );
+    }
+
+    #[gpui::test]
+    fn the_menu_key_on_a_dependency_row_opens_its_issues_node_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        demo.press("tab");
+
+        demo.press("shift-f10");
+        assert!(
+            demo.read(|view| view.hierarchy_menu.is_some()),
+            "the menu opens"
+        );
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-121")),
+            "for the linked issue"
+        );
+        demo.press("escape");
+
+        // INT-42 is not in the hierarchy, so it has no node menu here; the status bar says so.
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-124"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        demo.press("tab");
+        demo.press("down");
+        demo.press("shift-f10");
+        assert!(demo.read(|view| view.hierarchy_menu.is_none()));
+        let toast = demo
+            .read(|view| view.toast_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("INT-42") && toast.contains("Enter"),
+            "{toast}"
+        );
+    }
+
+    #[gpui::test]
+    fn revealing_an_issue_whose_parent_was_not_loaded_says_so(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        // ALPHA-3's parent, ALPHA-9, is in this project but was not among the issues read.
+        let _server = connect_to_alpha_with(
+            &mut demo,
+            vec![
+                hierarchy_issue_json("ALPHA-1", "61001", "ALPHA", "Epic", None),
+                hierarchy_issue_json("ALPHA-3", "61003", "ALPHA", "Story", Some("ALPHA-9")),
+            ],
+        );
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ALPHA"),
+                Some(IssueKey::new("ALPHA-3")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        demo.cx.run_until_parked();
+
+        let toast = demo
+            .read(|view| view.toast_banner.clone())
+            .expect("a status message says where the issue is");
+        assert!(
+            toast.contains("ALPHA-3") && toast.contains("ALPHA-9") && toast.contains("not loaded"),
+            "{toast}"
+        );
+        assert!(!toast.contains("has no epic"), "{toast}");
+        assert!(rendered(&mut demo, "tr-orphan-ALPHA-3"));
     }
 
     #[gpui::test]

@@ -70,6 +70,8 @@ actions!(
         PrevNewIssueField,
         NextNewIssueChoice,
         PrevNewIssueChoice,
+        FocusHierarchyLinks,
+        FocusHierarchyTree,
     ]
 );
 
@@ -140,6 +142,18 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(TreeExpandNode),
             "HierarchyTree",
             "Expand the selected hierarchy row",
+        ),
+        binding(
+            "tab",
+            Box::new(FocusHierarchyLinks),
+            "HierarchyTree",
+            "Move from the hierarchy tree to the selected issue's links",
+        ),
+        binding(
+            "shift-tab",
+            Box::new(FocusHierarchyTree),
+            "HierarchyLinks",
+            "Move from the issue's links back to the hierarchy tree",
         ),
         binding(
             "secondary-t",

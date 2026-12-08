@@ -5,7 +5,8 @@
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, issue_type_icon, stroke_icon};
 use crate::tokens::{
-    Palette, incomplete_snapshot_note, status_pill_colors, user_avatar_bg, user_initials,
+    Palette, format_relative_age, incomplete_snapshot_note, status_pill_colors, user_avatar_bg,
+    user_initials,
 };
 use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
@@ -16,17 +17,26 @@ use gpui::{
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputState};
+use rusty_jira_application::{CrossProjectRelatives, MissingParent, RelativesLookup};
 use rusty_jira_domain::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
 pub struct HierarchyState {
     pub project_key: Option<ProjectKey>,
     pub project_name: String,
-    /// Set with [`HierarchyState::set_issues`], which rebuilds `index` to match.
+    /// The project's own issues. Set with [`HierarchyState::set_issues`] or
+    /// [`HierarchyState::set_hierarchy`], which rebuild `index` to match.
     issues: Vec<Issue>,
-    /// Parent and child lookups for `issues`.
+    /// Issues in other projects that `issues` refer to: parents they name and children of
+    /// their epics. Set with [`HierarchyState::set_hierarchy`].
+    relatives: Vec<Issue>,
+    /// How the relatives' lookups went, without their issues: with the parents in other
+    /// projects that `issues` name and that are not in `relatives`, and why.
+    relatives_lookup: CrossProjectRelatives,
+    /// Parent and child lookups for `issues` followed by `relatives`.
     index: HierarchyIndex,
     pub fetched_at: Option<DateTime<Utc>>,
     /// Whether `issues` holds only the first part of the project's issues, cut off at the
@@ -49,6 +59,11 @@ pub struct HierarchyState {
     /// Set by [`HierarchyState::reveal`]; the next render scrolls the selected row into view and
     /// clears it.
     pub scroll_to_selected: Cell<bool>,
+    /// The link the keyboard is on among the links of the issue named, in the order
+    /// [`LinkGroups::in_order`] lists them. Only counts while that issue is selected.
+    link_cursor: Option<(IssueKey, usize)>,
+    /// Where the link at the cursor was drawn, for a menu opened on it from the keyboard.
+    pub link_menu_anchor: Rc<Cell<Option<Point<Pixels>>>>,
 }
 
 /// Where [`HierarchyState::reveal`] found an issue.
@@ -56,12 +71,22 @@ pub struct HierarchyState {
 pub enum Reveal {
     /// The issue is an epic, or sits under one; its epic is shown in the graph.
     InEpic,
+    /// The issue sits under `epic`, an epic in another project, which is shown in the tree
+    /// and the graph.
+    UnderOtherProjectEpic { epic: IssueKey },
     /// The issue has no epic and is listed in the "No epic" group.
     NoEpic,
     /// The issue sits under `parent`, an issue in another project, which the hierarchy does
     /// not load: directly, or `via` its own parent in this project. It is listed in the
     /// "Parent in another project" group.
     ParentInOtherProject {
+        parent: IssueKey,
+        via: Option<IssueKey>,
+    },
+    /// The issue has no epic among the loaded issues because `parent`, an issue in this
+    /// project, was not loaded, as when the load was cut off: directly, or `via` its own
+    /// parent. It is listed in the "No epic" group.
+    ParentNotLoaded {
         parent: IssueKey,
         via: Option<IssueKey>,
     },
@@ -127,18 +152,31 @@ impl HierarchyState {
         };
         let outcome = match epic {
             Some(epic) => {
+                let outcome =
+                    if self.is_from_other_project(&epic) && !self.is_from_other_project(key) {
+                        Reveal::UnderOtherProjectEpic { epic: epic.clone() }
+                    } else {
+                        Reveal::InEpic
+                    };
                 self.expanded_epics.insert(epic.clone());
                 if let Some(child) = expanded_child {
                     self.expanded_children.insert(child);
                 }
                 self.selected_epic_key = Some(epic);
-                Reveal::InEpic
+                outcome
             }
             None => {
+                let outcome = match self.unloaded_parent(key) {
+                    Some(parent) => Reveal::ParentNotLoaded {
+                        parent: parent.clone(),
+                        via: issue.parent_key.clone().filter(|p| p != parent),
+                    },
+                    None => Reveal::NoEpic,
+                };
                 self.expand_no_epic = true;
                 // Any epic drawn before is not this issue's.
                 self.selected_epic_key = None;
-                Reveal::NoEpic
+                outcome
             }
         };
         self.selected_node_key = Some(key.clone());
@@ -155,9 +193,21 @@ impl HierarchyState {
         }
         let key = self.selected_node_key.as_ref()?;
         if let Some(parent) = self.other_project_parent(key) {
+            return Some(match self.missing_parent(parent) {
+                Some(why) => format!(
+                    "{key} is under {parent}, which is in another project and was not loaded \
+                     ({}), so its epic is not drawn here.",
+                    missing_parent_short(why)
+                ),
+                None => format!(
+                    "{key} is under {parent}, which is in another project, so its epic is not \
+                     drawn here."
+                ),
+            });
+        }
+        if let Some(parent) = self.unloaded_parent(key) {
             return Some(format!(
-                "{key} is under {parent}, which is in another project, so its epic is not \
-                 drawn here."
+                "{key} is under {parent}, which was not loaded, so its epic is not drawn."
             ));
         }
         let at = *self.index.by_key.get(key)?;
@@ -176,6 +226,13 @@ impl HierarchyState {
             .iter()
             .find(|(member, _)| *member == at)
             .map(|(_, parent)| parent)
+    }
+
+    /// The issue in this project that loaded `key` sits under, directly or through its parent,
+    /// that was not loaded, when `key` is in the "No epic" group because of it.
+    pub fn unloaded_parent(&self, key: &IssueKey) -> Option<&IssueKey> {
+        let at = self.index.by_key.get(key)?;
+        self.index.unloaded_parent.get(at)
     }
 
     /// Call before the graph pane is resized, as by hiding or showing the sidebar. A pane wide
@@ -203,7 +260,7 @@ impl HierarchyState {
     }
 
     pub fn expand_all(&mut self) {
-        for issue in &self.issues {
+        for issue in self.issues.iter().chain(&self.relatives) {
             if is_epic(issue) {
                 self.expanded_epics.insert(issue.key.clone());
             } else if !issue.issue_type.subtask {
@@ -235,16 +292,30 @@ impl HierarchyState {
         }
     }
 
-    /// The hierarchy's issues, as loaded.
+    /// The project's own issues, as loaded.
     pub fn issues(&self) -> &[Issue] {
         &self.issues
     }
 
-    /// Replaces the hierarchy's issues with a newly loaded set, and builds the parent and child
-    /// lookups the tree and graph read, so drawing never searches the issues.
+    /// The issues in other projects the project's issues refer to, as loaded.
+    pub fn relatives(&self) -> &[Issue] {
+        &self.relatives
+    }
+
+    /// Replaces the project's own issues with a newly loaded set, keeping the issues from other
+    /// projects, and builds the parent and child lookups the tree and graph read, so drawing
+    /// never searches the issues.
     pub fn set_issues(&mut self, issues: Vec<Issue>) {
-        self.index = HierarchyIndex::build(&issues);
+        self.index = HierarchyIndex::build(&issues, &self.relatives);
         self.issues = issues;
+    }
+
+    /// Replaces the project's own issues and the issues in other projects they refer to with a
+    /// newly loaded hierarchy, building the lookups once.
+    pub fn set_hierarchy(&mut self, issues: Vec<Issue>, mut relatives: CrossProjectRelatives) {
+        self.relatives = std::mem::take(&mut relatives.issues);
+        self.relatives_lookup = relatives;
+        self.set_issues(issues);
     }
 
     /// Replaces the loaded issue with `updated`'s key, if there is one, as when it has been
@@ -252,14 +323,145 @@ impl HierarchyState {
     pub fn replace_issue(&mut self, updated: Issue) {
         if let Some(&at) = self.index.by_key.get(&updated.key) {
             let mut issues = std::mem::take(&mut self.issues);
-            issues[at] = updated;
+            match at.checked_sub(issues.len()) {
+                None => issues[at] = updated,
+                Some(other) => self.relatives[other] = updated,
+            }
             self.set_issues(issues);
         }
     }
 
-    /// The loaded issue with `key`, if any.
+    /// The loaded issue with `key`, in this project or another, if any.
     pub fn issue(&self, key: &IssueKey) -> Option<&Issue> {
-        self.index.by_key.get(key).map(|&at| &self.issues[at])
+        self.index.by_key.get(key).map(|&at| self.nth(at))
+    }
+
+    /// The issue at `at` among the project's issues followed by the relatives.
+    fn nth(&self, at: usize) -> &Issue {
+        match at.checked_sub(self.issues.len()) {
+            None => &self.issues[at],
+            Some(other) => &self.relatives[other],
+        }
+    }
+
+    /// Whether `key` is a loaded issue from another project.
+    pub fn is_from_other_project(&self, key: &IssueKey) -> bool {
+        self.index
+            .by_key
+            .get(key)
+            .is_some_and(|&at| at >= self.issues.len())
+    }
+
+    /// Why `parent`, a parent in another project named by the project's issues, was not
+    /// loaded, if it was looked up and not found.
+    pub fn missing_parent(&self, parent: &IssueKey) -> Option<MissingParent> {
+        self.relatives_lookup.missing_parents.get(parent).copied()
+    }
+
+    /// How many epics and issues of its own the project has, and how many issues from other
+    /// projects are shown with them.
+    pub fn counts(&self) -> HierarchyCounts {
+        let epics = self
+            .index
+            .epics
+            .iter()
+            .filter(|&&at| at < self.issues.len())
+            .count();
+        HierarchyCounts {
+            epics,
+            issues: self.issues.len(),
+            other_project: self.relatives.len(),
+        }
+    }
+
+    /// What the row of `key` says besides its key, summary and status, in words: that it is
+    /// from another project, or which parent it sits under that is not shown, and why.
+    pub fn row_note(&self, key: &IssueKey) -> Option<String> {
+        if self.is_from_other_project(key) {
+            return Some(OTHER_PROJECT_MARK.to_owned());
+        }
+        let direct = |parent: &IssueKey| {
+            self.issue(key)
+                .is_some_and(|i| i.parent_key.as_ref() == Some(parent))
+        };
+        if let Some(parent) = self.other_project_parent(key) {
+            let named = if direct(parent) {
+                format!("parent {parent}")
+            } else {
+                format!("under {parent}")
+            };
+            return Some(match self.missing_parent(parent) {
+                Some(why) => format!("{named} · {}", missing_parent_short(why)),
+                None if self.issue(parent).is_some() => format!("{named} · no epic here"),
+                None => named,
+            });
+        }
+        self.unloaded_parent(key).map(|parent| {
+            if direct(parent) {
+                format!("parent {parent} not loaded")
+            } else {
+                format!("under {parent}, not loaded")
+            }
+        })
+    }
+
+    /// The note to show beside the tree about the issues from other projects: what could not
+    /// be loaded and why, or how old the cached ones are offline. `None` when there is nothing
+    /// to say.
+    pub fn relatives_note(&self, now: DateTime<Utc>) -> Option<String> {
+        relatives_note(&self.relatives_lookup, now)
+    }
+
+    /// The selected issue's links, in the order the graph lists them.
+    fn selected_links(&self) -> Vec<&IssueLink> {
+        self.selected_node_key
+            .as_ref()
+            .and_then(|key| self.issue(key))
+            .map(|issue| group_links(&issue.links).in_order())
+            .unwrap_or_default()
+    }
+
+    /// Puts the link cursor on the selected issue's first link. Says whether it has one.
+    pub fn start_link_cursor(&mut self) -> bool {
+        let Some(key) = self.selected_node_key.clone() else {
+            return false;
+        };
+        if self.selected_links().is_empty() {
+            return false;
+        }
+        self.link_cursor = Some((key, 0));
+        true
+    }
+
+    /// Where the link cursor is among the selected issue's links, if it is on them.
+    fn link_cursor_index(&self) -> Option<usize> {
+        self.link_cursor
+            .as_ref()
+            .filter(|(key, _)| self.selected_node_key.as_ref() == Some(key))
+            .map(|(_, at)| *at)
+    }
+
+    /// Moves the link cursor to the next or previous of the selected issue's links, stopping
+    /// at either end.
+    pub fn step_link_cursor(&mut self, forward: bool) {
+        let Some(at) = self.link_cursor_index() else {
+            return;
+        };
+        let last = self.selected_links().len().saturating_sub(1);
+        let next = if forward {
+            (at + 1).min(last)
+        } else {
+            at.saturating_sub(1)
+        };
+        if let Some((_, at)) = &mut self.link_cursor {
+            *at = next;
+        }
+    }
+
+    /// The selected issue's link the cursor is on, if the cursor is on one of its links.
+    pub fn link_at_cursor(&self) -> Option<&IssueLink> {
+        let at = self.link_cursor_index()?;
+        self.selected_links().get(at).copied()
     }
 
     /// The epics, in load order.
@@ -276,13 +478,19 @@ impl HierarchyState {
     }
 
     /// The "No epic" group for the tree filter `filter`, or `None` when it has no rows to show.
-    /// A filter keeps only the issues it matches, and opens the group as it opens the epics.
+    /// A filter keeps only the issues it matches, by their key, summary or the parent named on
+    /// their row, and opens the group as it opens the epics.
     pub fn no_epic_group(&self, filter: &str) -> Option<NoEpicGroup<'_>> {
         let filter_q = filter.trim().to_lowercase();
         let issues: Vec<&Issue> = self
             .at(&self.index.no_epic)
             .into_iter()
-            .filter(|i| matches_tree_filter(i, &filter_q))
+            .filter(|i| {
+                matches_tree_filter(i, &filter_q)
+                    || self
+                        .unloaded_parent(&i.key)
+                        .is_some_and(|parent| key_matches(parent, &filter_q))
+            })
             .collect();
         (!issues.is_empty()).then_some(NoEpicGroup {
             issues,
@@ -291,16 +499,18 @@ impl HierarchyState {
     }
 
     /// The "Parent in another project" group for the tree filter `filter`, or `None` when it
-    /// has no rows to show. A filter keeps only the issues it matches, and opens the group as
-    /// it opens the epics.
+    /// has no rows to show. A filter keeps only the issues it matches, by their key, summary or
+    /// the parent named on their row, and opens the group as it opens the epics.
     pub fn other_project_group(&self, filter: &str) -> Option<OtherProjectGroup<'_>> {
         let filter_q = filter.trim().to_lowercase();
         let issues: Vec<(&Issue, &IssueKey)> = self
             .index
             .other_project
             .iter()
-            .map(|(at, parent)| (&self.issues[*at], parent))
-            .filter(|(i, _)| matches_tree_filter(i, &filter_q))
+            .map(|(at, parent)| (self.nth(*at), parent))
+            .filter(|(i, parent)| {
+                matches_tree_filter(i, &filter_q) || key_matches(parent, &filter_q)
+            })
             .collect();
         (!issues.is_empty()).then_some(OtherProjectGroup {
             issues,
@@ -310,7 +520,7 @@ impl HierarchyState {
 
     /// The issues at `positions` in `issues`.
     fn at(&self, positions: &[usize]) -> Vec<&Issue> {
-        positions.iter().map(|&at| &self.issues[at]).collect()
+        positions.iter().map(|&at| self.nth(at)).collect()
     }
 
     /// Where the row of `key` is among the tree's rows for the tree filter `filter`, if it is
@@ -377,7 +587,7 @@ impl HierarchyState {
                     group
                         .issues
                         .into_iter()
-                        .map(|(issue, parent)| TreeRow::OtherProject { issue, parent }),
+                        .map(|(issue, _)| TreeRow::OtherProject { issue }),
                 );
             }
         }
@@ -450,7 +660,8 @@ impl HierarchyState {
 }
 
 /// The parent and child lookups of a loaded hierarchy, built once per load by
-/// [`HierarchyState::set_issues`]. Positions index the state's `issues`.
+/// [`HierarchyState::set_issues`]. Positions index the state's `issues` followed by its
+/// `relatives`. Only the project's own issues are put in the groups at the foot of the tree.
 #[derive(Debug, Clone, Default)]
 struct HierarchyIndex {
     /// Each issue's position, by key.
@@ -468,14 +679,22 @@ struct HierarchyIndex {
     /// another project, or their parent is such an issue. A parent in this project that was
     /// not loaded, as when the load was cut off, is not taken to be elsewhere.
     other_project: Vec<(usize, IssueKey)>,
+    /// For the issues in `no_epic` that are there because an issue in this project above
+    /// them was not loaded (their parent, or their parent's parent), that issue's key, by the
+    /// issue's position.
+    unloaded_parent: HashMap<usize, IssueKey>,
 }
 
 impl HierarchyIndex {
-    fn build(issues: &[Issue]) -> Self {
+    fn build(issues: &[Issue], relatives: &[Issue]) -> Self {
         note_full_scan();
         let mut index = Self::default();
         let mut epic_keys: HashSet<&IssueKey> = HashSet::new();
-        for (at, issue) in issues.iter().enumerate() {
+        let own = issues.len();
+        for (at, issue) in issues.iter().chain(relatives).enumerate() {
+            if index.by_key.contains_key(&issue.key) {
+                continue;
+            }
             index.by_key.insert(issue.key.clone(), at);
             if is_epic(issue) {
                 index.epics.push(at);
@@ -492,18 +711,32 @@ impl HierarchyIndex {
                 .as_ref()
                 .is_some_and(|p| epic_keys.contains(p))
         };
-        // The parent of `issue` when it is not loaded and its key names another project.
+        // Whether `key` is one of the project's own loaded issues.
+        let is_own = |key: &IssueKey| index.by_key.get(key).is_some_and(|&at| at < own);
+        // The parent of `issue` when it is not one of the project's issues and its key names
+        // another project, whether it was loaded from there or not.
         let parent_elsewhere = |issue: &Issue| {
             issue
                 .parent_key
                 .as_ref()
-                .filter(|p| {
-                    !index.by_key.contains_key(*p) && p.project_key() != issue.key.project_key()
-                })
+                .filter(|p| !is_own(p) && p.project_key() != issue.key.project_key())
+                .cloned()
+        };
+        let nth = |at: usize| match at.checked_sub(own) {
+            None => &issues[at],
+            Some(other) => &relatives[other],
+        };
+        // The parent of `issue` when it was not loaded.
+        let unloaded = |issue: &Issue| {
+            issue
+                .parent_key
+                .as_ref()
+                .filter(|p| !index.by_key.contains_key(*p))
                 .cloned()
         };
         let mut no_epic = Vec::new();
         let mut other_project = Vec::new();
+        let mut unloaded_parent = HashMap::new();
         for (at, issue) in issues.iter().enumerate() {
             if is_epic(issue) || under_epic(issue) {
                 continue;
@@ -512,16 +745,25 @@ impl HierarchyIndex {
                 .parent_key
                 .as_ref()
                 .and_then(|p| index.by_key.get(p))
-                .map(|&parent| &issues[parent]);
-            let elsewhere = parent_elsewhere(issue).or_else(|| parent.and_then(parent_elsewhere));
+                .map(|&parent| nth(parent));
+            if parent.is_some_and(under_epic) {
+                continue;
+            }
+            let own_parent = parent.filter(|p| is_own(&p.key));
+            let elsewhere =
+                parent_elsewhere(issue).or_else(|| own_parent.and_then(parent_elsewhere));
             if let Some(elsewhere) = elsewhere {
                 other_project.push((at, elsewhere));
-            } else if !parent.is_some_and(under_epic) {
+            } else {
                 no_epic.push(at);
+                if let Some(missing) = unloaded(issue).or_else(|| parent.and_then(unloaded)) {
+                    unloaded_parent.insert(at, missing);
+                }
             }
         }
         index.no_epic = no_epic;
         index.other_project = other_project;
+        index.unloaded_parent = unloaded_parent;
         index
     }
 }
@@ -545,11 +787,8 @@ enum TreeRow<'a> {
     /// The "Parent in another project" group's heading, with how many of its issues the filter
     /// shows.
     OtherProjectHeader { count: usize, open: bool },
-    /// An issue in the "Parent in another project" group, under `parent`, in another project.
-    OtherProject {
-        issue: &'a Issue,
-        parent: &'a IssueKey,
-    },
+    /// An issue in the "Parent in another project" group; its row names the parent.
+    OtherProject { issue: &'a Issue },
     /// The "No epic" group's heading, with how many of its issues the filter shows.
     NoEpicHeader { count: usize, open: bool },
     /// An issue in the "No epic" group.
@@ -625,9 +864,168 @@ pub fn visible_grid_dots(
 
 /// Whether `issue` is shown for the lower-cased tree filter `filter_q`: by key or summary.
 fn matches_tree_filter(issue: &Issue, filter_q: &str) -> bool {
-    filter_q.is_empty()
-        || issue.key.as_str().to_lowercase().contains(filter_q)
-        || issue.summary.to_lowercase().contains(filter_q)
+    key_matches(&issue.key, filter_q) || issue.summary.to_lowercase().contains(filter_q)
+}
+
+/// Whether `key` matches the lower-cased tree filter `filter_q`.
+fn key_matches(key: &IssueKey, filter_q: &str) -> bool {
+    filter_q.is_empty() || key.as_str().to_lowercase().contains(filter_q)
+}
+
+/// The tree header's counts: the project's own epics and issues, and those from other
+/// projects shown with them.
+fn counts_label(counts: HierarchyCounts) -> String {
+    let own = format!("{} epics · {} issues", counts.epics, counts.issues);
+    if counts.other_project == 0 {
+        own
+    } else {
+        format!("{own} · {} from other projects", counts.other_project)
+    }
+}
+
+/// An issue's links as the graph lists them: what blocks it, what it blocks, and the rest.
+pub struct LinkGroups<'a> {
+    pub blocked_by: Vec<&'a IssueLink>,
+    pub blocks: Vec<&'a IssueLink>,
+    pub others: Vec<&'a IssueLink>,
+}
+
+impl<'a> LinkGroups<'a> {
+    /// The links in the order they are listed and stepped through.
+    pub fn in_order(&self) -> Vec<&'a IssueLink> {
+        self.blocked_by
+            .iter()
+            .chain(&self.blocks)
+            .chain(&self.others)
+            .copied()
+            .collect()
+    }
+}
+
+/// Sorts `links` into [`LinkGroups`], keeping their order within each group.
+pub fn group_links(links: &[IssueLink]) -> LinkGroups<'_> {
+    let mut groups = LinkGroups {
+        blocked_by: Vec::new(),
+        blocks: Vec::new(),
+        others: Vec::new(),
+    };
+    for link in links {
+        if link.relation.eq_ignore_ascii_case("blocks") {
+            groups.blocks.push(link);
+        } else if link.relation.to_ascii_lowercase().contains("blocked by") {
+            groups.blocked_by.push(link);
+        } else {
+            groups.others.push(link);
+        }
+    }
+    groups
+}
+
+/// How a link is labelled: its relation, in Jira's words, as the issue's Linked issues list
+/// shows it.
+pub fn link_label(link: &IssueLink) -> &str {
+    &link.relation
+}
+
+/// What assistive technology announces for a link's row, which opens its issue.
+pub fn link_aria_label(link: &IssueLink) -> String {
+    format!(
+        "{} {}: {}. Opens in a tab.",
+        link_label(link),
+        link.target_key,
+        link.target_summary
+    )
+}
+
+/// The words that mark a row, card or panel as showing an issue from another project, so it
+/// is not told by colour alone.
+pub const OTHER_PROJECT_MARK: &str = "other project";
+
+/// How many epics and issues of its own a hierarchy has, and how many from other projects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HierarchyCounts {
+    pub epics: usize,
+    pub issues: usize,
+    pub other_project: usize,
+}
+
+/// Why a parent in another project was not loaded, in a few words for a tree row.
+pub fn missing_parent_short(why: MissingParent) -> &'static str {
+    match why {
+        MissingParent::NotFound => "not found",
+        MissingParent::Refused => "Jira would not look it up",
+        MissingParent::OverLimit => "not looked up",
+        MissingParent::LookupFailed => "lookup failed",
+        MissingParent::NotCached => "not cached",
+    }
+}
+
+/// Why a parent in another project was not loaded, in a sentence's clause.
+pub fn missing_parent_reason(why: MissingParent) -> &'static str {
+    match why {
+        MissingParent::NotFound => {
+            "Jira did not return it: it may have been deleted or moved, or you may not be \
+             allowed to see it"
+        }
+        MissingParent::Refused => {
+            "Jira would not look it up: it may not exist, or you may not be allowed to see it"
+        }
+        MissingParent::OverLimit => "there were more parents than the hierarchy looks up",
+        MissingParent::LookupFailed => "looking it up failed",
+        MissingParent::NotCached => "it is not in this device's cache",
+    }
+}
+
+/// What the hierarchy says about the issues from other projects `relatives` describes, as of
+/// `now`: what could not be loaded and why, or, offline, how old the cached ones are. `None`
+/// when everything asked for was loaded.
+pub fn relatives_note(relatives: &CrossProjectRelatives, now: DateTime<Utc>) -> Option<String> {
+    let mut parts = Vec::new();
+    if relatives.from_cache {
+        match relatives.cached_as_of {
+            Some(as_of) => parts.push(format!(
+                "Offline: issues from other projects are from this device's cache, {} old; \
+                 any not cached are named only.",
+                format_relative_age(as_of, now)
+            )),
+            // Said only when the hierarchy names one: most projects refer to none.
+            None if !relatives.missing_parents.is_empty() => parts.push(
+                "Offline: parents in other projects are named only, as none is cached.".to_owned(),
+            ),
+            None => {}
+        }
+    }
+    for (what, lookup) in [
+        ("parents", &relatives.parents),
+        ("children", &relatives.children),
+    ] {
+        match lookup {
+            RelativesLookup::Failed(error) => parts.push(format!(
+                "The {what} in other projects could not be loaded: {}.",
+                lookup_failure(error)
+            )),
+            RelativesLookup::Capped => parts.push(format!(
+                "Only the first {what} in other projects are shown; there are more."
+            )),
+            RelativesLookup::NotNeeded | RelativesLookup::Complete => {}
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Why a lookup of issues in other projects failed, in a clause.
+fn lookup_failure(error: &JiraError) -> String {
+    match error {
+        JiraError::RateLimited {
+            retry_after_secs: Some(secs),
+        } => format!("Jira asked to wait {secs} s"),
+        JiraError::RateLimited { .. } => "Jira is limiting requests".to_owned(),
+        JiraError::Unauthorized(_) => "Jira did not accept the sign-in".to_owned(),
+        JiraError::Forbidden(_) => "Jira refused access".to_owned(),
+        JiraError::Transient { .. } => "Jira did not answer in time".to_owned(),
+        JiraError::Offline { .. } => "offline".to_owned(),
+        _ => "Jira refused the search".to_owned(),
+    }
 }
 
 /// Whether `issue` is an epic, by its type's hierarchy level (see [`IssueType::is_epic`]).
@@ -816,6 +1214,8 @@ pub fn render_hierarchy_panes<V: 'static>(
     tree_filter_input: &Entity<InputState>,
     tree_filter_text: &str,
     tree_focus_handle: &FocusHandle,
+    links_focus_handle: &FocusHandle,
+    links_focused: bool,
     pal: &Palette,
     dark: bool,
     cx: &mut Context<V>,
@@ -833,6 +1233,12 @@ pub fn render_hierarchy_panes<V: 'static>(
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
     let epics = state.epics();
+    let links_focus = LinksFocus {
+        handle: links_focus_handle,
+        cursor: links_focused.then(|| state.link_cursor_index()).flatten(),
+        project: state.project_key.as_ref(),
+        menu_anchor: state.link_menu_anchor.clone(),
+    };
 
     // -------------------------------------------------------------------------
     // Left Issue Tree Pane (380 px basis)
@@ -876,7 +1282,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     epic,
                     is_selected(&epic.key),
                     Some(open),
-                    None,
+                    state.row_note(&epic.key),
                     pal,
                     dark,
                     &mono,
@@ -900,7 +1306,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     kid,
                     is_selected(&kid.key),
                     open,
-                    None,
+                    state.row_note(&kid.key),
                     pal,
                     dark,
                     &mono,
@@ -922,7 +1328,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     sub,
                     is_selected(&sub.key),
                     None,
-                    None,
+                    state.row_note(&sub.key),
                     pal,
                     dark,
                     &mono,
@@ -944,22 +1350,18 @@ pub fn render_hierarchy_panes<V: 'static>(
                     cx.listener(move |this, _, window, cx| toggle(this, window, cx)),
                 )
             }
-            TreeRow::OtherProject { issue, parent } => {
+            TreeRow::OtherProject { issue, .. } => {
                 let ik = issue.key.clone();
                 let sel_cb = on_select_node.clone();
-                // Named by key, as the parent is not loaded.
-                let note = if issue.parent_key.as_ref() == Some(parent) {
-                    format!("parent {parent}")
-                } else {
-                    format!("under {parent}")
-                };
+                // Named by key, with why it is not shown, as the parent is not in the tree.
+                let note = state.row_note(&issue.key);
                 tree_row(
                     SharedString::from(format!("tr-other-project-{}", issue.key)),
                     2,
                     issue,
                     is_selected(&issue.key),
                     None,
-                    Some(note),
+                    note,
                     pal,
                     dark,
                     &mono,
@@ -983,13 +1385,15 @@ pub fn render_hierarchy_panes<V: 'static>(
             TreeRow::NoEpic { issue } => {
                 let ik = issue.key.clone();
                 let sel_cb = on_select_node.clone();
+                // Said in words, so a cut-off load is not taken for an issue without an epic.
+                let note = state.row_note(&issue.key);
                 tree_row(
                     SharedString::from(format!("tr-orphan-{}", issue.key)),
                     2,
                     issue,
                     is_selected(&issue.key),
                     None,
-                    None,
+                    note,
                     pal,
                     dark,
                     &mono,
@@ -1048,9 +1452,12 @@ pub fn render_hierarchy_panes<V: 'static>(
                                         .child("Hierarchy"),
                                 ),
                         )
-                        .child(div().text_size(px(12.0)).text_color(pal.text_muted).child(
-                            format!("{} epics · {} issues", epics.len(), state.issues().len()),
-                        )),
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_muted)
+                                .child(counts_label(state.counts())),
+                        ),
                 )
                 .when(state.incomplete, |header| {
                     header.child(
@@ -1059,6 +1466,16 @@ pub fn render_hierarchy_panes<V: 'static>(
                             .text_size(px(12.0))
                             .text_color(pal.warning_text)
                             .child(incomplete_snapshot_note(state.issues().len())),
+                    )
+                })
+                // Beside the tree, never in place of it: the project's own issues are shown.
+                .when_some(state.relatives_note(Utc::now()), |header, note| {
+                    header.child(
+                        div()
+                            .debug_selector(|| "hierarchy-relatives-note".to_owned())
+                            .text_size(px(12.0))
+                            .text_color(pal.warning_text)
+                            .child(note),
                     )
                 })
                 .child(
@@ -1132,10 +1549,12 @@ pub fn render_hierarchy_panes<V: 'static>(
                 pane.child(selected_issue_panel(
                     issue,
                     None,
+                    &links_focus,
                     pal,
                     dark,
                     &mono,
                     on_open_in_tab.clone(),
+                    on_node_menu.clone(),
                     cx,
                 ))
             })
@@ -1366,7 +1785,16 @@ pub fn render_hierarchy_panes<V: 'static>(
                                                 .child(epic.key.as_str().to_owned()),
                                         ),
                                 )
-                                .child(epic.status.name.clone()),
+                                .child(if state.is_from_other_project(&epic.key) {
+                                    div()
+                                        .debug_selector(|| "g-epic-other-project".to_owned())
+                                        .child(format!(
+                                            "{} · {OTHER_PROJECT_MARK}",
+                                            epic.status.name
+                                        ))
+                                } else {
+                                    div().child(epic.status.name.clone())
+                                }),
                         )
                         .child(
                             div()
@@ -1492,7 +1920,19 @@ pub fn render_hierarchy_panes<V: 'static>(
                                 .text_size(px(10.5))
                                 .text_color(sc.text)
                                 .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
-                                .child(issue.status.name.clone()),
+                                .child(issue.status.name.clone())
+                                .when(state.is_from_other_project(&issue.key), |row| {
+                                    row.child(
+                                        div()
+                                            .debug_selector({
+                                                let selector =
+                                                    format!("g-child-other-project-{}", issue.key);
+                                                move || selector
+                                            })
+                                            .text_color(pal.text_muted)
+                                            .child(format!("· {OTHER_PROJECT_MARK}")),
+                                    )
+                                }),
                         ),
                 );
             }
@@ -1573,10 +2013,12 @@ pub fn render_hierarchy_panes<V: 'static>(
             let detail_panel = selected_issue_panel(
                 selected_issue,
                 Some(&epic_member_keys),
+                &links_focus,
                 pal,
                 dark,
                 &mono,
                 on_open_in_tab.clone(),
+                on_node_menu.clone(),
                 cx,
             );
 
@@ -1623,6 +2065,14 @@ pub fn render_hierarchy_panes<V: 'static>(
                                         .text_color(pal.text_strong)
                                         .child(epic.summary.clone()),
                                 )
+                                .when(state.is_from_other_project(&epic.key), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(pal.text_muted)
+                                            .child(format!("({OTHER_PROJECT_MARK})")),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .ml_2()
@@ -1710,15 +2160,21 @@ pub fn render_hierarchy_panes<V: 'static>(
 }
 
 /// The bottom panel (§2.5) for `selected_issue`: its key, type, status, assignee, summary,
-/// what blocks it and what it blocks, and Open in tab. With `epic_members`, the epic drawn
-/// above, dependencies outside that epic are marked.
+/// what blocks it, what it blocks and its other links, and Open in tab. With `epic_members`,
+/// the epic drawn above, dependencies outside that epic are marked. Each link opens its issue
+/// on a click, and on Enter at the keyboard's link cursor.
+#[allow(clippy::too_many_arguments)]
 fn selected_issue_panel<V: 'static>(
     selected_issue: &Issue,
     epic_members: Option<&HashSet<&IssueKey>>,
+    links_focus: &LinksFocus<'_>,
     pal: &Palette,
     dark: bool,
     mono: &SharedString,
-    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let sel_sc = status_pill_colors(selected_issue.status.category, dark);
@@ -1728,32 +2184,48 @@ fn selected_issue_panel<V: 'static>(
         .map(|a| a.display_name.as_str())
         .unwrap_or("Unassigned");
     let outside = |key: &IssueKey| epic_members.is_some_and(|members| !members.contains(key));
+    let other_project = |key: &IssueKey| {
+        links_focus
+            .project
+            .is_some_and(|project| key.project_key().is_some_and(|p| p != *project))
+    };
 
-    let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-        .links
-        .iter()
-        .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
-        .map(|l| {
-            (
-                &l.target_key,
-                l.target_summary.as_str(),
-                outside(&l.target_key),
-            )
-        })
-        .collect();
-
-    let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-        .links
-        .iter()
-        .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
-        .map(|l| {
-            (
-                &l.target_key,
-                l.target_summary.as_str(),
-                outside(&l.target_key),
-            )
-        })
-        .collect();
+    let groups = group_links(&selected_issue.links);
+    let mut columns = Vec::new();
+    let mut first = 0;
+    for (title, links, show_relation) in [
+        ("Blocked by", &groups.blocked_by, false),
+        ("Blocks", &groups.blocks, false),
+        ("Other links", &groups.others, true),
+    ] {
+        if links.is_empty() && show_relation {
+            continue;
+        }
+        let rows: Vec<AnyElement> = links
+            .iter()
+            .enumerate()
+            .map(|(at, link)| {
+                let at_cursor = links_focus.cursor == Some(first + at);
+                link_row(
+                    link,
+                    LinkRowMarks {
+                        show_relation,
+                        at_cursor,
+                        outside: outside(&link.target_key),
+                        other_project: other_project(&link.target_key),
+                    },
+                    at_cursor.then(|| links_focus.menu_anchor.clone()),
+                    pal,
+                    mono,
+                    on_open_in_tab.clone(),
+                    on_node_menu.clone(),
+                    cx,
+                )
+            })
+            .collect();
+        first += links.len();
+        columns.push(link_column(title, rows, pal));
+    }
 
     let open_key = selected_issue.key.clone();
     let open_sum = selected_issue.summary.clone();
@@ -1808,15 +2280,18 @@ fn selected_issue_panel<V: 'static>(
                         .child(selected_issue.summary.clone()),
                 )
                 .child(
+                    // Reached from the tree with Tab; the arrows step through the links.
                     div()
+                        .debug_selector(|| "hierarchy-links".to_owned())
+                        .key_context("HierarchyLinks")
+                        .track_focus(links_focus.handle)
                         .flex()
                         .flex_row()
                         .flex_wrap()
                         .gap_4()
                         .mt_1()
                         .text_size(px(12.0))
-                        .child(dep_list_column("Blocked by", &blocked_by_list, pal, mono))
-                        .child(dep_list_column("Blocks", &blocks_list, pal, mono)),
+                        .children(columns),
                 ),
         )
         .child(
@@ -1838,6 +2313,159 @@ fn selected_issue_panel<V: 'static>(
                     on_open_in_tab(open_key.clone(), open_sum.clone(), this, window, cx);
                 })),
         )
+        .into_any_element()
+}
+
+/// What the selected issue panel's links need from the hierarchy besides the issue.
+struct LinksFocus<'a> {
+    /// Focused while the keyboard is in the links.
+    handle: &'a FocusHandle,
+    /// The link the keyboard is on, while the links have focus, in
+    /// [`LinkGroups::in_order`]'s order.
+    cursor: Option<usize>,
+    /// The hierarchy's project, so links to issues in others are marked.
+    project: Option<&'a ProjectKey>,
+    /// Where a menu opened from the keyboard on the link at the cursor goes, as drawn.
+    menu_anchor: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
+/// A titled list of link rows, or "None".
+fn link_column(title: &str, rows: Vec<AnyElement>, pal: &Palette) -> AnyElement {
+    let empty = rows.is_empty();
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_caption)
+                .child(format!("{title}:")),
+        )
+        .when(empty, |col| {
+            col.child(div().text_color(pal.text_muted).child("None"))
+        })
+        .children(rows)
+        .into_any_element()
+}
+
+/// What a link's row says besides its issue's key and summary, in words.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkRowMarks {
+    /// Its relation, in Jira's words, where the list's title does not say it.
+    pub show_relation: bool,
+    /// Whether the keyboard is on it: outlined and marked "›".
+    pub at_cursor: bool,
+    /// Whether its issue is outside the epic drawn above.
+    pub outside: bool,
+    /// Whether its issue is in another project.
+    pub other_project: bool,
+}
+
+/// One link of the selected issue, as a button that opens the linked issue in a tab, labelled
+/// for assistive technology by [`link_aria_label`]. A right-click opens the linked issue's
+/// node menu, when it is in the hierarchy. `menu_anchor`, given at the cursor, records where a
+/// menu opened from the keyboard goes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn link_row<V: 'static>(
+    link: &IssueLink,
+    marks: LinkRowMarks,
+    menu_anchor: Option<Rc<Cell<Option<Point<Pixels>>>>>,
+    pal: &Palette,
+    mono: &SharedString,
+    on_open: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let selector = format!("g-link-{}", link.id);
+    let key_selector = if marks.at_cursor {
+        format!("g-link-cursor-{}", link.id)
+    } else {
+        format!("g-link-key-{}", link.id)
+    };
+    let (key, summary) = (link.target_key.clone(), link.target_summary.clone());
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .role(gpui::Role::Button)
+        .aria_label(link_aria_label(link))
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(pal.bg_raised)
+        .border_1()
+        .border_color(if marks.at_cursor {
+            pal.accent
+        } else {
+            pal.border
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_open(key.clone(), summary.clone(), this, window, cx);
+        }))
+        .on_mouse_down(
+            gpui::MouseButton::Right,
+            node_menu_listener(link.target_key.clone(), on_node_menu, cx),
+        )
+        .when(marks.show_relation, |row| {
+            row.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text_muted)
+                    .child(link_label(link).to_owned()),
+            )
+        })
+        .child(
+            div()
+                .debug_selector(move || key_selector)
+                .font_family(mono.clone())
+                .text_size(px(11.5))
+                .text_color(pal.warning_text)
+                .child(if marks.at_cursor {
+                    format!("› {}", link.target_key)
+                } else {
+                    link.target_key.as_str().to_owned()
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_secondary)
+                .child(link.target_summary.clone()),
+        )
+        .when(marks.other_project, |row| {
+            row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(pal.text_muted)
+                    .child(format!("({OTHER_PROJECT_MARK})")),
+            )
+        })
+        .when(marks.outside, |row| {
+            row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(pal.text_muted)
+                    .child("(outside this epic)"),
+            )
+        })
+        .when_some(menu_anchor, |row, anchor| {
+            row.child(
+                canvas(
+                    move |bounds, _, _| anchor.set(Some(bounds.bottom_left())),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+        })
         .into_any_element()
 }
 
@@ -1912,6 +2540,7 @@ fn tree_row(
     let height = if level == 1 { 36.0 } else { 30.0 };
 
     let selector = id.to_string();
+    let note_selector = format!("{selector}-note");
     div()
         .id(id)
         .debug_selector(move || selector)
@@ -1973,6 +2602,7 @@ fn tree_row(
         .when_some(note, |row, note| {
             row.child(
                 div()
+                    .debug_selector(move || note_selector)
                     .flex_shrink_0()
                     .font_family(mono.clone())
                     .text_size(px(11.0))
@@ -1993,67 +2623,6 @@ fn tree_row(
                 .child(issue.status.name.clone()),
         )
         .into_any_element()
-}
-
-fn dep_list_column(
-    title: &str,
-    items: &[(&IssueKey, &str, bool)],
-    pal: &Palette,
-    mono: &SharedString,
-) -> AnyElement {
-    let mut col = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.text_caption)
-                .child(format!("{title}:")),
-        );
-    if items.is_empty() {
-        col = col.child(div().text_color(pal.text_muted).child("None"));
-    } else {
-        for (key, summary, outside) in items {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(pal.bg_raised)
-                    .border_1()
-                    .border_color(pal.border)
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(11.5))
-                            .text_color(pal.warning_text)
-                            .child(key.as_str().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.text_secondary)
-                            .child((*summary).to_owned()),
-                    )
-                    .when(*outside, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.text_muted)
-                                .child("(outside this epic)"),
-                        )
-                    }),
-            );
-        }
-    }
-    col.into_any_element()
 }
 
 /// Adds a 5 px dash / 4 px gap axis-aligned dashed segment to `PathBuilder` (§2.5).
@@ -2415,7 +2984,428 @@ mod tests {
                 via: Some(IssueKey::new("ARCH-30")),
             }
         );
-        assert_eq!(state.reveal(&IssueKey::new("ARCH-40")), Reveal::NoEpic);
+        assert!(matches!(
+            state.reveal(&IssueKey::new("ARCH-40")),
+            Reveal::ParentNotLoaded { .. }
+        ));
+    }
+
+    #[test]
+    fn a_parent_in_this_project_that_was_not_loaded_is_named_not_called_no_epic() {
+        let mut state = state_with_parents_elsewhere();
+
+        let outcome = state.reveal(&IssueKey::new("ARCH-40"));
+
+        assert_eq!(
+            outcome,
+            Reveal::ParentNotLoaded {
+                parent: IssueKey::new("ARCH-999"),
+                via: None,
+            }
+        );
+        assert!(state.expand_no_epic, "it is still listed under No epic");
+        assert_eq!(state.selected_epic_key, None);
+        assert_eq!(
+            state.unloaded_parent(&IssueKey::new("ARCH-40")),
+            Some(&IssueKey::new("ARCH-999"))
+        );
+        let note = state.graph_note().expect("the graph says why");
+        assert!(
+            note.contains("ARCH-999") && note.contains("not loaded"),
+            "{note}"
+        );
+        assert!(!note.contains("has no epic"), "{note}");
+
+        assert_eq!(state.reveal(&IssueKey::new("ARCH-20")), Reveal::NoEpic);
+        assert_eq!(state.unloaded_parent(&IssueKey::new("ARCH-20")), None);
+    }
+
+    #[test]
+    fn the_tree_filter_matches_the_parent_key_shown_on_group_rows() {
+        let state = state_with_parents_elsewhere();
+
+        assert_eq!(
+            state.shown_row_keys("plat-5"),
+            keys(&["ARCH-30", "ARCH-31"]),
+            "both rows show PLAT-5"
+        );
+        assert_eq!(
+            state.other_project_group("plat-5").map(|g| g.issues.len()),
+            Some(2)
+        );
+        assert_eq!(
+            state.shown_row_keys("arch-999"),
+            keys(&["ARCH-40"]),
+            "the row shows its parent that was not loaded"
+        );
+    }
+
+    /// `issue`, in the project its key names.
+    fn elsewhere(key: &str, type_name: &str, parent: Option<&str>) -> Issue {
+        let mut issue = issue(key, type_name, parent);
+        issue.project_key = ProjectKey::new(key.split('-').next().unwrap_or(key));
+        issue
+    }
+
+    /// ARCH's issues, with a parent and a child found in other projects: ARCH-30 under PLAT-5,
+    /// an epic; PLAT-12 under ARCH-1; ARCH-41 under PLAT-7, a story whose epic was not
+    /// loaded; and ARCH-40 under OPS-2, which Jira did not return.
+    fn state_with_relatives() -> HierarchyState {
+        let mut state = HierarchyState::default();
+        state.set_hierarchy(
+            vec![
+                issue("ARCH-1", "Epic", None),
+                issue("ARCH-2", "Story", Some("ARCH-1")),
+                issue("ARCH-30", "Story", Some("PLAT-5")),
+                issue("ARCH-31", "Sub-task", Some("ARCH-30")),
+                issue("ARCH-40", "Story", Some("OPS-2")),
+                issue("ARCH-41", "Story", Some("PLAT-7")),
+            ],
+            CrossProjectRelatives {
+                issues: vec![
+                    elsewhere("PLAT-5", "Epic", None),
+                    elsewhere("PLAT-12", "Task", Some("ARCH-1")),
+                    elsewhere("PLAT-7", "Story", Some("PLAT-1")),
+                ],
+                missing_parents: [(IssueKey::new("OPS-2"), MissingParent::NotFound)].into(),
+                parents: RelativesLookup::Complete,
+                children: RelativesLookup::Complete,
+                cached_as_of: None,
+                from_cache: false,
+            },
+        );
+        state.seed_defaults();
+        state
+    }
+
+    /// Offline, the note speaks only of issues from other projects the hierarchy refers to.
+    #[test]
+    fn offline_the_relatives_note_is_only_shown_when_other_projects_are_referred_to() {
+        let now = Utc::now();
+        let offline = |missing: &[(&str, MissingParent)]| CrossProjectRelatives {
+            missing_parents: missing
+                .iter()
+                .map(|(key, why)| (IssueKey::new(*key), *why))
+                .collect(),
+            parents: if missing.is_empty() {
+                RelativesLookup::NotNeeded
+            } else {
+                RelativesLookup::Complete
+            },
+            children: RelativesLookup::Complete,
+            from_cache: true,
+            ..CrossProjectRelatives::default()
+        };
+        let mut state = HierarchyState::default();
+
+        state.set_hierarchy(vec![issue("ARCH-1", "Epic", None)], offline(&[]));
+        assert_eq!(
+            state.relatives_note(now),
+            None,
+            "nothing from other projects"
+        );
+
+        state.set_hierarchy(
+            vec![issue("ARCH-2", "Story", Some("OPS-2"))],
+            offline(&[("OPS-2", MissingParent::NotCached)]),
+        );
+        let note = state.relatives_note(now).expect("a parent is not cached");
+        assert!(note.contains("Offline"), "{note}");
+    }
+
+    #[test]
+    fn parents_and_children_in_other_projects_take_their_place_in_the_tree() {
+        let mut state = state_with_relatives();
+
+        let epics: Vec<&str> = state.epics().iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            epics,
+            vec!["ARCH-1", "PLAT-5"],
+            "the other project's epic is an epic"
+        );
+        let children = |state: &HierarchyState, key: &str| -> Vec<IssueKey> {
+            state
+                .children_of(&IssueKey::new(key))
+                .iter()
+                .map(|i| i.key.clone())
+                .collect()
+        };
+        assert_eq!(children(&state, "ARCH-1"), keys(&["ARCH-2", "PLAT-12"]));
+        assert_eq!(children(&state, "PLAT-5"), keys(&["ARCH-30"]));
+        let other: Vec<(&str, &str)> = state
+            .other_project_group("")
+            .map(|g| g.issues)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(i, parent)| (i.key.as_str(), parent.as_str()))
+            .collect();
+        assert_eq!(
+            other,
+            vec![("ARCH-40", "OPS-2"), ("ARCH-41", "PLAT-7")],
+            "a parent not found, or with no epic here, keeps the group"
+        );
+        assert!(state.no_epic_group("").is_none());
+
+        assert!(state.is_from_other_project(&IssueKey::new("PLAT-5")));
+        assert!(state.is_from_other_project(&IssueKey::new("PLAT-12")));
+        assert!(!state.is_from_other_project(&IssueKey::new("ARCH-30")));
+        assert_eq!(
+            state.missing_parent(&IssueKey::new("OPS-2")),
+            Some(MissingParent::NotFound)
+        );
+        assert_eq!(state.issues().len(), 6, "the project's own issues");
+        assert!(
+            state.issue(&IssueKey::new("PLAT-12")).is_some(),
+            "found by key"
+        );
+        assert_eq!(
+            state.counts(),
+            HierarchyCounts {
+                epics: 1,
+                issues: 6,
+                other_project: 3
+            }
+        );
+
+        state.expand_all();
+        assert_eq!(
+            state.shown_row_keys(""),
+            keys(&[
+                "ARCH-1", "ARCH-2", "PLAT-12", "PLAT-5", "ARCH-30", "ARCH-31", "ARCH-40", "ARCH-41"
+            ])
+        );
+        assert_eq!(
+            state.shown_row_keys("plat-12"),
+            keys(&["ARCH-1", "PLAT-12"])
+        );
+        assert_eq!(state.shown_row_keys("ops-2"), keys(&["ARCH-40"]));
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-2"));
+        state.step_selection("", true);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("PLAT-12")));
+        state.step_selection("", true);
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("PLAT-5")));
+    }
+
+    /// A sub-task whose parent story and that story's epic are both in another project sits
+    /// under them, three levels deep, as in that project.
+    #[test]
+    fn a_sub_task_under_a_story_and_epic_in_another_project_sits_under_them() {
+        let mut state = HierarchyState::default();
+        state.set_hierarchy(
+            vec![
+                issue("ARCH-1", "Epic", None),
+                issue("ARCH-50", "Sub-task", Some("PLAT-7")),
+            ],
+            CrossProjectRelatives {
+                issues: vec![
+                    elsewhere("PLAT-7", "Story", Some("PLAT-1")),
+                    elsewhere("PLAT-1", "Epic", None),
+                ],
+                parents: RelativesLookup::Complete,
+                ..CrossProjectRelatives::default()
+            },
+        );
+        let keys_of = |issues: Vec<&Issue>| -> Vec<String> {
+            issues.iter().map(|i| i.key.as_str().to_owned()).collect()
+        };
+
+        assert_eq!(keys_of(state.epics()), ["ARCH-1", "PLAT-1"]);
+        assert_eq!(
+            keys_of(state.children_of(&IssueKey::new("PLAT-1"))),
+            ["PLAT-7"]
+        );
+        assert_eq!(
+            keys_of(state.children_of(&IssueKey::new("PLAT-7"))),
+            ["ARCH-50"]
+        );
+        assert!(state.other_project_group("").is_none());
+        assert!(state.no_epic_group("").is_none());
+        assert_eq!(
+            state.reveal(&IssueKey::new("ARCH-50")),
+            Reveal::UnderOtherProjectEpic {
+                epic: IssueKey::new("PLAT-1")
+            }
+        );
+        assert_eq!(
+            state.row_note(&IssueKey::new("PLAT-7")).as_deref(),
+            Some("other project")
+        );
+    }
+
+    #[test]
+    fn revealing_an_issue_under_another_projects_epic_shows_that_epic() {
+        let mut state = state_with_relatives();
+
+        assert_eq!(
+            state.reveal(&IssueKey::new("ARCH-31")),
+            Reveal::UnderOtherProjectEpic {
+                epic: IssueKey::new("PLAT-5")
+            }
+        );
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("PLAT-5")));
+        assert!(state.expanded_epics.contains(&IssueKey::new("PLAT-5")));
+        assert!(state.expanded_children.contains(&IssueKey::new("ARCH-30")));
+        assert_eq!(state.graph_note(), None, "its epic is drawn");
+
+        assert_eq!(state.reveal(&IssueKey::new("ARCH-2")), Reveal::InEpic);
+        assert_eq!(
+            state.reveal(&IssueKey::new("ARCH-40")),
+            Reveal::ParentInOtherProject {
+                parent: IssueKey::new("OPS-2"),
+                via: None
+            }
+        );
+        let note = state.graph_note().expect("no epic is drawn");
+        assert!(
+            note.contains("OPS-2") && note.contains("another project") && note.contains("not"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn rows_from_other_projects_and_parents_not_found_say_so_in_words() {
+        let state = state_with_relatives();
+        let note = |key: &str| state.row_note(&IssueKey::new(key));
+
+        assert_eq!(note("PLAT-5").as_deref(), Some("other project"));
+        assert_eq!(note("PLAT-12").as_deref(), Some("other project"));
+        assert_eq!(note("ARCH-2"), None);
+        assert_eq!(note("ARCH-40").as_deref(), Some("parent OPS-2 · not found"));
+        assert_eq!(
+            note("ARCH-41").as_deref(),
+            Some("parent PLAT-7 · no epic here")
+        );
+    }
+
+    #[test]
+    fn a_new_set_of_the_projects_issues_keeps_its_relatives() {
+        let mut state = state_with_relatives();
+
+        let mut issues = state.issues().to_vec();
+        issues.push(issue("ARCH-50", "Story", Some("PLAT-5")));
+        state.set_issues(issues);
+
+        assert_eq!(
+            state
+                .children_of(&IssueKey::new("PLAT-5"))
+                .iter()
+                .map(|i| i.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ARCH-30", "ARCH-50"]
+        );
+        assert_eq!(
+            state.issues().len(),
+            7,
+            "the relatives are not added to them"
+        );
+        assert!(
+            state.is_from_other_project(&IssueKey::new("PLAT-5")),
+            "the relatives are kept"
+        );
+    }
+
+    fn link(id: &str, relation: &str, target: &str) -> IssueLink {
+        IssueLink {
+            id: id.into(),
+            relation: relation.into(),
+            target_key: IssueKey::new(target),
+            target_summary: format!("Summary of {target}"),
+            target_status: None,
+            link_type_id: None,
+            direction: None,
+        }
+    }
+
+    fn link_ids(links: &[&IssueLink]) -> Vec<String> {
+        links.iter().map(|l| l.id.clone()).collect()
+    }
+
+    #[test]
+    fn links_are_listed_blocked_by_then_blocks_then_the_rest_in_jiras_words() {
+        let links = vec![
+            link("1", "relates to", "ARCH-9"),
+            link("2", "blocks", "ARCH-3"),
+            link("3", "is blocked by", "PLAT-4"),
+            link("4", "Blocks", "ARCH-5"),
+            link("5", "is cloned by", "ARCH-6"),
+        ];
+        let groups = group_links(&links);
+        assert_eq!(link_ids(&groups.blocked_by), ["3"]);
+        assert_eq!(link_ids(&groups.blocks), ["2", "4"]);
+        assert_eq!(link_ids(&groups.others), ["1", "5"]);
+        assert_eq!(link_ids(&groups.in_order()), ["3", "2", "4", "1", "5"]);
+        assert_eq!(link_label(&links[4]), "is cloned by");
+        assert_eq!(link_label(&links[3]), "Blocks", "Jira's words, as given");
+        assert_eq!(
+            link_aria_label(&links[2]),
+            "is blocked by PLAT-4: Summary of PLAT-4. Opens in a tab."
+        );
+    }
+
+    #[test]
+    fn the_link_cursor_steps_through_the_selected_issues_links_only() {
+        let mut first = issue("ARCH-1", "Story", None);
+        first.links = vec![
+            link("1", "blocks", "ARCH-2"),
+            link("2", "relates to", "ARCH-3"),
+        ];
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![first, issue("ARCH-2", "Story", None)]);
+        state.selected_node_key = Some(IssueKey::new("ARCH-1"));
+        let at = |state: &HierarchyState| state.link_at_cursor().map(|l| l.id.clone());
+
+        assert_eq!(at(&state), None, "no link until the links are entered");
+        assert!(state.start_link_cursor());
+        assert_eq!(at(&state).as_deref(), Some("1"));
+        state.step_link_cursor(true);
+        assert_eq!(at(&state).as_deref(), Some("2"));
+        state.step_link_cursor(true);
+        assert_eq!(at(&state).as_deref(), Some("2"), "stays on the last");
+        state.step_link_cursor(false);
+        state.step_link_cursor(false);
+        assert_eq!(at(&state).as_deref(), Some("1"), "stays on the first");
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-2"));
+        assert_eq!(at(&state), None, "another issue's links are not stepped");
+        assert!(
+            !state.start_link_cursor(),
+            "an issue without links has none"
+        );
+    }
+
+    #[test]
+    fn the_relatives_note_says_what_was_not_loaded_and_why() {
+        let now = Utc::now();
+        let mut relatives = CrossProjectRelatives::default();
+        assert_eq!(relatives_note(&relatives, now), None);
+        relatives.parents = RelativesLookup::Complete;
+        relatives.children = RelativesLookup::Complete;
+        assert_eq!(relatives_note(&relatives, now), None, "all found");
+
+        relatives.parents = RelativesLookup::Failed(JiraError::RateLimited {
+            retry_after_secs: Some(30),
+        });
+        let note = relatives_note(&relatives, now).expect("a note");
+        assert!(note.contains("parents") && note.contains("30 s"), "{note}");
+
+        relatives.parents = RelativesLookup::Failed(JiraError::Forbidden("no".into()));
+        relatives.children = RelativesLookup::Capped;
+        let note = relatives_note(&relatives, now).expect("a note");
+        assert!(note.contains("refused"), "{note}");
+        assert!(
+            note.contains("children") && note.contains("first"),
+            "{note}"
+        );
+
+        let offline = CrossProjectRelatives {
+            from_cache: true,
+            cached_as_of: Some(now - chrono::Duration::hours(3)),
+            parents: RelativesLookup::Complete,
+            ..CrossProjectRelatives::default()
+        };
+        let note = relatives_note(&offline, now).expect("a note offline");
+        assert!(note.contains("Offline") && note.contains("3h"), "{note}");
     }
 
     #[test]

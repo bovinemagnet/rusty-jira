@@ -234,9 +234,13 @@ The middle pane has the header `{Project} / Releases` and an `Active & recent` /
 
 ### 2.5 Epic hierarchy
 
-The icon rail stays as on every other screen, and the sidebar panel stays open or hidden as the user left it. The left pane (380 px basis) shows `{Project} / Hierarchy`, `{e} epics · {n} issues`, a tree filter and `Expand all`. The tree has epics at level 1, child issues at level 2 and sub-tasks at level 3; each row shows a chevron, type icon, key, summary and status. Issues whose parent is in another project, which the hierarchy does not load, and the sub-tasks under them, are listed in a `Parent in another project` group after the epics, each row naming that parent's key. A `No epic` group comes last.
+The icon rail stays as on every other screen, and the sidebar panel stays open or hidden as the user left it. The left pane (380 px basis) shows `{Project} / Hierarchy`, `{e} epics · {n} issues`, followed by `· {m} from other projects` when there are any, a tree filter and `Expand all`. The tree has epics at level 1, child issues at level 2 and sub-tasks at level 3; each row shows a chevron, type icon, key, summary and status.
 
-The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. When an issue in the `No epic` or `Parent in another project` group is revealed (Open in Hierarchy), no epic is drawn: the pane says the issue has no epic, or names its parent in another project, above the issue's details and `Open in tab`, until an epic is selected. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
+The hierarchy also loads, from other projects, the parents its issues name, the epic above such a parent that is not an epic, and the children its epics have. An epic from another project is listed after the project's own epics, with this project's issues under it (a sub-task whose parent story is in another project sits under that story, under its epic), and a child from another project is listed under this project's epic. Their rows end with `other project`, in words, not colour alone. Issues whose parent is in another project and was not loaded, or was loaded but is not an epic, and the sub-tasks under them, are listed in a `Parent in another project` group after the epics. Each row names the parent and says why it is not shown: `not found`, `Jira would not look it up`, `not looked up` (over the limit), `lookup failed`, `not cached` (offline), or `no epic here` for a parent that was loaded. A `No epic` group comes last; a row there whose parent in this project was not loaded says `parent {key} not loaded`. The tree filter matches the parent key shown on group rows.
+
+When the lookups in other projects fail, are cut off at their limit, or run offline, a `warning` note under the header says what was not loaded and why, or how old the cached issues are. The tree is still shown; no error banner replaces it.
+
+The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. An epic from another project has `(other project)` after its summary and `· other project` after its status, and a child card from another project has `· other project` after its status. When an issue in the `No epic` or `Parent in another project` group is revealed (Open in Hierarchy), no epic is drawn: the pane says the issue has no epic, or names its parent in another project or in this project that was not loaded and why, above the issue's details and `Open in tab`, until an epic is selected. Revealing an issue under an epic in another project draws that epic, and the status bar says the epic is in another project. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
 
 The graph's geometry, in logical pixels, is:
 
@@ -258,8 +262,10 @@ Clicking a card selects it; the selected card gets a 2 px `accent` ring. The bot
 
 - key, type, status and assignee;
 - the summary;
-- `Blocked by` and `Blocks` lists, which include links outside the epic, marked `outside this epic`;
+- `Blocked by` and `Blocks` lists, which include links outside the epic, marked `outside this epic`, and an `Other links` list of the remaining links, each labelled with its relation in Jira's words, as in the inspector's Linked issues;
 - an `Open in tab` button.
+
+Links to issues in another project are marked `(other project)`. Each link is a button, announced as `{relation} {key}: {summary}. Opens in a tab.`, that opens its issue in a tab; right-clicking one opens the linked issue's node menu when it is in the hierarchy. From the tree, `Tab` moves focus to the links, on the first; `Up` and `Down` step through them in the order shown, `Enter` opens one, `Shift+F10` or the Menu key opens the linked issue's node menu (or the status bar says it is not in the hierarchy), and `Shift+Tab` returns to the tree. The link the keyboard is on is outlined in `accent` and its key is preceded by `›`.
 
 ## 3. Copy derived from data
 
