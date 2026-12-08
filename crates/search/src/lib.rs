@@ -445,7 +445,7 @@ mod tests {
             cache_config: CacheConfig::default(),
             created_at: Utc::now(),
         };
-        storage.upsert_account_site(&site).expect("site");
+        storage.blocking_upsert_account_site(&site).expect("site");
         let tenant = site.tenant_key();
 
         let now = Utc::now();

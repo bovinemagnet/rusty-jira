@@ -701,7 +701,7 @@ impl SqliteStorage {
     // Accounts & Sites
     // -------------------------------------------------------------------------
 
-    pub fn upsert_account_site(&self, site: &AccountSite) -> Result<(), JiraError> {
+    pub fn blocking_upsert_account_site(&self, site: &AccountSite) -> Result<(), JiraError> {
         let conn = self.lock_conn()?;
         let auth_json = serde_json::to_string(&site.auth_mode)
             .map_err(|e| JiraError::Storage(e.to_string()))?;
@@ -733,8 +733,12 @@ impl SqliteStorage {
     }
 
     /// Records that the site `tenant` was signed in to at `at`, so startup restores the most
-    /// recently used site ([`Self::sites_by_last_use`]).
-    pub fn mark_site_used(&self, tenant: &TenantKey, at: DateTime<Utc>) -> Result<(), JiraError> {
+    /// recently used site ([`Self::blocking_sites_by_last_use`]).
+    pub fn blocking_mark_site_used(
+        &self,
+        tenant: &TenantKey,
+        at: DateTime<Utc>,
+    ) -> Result<(), JiraError> {
         let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE accounts_sites SET last_used_at = ?3 WHERE account_id = ?1 AND site_id = ?2",
@@ -751,7 +755,7 @@ impl SqliteStorage {
     /// The stored sites, the most recently used first. A site never marked used (one stored
     /// before last use was recorded) counts from when it was created. A site whose stored
     /// times cannot be read comes after every other site, since when it was used is unknown.
-    pub fn sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
+    pub fn blocking_sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
         let mut sites = self.read_account_sites()?;
         // Stable, so sites used at the same moment keep their creation order.
         sites.sort_by(|a, b| {
@@ -765,7 +769,7 @@ impl SqliteStorage {
     }
 
     /// The stored sites, oldest created first.
-    pub fn list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
+    pub fn blocking_list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
         Ok(self
             .read_account_sites()?
             .into_iter()
@@ -2258,7 +2262,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn save_preferences(
+    pub fn blocking_save_preferences(
         &self,
         tenant: &TenantKey,
         prefs: &WorkspacePreferences,
@@ -2396,7 +2400,10 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn load_preferences(&self, tenant: &TenantKey) -> Result<WorkspacePreferences, JiraError> {
+    pub fn blocking_load_preferences(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<WorkspacePreferences, JiraError> {
         self.with_reader(|conn| {
             let raw: Option<String> = conn
                 .query_row(
@@ -3861,7 +3868,7 @@ mod tests {
         let mine = sample_site("acc-1", "site-1");
         let other = sample_site("acc-2", "site-1");
         for site in [&mine, &other] {
-            storage.upsert_account_site(site).expect("site");
+            storage.blocking_upsert_account_site(site).expect("site");
         }
         let issues: Vec<Issue> = (1..=3)
             .map(|n| sample_issue("site-1", &format!("{n}"), &format!("ARCH-{n}"), "s", "d"))
@@ -3904,8 +3911,8 @@ mod tests {
         let storage = SqliteStorage::open_in_memory().expect("open mem db");
         let s1 = sample_site("acc-1", "site-1");
         let s2 = sample_site("acc-2", "site-2");
-        storage.upsert_account_site(&s1).expect("s1");
-        storage.upsert_account_site(&s2).expect("s2");
+        storage.blocking_upsert_account_site(&s1).expect("s1");
+        storage.blocking_upsert_account_site(&s2).expect("s2");
 
         let t1 = s1.tenant_key();
         let t2 = s2.tenant_key();
@@ -4011,7 +4018,7 @@ mod tests {
     fn cache_policy_disabled_never_writes_issues() {
         let storage = SqliteStorage::open_in_memory().expect("open");
         let s1 = sample_site("acc-1", "site-1");
-        storage.upsert_account_site(&s1).expect("site");
+        storage.blocking_upsert_account_site(&s1).expect("site");
         let t1 = s1.tenant_key();
 
         let issue = sample_issue("site-1", "101", "ARCH-1", "Secret", "Body");

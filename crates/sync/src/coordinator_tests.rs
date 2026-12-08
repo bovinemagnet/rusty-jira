@@ -373,7 +373,7 @@ fn harness() -> Harness {
         cache_config: CacheConfig::default(),
         created_at: ts("2026-01-01T00:00:00Z"),
     };
-    storage.upsert_account_site(&site).expect("site");
+    storage.blocking_upsert_account_site(&site).expect("site");
     Harness {
         coordinator: SyncCoordinator::new(storage.clone()),
         storage,

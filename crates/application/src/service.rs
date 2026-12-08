@@ -204,8 +204,8 @@ impl WorkspaceService {
         let demo_gateway: Arc<dyn JiraGateway> = Arc::new(DemoJiraGateway::seeded());
         let demo_identity = demo_gateway.myself().await?;
         let demo_site = Self::demo_site(&storage);
-        storage.upsert_account_site(&demo_site)?;
-        let sites = storage.sites_by_last_use()?;
+        storage.blocking_upsert_account_site(&demo_site)?;
+        let sites = storage.blocking_sites_by_last_use()?;
         // Content cached before MetadataOnly held to ADR-004 must not outlive an upgrade.
         for site in &sites {
             if site.cache_config.policy == CachePolicy::MetadataOnly {
@@ -255,7 +255,7 @@ impl WorkspaceService {
             created_at: Utc::now(),
         };
         let tenant = site.tenant_key();
-        match storage.list_account_sites() {
+        match storage.blocking_list_account_sites() {
             Ok(sites) => {
                 if let Some(stored) = sites.into_iter().find(|s| s.tenant_key() == tenant) {
                     site.cache_config = stored.cache_config;
@@ -509,7 +509,7 @@ impl WorkspaceService {
     /// Records that `tenant`'s site is in use now, so the next start restores it. Failing to
     /// record it only affects which site the next start opens, so it is logged, not returned.
     fn mark_site_used(&self, tenant: &TenantKey) {
-        if let Err(e) = self.storage.mark_site_used(tenant, Utc::now()) {
+        if let Err(e) = self.storage.blocking_mark_site_used(tenant, Utc::now()) {
             warn!(error = %e, "could not record when the Jira site was last used");
         }
     }
@@ -547,7 +547,7 @@ impl WorkspaceService {
 
         let stored_config = self
             .storage
-            .list_account_sites()?
+            .blocking_list_account_sites()?
             .into_iter()
             .find(|s| s.tenant_key() == tenant)
             .map(|s| s.cache_config);
@@ -566,7 +566,7 @@ impl WorkspaceService {
             cache_config,
             created_at: Utc::now(),
         };
-        self.storage.upsert_account_site(&site)?;
+        self.storage.blocking_upsert_account_site(&site)?;
         // Reconnecting a cached site with another policy must not keep what it disallows.
         if let Some(previous) = previous_policy
             && previous != site.cache_config.policy
@@ -649,7 +649,7 @@ impl WorkspaceService {
         let demo_gateway = self.demo_gateway.clone();
         let identity = demo_gateway.myself().await?;
         let site = Self::demo_site(&self.storage);
-        self.storage.upsert_account_site(&site)?;
+        self.storage.blocking_upsert_account_site(&site)?;
         let session = {
             let mut guard = self.session.write().await;
             guard.site = site.clone();
@@ -691,7 +691,7 @@ impl WorkspaceService {
             let mut s = self.session.write().await;
             let previous_policy = s.site.cache_config.policy;
             s.site.cache_config = config.clone();
-            self.storage.upsert_account_site(&s.site)?;
+            self.storage.blocking_upsert_account_site(&s.site)?;
             (s.site.tenant_key(), previous_policy)
         };
         self.purge_content_disallowed_by(&tenant, config.policy)?;
@@ -1776,12 +1776,12 @@ impl WorkspaceService {
 
     pub async fn load_preferences(&self) -> Result<WorkspacePreferences, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.load_preferences(&tenant)
+        self.storage.blocking_load_preferences(&tenant)
     }
 
     pub async fn save_preferences(&self, prefs: &WorkspacePreferences) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.save_preferences(&tenant, prefs)
+        self.storage.blocking_save_preferences(&tenant, prefs)
     }
 
     /// Stores the MCP settings of the active tenant (account and site). They apply to that
@@ -2427,7 +2427,7 @@ mod tests {
         let mut site = WorkspaceService::demo_site(storage);
         site.cache_config = full_content_config();
         storage
-            .upsert_account_site(&site)
+            .blocking_upsert_account_site(&site)
             .expect("full-content demo site");
     }
 
@@ -2551,7 +2551,7 @@ mod tests {
         assert_eq!(snap.site.site_id.as_str(), "demo-site");
         assert_eq!(snap.site.auth_mode, AuthMode::Demo);
 
-        let sites = storage.list_account_sites().expect("sites");
+        let sites = storage.blocking_list_account_sites().expect("sites");
         assert!(sites.iter().any(|s| s.site_id.as_str() == "demo-site"));
         assert_eq!(svc.list_saved_views().await.expect("views").len(), 3);
         assert!(svc.index_coverage().await.expect("coverage").indexed_issues > 0);
@@ -2573,7 +2573,7 @@ mod tests {
             .await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         storage
-            .upsert_account_site(&live_site_record(&server.uri()))
+            .blocking_upsert_account_site(&live_site_record(&server.uri()))
             .expect("seed site");
 
         let svc = WorkspaceService::bootstrap(storage, Arc::new(InMemoryCredentialStore::new()))
@@ -2593,7 +2593,9 @@ mod tests {
         mount_live_handshake(&server).await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         let site = live_site_record(&server.uri());
-        storage.upsert_account_site(&site).expect("seed site");
+        storage
+            .blocking_upsert_account_site(&site)
+            .expect("seed site");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds
             .store(
@@ -2643,7 +2645,9 @@ mod tests {
             base_url: "https://example.atlassian.net".into(),
             ..live_site_record(&gateway.uri())
         };
-        storage.upsert_account_site(&site).expect("seed site");
+        storage
+            .blocking_upsert_account_site(&site)
+            .expect("seed site");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds
             .store(
@@ -2678,7 +2682,9 @@ mod tests {
             .await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         let site = live_site_record(&server.uri());
-        storage.upsert_account_site(&site).expect("seed site");
+        storage
+            .blocking_upsert_account_site(&site)
+            .expect("seed site");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds
             .store(
@@ -2710,7 +2716,9 @@ mod tests {
 
     /// Stores `site` and an API token for it, as a previous session would have.
     fn save_site(storage: &SqliteStorage, creds: &InMemoryCredentialStore, site: &AccountSite) {
-        storage.upsert_account_site(site).expect("seed site");
+        storage
+            .blocking_upsert_account_site(site)
+            .expect("seed site");
         creds
             .store(
                 &site.tenant_key(),
@@ -2864,7 +2872,7 @@ mod tests {
         drop(svc);
         // The site's address no longer answers, as with no network.
         storage
-            .upsert_account_site(&AccountSite {
+            .blocking_upsert_account_site(&AccountSite {
                 base_url: unreachable_origin(),
                 ..connected
             })
@@ -2917,7 +2925,7 @@ mod tests {
         // The site now presents something that is not a trusted TLS server, as behind an
         // intercepting proxy: this is not an outage, so the cache must not stand in for Jira.
         storage
-            .upsert_account_site(&AccountSite {
+            .blocking_upsert_account_site(&AccountSite {
                 base_url: plaintext_tls_origin(),
                 ..connected
             })
@@ -3001,7 +3009,7 @@ mod tests {
     async fn an_unavailable_keyring_at_startup_stays_in_the_demo_and_says_why() {
         let storage = SqliteStorage::open_in_memory().expect("db");
         storage
-            .upsert_account_site(&live_site_record(&unreachable_origin()))
+            .blocking_upsert_account_site(&live_site_record(&unreachable_origin()))
             .expect("seed site");
         let svc = WorkspaceService::bootstrap(storage, Arc::new(UnavailableCredentialStore))
             .await
@@ -3077,13 +3085,13 @@ mod tests {
         save_site(&storage, &creds, &recent_site);
         save_site(&storage, &creds, &older_site);
         storage
-            .mark_site_used(
+            .blocking_mark_site_used(
                 &older_site.tenant_key(),
                 Utc::now() - chrono::Duration::hours(2),
             )
             .expect("mark used");
         storage
-            .mark_site_used(
+            .blocking_mark_site_used(
                 &recent_site.tenant_key(),
                 Utc::now() - chrono::Duration::hours(1),
             )
@@ -3140,7 +3148,7 @@ mod tests {
         };
         save_site(&storage, &creds, &other);
         storage
-            .mark_site_used(&site.tenant_key(), Utc::now() - chrono::Duration::hours(2))
+            .blocking_mark_site_used(&site.tenant_key(), Utc::now() - chrono::Duration::hours(2))
             .expect("mark used");
 
         let svc = WorkspaceService::bootstrap(storage.clone(), creds)
@@ -3153,10 +3161,10 @@ mod tests {
 
         // Used after the restored site's previous use, but before the restore.
         storage
-            .mark_site_used(&other.tenant_key(), Utc::now() - chrono::Duration::hours(1))
+            .blocking_mark_site_used(&other.tenant_key(), Utc::now() - chrono::Duration::hours(1))
             .expect("mark used");
         assert_eq!(
-            storage.sites_by_last_use().expect("sites")[0].tenant_key(),
+            storage.blocking_sites_by_last_use().expect("sites")[0].tenant_key(),
             site.tenant_key()
         );
     }
@@ -3211,7 +3219,7 @@ mod tests {
             for (site, hours) in [(&healthy, 2), (&damaged, 1)] {
                 save_site(&storage, &creds, site);
                 storage
-                    .mark_site_used(
+                    .blocking_mark_site_used(
                         &site.tenant_key(),
                         Utc::now() - chrono::Duration::hours(hours),
                     )
@@ -3248,7 +3256,7 @@ mod tests {
             .await
             .expect("bootstrap");
         storage
-            .upsert_account_site(&AccountSite {
+            .blocking_upsert_account_site(&AccountSite {
                 cache_config: full_content_config(),
                 ..live_site_record(&server.uri())
             })
@@ -3397,7 +3405,10 @@ mod tests {
             );
         }
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        assert_eq!(
+            storage.blocking_list_account_sites().expect("sites").len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -3421,7 +3432,10 @@ mod tests {
             .expect_err("rejected");
         assert!(matches!(err, JiraError::Unauthorized(_)));
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        assert_eq!(
+            storage.blocking_list_account_sites().expect("sites").len(),
+            1
+        );
         let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
         assert!(
             creds
@@ -3454,7 +3468,7 @@ mod tests {
         assert!(svc.connection_snapshot().await.is_demo);
         assert!(
             storage
-                .list_account_sites()
+                .blocking_list_account_sites()
                 .expect("sites")
                 .iter()
                 .all(|s| s.auth_mode == AuthMode::Demo),
@@ -3523,7 +3537,7 @@ mod tests {
         assert!(storage.list_projects(&tenant).expect("projects").is_empty());
         assert!(
             storage
-                .list_account_sites()
+                .blocking_list_account_sites()
                 .expect("sites")
                 .iter()
                 .all(|s| s.site_id != tenant.site_id)
@@ -3612,7 +3626,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_account_sites()
+                .blocking_list_account_sites()
                 .expect("sites")
                 .iter()
                 .all(|s| s.site_id != tenant.site_id)
@@ -5335,7 +5349,9 @@ mod tests {
             .expect("demo custom field");
 
         let other = live_site_record("https://other.example.net");
-        storage.upsert_account_site(&other).expect("other site");
+        storage
+            .blocking_upsert_account_site(&other)
+            .expect("other site");
         let other = other.tenant_key();
         storage
             .upsert_issues(&other, full, std::slice::from_ref(&issue))
@@ -5553,7 +5569,7 @@ mod tests {
 
         assert_eq!(snap.site.cache_config, CacheConfig::default());
         let stored = storage
-            .list_account_sites()
+            .blocking_list_account_sites()
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == snap.site.tenant_key())
@@ -5574,7 +5590,7 @@ mod tests {
             CachePolicy::FullSelectedProjects
         );
         let stored = storage
-            .list_account_sites()
+            .blocking_list_account_sites()
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == tenant)
@@ -5676,14 +5692,14 @@ mod tests {
         let (svc, storage, _) = full_content_demo_service().await;
         let other = seed_content_in_two_tenants(&svc, &storage).await;
         let mut site = storage
-            .list_account_sites()
+            .blocking_list_account_sites()
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == other)
             .expect("other site");
         site.cache_config.policy = CachePolicy::MetadataOnly;
         storage
-            .upsert_account_site(&site)
+            .blocking_upsert_account_site(&site)
             .expect("metadata-only site");
         let demo = svc.active_tenant().await;
         let demo_before = cached_content(&storage, &demo);
@@ -7394,7 +7410,7 @@ mod tests {
             .map(|d| (d.kind, d.payload_json))
             .collect();
         let cache_config = storage
-            .list_account_sites()
+            .blocking_list_account_sites()
             .expect("sites")
             .into_iter()
             .find(|s| s.tenant_key() == tenant)
@@ -7411,7 +7427,7 @@ mod tests {
                 .map(|r| r.issue_key)
                 .collect(),
             drafts,
-            preferences: storage.load_preferences(&tenant).expect("prefs"),
+            preferences: storage.blocking_load_preferences(&tenant).expect("prefs"),
             cache_config,
         }
     }
@@ -7873,7 +7889,10 @@ mod tests {
         let snap = svc.connection_snapshot().await;
         assert!(snap.is_demo);
         assert_eq!(snap.site.site_id.as_str(), "demo-site");
-        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        assert_eq!(
+            storage.blocking_list_account_sites().expect("sites").len(),
+            1
+        );
         let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
         for purpose in [
             CredentialPurpose::JiraApiToken,
@@ -8000,7 +8019,10 @@ mod tests {
         assert!(matches!(err, JiraError::Unauthorized(_)), "{err:?}");
         assert_eq!(request_count(&server).await, 1, "only /myself is called");
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        assert_eq!(
+            storage.blocking_list_account_sites().expect("sites").len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -8023,7 +8045,10 @@ mod tests {
             );
         }
         assert!(svc.connection_snapshot().await.is_demo);
-        assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+        assert_eq!(
+            storage.blocking_list_account_sites().expect("sites").len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -8235,7 +8260,9 @@ mod tests {
         mount_myself(&server, LIVE_ACCOUNT, "Live Developer", Duration::ZERO).await;
         let storage = SqliteStorage::open_in_memory().expect("db");
         let site = live_site_record(&server.uri());
-        storage.upsert_account_site(&site).expect("seed site");
+        storage
+            .blocking_upsert_account_site(&site)
+            .expect("seed site");
         let (svc, creds, gate) = gated_keyring_service(storage).await;
         creds
             .inner
