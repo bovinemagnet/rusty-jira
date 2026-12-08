@@ -64,6 +64,7 @@ actions!(
         NextLinkRelation,
         PrevLinkRelation,
         SubmitLink,
+        OpenCommandPalette,
     ]
 );
 
@@ -270,6 +271,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(OpenNotifications),
             "Workspace",
             "Notifications: what others changed on your issues",
+        ),
+        binding(
+            "secondary-shift-p",
+            Box::new(OpenCommandPalette),
+            "Workspace",
+            "Command palette: run any menu command by name",
         ),
         binding(
             "secondary-n",

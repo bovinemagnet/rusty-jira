@@ -52,9 +52,11 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
+mod command_palette_dialog;
 mod hierarchy_menu;
 mod link_issue_dialog;
 mod new_issue_dialog;
+use command_palette_dialog::PaletteState;
 use hierarchy_menu::HierarchyMenu;
 use link_issue_dialog::LinkIssueForm;
 use new_issue_dialog::{NewIssueForm, ProjectMenu};
@@ -166,6 +168,7 @@ enum ActiveOverlay {
     Notifications,
     NewIssue,
     LinkIssue,
+    CommandPalette,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,6 +475,8 @@ pub struct WorkspaceView {
     /// Issues created in the project whose hierarchy is shown that Jira's search has not
     /// returned yet, kept in the hierarchy until it does.
     hierarchy_created: Vec<Issue>,
+    /// The command palette, while open.
+    palette: Option<PaletteState>,
     /// The Link issue form, while open.
     link_issue: Option<LinkIssueForm>,
     /// Bumped whenever the Link issue form opens or closes, so answers for an earlier form
@@ -876,6 +881,7 @@ impl WorkspaceView {
             project_menu: None,
             hierarchy_menu: None,
             hierarchy_created: Vec::new(),
+            palette: None,
             link_issue: None,
             link_generation: Generation::default(),
             link_permission: BTreeMap::new(),
@@ -4199,6 +4205,10 @@ impl WorkspaceView {
             self.step_link_hit(true, cx);
             return;
         }
+        if self.overlay == ActiveOverlay::CommandPalette {
+            self.step_palette(true, cx);
+            return;
+        }
         if self.overlay == ActiveOverlay::QuickLookup {
             if !self.quick_lookup_hits.is_empty() {
                 self.quick_lookup_selected =
@@ -4233,6 +4243,10 @@ impl WorkspaceView {
     fn on_select_prev(&mut self, _: &SelectPrevIssue, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay == ActiveOverlay::LinkIssue {
             self.step_link_hit(false, cx);
+            return;
+        }
+        if self.overlay == ActiveOverlay::CommandPalette {
+            self.step_palette(false, cx);
             return;
         }
         if self.overlay == ActiveOverlay::QuickLookup {
@@ -4389,8 +4403,15 @@ impl WorkspaceView {
         }
         if self.overlay != ActiveOverlay::None {
             // Focus was inside the overlay, which is no longer rendered; without this the
-            // `Workspace` shortcuts stop working until something is clicked.
-            window.focus(self.home_focus(), cx);
+            // `Workspace` shortcuts stop working until something is clicked. The palette gives
+            // focus back to where it was when it opened.
+            let focus = match self.palette.take() {
+                Some(palette) if self.overlay == ActiveOverlay::CommandPalette => {
+                    palette.return_focus
+                }
+                _ => self.home_focus().clone(),
+            };
+            window.focus(&focus, cx);
         }
         self.overlay = ActiveOverlay::None;
         self.open_dropdown = ActiveDropdown::None;
@@ -10514,6 +10535,9 @@ impl Render for WorkspaceView {
             self.keep_new_issue_draft(cx);
         }
         // However the Link issue form was closed, it is forgotten; a link has no draft.
+        if self.overlay != ActiveOverlay::CommandPalette {
+            self.palette = None;
+        }
         if self.overlay != ActiveOverlay::LinkIssue && self.link_issue.is_some() {
             self.link_issue = None;
             self.link_generation.bump();
@@ -10712,6 +10736,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_row_menu))
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
+            .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_next_link_relation))
             .on_action(cx.listener(Self::on_prev_link_relation))
             .on_action(cx.listener(Self::on_submit_link))
@@ -10831,6 +10856,9 @@ impl Render for WorkspaceView {
             }
             ActiveOverlay::LinkIssue => {
                 root = root.child(self.render_link_issue_overlay(&pal, cx));
+            }
+            ActiveOverlay::CommandPalette => {
+                root = root.child(self.render_command_palette(&pal, cx));
             }
         }
 
@@ -14305,6 +14333,86 @@ mod tests {
             demo.read(|view| view.toast_banner.clone()).as_deref(),
             Some("ARCH-131 is blocked by ARCH-118")
         );
+    }
+
+    fn palette_open(demo: &mut DemoWorkspace) -> bool {
+        demo.read(|view| view.overlay == ActiveOverlay::CommandPalette && view.palette.is_some())
+    }
+
+    /// The command palette runs New issue by name, for the project on screen (#107).
+    #[gpui::test]
+    fn the_palette_runs_new_issue_by_name(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-shift-p");
+        assert!(palette_open(&mut demo));
+        assert!(rendered(&mut demo, "palette-dialog"));
+        demo.cx.simulate_input("new issue");
+        demo.press("enter");
+        demo.cx.run_until_parked();
+        assert!(!palette_open(&mut demo));
+        assert_eq!(new_issue_project(&mut demo), Some(ProjectKey::new("ARCH")));
+    }
+
+    /// `Up` and `Down` move through the commands found and `Enter` runs the one highlighted;
+    /// `Esc` closes the palette without running anything and gives focus back.
+    #[gpui::test]
+    fn arrows_choose_a_palette_command_and_escape_closes_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-shift-p");
+        demo.cx.simulate_input("sidebar");
+        demo.press("down down up");
+        assert_eq!(
+            demo.read(|view| view.palette.as_ref().map(|p| p.selected)),
+            Some(1)
+        );
+        demo.press("up enter");
+        demo.cx.run_until_parked();
+        assert!(
+            demo.read(|view| view.sidebar_collapsed),
+            "Toggle sidebar ran"
+        );
+
+        demo.press("secondary-shift-p");
+        demo.cx.simulate_input("sidebar");
+        demo.press("escape");
+        assert!(!palette_open(&mut demo));
+        assert!(demo.read(|view| view.sidebar_collapsed), "nothing ran");
+        demo.update_in(|view, window, _| {
+            assert!(view.focus_handle.is_focused(window), "focus is back");
+        });
+        demo.press("secondary-b");
+        assert!(
+            !demo.read(|view| view.sidebar_collapsed),
+            "shortcuts work again"
+        );
+    }
+
+    /// The palette gives focus back to where it was when it opened, such as the local filter,
+    /// both when closed and when a command runs, so the command acts there as its key would.
+    #[gpui::test]
+    fn the_palette_gives_focus_back_to_where_it_was(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let filter_focused = |demo: &mut DemoWorkspace| {
+            let mut focused = false;
+            demo.update_in(|view, window, cx| {
+                focused = view.local_filter_input.focus_handle(cx).is_focused(window);
+            });
+            focused
+        };
+        demo.press("secondary-f");
+        assert!(filter_focused(&mut demo));
+        demo.press("secondary-shift-p");
+        assert!(!filter_focused(&mut demo));
+        demo.press("escape");
+        assert!(filter_focused(&mut demo), "closing");
+        demo.press("secondary-shift-p");
+        demo.cx.simulate_input("refresh");
+        demo.press("enter");
+        demo.cx.run_until_parked();
+        assert!(filter_focused(&mut demo), "running a command");
     }
 
     /// A Hierarchy node's menu offers Link issue too, after its other items.
