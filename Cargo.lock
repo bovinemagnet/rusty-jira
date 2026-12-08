@@ -6300,6 +6300,7 @@ dependencies = [
  "rusty-jira-search",
  "rusty-jira-storage",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

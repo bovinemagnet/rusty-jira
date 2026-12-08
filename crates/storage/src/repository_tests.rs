@@ -205,7 +205,7 @@ fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
         let storage = SqliteStorage::open_file(&path).expect("first open");
         let t = tenant(&storage, "acc", "site");
         storage
-            .upsert_sync_state(
+            .blocking_upsert_sync_state(
                 &t,
                 &SyncState {
                     scope: "project:ARCH".into(),
@@ -230,16 +230,16 @@ fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
     let t = site("acc", "site").tenant_key();
     assert_eq!(
         storage
-            .last_reconciled_at(&t, "project:ARCH")
+            .blocking_last_reconciled_at(&t, "project:ARCH")
             .expect("read"),
         None
     );
     storage
-        .record_reconciled_at(&t, "project:ARCH", at)
+        .blocking_record_reconciled_at(&t, "project:ARCH", at)
         .expect("record");
     assert_eq!(
         storage
-            .last_reconciled_at(&t, "project:ARCH")
+            .blocking_last_reconciled_at(&t, "project:ARCH")
             .expect("read"),
         Some(at)
     );
@@ -285,7 +285,7 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
     i.assignee = Some(user("u-shared", "Shared User"));
     upsert(storage, &t, std::slice::from_ref(&i));
     storage
-        .upsert_projects(
+        .blocking_upsert_projects(
             &t,
             FULL,
             &[Project {
@@ -316,7 +316,7 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
         )
         .expect("comments");
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &SyncState {
                 scope: "project:ARCH".into(),
@@ -417,7 +417,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     assert_eq!(comments[0].author.display_name, s.word);
 
     let state = storage
-        .get_sync_state(t, "project:ARCH")
+        .blocking_get_sync_state(t, "project:ARCH")
         .expect("state")
         .expect("present");
     assert_eq!(state.last_error.as_deref(), Some(s.word));
@@ -492,7 +492,11 @@ fn every_repository_is_partitioned_by_account_and_site() {
 
     // Mutations in one tenant never touch another tenant's identical IDs.
     let evicted = storage
-        .reconcile_project_membership(&a1.tenant, &ProjectKey::new("ARCH"), &HashSet::new())
+        .blocking_reconcile_project_membership(
+            &a1.tenant,
+            &ProjectKey::new("ARCH"),
+            &HashSet::new(),
+        )
         .expect("reconcile");
     assert_eq!(evicted, 1);
     storage
@@ -1042,7 +1046,7 @@ fn disabled_policy_skips_projects_drafts_and_recents() {
     let t = tenant(&storage, "acc", "site");
     let i = issue("1", "ARCH-1", "ARCH", "S", None);
     storage
-        .upsert_projects(
+        .blocking_upsert_projects(
             &t,
             CachePolicy::Disabled,
             &[Project {
@@ -1131,7 +1135,7 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
 
     let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
     let evicted = storage
-        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
         .expect("reconcile");
     assert_eq!(evicted, 1);
 
@@ -1176,7 +1180,7 @@ fn reconcile_evicts_missing_issues_with_comments_and_index_entries() {
     // A second pass with the same membership is a no-op.
     assert_eq!(
         storage
-            .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+            .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
             .expect("reconcile again"),
         0
     );
@@ -1263,7 +1267,7 @@ fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
 
     let live: HashSet<IssueId> = [keep.id.clone()].into_iter().collect();
     let evicted = storage
-        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
+        .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &live)
         .expect("reconcile");
 
     assert_eq!(evicted, 1);
@@ -1286,7 +1290,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     // A tenant that can still see its own OPS project keeps it.
     let still_listed = tenant(&storage, "acc-c", "site-c");
     storage
-        .upsert_projects(&still_listed, FULL, &[project_record("OPS")])
+        .blocking_upsert_projects(&still_listed, FULL, &[project_record("OPS")])
         .expect("other projects");
     upsert(
         &storage,
@@ -1300,7 +1304,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
         )],
     );
     storage
-        .upsert_projects(&t, FULL, &[project_record("ARCH"), project_record("OPS")])
+        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH"), project_record("OPS")])
         .expect("projects");
     let kept = issue("1", "ARCH-1", "ARCH", "Kept ticket", Some("kept body"));
     let gone = issue("2", "OPS-1", "OPS", "Gone ticket", Some("vanished body"));
@@ -1323,7 +1327,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
         .expect("comments");
     for scope in ["project:ARCH", "project:OPS"] {
         storage
-            .upsert_sync_state(&t, &checkpoint(scope))
+            .blocking_upsert_sync_state(&t, &checkpoint(scope))
             .expect("checkpoint");
     }
     for i in [&kept, &gone] {
@@ -1348,7 +1352,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
         .expect("draft");
 
     let evicted = storage
-        .evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .blocking_evict_projects_missing_from(&t, &[project_record("ARCH")])
         .expect("evict");
 
     assert_eq!(evicted, 1);
@@ -1371,13 +1375,13 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     assert_eq!(hit_keys(&storage, &t, "\"kept\""), vec!["ARCH-1"]);
     assert!(
         storage
-            .get_sync_state(&t, "project:OPS")
+            .blocking_get_sync_state(&t, "project:OPS")
             .expect("state")
             .is_none()
     );
     assert!(
         storage
-            .get_sync_state(&t, "project:ARCH")
+            .blocking_get_sync_state(&t, "project:ARCH")
             .expect("state")
             .is_some()
     );
@@ -1406,7 +1410,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     // Evicting again with the same listing finds nothing left to remove.
     assert_eq!(
         storage
-            .evict_projects_missing_from(&t, &[project_record("ARCH")])
+            .blocking_evict_projects_missing_from(&t, &[project_record("ARCH")])
             .expect("evict again"),
         0
     );
@@ -1419,7 +1423,7 @@ fn evicting_a_project_keeps_data_under_a_key_a_listed_project_now_holds() {
     let mut old = project_record("ARCH");
     old.id = ProjectId::new("p-old");
     storage
-        .upsert_projects(&t, FULL, &[old])
+        .blocking_upsert_projects(&t, FULL, &[old])
         .expect("old project");
     upsert(
         &storage,
@@ -1429,7 +1433,7 @@ fn evicting_a_project_keeps_data_under_a_key_a_listed_project_now_holds() {
 
     // The listed project now holds the key the missing one had.
     let evicted = storage
-        .evict_projects_missing_from(&t, &[project_record("ARCH")])
+        .blocking_evict_projects_missing_from(&t, &[project_record("ARCH")])
         .expect("evict");
 
     assert_eq!(evicted, 1);
@@ -1443,34 +1447,34 @@ fn reconcile_time_is_stored_apart_from_the_checkpoint() {
     let at = ts("2026-03-01T00:00:00Z");
     let read = |t: &TenantKey| {
         storage
-            .last_reconciled_at(t, "project:ARCH")
+            .blocking_last_reconciled_at(t, "project:ARCH")
             .expect("read reconcile time")
     };
 
     // Recording needs an existing sync record: it never creates one.
     storage
-        .record_reconciled_at(&t, "project:ARCH", at)
+        .blocking_record_reconciled_at(&t, "project:ARCH", at)
         .expect("record without a row");
     assert!(
         storage
-            .get_sync_state(&t, "project:ARCH")
+            .blocking_get_sync_state(&t, "project:ARCH")
             .expect("state")
             .is_none()
     );
     assert_eq!(read(&t), None);
 
     storage
-        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .blocking_upsert_sync_state(&t, &checkpoint("project:ARCH"))
         .expect("checkpoint");
     assert_eq!(read(&t), None);
     storage
-        .record_reconciled_at(&t, "project:ARCH", at)
+        .blocking_record_reconciled_at(&t, "project:ARCH", at)
         .expect("record");
     assert_eq!(read(&t), Some(at));
 
     // A later checkpoint write keeps it; another tenant has none.
     storage
-        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .blocking_upsert_sync_state(&t, &checkpoint("project:ARCH"))
         .expect("checkpoint again");
     assert_eq!(read(&t), Some(at));
     let other = tenant(&storage, "acc-b", "site-b");
@@ -2323,7 +2327,7 @@ fn sync_checkpoint_round_trips_and_overwrites() {
     let t = tenant(&storage, "acc", "site");
     assert!(
         storage
-            .get_sync_state(&t, "project:ARCH")
+            .blocking_get_sync_state(&t, "project:ARCH")
             .expect("get")
             .is_none()
     );
@@ -2337,18 +2341,26 @@ fn sync_checkpoint_round_trips_and_overwrites() {
         comments_complete: false,
         last_error: Some("boom".into()),
     };
-    storage.upsert_sync_state(&t, &state).expect("save");
+    storage
+        .blocking_upsert_sync_state(&t, &state)
+        .expect("save");
     assert_eq!(
-        storage.get_sync_state(&t, "project:ARCH").expect("get"),
+        storage
+            .blocking_get_sync_state(&t, "project:ARCH")
+            .expect("get"),
         Some(state.clone())
     );
 
     state.watermark = Some(ts("2026-02-02T00:00:00Z"));
     state.last_error = None;
     state.comments_complete = true;
-    storage.upsert_sync_state(&t, &state).expect("overwrite");
+    storage
+        .blocking_upsert_sync_state(&t, &state)
+        .expect("overwrite");
     assert_eq!(
-        storage.get_sync_state(&t, "project:ARCH").expect("get"),
+        storage
+            .blocking_get_sync_state(&t, "project:ARCH")
+            .expect("get"),
         Some(state)
     );
     assert_eq!(
@@ -2396,19 +2408,19 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
         last_error: err.map(str::to_owned),
     };
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &state("project:ARCH", "2026-02-01T00:00:00Z", true, None),
         )
         .expect("a");
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &state("project:OPS", "2026-02-03T00:00:00Z", false, None),
         )
         .expect("b");
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &state(
                 "project:WEB",
@@ -2435,7 +2447,7 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
     assert!(!coverage.comments_complete);
 
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &state("project:OPS", "2026-02-03T00:00:00Z", true, None),
         )
@@ -2448,7 +2460,7 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
         "a project whose last sync failed is not complete (#18)"
     );
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &state("project:WEB", "2026-02-02T00:00:00Z", true, None),
         )
@@ -2487,14 +2499,14 @@ fn coverage_is_stale_while_any_synced_project_has_never_completed() {
         ],
     );
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
         )
         .expect("arch");
     // OPS's first sync failed, so it has never completed.
     storage
-        .upsert_sync_state(&t, &synced("project:OPS", None, false, Some("HTTP 503")))
+        .blocking_upsert_sync_state(&t, &synced("project:OPS", None, false, Some("HTTP 503")))
         .expect("ops");
 
     let coverage = storage.blocking_index_coverage(&t, FULL).expect("coverage");
@@ -2529,7 +2541,7 @@ fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
     );
 
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None),
         )
@@ -2543,7 +2555,7 @@ fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
     );
 
     storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &t,
             &synced("project:OPS", Some("2026-02-03T00:00:00Z"), true, None),
         )
@@ -2571,13 +2583,15 @@ fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
     let mut row = synced("project:ARCH", Some("2026-02-03T00:00:00Z"), true, None);
     row.indexed_issues = 5;
     row.indexed_comments = 7;
-    storage.upsert_sync_state(&t, &row).expect("t");
-    storage.upsert_sync_state(&other, &row).expect("other");
+    storage.blocking_upsert_sync_state(&t, &row).expect("t");
+    storage
+        .blocking_upsert_sync_state(&other, &row)
+        .expect("other");
 
-    storage.reset_sync_checkpoints(&t).expect("reset");
+    storage.blocking_reset_sync_checkpoints(&t).expect("reset");
 
     let reset = storage
-        .get_sync_state(&t, "project:ARCH")
+        .blocking_get_sync_state(&t, "project:ARCH")
         .expect("get")
         .expect("row kept");
     assert_eq!(reset.watermark, None);
@@ -2585,7 +2599,9 @@ fn resetting_checkpoints_forces_a_full_scan_for_that_tenant_only() {
     assert!(!reset.comments_complete);
     assert_eq!(reset.indexed_comments, 0);
     assert_eq!(
-        storage.get_sync_state(&other, "project:ARCH").expect("get"),
+        storage
+            .blocking_get_sync_state(&other, "project:ARCH")
+            .expect("get"),
         Some(row),
         "another tenant's checkpoint is untouched"
     );
@@ -2632,13 +2648,13 @@ fn project_index_counts_cover_only_that_project() {
 
     assert_eq!(
         storage
-            .project_index_counts(&t, &ProjectKey::new("ARCH"))
+            .blocking_project_index_counts(&t, &ProjectKey::new("ARCH"))
             .expect("counts"),
         (2, 1)
     );
     assert_eq!(
         storage
-            .project_index_counts(&t, &ProjectKey::new("OPS"))
+            .blocking_project_index_counts(&t, &ProjectKey::new("OPS"))
             .expect("counts"),
         (1, 2)
     );
@@ -2662,7 +2678,7 @@ fn project_favourite_survives_metadata_refresh() {
         is_favourite: false,
     };
     storage
-        .upsert_projects(
+        .blocking_upsert_projects(
             &t,
             FULL,
             &[
@@ -2675,7 +2691,7 @@ fn project_favourite_survives_metadata_refresh() {
         .blocking_set_project_favourite(&t, &ProjectKey::new("OPS"), true)
         .expect("favourite");
     storage
-        .upsert_projects(
+        .blocking_upsert_projects(
             &t,
             FULL,
             &[
@@ -2972,24 +2988,34 @@ fn mcp_settings_are_kept_per_tenant() {
     let a = tenant(&storage, "acc-a", "site-1");
     let other_site = tenant(&storage, "acc-a", "site-2");
     let other_account = tenant(&storage, "acc-b", "site-1");
-    assert_eq!(storage.load_mcp_settings(&a).expect("load"), None);
+    assert_eq!(storage.blocking_load_mcp_settings(&a).expect("load"), None);
 
     storage
-        .save_mcp_settings(&a, r#"{"enabled":true}"#)
+        .blocking_save_mcp_settings(&a, r#"{"enabled":true}"#)
         .expect("save");
     assert_eq!(
-        storage.load_mcp_settings(&a).expect("load").as_deref(),
+        storage
+            .blocking_load_mcp_settings(&a)
+            .expect("load")
+            .as_deref(),
         Some(r#"{"enabled":true}"#)
     );
     for t in [&other_site, &other_account] {
-        assert_eq!(storage.load_mcp_settings(t).expect("load"), None, "{t:?}");
+        assert_eq!(
+            storage.blocking_load_mcp_settings(t).expect("load"),
+            None,
+            "{t:?}"
+        );
     }
 
     storage
-        .save_mcp_settings(&a, r#"{"enabled":false}"#)
+        .blocking_save_mcp_settings(&a, r#"{"enabled":false}"#)
         .expect("replace");
     assert_eq!(
-        storage.load_mcp_settings(&a).expect("load").as_deref(),
+        storage
+            .blocking_load_mcp_settings(&a)
+            .expect("load")
+            .as_deref(),
         Some(r#"{"enabled":false}"#)
     );
 }
@@ -3001,17 +3027,27 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
     let b = tenant(&storage, "acc-a", "site-2");
     for t in [&a, &b] {
         storage
-            .save_mcp_settings(t, r#"{"enabled":true}"#)
+            .blocking_save_mcp_settings(t, r#"{"enabled":true}"#)
             .expect("save");
     }
 
     // A cache purge, as when the cache policy is lowered to Disabled, is not a sign-out.
     storage.purge_tenant(&a, false).expect("purge cache");
-    assert!(storage.load_mcp_settings(&a).expect("load").is_some());
+    assert!(
+        storage
+            .blocking_load_mcp_settings(&a)
+            .expect("load")
+            .is_some()
+    );
 
     storage.purge_tenant(&a, true).expect("purge account");
-    assert_eq!(storage.load_mcp_settings(&a).expect("load"), None);
-    assert!(storage.load_mcp_settings(&b).expect("load").is_some());
+    assert_eq!(storage.blocking_load_mcp_settings(&a).expect("load"), None);
+    assert!(
+        storage
+            .blocking_load_mcp_settings(&b)
+            .expect("load")
+            .is_some()
+    );
 }
 
 #[test]
@@ -3395,7 +3431,7 @@ fn evicting_an_issue_leaves_no_trace_in_the_database_files() {
     let (storage, t, files) = file_db_with_sentinel(dir.path());
 
     let evicted = storage
-        .reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &HashSet::new())
+        .blocking_reconcile_project_membership(&t, &ProjectKey::new("ARCH"), &HashSet::new())
         .expect("reconcile");
 
     assert_eq!(evicted, 1);
@@ -3524,15 +3560,196 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     drop(storage);
 }
 
+/// Polls `evict` until it has queued its write, while a running read holds a snapshot from
+/// before it, so a scrub has to wait for that read. Once the eviction has committed, as a
+/// count read from outside the pool (`committed`) shows, `evict` is dropped without being
+/// polled again, so nothing it would do next can run. The read is then let end, and the
+/// evicted sentinel must be gone from the files all the same.
+async fn assert_an_eviction_scrubs_after_its_caller_goes<F>(
+    dir: &Path,
+    storage: SqliteStorage,
+    files: [std::path::PathBuf; 2],
+    committed: &str,
+    evict: F,
+) where
+    F: std::future::Future<Output = Result<usize, JiraError>>,
+{
+    let gate = Gate::new();
+    let read = tokio::spawn({
+        let storage = storage.clone();
+        let gate = Arc::clone(&gate);
+        async move {
+            storage
+                .read(move |conn| {
+                    count_sites(conn)?;
+                    gate.pass();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    gate.arrivals(1).await;
+
+    let mut evict = Box::pin(evict);
+    assert!(
+        poll_once(&mut evict).await.is_pending(),
+        "the eviction waits for its write"
+    );
+    let outside = Connection::open(dir.join("cache.db")).expect("outside connection");
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let count: i64 = outside
+                .query_row(committed, [], |r| r.get(0))
+                .expect("count");
+            if count == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the eviction commits");
+    drop(outside);
+    // The caller goes before the scrub has run, as the read still holds it up.
+    drop(evict);
+
+    gate.open();
+    read.await.expect("read task").expect("held read");
+    // Writes run in order, so this one runs after anything the eviction left on the writer.
+    storage.write(|_| Ok(())).await.expect("a later write");
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    assert!(!gate.gave_up());
+    drop(storage);
+}
+
+/// Once its write has committed, an async reconcile that evicted an issue scrubs even if its
+/// caller has gone, as when a sync is dropped (#16).
+#[tokio::test]
+async fn an_async_reconcile_whose_caller_goes_after_it_commits_still_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    let evict = {
+        let storage = storage.clone();
+        async move {
+            storage
+                .reconcile_project_membership(t, ProjectKey::new("ARCH"), HashSet::new())
+                .await
+        }
+    };
+    assert_an_eviction_scrubs_after_its_caller_goes(
+        dir.path(),
+        storage,
+        files,
+        "SELECT COUNT(*) = 0 FROM issues WHERE issue_id = '1'",
+        evict,
+    )
+    .await;
+}
+
+/// Once its write has committed, an async project eviction scrubs even if its caller has
+/// gone, as when a project listing is dropped (#16).
+#[tokio::test]
+async fn an_async_project_eviction_whose_caller_goes_after_it_commits_still_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    storage
+        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .expect("project");
+
+    let evict = {
+        let storage = storage.clone();
+        async move { storage.evict_projects_missing_from(t, Vec::new()).await }
+    };
+    assert_an_eviction_scrubs_after_its_caller_goes(
+        dir.path(),
+        storage,
+        files,
+        "SELECT COUNT(*) = 0 FROM projects",
+        evict,
+    )
+    .await;
+}
+
+/// Once its write has committed, an async upsert that dropped a stale key holder scrubs even
+/// if its caller has gone without being polled again, as when a sync is dropped (#16).
+#[tokio::test]
+async fn an_async_upsert_dropping_a_stale_key_holder_scrubs_after_its_caller_goes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
+    let evict = {
+        let storage = storage.clone();
+        async move {
+            storage
+                .upsert_issues(
+                    t,
+                    FULL,
+                    vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
+                )
+                .await
+                .map(|()| 1)
+        }
+    };
+    assert_an_eviction_scrubs_after_its_caller_goes(
+        dir.path(),
+        storage,
+        files,
+        "SELECT COUNT(*) FROM issues WHERE issue_id = '2'",
+        evict,
+    )
+    .await;
+}
+
+/// The async reconcile and project eviction evict and scrub as the blocking ones do.
+#[tokio::test]
+async fn async_evictions_leave_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let evicted = storage
+        .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), HashSet::new())
+        .await
+        .expect("reconcile");
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    storage
+        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .expect("project");
+    let evicted = storage
+        .evict_projects_missing_from(t, Vec::new())
+        .await
+        .expect("evict");
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+}
+
 #[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (storage, t, files) = file_db_with_sentinel(dir.path());
     storage
-        .upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
         .expect("project");
 
-    let evicted = storage.evict_projects_missing_from(&t, &[]).expect("evict");
+    let evicted = storage
+        .blocking_evict_projects_missing_from(&t, &[])
+        .expect("evict");
 
     assert_eq!(evicted, 1);
     for f in &files {
@@ -3547,7 +3764,7 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     storage
-        .upsert_projects(
+        .blocking_upsert_projects(
             &t,
             FULL,
             &[Project {
@@ -3808,18 +4025,18 @@ fn a_corrupt_checkpoint_is_not_read_as_now() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     storage
-        .upsert_sync_state(&t, &checkpoint("project:ARCH"))
+        .blocking_upsert_sync_state(&t, &checkpoint("project:ARCH"))
         .expect("checkpoint");
     storage
-        .record_reconciled_at(&t, "project:ARCH", ts("2026-03-01T00:00:00Z"))
+        .blocking_record_reconciled_at(&t, "project:ARCH", ts("2026-03-01T00:00:00Z"))
         .expect("reconciled");
     corrupt(
         &storage,
         &format!("UPDATE sync_state SET watermark = '{CORRUPT}', last_reconciled_at = '{CORRUPT}'"),
     );
 
-    assert_corrupt_timestamp_error(storage.get_sync_state(&t, "project:ARCH"));
-    assert_corrupt_timestamp_error(storage.last_reconciled_at(&t, "project:ARCH"));
+    assert_corrupt_timestamp_error(storage.blocking_get_sync_state(&t, "project:ARCH"));
+    assert_corrupt_timestamp_error(storage.blocking_last_reconciled_at(&t, "project:ARCH"));
 }
 
 #[test]
@@ -4372,18 +4589,18 @@ fn notification(key: &str, minute: u32) -> IssueNotification {
 fn notifications_are_stored_one_per_issue_newest_first() {
     let storage = SqliteStorage::open_in_memory().expect("db");
     let t = tenant(&storage, "acc-1", "site-1");
-    assert!(storage.notifications(&t).expect("none").is_empty());
+    assert!(storage.blocking_notifications(&t).expect("none").is_empty());
 
     storage
-        .upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
+        .blocking_upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
         .expect("store");
     let mut newer = notification("ARCH-1", 9);
     newer.kinds.insert(NotificationKind::StatusChanged);
     storage
-        .upsert_notifications(&t, &[newer.clone()])
+        .blocking_upsert_notifications(&t, &[newer.clone()])
         .expect("replace");
 
-    let listed = storage.notifications(&t).expect("list");
+    let listed = storage.blocking_notifications(&t).expect("list");
     let keys: Vec<&str> = listed.iter().map(|n| n.issue_key.as_str()).collect();
     assert_eq!(keys, vec!["ARCH-1", "ARCH-2"]);
     assert_eq!(listed[0], newer);
@@ -4395,15 +4612,15 @@ fn notifications_can_be_marked_read_and_unread() {
     let storage = SqliteStorage::open_in_memory().expect("db");
     let t = tenant(&storage, "acc-1", "site-1");
     storage
-        .upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
+        .blocking_upsert_notifications(&t, &[notification("ARCH-1", 1), notification("ARCH-2", 5)])
         .expect("store");
     let read_at = ts("2026-12-01T10:00:00Z");
 
     storage
-        .set_notification_read(&t, &IssueKey::new("ARCH-1"), Some(read_at))
+        .blocking_set_notification_read(&t, &IssueKey::new("ARCH-1"), Some(read_at))
         .expect("read one");
     let unread: Vec<_> = storage
-        .notifications(&t)
+        .blocking_notifications(&t)
         .expect("list")
         .into_iter()
         .filter(IssueNotification::is_unread)
@@ -4412,19 +4629,19 @@ fn notifications_can_be_marked_read_and_unread() {
     assert_eq!(unread, vec![IssueKey::new("ARCH-2")]);
 
     storage
-        .mark_all_notifications_read(&t, read_at)
+        .blocking_mark_all_notifications_read(&t, read_at)
         .expect("read all");
     assert!(
         storage
-            .notifications(&t)
+            .blocking_notifications(&t)
             .expect("list")
             .iter()
             .all(|n| n.read_at == Some(read_at))
     );
     storage
-        .set_notification_read(&t, &IssueKey::new("ARCH-2"), None)
+        .blocking_set_notification_read(&t, &IssueKey::new("ARCH-2"), None)
         .expect("unread");
-    let listed = storage.notifications(&t).expect("list");
+    let listed = storage.blocking_notifications(&t).expect("list");
     let arch_2 = listed.iter().find(|n| n.issue_key.as_str() == "ARCH-2");
     assert!(arch_2.is_some_and(IssueNotification::is_unread));
 }
@@ -4441,22 +4658,28 @@ fn notifications_and_their_checkpoint_are_kept_per_tenant_and_purged() {
         seen_through: ts("2026-12-01T09:58:00Z"),
     };
     storage
-        .upsert_notifications(&a, &[notification("ARCH-1", 1)])
+        .blocking_upsert_notifications(&a, &[notification("ARCH-1", 1)])
         .expect("store");
     storage
-        .save_notification_checkpoint(&a, &checkpoint)
+        .blocking_save_notification_checkpoint(&a, &checkpoint)
         .expect("checkpoint");
 
-    assert!(storage.notifications(&b).expect("b").is_empty());
-    assert_eq!(storage.notification_checkpoint(&b).expect("b"), None);
+    assert!(storage.blocking_notifications(&b).expect("b").is_empty());
     assert_eq!(
-        storage.notification_checkpoint(&a).expect("a"),
+        storage.blocking_notification_checkpoint(&b).expect("b"),
+        None
+    );
+    assert_eq!(
+        storage.blocking_notification_checkpoint(&a).expect("a"),
         Some(checkpoint)
     );
 
     storage.purge_tenant(&a, false).expect("purge");
-    assert!(storage.notifications(&a).expect("a").is_empty());
-    assert_eq!(storage.notification_checkpoint(&a).expect("a"), None);
+    assert!(storage.blocking_notifications(&a).expect("a").is_empty());
+    assert_eq!(
+        storage.blocking_notification_checkpoint(&a).expect("a"),
+        None
+    );
 }
 
 /// Only the newest notifications are kept, so the table cannot grow without bound.
@@ -4471,8 +4694,10 @@ fn only_the_newest_notifications_are_kept() {
             n
         })
         .collect();
-    storage.upsert_notifications(&t, &many).expect("store");
-    let kept = storage.notifications(&t).expect("list");
+    storage
+        .blocking_upsert_notifications(&t, &many)
+        .expect("store");
+    let kept = storage.blocking_notifications(&t).expect("list");
     assert_eq!(kept.len(), NOTIFICATIONS_KEPT);
     assert_eq!(
         kept.last().map(|n| n.issue_key.as_str()),
@@ -5553,7 +5778,10 @@ fn notification_reads_do_not_wait_for_the_writer() {
     let writer = storage.lock_conn().expect("hold the writer");
 
     let (notifications, checkpoint) = in_background(&storage, move |s| {
-        (s.notifications(&key), s.notification_checkpoint(&key))
+        (
+            s.blocking_notifications(&key),
+            s.blocking_notification_checkpoint(&key),
+        )
     })
     .recv_timeout(HANG_GUARD)
     .expect("notification reads finish while the writer is held");
