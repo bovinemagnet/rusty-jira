@@ -5,7 +5,7 @@
 
 ## Context
 
-[#107](https://github.com/bovinemagnet/rusty-jira/issues/107) asks for issues to be created without leaving the workspace: from a project in the sidebar, as a child of an item in Hierarchy, and with links to other issues. `JiraGateway::create_issue` already existed, but nothing in the UI called it, and Rusty Jira had no way to learn which issue types a project offers or which fields each type requires. The issue is delivered in three pull requests. This record covers the first: the create metadata, and New issue from the project sidebar. Child issues and links will be recorded here as they are added.
+[#107](https://github.com/bovinemagnet/rusty-jira/issues/107) asks for issues to be created without leaving the workspace: from a project in the sidebar, as a child of an item in Hierarchy, and with links to other issues. `JiraGateway::create_issue` already existed, but nothing in the UI called it, and Rusty Jira had no way to learn which issue types a project offers or which fields each type requires. The issue is delivered in three pull requests. This record covers the first two: the create metadata and New issue from the project sidebar, then child issues and sub-issues from Hierarchy. Links will be recorded here when they are added.
 
 Creating an issue is a write that cannot be repeated safely. A create sent twice makes two issues, so the rules for ambiguous writes in AGENTS.md and [ADR-008](ADR-008-synchronization-and-conflict-policy.md) apply.
 
@@ -19,10 +19,10 @@ Creating an issue is a write that cannot be repeated safely. A create sent twice
 - **Issue type by id.** A new issue names its type by the metadata's id, not its name, since names are not unique across a site.
 - **Checked before sending.** The service fetches the chosen type's create fields itself, and checks the request against them:
   - every required field must be filled in;
-  - `fields` may set only fields the type lists, and none of the six the request carries itself (project, type, summary, description, priority, labels);
+  - `fields` may set only fields the type lists, and none of the seven the request carries itself (project, type, parent, summary, description, priority, labels);
   - each problem is reported against its field.
 
-  A request without a type id may set no extra fields, since there is nothing to check them against. This applies the same rule to creating that [#82](https://github.com/bovinemagnet/rusty-jira/issues/82) applied to `IssuePatch::custom_fields`. As with editing, the jira-cloud adapter also refuses `fields` that would overwrite one of the six, even when it is called directly.
+  A request without a type id may set no extra fields, since there is nothing to check them against. This applies the same rule to creating that [#82](https://github.com/bovinemagnet/rusty-jira/issues/82) applied to `IssuePatch::custom_fields`. As with editing, the jira-cloud adapter also refuses `fields` that would overwrite one of the seven, even when it is called directly.
 - **Permission.** Whether the user may create issues comes from `GET /mypermissions?projectKey=…&permissions=CREATE_ISSUES`, asked when the form opens. It is not inferred from an empty type list. The answer is remembered for the session.
   - While the answer is unknown, the project menu offers New issue.
   - Once Jira has said no, the menu item is disabled and says why, and the form names the missing permission.
@@ -43,9 +43,18 @@ Creating an issue is a write that cannot be repeated safely. A create sent twice
   - A required field it cannot set (a user picker, rich text, a cascading select) is named, and the issue cannot be created there.
   - Sub-tasks are not offered at the top of a project, because they need a parent. Types are recognised by `subtask` or by hierarchy level −1, not by name.
   - Jira's field errors are shown against the fields the form shows. Errors for any other field go in the form's general message, so none is dropped.
-- **Afterwards.** The issue Jira returns is opened in a tab, rather than waiting for the list to include it. The list is reloaded if it shows the issue's project, keeping the selected issue.
-- **Keyboard.** New issue is `Ctrl/Cmd+N` and File › New issue…, and opens the form for the project on screen, or the last one shown, with focus in the summary. Neither gpui nor gpui-component moves focus with Tab, so the form has keys of its own, which work while typing: `Ctrl/Cmd+Alt+Up` and `Down` change the issue type, `Ctrl/Cmd+Alt+Left` and `Right` the priority, and `Ctrl/Cmd+Enter` creates the issue. `Esc` closes the form, keeping the draft.
-- **Demo.** The demo gateway offers its seeded types (Epic, Story, Task, Bug, Sub-task) with their hierarchy levels. A bug requires a priority, so the required-field path can be tried without Jira.
+- **Child issues.** A Hierarchy node's context menu offers a new issue under it. The menu opens by right-clicking a row of the tree or a card of the graph, or with `Shift+F10` or the Menu key on the selected node, as the issue row's menu does. Right-clicking selects the node, and closing the menu returns focus to the tree.
+  - **The item fits the node's level:** **New child issue…** under an epic (level 1 or higher), **Add sub-issue…** under a standard issue (level 0). Under a sub-task it is disabled, and says that a sub-task has none. It is also disabled offline, or once Jira has refused `CREATE_ISSUES`, saying which.
+  - **Types offered:** only those one level below the parent, by hierarchy level and never by name: standard types under an epic, sub-task types under a standard issue. A type without a level counts as -1 if it is a sub-task and 0 otherwise. A parent without a level counts as -1 for a sub-task, 1 for a type named "Epic" (as `IssueType::is_epic` already falls back on the name) and 0 otherwise.
+  - **The request** carries `parent_key`, sent as `"parent": {"key": …}` for both epic children and sub-tasks. `parent` is one of the request's own fields: `fields` may not set it, and a create screen that requires it (as sub-task screens do) is satisfied by `parent_key`. The parent is kept on the issue returned when the created issue cannot be read back.
+  - **Drafts** are kept per project and parent, under `new-issue:{project}:{parent}`, so a child's draft never shows on the project's form or another parent's, and discarding one leaves the others.
+  - **Reconciling** an ambiguous create also requires the same parent.
+  - **The demo gateway** refuses a sub-task without a parent, and a parent that is not in the project or not one level up, against the `parent` field.
+- **Afterwards.** When the issue's project is on screen as a list, the list is reloaded, keeping the selected issue, and the issue Jira returns is opened in a tab.
+  - When the project's Hierarchy is on screen, the issue is added to it at once. An issue created under a parent is selected there, with its parent expanded, and is not opened in a tab; one created at the top of the project is opened in a tab, as elsewhere. The hierarchy is then reloaded.
+  - Jira's search, which the hierarchy is loaded from, can lag behind a create. So the issue is kept in the hierarchy until a reload returns it. It is dropped once a reload includes it, after 15 minutes (it may since have been deleted), when another project's hierarchy is loaded, or when the site is left.
+- **Keyboard.** New issue is `Ctrl/Cmd+N` and File › New issue…, and opens the form for the project on screen, or the last one shown, with focus in the summary. Neither gpui nor gpui-component moves focus with Tab, so the form has keys of its own, which work while typing: `Ctrl/Cmd+Alt+Up` and `Down` change the issue type, `Ctrl/Cmd+Alt+Left` and `Right` the priority, and `Ctrl/Cmd+Enter` creates the issue. `Esc` closes the form, keeping the draft. On Hierarchy, `Shift+F10` and the Menu key open the selected node's menu, below its row (kept within the tree), or at the top of the tree when the row is not shown (its parent collapsed, say, or filtered out). Closing the menu returns focus to the tree, or to the workspace while the tree pane is collapsed.
+- **Demo.** The demo gateway offers its seeded types (Epic, Story, Task, Bug, Sub-task) with their hierarchy levels. A bug requires a priority, and a sub-task its parent, so the required-field paths can be tried without Jira.
 
 ## Sources and caveats
 
@@ -59,6 +68,8 @@ The endpoints were checked against the published REST v3 OpenAPI specification:
 - The project sidebar has no keyboard focus, so `Shift+F10` and the Menu key, which open the issue row's menu, have no project to act on. Keyboard users reach New issue with `Ctrl/Cmd+N` and the File menu instead.
 - There is no command palette yet. The File menu entry stands in for the palette entry #107 asks for.
 - Optional fields other than description, priority and labels are left to Jira's defaults.
+- #107 asks both for the new issue to be "selected in Hierarchy" and for the selection to be kept. A new child issue is selected, with its parent expanded; the epic shown in the graph is its own epic, which is the one it was created from.
+- Whether a site's create screen lists `parent` for every type that can take one was not checked against a live site. Nothing is refused when it is not listed, and Jira's answer about `parent`, if any, is shown in the form's general message.
 - The description and labels inputs, and a type's extra required choice fields, are reached with the mouse; the keys above cover the summary, type and priority, which is enough to create an issue of any type without extra required fields.
 
 ## Consequences

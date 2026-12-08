@@ -4,13 +4,16 @@
 
 use crate::transition_prompt::{PromptField, field_value, prompt_input};
 use rusty_jira_adf::AdfDocument;
-use rusty_jira_domain::{CreateIssueRequest, CreateIssueType, FieldMeta, ProjectKey};
+use rusty_jira_domain::{
+    CreateIssueRequest, CreateIssueType, FieldMeta, IssueKey, IssueType, ProjectKey,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Fields the form always shows, or shows in fields of its own, rather than as extra fields.
-const OWN_FIELDS: [&str; 6] = [
+const OWN_FIELDS: [&str; 7] = [
     "project",
     "issuetype",
+    "parent",
     "summary",
     "description",
     "priority",
@@ -90,6 +93,78 @@ pub fn top_level_types(types: &[CreateIssueType]) -> Vec<CreateIssueType> {
         .collect()
 }
 
+/// An issue's hierarchy level: its type's, or without one, -1 for a sub-task, 1 for a type
+/// named "Epic" (as [`IssueType::is_epic`] falls back on the name) and 0 for anything else.
+pub fn issue_level(issue_type: &IssueType) -> i32 {
+    match issue_type.hierarchy_level {
+        Some(level) => level,
+        None if issue_type.subtask => -1,
+        None if issue_type.is_epic() => 1,
+        None => 0,
+    }
+}
+
+/// The issue types offered for a new issue under a parent at `parent_level`: those one level
+/// down, such as standard types under an epic and sub-tasks under a standard issue. Nothing
+/// is offered under a sub-task.
+pub fn child_types(parent_level: i32, types: &[CreateIssueType]) -> Vec<CreateIssueType> {
+    if parent_level < 0 {
+        return Vec::new();
+    }
+    types
+        .iter()
+        .filter(|t| t.hierarchy_level.unwrap_or(if t.subtask { -1 } else { 0 }) == parent_level - 1)
+        .cloned()
+        .collect()
+}
+
+/// The label of a Hierarchy node's item for a new issue under it, and whether it is enabled:
+/// a child issue under an epic or higher, a sub-issue under a standard issue, and nothing
+/// under a sub-task. Offline, or once Jira has refused the permission, it is disabled too.
+pub fn child_menu_item(
+    parent_level: i32,
+    offline: bool,
+    permission: Option<bool>,
+) -> (String, bool) {
+    let label = if parent_level >= 1 {
+        "New child issue…"
+    } else {
+        "Add sub-issue…"
+    };
+    let refused = if parent_level < 0 {
+        Some("a sub-task has none")
+    } else if offline {
+        Some("offline")
+    } else if permission == Some(false) {
+        Some("no permission here")
+    } else {
+        None
+    };
+    match refused {
+        Some(why) => (format!("{label} ({why})"), false),
+        None => (label.to_owned(), true),
+    }
+}
+
+/// The issue a new one is created under, as the form shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewIssueParent {
+    pub key: IssueKey,
+    pub summary: String,
+    /// The parent's hierarchy level, which decides the types offered under it.
+    pub level: i32,
+}
+
+impl NewIssueParent {
+    pub fn of(issue: &rusty_jira_domain::Issue) -> Self {
+        Self {
+            key: issue.key.clone(),
+            summary: issue.summary.clone(),
+            level: issue_level(&issue.issue_type),
+        }
+    }
+}
+
 /// What has been entered in the form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormValues {
@@ -122,6 +197,7 @@ pub fn new_issue_request(
         project_key: project.clone(),
         issue_type_name: issue_type.name.clone(),
         issue_type_id: Some(issue_type.id.clone()),
+        parent_key: None,
         summary: values.summary.trim().to_owned(),
         description_adf: (!description.is_empty())
             .then(|| AdfDocument::from_plain_text(description).into_value()),
@@ -349,6 +425,83 @@ mod tests {
         assert_eq!(offered, ["Epic", "Story"]);
     }
 
+    /// Under a parent, only the types one level down are offered: standard types under an
+    /// epic (or any level-1 type), sub-tasks under a standard issue, and nothing under a
+    /// sub-task. Levels are used, not names.
+    #[test]
+    fn a_parent_offers_the_types_one_level_down() {
+        let types = [
+            issue_type("1", "Big feature", false, 1),
+            issue_type("2", "Story", false, 0),
+            issue_type("3", "Defect", false, 0),
+            issue_type("4", "Sub-task", true, -1),
+        ];
+        let names = |level| {
+            child_types(level, &types)
+                .into_iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(2), ["Big feature"]);
+        assert_eq!(names(1), ["Story", "Defect"]);
+        assert_eq!(names(0), ["Sub-task"]);
+        assert!(names(-1).is_empty());
+    }
+
+    /// An issue's level is its type's hierarchy level; without one, a sub-task is -1, an
+    /// "Epic" by name is 1, and anything else is 0.
+    #[test]
+    fn an_issues_level_falls_back_on_its_type() {
+        let level = |name: &str, subtask, hierarchy_level| {
+            issue_level(&IssueType {
+                id: "1".into(),
+                name: name.into(),
+                subtask,
+                hierarchy_level,
+            })
+        };
+        assert_eq!(level("Initiative", false, Some(2)), 2);
+        assert_eq!(level("Story", false, None), 0);
+        assert_eq!(level("epic", false, None), 1);
+        assert_eq!(level("Sub-task", true, None), -1);
+    }
+
+    /// A Hierarchy node's menu offers a child issue under an epic and a sub-issue under a
+    /// standard issue; a sub-task's item is disabled and says why, as are offline and a
+    /// refused permission.
+    #[test]
+    fn the_child_menu_item_fits_the_parent() {
+        assert_eq!(
+            child_menu_item(1, false, None),
+            ("New child issue…".to_owned(), true)
+        );
+        assert_eq!(
+            child_menu_item(0, false, Some(true)),
+            ("Add sub-issue…".to_owned(), true)
+        );
+        assert_eq!(
+            child_menu_item(-1, false, None),
+            ("Add sub-issue… (a sub-task has none)".to_owned(), false)
+        );
+        assert_eq!(
+            child_menu_item(1, true, None),
+            ("New child issue… (offline)".to_owned(), false)
+        );
+        assert_eq!(
+            child_menu_item(0, false, Some(false)),
+            ("Add sub-issue… (no permission here)".to_owned(), false)
+        );
+    }
+
+    /// A sub-task's screen requires its parent, which the form sets itself, so the parent
+    /// neither blocks the form nor is asked for.
+    #[test]
+    fn a_required_parent_is_set_by_the_form() {
+        let plan = plan_new_issue(&[field("parent", "Parent", true)]);
+        assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
+        assert!(plan.extra.is_empty());
+    }
+
     /// The request names the type by id, turns the description into ADF, sends labels and
     /// priority only when the type has them, and sends only the extra fields filled in.
     #[test]
@@ -425,6 +578,7 @@ mod tests {
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "Bug".into(),
             issue_type_id: Some("bug".into()),
+            parent_key: None,
             summary: "Old".into(),
             description_adf: None,
             priority_name: Some("High".into()),
