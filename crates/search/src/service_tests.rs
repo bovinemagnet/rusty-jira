@@ -96,7 +96,7 @@ fn fixture(issues: &[Issue]) -> Fixture {
 
 fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
     fx.storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &fx.tenant,
             &SyncState {
                 scope: "project:ARCH".into(),
@@ -582,7 +582,7 @@ fn freshness_follows_the_searched_project_or_the_stalest_one() {
     let max_age = i64::from(CacheConfig::default().max_age_hours);
     let synced_at = |scope: &str, at: DateTime<Utc>| {
         fx.storage
-            .upsert_sync_state(
+            .blocking_upsert_sync_state(
                 &fx.tenant,
                 &SyncState {
                     scope: scope.into(),

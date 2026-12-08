@@ -745,7 +745,7 @@ impl SqliteStorage {
     // Projects
     // -------------------------------------------------------------------------
 
-    pub fn upsert_projects(
+    pub fn blocking_upsert_projects(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -1041,7 +1041,7 @@ impl SqliteStorage {
     /// user's unsent text, and reappear if the issue returns. When anything was evicted, the
     /// removed content is then scrubbed from the database files (see
     /// [`Self::scrub_purged_content`]).
-    pub fn reconcile_project_membership(
+    pub fn blocking_reconcile_project_membership(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
@@ -1071,9 +1071,9 @@ impl SqliteStorage {
     /// issues, comments, search entries, sync record, recents and favourites go with it in
     /// one transaction, unless a listed project now holds its key, in which case they belong
     /// to that project and stay. Drafts are kept (see
-    /// [`Self::reconcile_project_membership`]). Returns the number of projects evicted; when
+    /// [`Self::blocking_reconcile_project_membership`]). Returns the number of projects evicted; when
     /// any were, the removed content is then scrubbed from the database files.
-    pub fn evict_projects_missing_from(
+    pub fn blocking_evict_projects_missing_from(
         &self,
         tenant: &TenantKey,
         listed: &[Project],
@@ -1156,7 +1156,7 @@ impl SqliteStorage {
 
     /// Records when a complete membership scan of `scope` last reconciled the cache. Only
     /// an existing sync record is updated: this never creates one.
-    pub fn record_reconciled_at(
+    pub fn blocking_record_reconciled_at(
         &self,
         tenant: &TenantKey,
         scope: &str,
@@ -1178,7 +1178,7 @@ impl SqliteStorage {
     }
 
     /// When a complete membership scan of `scope` last reconciled the cache, if ever.
-    pub fn last_reconciled_at(
+    pub fn blocking_last_reconciled_at(
         &self,
         tenant: &TenantKey,
         scope: &str,
@@ -1482,7 +1482,7 @@ impl SqliteStorage {
     // Sync State & Index Coverage
     // -------------------------------------------------------------------------
 
-    pub fn upsert_sync_state(
+    pub fn blocking_upsert_sync_state(
         &self,
         tenant: &TenantKey,
         state: &SyncState,
@@ -1515,7 +1515,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn get_sync_state(
+    pub fn blocking_get_sync_state(
         &self,
         tenant: &TenantKey,
         scope: &str,
@@ -1546,7 +1546,7 @@ impl SqliteStorage {
     /// of each project is a full scan. Used when the cache policy is raised: a scan under a
     /// lower policy did not store what the higher one keeps, and an incremental scan from its
     /// watermark would never fetch it for issues that have not changed since.
-    pub fn reset_sync_checkpoints(&self, tenant: &TenantKey) -> Result<(), JiraError> {
+    pub fn blocking_reset_sync_checkpoints(&self, tenant: &TenantKey) -> Result<(), JiraError> {
         let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE sync_state
@@ -1560,7 +1560,7 @@ impl SqliteStorage {
     }
 
     /// Counts the cached issues and comments of one project, as `(issues, comments)`.
-    pub fn project_index_counts(
+    pub fn blocking_project_index_counts(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
@@ -1762,7 +1762,7 @@ impl SqliteStorage {
 
     /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
     /// [`NOTIFICATIONS_KEPT`].
-    pub fn upsert_notifications(
+    pub fn blocking_upsert_notifications(
         &self,
         tenant: &TenantKey,
         notifications: &[IssueNotification],
@@ -1787,12 +1787,15 @@ impl SqliteStorage {
     }
 
     /// The tenant's notifications, newest change first.
-    pub fn notifications(&self, tenant: &TenantKey) -> Result<Vec<IssueNotification>, JiraError> {
+    pub fn blocking_notifications(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<Vec<IssueNotification>, JiraError> {
         self.with_reader(|conn| read_notifications(conn, tenant))
     }
 
     /// Marks the notification for `key` read at `read_at`, or unread when `None`.
-    pub fn set_notification_read(
+    pub fn blocking_set_notification_read(
         &self,
         tenant: &TenantKey,
         key: &IssueKey,
@@ -1810,7 +1813,7 @@ impl SqliteStorage {
     }
 
     /// Marks every unread notification read at `read_at`.
-    pub fn mark_all_notifications_read(
+    pub fn blocking_mark_all_notifications_read(
         &self,
         tenant: &TenantKey,
         read_at: DateTime<Utc>,
@@ -1827,7 +1830,7 @@ impl SqliteStorage {
     }
 
     /// How far the tenant's notification checks have got; `None` before the first.
-    pub fn notification_checkpoint(
+    pub fn blocking_notification_checkpoint(
         &self,
         tenant: &TenantKey,
     ) -> Result<Option<NotificationCheckpoint>, JiraError> {
@@ -1851,7 +1854,7 @@ impl SqliteStorage {
     }
 
     /// Stores how far the tenant's notification checks have got.
-    pub fn save_notification_checkpoint(
+    pub fn blocking_save_notification_checkpoint(
         &self,
         tenant: &TenantKey,
         checkpoint: &NotificationCheckpoint,
@@ -1893,7 +1896,7 @@ impl SqliteStorage {
 
     /// Stores the optional MCP settings of one tenant (account and site), as JSON that this
     /// crate does not interpret, replacing any stored before.
-    pub fn save_mcp_settings(
+    pub fn blocking_save_mcp_settings(
         &self,
         tenant: &TenantKey,
         settings_json: &str,
@@ -1917,7 +1920,10 @@ impl SqliteStorage {
     }
 
     /// The MCP settings stored for one tenant, or `None` if it has none.
-    pub fn load_mcp_settings(&self, tenant: &TenantKey) -> Result<Option<String>, JiraError> {
+    pub fn blocking_load_mcp_settings(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<Option<String>, JiraError> {
         self.with_reader(|conn| {
             conn.query_row(
                 "SELECT settings_json FROM mcp_settings WHERE account_id = ?1 AND site_id = ?2",

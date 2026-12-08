@@ -718,7 +718,7 @@ impl WorkspaceService {
         to: CachePolicy,
     ) -> Result<(), JiraError> {
         if raises_policy(from, to) {
-            self.storage.reset_sync_checkpoints(tenant)?;
+            self.storage.blocking_reset_sync_checkpoints(tenant)?;
         }
         Ok(())
     }
@@ -1852,14 +1852,14 @@ impl WorkspaceService {
         let json = serde_json::to_string(&config)
             .map_err(|e| JiraError::Storage(format!("MCP settings: {e}")))?;
         let tenant = self.active_tenant().await;
-        self.storage.save_mcp_settings(&tenant, &json)
+        self.storage.blocking_save_mcp_settings(&tenant, &json)
     }
 
     /// The active tenant's MCP settings: the defaults, with MCP disabled, until it stores its
     /// own. Settings that cannot be read are an error, never treated as enabled.
     pub async fn mcp_config(&self) -> Result<McpConfig, JiraError> {
         let tenant = self.active_tenant().await;
-        match self.storage.load_mcp_settings(&tenant)? {
+        match self.storage.blocking_load_mcp_settings(&tenant)? {
             Some(json) => serde_json::from_str(&json)
                 .map_err(|e| JiraError::Storage(format!("MCP settings: {e}"))),
             None => Ok(McpConfig::default()),
@@ -9201,7 +9201,7 @@ mod tests {
         let (svc, storage, _) = demo_service().await;
         let tenant = svc.connection_snapshot().await.site.tenant_key();
         storage
-            .save_mcp_settings(&tenant, "{\"enabled\": true, \"endpoint\":")
+            .blocking_save_mcp_settings(&tenant, "{\"enabled\": true, \"endpoint\":")
             .expect("store damaged settings");
 
         assert!(matches!(svc.mcp_config().await, Err(JiraError::Storage(_))));
@@ -9221,7 +9221,7 @@ mod tests {
             ..McpConfig::default()
         };
         storage
-            .save_mcp_settings(
+            .blocking_save_mcp_settings(
                 &tenant,
                 &serde_json::to_string(&stored).expect("settings json"),
             )
@@ -9889,7 +9889,7 @@ mod tests {
         assert!(first.activity.is_empty());
         assert!(
             storage
-                .notification_checkpoint(&tenant)
+                .blocking_notification_checkpoint(&tenant)
                 .expect("cp")
                 .is_some()
         );
@@ -10069,7 +10069,9 @@ mod tests {
         mount_live_handshake(&server).await;
         let (svc, storage, _, tenant) = connect_live(&server).await;
         svc.check_notifications().await.result.expect("baseline");
-        let before = storage.notification_checkpoint(&tenant).expect("cp");
+        let before = storage
+            .blocking_notification_checkpoint(&tenant)
+            .expect("cp");
 
         let now = Utc::now();
         mount_watch_search(&server, &["ARCH-7", "ARCH-8", "ARCH-9"], now).await;
@@ -10105,7 +10107,9 @@ mod tests {
             .collect();
         assert_eq!(keys, vec![IssueKey::new("ARCH-8")]);
         assert_eq!(
-            storage.notification_checkpoint(&tenant).expect("cp"),
+            storage
+                .blocking_notification_checkpoint(&tenant)
+                .expect("cp"),
             before
         );
     }
@@ -10123,8 +10127,18 @@ mod tests {
         svc.check_notifications().await.result.expect("check");
 
         assert_eq!(svc.notifications().await.expect("listed").len(), 1);
-        assert!(storage.notifications(&tenant).expect("stored").is_empty());
-        assert_eq!(storage.notification_checkpoint(&tenant).expect("cp"), None);
+        assert!(
+            storage
+                .blocking_notifications(&tenant)
+                .expect("stored")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .blocking_notification_checkpoint(&tenant)
+                .expect("cp"),
+            None
+        );
     }
 
     /// Checks do not run offline or in the demo workspace. The demo shows a few synthetic

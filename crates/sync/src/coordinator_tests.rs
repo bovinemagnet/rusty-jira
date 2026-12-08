@@ -406,7 +406,7 @@ impl Harness {
 
     fn state(&self) -> Option<SyncState> {
         self.storage
-            .get_sync_state(&self.tenant, "project:ARCH")
+            .blocking_get_sync_state(&self.tenant, "project:ARCH")
             .expect("state")
     }
 
@@ -439,7 +439,7 @@ impl Harness {
             last_error: None,
         };
         self.storage
-            .upsert_sync_state(&self.tenant, &state)
+            .blocking_upsert_sync_state(&self.tenant, &state)
             .expect("checkpoint");
         // A recent complete membership scan, so no reconcile is due yet.
         self.seed_reconciled_at(Utc::now());
@@ -448,13 +448,13 @@ impl Harness {
 
     fn seed_reconciled_at(&self, at: DateTime<Utc>) {
         self.storage
-            .record_reconciled_at(&self.tenant, "project:ARCH", at)
+            .blocking_record_reconciled_at(&self.tenant, "project:ARCH", at)
             .expect("reconcile time");
     }
 
     fn reconciled_at(&self) -> Option<DateTime<Utc>> {
         self.storage
-            .last_reconciled_at(&self.tenant, "project:ARCH")
+            .blocking_last_reconciled_at(&self.tenant, "project:ARCH")
             .expect("reconcile time")
     }
 
@@ -881,7 +881,7 @@ async fn truncated_sync_fetches_comments_only_for_issues_it_visited() {
     let mut prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
     prior.comments_complete = false;
     h.storage
-        .upsert_sync_state(&h.tenant, &prior)
+        .blocking_upsert_sync_state(&h.tenant, &prior)
         .expect("partial comment coverage");
     let fake = Arc::new(FakeJira::with_pages(one_issue_pages(201)));
 
@@ -1446,14 +1446,14 @@ async fn checkpoint_counts_only_the_synced_project() {
 /// Caches projects P1 to P3 and an issue, sync record, recent and favourite in P3.
 fn seed_three_projects(h: &Harness) -> Issue {
     h.storage
-        .upsert_projects(&h.tenant, FULL, &(1..=3).map(project).collect::<Vec<_>>())
+        .blocking_upsert_projects(&h.tenant, FULL, &(1..=3).map(project).collect::<Vec<_>>())
         .expect("projects");
     let mut in_p3 = issue("30", "P3-1", "project three issue");
     in_p3.project_id = ProjectId::new("p-3");
     in_p3.project_key = ProjectKey::new("P3");
     h.seed(std::slice::from_ref(&in_p3));
     h.storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &h.tenant,
             &SyncState {
                 scope: "project:P3".into(),
@@ -1498,7 +1498,7 @@ async fn complete_project_listing_evicts_projects_no_longer_listed() {
     );
     assert!(
         h.storage
-            .get_sync_state(&h.tenant, "project:P3")
+            .blocking_get_sync_state(&h.tenant, "project:P3")
             .expect("state")
             .is_none()
     );
@@ -1552,7 +1552,7 @@ async fn failed_or_partial_project_listing_evicts_nothing() {
         assert_eq!(h.cached_keys(), vec!["P3-1"], "{case}");
         assert!(
             h.storage
-                .get_sync_state(&h.tenant, "project:P3")
+                .blocking_get_sync_state(&h.tenant, "project:P3")
                 .expect("state")
                 .is_some(),
             "{case}"
@@ -1570,7 +1570,7 @@ fn deleted_on_server(h: &Harness, reconciled_at: Option<DateTime<Utc>>) -> Arc<F
     ]);
     let at = ts("2026-03-10T12:00:00Z");
     h.storage
-        .upsert_sync_state(
+        .blocking_upsert_sync_state(
             &h.tenant,
             &SyncState {
                 scope: "project:ARCH".into(),

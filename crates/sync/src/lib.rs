@@ -111,7 +111,8 @@ impl SyncCoordinator {
             start_at = start_at.saturating_add(count);
         }
 
-        self.storage.upsert_projects(tenant, policy, &all)?;
+        self.storage
+            .blocking_upsert_projects(tenant, policy, &all)?;
 
         // Absence is proof of removal only when the server marked the last page and the
         // listing holds as many projects as any total it reported. Anything less, such as
@@ -120,7 +121,9 @@ impl SyncCoordinator {
         let complete =
             reached_last_page && reported_total.is_none_or(|total| distinct == total as usize);
         if complete {
-            let evicted = self.storage.evict_projects_missing_from(tenant, &all)?;
+            let evicted = self
+                .storage
+                .blocking_evict_projects_missing_from(tenant, &all)?;
             if evicted > 0 {
                 info!(evicted, "evicted projects no longer listed by Jira");
             }
@@ -149,7 +152,7 @@ impl SyncCoordinator {
         // and no watermark is left to make a later scan under a caching policy skip issues.
         let keeps_checkpoint = policy != CachePolicy::Disabled;
         let prev_state = if keeps_checkpoint {
-            self.storage.get_sync_state(tenant, &scope)?
+            self.storage.blocking_get_sync_state(tenant, &scope)?
         } else {
             None
         };
@@ -240,7 +243,9 @@ impl SyncCoordinator {
             });
             failed_state.last_error = Some(err.actionable_message());
             if keeps_checkpoint {
-                let _ = self.storage.upsert_sync_state(tenant, &failed_state);
+                let _ = self
+                    .storage
+                    .blocking_upsert_sync_state(tenant, &failed_state);
             }
             return Err(err);
         }
@@ -253,19 +258,22 @@ impl SyncCoordinator {
             && !truncated
             && self
                 .storage
-                .last_reconciled_at(tenant, &scope)?
+                .blocking_last_reconciled_at(tenant, &scope)?
                 .is_none_or(|at| sync_started_at - at >= Duration::days(RECONCILE_INTERVAL_DAYS));
         let mut reconciled = false;
         let issues_evicted = if !use_incremental && !truncated {
             reconciled = true;
             self.storage
-                .reconcile_project_membership(tenant, project_key, &seen_ids)?
+                .blocking_reconcile_project_membership(tenant, project_key, &seen_ids)?
         } else if reconcile_due {
             match self.scan_membership(project_key, gateway, cancel).await {
                 Ok(Some(live_ids)) => {
                     reconciled = true;
-                    self.storage
-                        .reconcile_project_membership(tenant, project_key, &live_ids)?
+                    self.storage.blocking_reconcile_project_membership(
+                        tenant,
+                        project_key,
+                        &live_ids,
+                    )?
                 }
                 Ok(None) => {
                     warn!(scope = %scope, "membership scan stopped at the page cap; nothing evicted");
@@ -332,8 +340,9 @@ impl SyncCoordinator {
         let covered_every_issue = !truncated && (!use_incremental || backfill_all_cached);
         let comments_complete = run_comments_ok && (covered_every_issue || prev_comments_complete);
 
-        let (indexed_issues, indexed_comments) =
-            self.storage.project_index_counts(tenant, project_key)?;
+        let (indexed_issues, indexed_comments) = self
+            .storage
+            .blocking_project_index_counts(tenant, project_key)?;
         let completed_at = Utc::now();
         let new_state = if truncated {
             // The traversal ran oldest first, so every issue updated before the newest one it
@@ -377,10 +386,11 @@ impl SyncCoordinator {
             }
         };
         if keeps_checkpoint {
-            self.storage.upsert_sync_state(tenant, &new_state)?;
+            self.storage
+                .blocking_upsert_sync_state(tenant, &new_state)?;
             if reconciled {
                 self.storage
-                    .record_reconciled_at(tenant, &scope, sync_started_at)?;
+                    .blocking_record_reconciled_at(tenant, &scope, sync_started_at)?;
             }
         }
 

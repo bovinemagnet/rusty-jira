@@ -209,7 +209,7 @@ impl WorkspaceService {
             });
         }
         self.storage
-            .set_notification_read(&parts.tenant, key, read_at)
+            .blocking_set_notification_read(&parts.tenant, key, read_at)
     }
 
     /// Marks every notification read.
@@ -223,7 +223,8 @@ impl WorkspaceService {
                 }
             });
         }
-        self.storage.mark_all_notifications_read(&parts.tenant, now)
+        self.storage
+            .blocking_mark_all_notifications_read(&parts.tenant, now)
     }
 
     async fn notification_parts(&self) -> Parts {
@@ -243,7 +244,7 @@ impl WorkspaceService {
         if parts.in_memory {
             self.with_memory(parts, |memory| memory.notifications.clone())
         } else {
-            self.storage.notifications(&parts.tenant)
+            self.storage.blocking_notifications(&parts.tenant)
         }
     }
 
@@ -254,7 +255,7 @@ impl WorkspaceService {
         if parts.in_memory {
             self.with_memory(parts, |memory| memory.checkpoint)
         } else {
-            self.storage.notification_checkpoint(&parts.tenant)
+            self.storage.blocking_notification_checkpoint(&parts.tenant)
         }
     }
 
@@ -286,10 +287,11 @@ impl WorkspaceService {
             })?;
             return Ok(true);
         }
-        self.storage.upsert_notifications(&parts.tenant, found)?;
+        self.storage
+            .blocking_upsert_notifications(&parts.tenant, found)?;
         if let Some(checkpoint) = checkpoint {
             self.storage
-                .save_notification_checkpoint(&parts.tenant, &checkpoint)?;
+                .blocking_save_notification_checkpoint(&parts.tenant, &checkpoint)?;
         }
         Ok(true)
     }
