@@ -32,7 +32,7 @@ These rules refine "closed and joined before the drop returns" for the two cases
 
 ## Decision update: until the callers move (2026-12-08)
 
-Slice 4 adds the writer thread and the async `read` and `write` while the synchronous methods still have callers. Until slice 5 removes them:
+Slice 4 adds the writer thread and the async `read` and `write` while the synchronous methods still have callers. Until slice 5 removes them (it now has; see "the synchronous API removed" below):
 
 - **One writer connection.** The writer thread takes the existing writer connection through its mutex for each job, and the synchronous write methods keep locking it on the caller's thread. One connection still does every write, so writes never meet `SQLITE_BUSY` from each other. Async writes run in the order queued; a synchronous write can run between two of them. Routing synchronous writes through the queue would block a Tokio worker on the reply, which Tokio's blocking channel calls refuse.
 - **One pool, two ways in.** Synchronous and async reads check out the same 4 connections. Only async reads take a permit, so a synchronous read never queues behind async reads, which could deadlock a current-thread runtime. An async read that holds a permit while a synchronous read holds a connection waits for one on its blocking thread, so at most 4 such threads wait.
@@ -62,6 +62,16 @@ The start-up and sites area moved first, and set the pattern each later area of 
     - **Writes queued after a purge.** After a sign-out purge, the site's record is gone and its foreign key refuses them. After a purge that lowered the cache policy, the record stays, and a sync, list load, notification check or confirmed edit that started under the old policy still carries it. Each write that keeps to a policy therefore reads the site's stored policy in its own transaction and keeps to the lower of the two (`policy_in_force`): caching issues, replacing or caching comments, caching projects, recording a recent issue, keeping a draft, and keeping notifications, which a `Disabled` site holds in memory. This is gap-free because both lowering paths store the new policy, awaiting that write, before they queue the purge: a write queued before the policy changes is purged, and one queued after finds the new policy. Keep that order. Sync checkpoints, reconcile times, the notification checkpoint and favourites carry no issue content and are not checked; a checkpoint left under a lower policy is reset when the policy is raised again.
     - **Sign-out still fails closed.** Every step is attempted: leaving the site, the purge, the keyring purge and, for the demo, the reseed. The first failure is returned afterwards. The purge is now awaited before the keyring purge starts, so a sign-out dropped during the purge would leave the token; the UI runs it as a spawned task it never aborts, so it is not dropped there.
 
+## Decision update: the synchronous API removed (2026-12-08)
+
+Slice 5 is complete. Once purge and sign-out moved, nothing in production called a synchronous storage method, so the clean-up removed them and the transition rules above no longer apply:
+
+- **Removed.** The 45 `blocking_*` twins. `get_issue_by_id`, `search_fts` and `search_literal`, which only tests called: the app looks issues up by key and searches through `search_page`. The private `with_reader`, `lock_conn` and `read_in_transaction`, the synchronous ways to the readers and the writer. Every repository method is now async and runs one private query function through `read` or `write`, as "how callers move" set out. `open_file` and `open_in_memory` stay synchronous; the desktop opens the storage before it starts the window.
+- **The writer owns its connection.** With no synchronous writes, the mutex that "one writer connection" relied on has no other user. The writer thread owns the connection and closes it when it stops. The drop of the last handle still waits for that, so the connection closes before the readers and the instance lock, as before. Every write now goes through the queue, so writes run in the order queued, and none runs between two others.
+- **One pool, one way in.** Every read takes a permit before a connection. There are as many permits as connections, and a permit goes back only after its connection, so a read waits for a connection only while a scrub drains the pool. The pool's `Mutex` and `Condvar` checkout stays for that wait (`hold_all`, see "Purge scrub").
+- **Tests.** Tests call the async methods. A test that needs the writer connection for set-up the repository methods don't offer, such as dropping a column, damaging a row, setting a pragma or running the FTS integrity check, queues a write job; storage's tests do it through `on_writer`. A test that holds a read, or runs work while its own thread waits, runs that work on a runtime of its own on another thread. The test of synchronous and async reads sharing the pool went with the synchronous path. The tests that compared async methods with their twins keep their other assertions.
+- **#90's tests remain.** A slow read does not block another (`a_slow_read_does_not_block_a_concurrent_read`). Writes are serialised without `SQLITE_BUSY` (`writes_queued_together_run_in_order_each_in_one_transaction_without_busy_errors`). Storage and keyring calls leave a current-thread runtime free to run other tasks. Issue and FTS updates commit together, and a purge removes both.
+
 ## Migration plan
 
 Each slice is test-first and small enough for one pull request.
@@ -71,6 +81,8 @@ Each slice is test-first and small enough for one pull request.
 3. **Read pool.** Move read-only methods to pooled readers, still synchronous, and add read transactions where a read runs several statements.
 4. **Writer thread and async entry points.** Add the writer thread, the async `read` and `write`, and interrupt-on-drop.
 5. **Callers.** Move callers to the async entry points one area at a time: start-up and sites, projects and lists, issue detail and comments, search, sync, purge and sign-out. Then remove the synchronous public methods.
+
+All five slices are done (see "the synchronous API removed").
 
 ## Consequences
 
