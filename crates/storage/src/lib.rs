@@ -788,7 +788,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn set_project_favourite(
+    pub fn blocking_set_project_favourite(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
@@ -808,7 +808,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn list_projects(&self, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
+    pub fn blocking_list_projects(&self, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
         self.with_reader(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -844,7 +844,7 @@ impl SqliteStorage {
     // Issues + Transactional FTS5 Indexing
     // -------------------------------------------------------------------------
 
-    pub fn upsert_issues(
+    pub fn blocking_upsert_issues(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -901,7 +901,7 @@ impl SqliteStorage {
     /// The cached issues among `keys`, matched without regard to case as
     /// [`Self::get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
     /// the issues are in no particular order.
-    pub fn get_issues_by_keys(
+    pub fn blocking_get_issues_by_keys(
         &self,
         tenant: &TenantKey,
         keys: &[IssueKey],
@@ -971,7 +971,7 @@ impl SqliteStorage {
         })
     }
 
-    pub fn list_issues(
+    pub fn blocking_list_issues(
         &self,
         tenant: &TenantKey,
         project_key: Option<&ProjectKey>,
@@ -1029,7 +1029,7 @@ impl SqliteStorage {
     /// (`ARCH-99` before `ARCH-100`), and date sorts break ties by key ascending, as the online
     /// `ORDER BY …, key ASC` does. The cache holds no Jira rank for priority or status, so those
     /// sorts are refused with [`JiraError::Offline`] rather than replaced by another order.
-    pub fn query_cached_issues(
+    pub fn blocking_query_cached_issues(
         &self,
         tenant: &TenantKey,
         query: &CachedIssueQuery,
@@ -1966,7 +1966,11 @@ impl SqliteStorage {
     // Saved Views, Drafts, Favourites, Recents, Preferences
     // -------------------------------------------------------------------------
 
-    pub fn save_view(&self, tenant: &TenantKey, view: &SavedView) -> Result<(), JiraError> {
+    pub fn blocking_save_view(
+        &self,
+        tenant: &TenantKey,
+        view: &SavedView,
+    ) -> Result<(), JiraError> {
         let conn = self.lock_conn()?;
         let cols =
             serde_json::to_string(&view.columns).map_err(|e| JiraError::Storage(e.to_string()))?;
@@ -1996,7 +2000,10 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn list_saved_views(&self, tenant: &TenantKey) -> Result<Vec<SavedView>, JiraError> {
+    pub fn blocking_list_saved_views(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<Vec<SavedView>, JiraError> {
         self.with_reader(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -2050,7 +2057,11 @@ impl SqliteStorage {
         })
     }
 
-    pub fn delete_saved_view(&self, tenant: &TenantKey, id: &SavedViewId) -> Result<(), JiraError> {
+    pub fn blocking_delete_saved_view(
+        &self,
+        tenant: &TenantKey,
+        id: &SavedViewId,
+    ) -> Result<(), JiraError> {
         let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM saved_views WHERE account_id = ?1 AND site_id = ?2 AND view_id = ?3",
@@ -2345,7 +2356,7 @@ impl SqliteStorage {
         })
     }
 
-    pub fn record_recent_issue(
+    pub fn blocking_record_recent_issue(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -2377,7 +2388,7 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn list_recent_issues(
+    pub fn blocking_list_recent_issues(
         &self,
         tenant: &TenantKey,
         limit: usize,
@@ -2413,7 +2424,7 @@ impl SqliteStorage {
         })
     }
 
-    pub fn toggle_favourite_issue(
+    pub fn blocking_toggle_favourite_issue(
         &self,
         tenant: &TenantKey,
         key: &IssueKey,
@@ -2450,7 +2461,10 @@ impl SqliteStorage {
         }
     }
 
-    pub fn list_favourite_issues(&self, tenant: &TenantKey) -> Result<Vec<IssueKey>, JiraError> {
+    pub fn blocking_list_favourite_issues(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<Vec<IssueKey>, JiraError> {
         self.with_reader(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -3941,10 +3955,10 @@ mod tests {
             .map(|n| sample_issue("site-1", &format!("{n}"), &format!("ARCH-{n}"), "s", "d"))
             .collect();
         storage
-            .upsert_issues(&mine.tenant_key(), CachePolicy::MetadataOnly, &issues)
+            .blocking_upsert_issues(&mine.tenant_key(), CachePolicy::MetadataOnly, &issues)
             .expect("cache mine");
         storage
-            .upsert_issues(
+            .blocking_upsert_issues(
                 &other.tenant_key(),
                 CachePolicy::MetadataOnly,
                 &[sample_issue("site-1", "9", "ARCH-9", "s", "d")],
@@ -3958,7 +3972,7 @@ mod tests {
             IssueKey::new("ARCH-404"),
         ];
         let mut found: Vec<String> = storage
-            .get_issues_by_keys(&mine.tenant_key(), &wanted)
+            .blocking_get_issues_by_keys(&mine.tenant_key(), &wanted)
             .expect("read")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -3967,7 +3981,7 @@ mod tests {
         assert_eq!(found, vec!["ARCH-1", "ARCH-3"]);
         assert!(
             storage
-                .get_issues_by_keys(&mine.tenant_key(), &[])
+                .blocking_get_issues_by_keys(&mine.tenant_key(), &[])
                 .expect("no keys")
                 .is_empty()
         );
@@ -4000,14 +4014,14 @@ mod tests {
         );
 
         storage
-            .upsert_issues(
+            .blocking_upsert_issues(
                 &t1,
                 CachePolicy::FullSelectedProjects,
                 std::slice::from_ref(&issue1),
             )
             .expect("upsert t1");
         storage
-            .upsert_issues(&t2, CachePolicy::FullSelectedProjects, &[issue2])
+            .blocking_upsert_issues(&t2, CachePolicy::FullSelectedProjects, &[issue2])
             .expect("upsert t2");
 
         // Add comment and verify FTS finds it
@@ -4068,13 +4082,13 @@ mod tests {
         storage.purge_tenant(&t1, false).expect("purge t1");
         assert!(
             storage
-                .list_issues(&t1, None, None, 10, 0)
+                .blocking_list_issues(&t1, None, None, 10, 0)
                 .expect("list t1")
                 .is_empty()
         );
         assert_eq!(
             storage
-                .list_issues(&t2, None, None, 10, 0)
+                .blocking_list_issues(&t2, None, None, 10, 0)
                 .expect("list t2")
                 .len(),
             1
@@ -4090,11 +4104,11 @@ mod tests {
 
         let issue = sample_issue("site-1", "101", "ARCH-1", "Secret", "Body");
         storage
-            .upsert_issues(&t1, CachePolicy::Disabled, &[issue])
+            .blocking_upsert_issues(&t1, CachePolicy::Disabled, &[issue])
             .expect("no-op");
         assert!(
             storage
-                .list_issues(&t1, None, None, 10, 0)
+                .blocking_list_issues(&t1, None, None, 10, 0)
                 .expect("empty")
                 .is_empty()
         );

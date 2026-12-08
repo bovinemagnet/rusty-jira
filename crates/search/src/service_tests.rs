@@ -85,7 +85,7 @@ fn fixture(issues: &[Issue]) -> Fixture {
     storage.blocking_upsert_account_site(&site).expect("site");
     let tenant = site.tenant_key();
     storage
-        .upsert_issues(&tenant, CachePolicy::FullSelectedProjects, issues)
+        .blocking_upsert_issues(&tenant, CachePolicy::FullSelectedProjects, issues)
         .expect("upsert");
     Fixture {
         service: SearchService::new(storage.clone()),

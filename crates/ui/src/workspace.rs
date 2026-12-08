@@ -16257,7 +16257,7 @@ mod tests {
         );
         assert!(
             demo.storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty()
         );
@@ -16323,7 +16323,7 @@ mod tests {
         assert!(
             !demo
                 .storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty(),
             "connecting caches the site's projects"
@@ -16339,7 +16339,7 @@ mod tests {
         assert!(
             !demo
                 .storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty(),
             "Cancel keeps the cache"
@@ -16357,7 +16357,7 @@ mod tests {
         assert!(!token_kept(&credentials), "confirming deletes the token");
         assert!(
             demo.storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty(),
             "confirming purges the cache"

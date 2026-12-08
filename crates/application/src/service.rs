@@ -297,7 +297,7 @@ impl WorkspaceService {
                 )
                 .await;
         }
-        if self.storage.list_saved_views(&tenant)?.is_empty() {
+        if self.storage.blocking_list_saved_views(&tenant)?.is_empty() {
             let defaults = [
                 (
                     "view-open-arch",
@@ -319,7 +319,7 @@ impl WorkspaceService {
                 ),
             ];
             for (id, name, jql, pk) in defaults {
-                let _ = self.storage.save_view(
+                let _ = self.storage.blocking_save_view(
                     &tenant,
                     &SavedView {
                         id: SavedViewId::new(id),
@@ -786,7 +786,10 @@ impl WorkspaceService {
                     operation: "list projects (offline reads disabled by policy)".into(),
                 });
             }
-            return Ok((self.storage.list_projects(&tenant)?, DataSource::LocalCache));
+            return Ok((
+                self.storage.blocking_list_projects(&tenant)?,
+                DataSource::LocalCache,
+            ));
         }
 
         let cancel = CancellationToken::new();
@@ -799,13 +802,13 @@ impl WorkspaceService {
             Ok(live) if policy == CachePolicy::Disabled => Ok((live, self.live_source().await)),
             // Stored projects carry the user's favourites and their order.
             Ok(_) => Ok((
-                self.storage.list_projects(&tenant)?,
+                self.storage.blocking_list_projects(&tenant)?,
                 self.live_source().await,
             )),
             Err(e) if is_rejected_access(&e) => Err(e),
             Err(e) => {
                 if cached_reads_allowed(policy, allow_offline, true) {
-                    let cached = self.storage.list_projects(&tenant)?;
+                    let cached = self.storage.blocking_list_projects(&tenant)?;
                     if !cached.is_empty() {
                         warn!(error = %e, "project list unavailable; showing the cached list");
                         return Ok((cached, DataSource::LocalCache));
@@ -823,7 +826,7 @@ impl WorkspaceService {
     ) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
         self.storage
-            .set_project_favourite(&tenant, project_key, favourite)
+            .blocking_set_project_favourite(&tenant, project_key, favourite)
     }
 
     pub async fn load_project_issues(
@@ -964,7 +967,9 @@ impl WorkspaceService {
             query.max_results = PROJECT_SNAPSHOT_PAGE_SIZE;
             query.next_page_token = next_page_token.take();
             let page = gateway.search(query).await?;
-            let _ = self.storage.upsert_issues(tenant, policy, &page.issues);
+            let _ = self
+                .storage
+                .blocking_upsert_issues(tenant, policy, &page.issues);
             issues.extend(page.issues);
             if page.is_last || page.next_page_token.is_none() {
                 return Ok(ProjectIssueSnapshot {
@@ -999,9 +1004,9 @@ impl WorkspaceService {
         }
         // One row past the bound tells whether the cache holds more than is shown.
         let limit = MAX_PROJECT_SNAPSHOT_PAGES * PROJECT_SNAPSHOT_PAGE_SIZE as usize;
-        let mut cached = self
-            .storage
-            .list_issues(tenant, Some(project_key), None, limit + 1, 0)?;
+        let mut cached =
+            self.storage
+                .blocking_list_issues(tenant, Some(project_key), None, limit + 1, 0)?;
         let complete = cached.len() <= limit;
         cached.truncate(limit);
         match cached_as_of(&cached) {
@@ -1090,9 +1095,12 @@ impl WorkspaceService {
             };
             let query = cached_query(&me)?;
             // One row past the page tells whether more cached issues match.
-            let mut cached =
-                self.storage
-                    .query_cached_issues(&tenant, &query, CACHE_PAGE_SIZE + 1, offset)?;
+            let mut cached = self.storage.blocking_query_cached_issues(
+                &tenant,
+                &query,
+                CACHE_PAGE_SIZE + 1,
+                offset,
+            )?;
             let is_last = cached.len() <= CACHE_PAGE_SIZE;
             cached.truncate(CACHE_PAGE_SIZE);
             let next_offset = offset + cached.len();
@@ -1119,7 +1127,8 @@ impl WorkspaceService {
         let mut query = IssueQuery::for_jql(jql);
         query.next_page_token = next_page_token;
         let page = gateway.search(query).await?;
-        self.storage.upsert_issues(&tenant, policy, &page.issues)?;
+        self.storage
+            .blocking_upsert_issues(&tenant, policy, &page.issues)?;
         Ok(page)
     }
 
@@ -1168,8 +1177,9 @@ impl WorkspaceService {
 
         let issue = gateway.issue(key.as_str()).await?;
         self.storage
-            .upsert_issues(&tenant, policy, std::slice::from_ref(&issue))?;
-        self.storage.record_recent_issue(&tenant, policy, &issue)?;
+            .blocking_upsert_issues(&tenant, policy, std::slice::from_ref(&issue))?;
+        self.storage
+            .blocking_record_recent_issue(&tenant, policy, &issue)?;
 
         // Fetch comments, transitions and history concurrently. Assignees are not read here:
         // the assignee picker searches for them with what is typed
@@ -1393,7 +1403,7 @@ impl WorkspaceService {
     fn cache_confirmed_issue(&self, tenant: &TenantKey, policy: CachePolicy, issue: &Issue) {
         if self
             .storage
-            .upsert_issues(tenant, policy, std::slice::from_ref(issue))
+            .blocking_upsert_issues(tenant, policy, std::slice::from_ref(issue))
             .is_err()
         {
             warn!(issue_key = %issue.key, "could not cache issue after a confirmed write");
@@ -1636,7 +1646,7 @@ impl WorkspaceService {
 
     pub async fn list_saved_views(&self) -> Result<Vec<SavedView>, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.list_saved_views(&tenant)
+        self.storage.blocking_list_saved_views(&tenant)
     }
 
     pub async fn save_view(
@@ -1662,13 +1672,13 @@ impl WorkspaceService {
             group_by: None,
             created_at: Utc::now(),
         };
-        self.storage.save_view(&tenant, &view)?;
+        self.storage.blocking_save_view(&tenant, &view)?;
         Ok(view)
     }
 
     pub async fn delete_saved_view(&self, id: &SavedViewId) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.delete_saved_view(&tenant, id)
+        self.storage.blocking_delete_saved_view(&tenant, id)
     }
 
     pub async fn list_recent_issues(&self, limit: usize) -> Result<Vec<RecentIssue>, JiraError> {
@@ -1679,17 +1689,17 @@ impl WorkspaceService {
                 operation: "list recent issues (offline reads disabled by policy)".into(),
             });
         }
-        self.storage.list_recent_issues(&tenant, limit)
+        self.storage.blocking_list_recent_issues(&tenant, limit)
     }
 
     pub async fn toggle_favourite_issue(&self, key: &IssueKey) -> Result<bool, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.toggle_favourite_issue(&tenant, key)
+        self.storage.blocking_toggle_favourite_issue(&tenant, key)
     }
 
     pub async fn list_favourite_issues(&self) -> Result<Vec<IssueKey>, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.list_favourite_issues(&tenant)
+        self.storage.blocking_list_favourite_issues(&tenant)
     }
 
     /// The issues with `keys`, in that order, for the Recent and Favourites lists: at most the
@@ -1718,7 +1728,7 @@ impl WorkspaceService {
             HashMap::new()
         } else {
             self.storage
-                .get_issues_by_keys(&tenant, keys)?
+                .blocking_get_issues_by_keys(&tenant, keys)?
                 .into_iter()
                 .map(|issue| (wanted(&issue.key), issue))
                 .collect()
@@ -1746,7 +1756,8 @@ impl WorkspaceService {
                         .into_iter()
                         .filter(|issue| asked.contains(&wanted(&issue.key)))
                         .collect();
-                    self.storage.upsert_issues(&tenant, policy, &issues)?;
+                    self.storage
+                        .blocking_upsert_issues(&tenant, policy, &issues)?;
                     fetched = issues.len();
                     found.extend(issues.into_iter().map(|issue| (wanted(&issue.key), issue)));
                 }
@@ -3811,7 +3822,12 @@ mod tests {
                 .expect("lookup")
                 .is_none()
         );
-        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
+        assert!(
+            storage
+                .blocking_list_projects(&tenant)
+                .expect("projects")
+                .is_empty()
+        );
         assert!(
             storage
                 .blocking_list_account_sites()
@@ -3894,7 +3910,12 @@ mod tests {
                 .is_none(),
             "the cached issue is purged"
         );
-        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
+        assert!(
+            storage
+                .blocking_list_projects(&tenant)
+                .expect("projects")
+                .is_empty()
+        );
         assert!(
             storage
                 .list_drafts_for_issue(&tenant, &issue.id)
@@ -3946,10 +3967,15 @@ mod tests {
                 .is_none(),
             "the late read cached the purged site's issue"
         );
-        assert!(storage.list_projects(&tenant).expect("projects").is_empty());
         assert!(
             storage
-                .list_recent_issues(&tenant, 10)
+                .blocking_list_projects(&tenant)
+                .expect("projects")
+                .is_empty()
+        );
+        assert!(
+            storage
+                .blocking_list_recent_issues(&tenant, 10)
                 .expect("recent")
                 .is_empty()
         );
@@ -4597,10 +4623,10 @@ mod tests {
             issue.id = IssueId::new(format!("{}", 70_000 + n));
             issue.summary = format!("Cached {key}");
             storage
-                .upsert_issues(tenant, policy, std::slice::from_ref(&issue))
+                .blocking_upsert_issues(tenant, policy, std::slice::from_ref(&issue))
                 .expect("cache the issue");
             storage
-                .record_recent_issue(tenant, policy, &issue)
+                .blocking_record_recent_issue(tenant, policy, &issue)
                 .expect("record the view");
         }
     }
@@ -5238,7 +5264,10 @@ mod tests {
             mount_live_handshake(&server).await;
             let (svc, storage, _, tenant) = connect_live(&server).await;
             assert!(
-                !storage.list_projects(&tenant).expect("projects").is_empty(),
+                !storage
+                    .blocking_list_projects(&tenant)
+                    .expect("projects")
+                    .is_empty(),
                 "connecting cached the project list"
             );
             override_project_listing(&server, ResponseTemplate::new(status)).await;
@@ -5283,7 +5312,10 @@ mod tests {
             vec!["ARCH"]
         );
         assert!(
-            storage.list_projects(&tenant).expect("stored").is_empty(),
+            storage
+                .blocking_list_projects(&tenant)
+                .expect("stored")
+                .is_empty(),
             "Disabled stores nothing"
         );
     }
@@ -5488,7 +5520,7 @@ mod tests {
             })
             .collect();
         storage
-            .upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .blocking_upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
             .expect("cache");
         svc.set_offline(true).await;
         let big = ProjectKey::new("BIG");
@@ -5525,7 +5557,7 @@ mod tests {
             issue
         });
         storage
-            .upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .blocking_upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
             .expect("cache");
         svc.set_offline(true).await;
 
@@ -5561,7 +5593,7 @@ mod tests {
     /// description and comment search entries).
     fn cached_content(storage: &SqliteStorage, tenant: &TenantKey) -> (usize, usize, usize, usize) {
         let issues = storage
-            .list_issues(tenant, None, None, 10_000, 0)
+            .blocking_list_issues(tenant, None, None, 10_000, 0)
             .expect("issues");
         let comments: usize = issues
             .iter()
@@ -5622,7 +5654,7 @@ mod tests {
         assert!(!comments.is_empty(), "demo issue has comments");
         let full = CachePolicy::FullSelectedProjects;
         storage
-            .upsert_issues(&demo, full, std::slice::from_ref(&issue))
+            .blocking_upsert_issues(&demo, full, std::slice::from_ref(&issue))
             .expect("demo custom field");
 
         let other = live_site_record("https://other.example.net");
@@ -5631,7 +5663,7 @@ mod tests {
             .expect("other site");
         let other = other.tenant_key();
         storage
-            .upsert_issues(&other, full, std::slice::from_ref(&issue))
+            .blocking_upsert_issues(&other, full, std::slice::from_ref(&issue))
             .expect("other issue");
         storage
             .replace_issue_comments(
@@ -5655,7 +5687,7 @@ mod tests {
         assert!(before.0 > 0 && before.1 > 0 && before.2 > 0 && before.3 > 0);
         let other_before = cached_content(&storage, &other);
         let issues_before = all_cached(&svc).await;
-        let projects_before = storage.list_projects(&demo).expect("projects");
+        let projects_before = storage.blocking_list_projects(&demo).expect("projects");
 
         svc.update_cache_config(CacheConfig {
             policy: CachePolicy::MetadataOnly,
@@ -5684,7 +5716,7 @@ mod tests {
         assert_eq!(kept.assignee, was.assignee);
         assert_eq!(kept.comment_count, was.comment_count);
         assert_eq!(
-            storage.list_projects(&demo).expect("projects"),
+            storage.blocking_list_projects(&demo).expect("projects"),
             projects_before
         );
         // Summaries stay searchable.
@@ -5724,12 +5756,15 @@ mod tests {
         .await
         .expect("downgrade");
         let metadata = all_cached(&svc).await;
-        let projects = storage.list_projects(&demo).expect("projects");
+        let projects = storage.blocking_list_projects(&demo).expect("projects");
         svc.update_cache_config(full_content_config())
             .await
             .expect("upgrade");
         assert_eq!(all_cached(&svc).await, metadata);
-        assert_eq!(storage.list_projects(&demo).expect("projects"), projects);
+        assert_eq!(
+            storage.blocking_list_projects(&demo).expect("projects"),
+            projects
+        );
     }
 
     #[tokio::test]
@@ -5749,7 +5784,7 @@ mod tests {
             .custom_fields
             .insert("customfield_10050".into(), json!(3));
         storage
-            .upsert_issues(
+            .blocking_upsert_issues(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 std::slice::from_ref(&with_content),
@@ -5817,7 +5852,9 @@ mod tests {
         );
         reconnect().await.expect("reconnect again");
         assert_eq!(
-            storage.list_favourite_issues(&tenant).expect("favourites"),
+            storage
+                .blocking_list_favourite_issues(&tenant)
+                .expect("favourites"),
             vec![IssueKey::new(LIVE_KEY)],
             "an unchanged policy must not purge on reconnect"
         );
@@ -5891,7 +5928,7 @@ mod tests {
             .expect("cached live issue");
         with_content.description_adf = Some(AdfDocument::from_plain_text("live body").into_value());
         storage
-            .upsert_issues(
+            .blocking_upsert_issues(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 std::slice::from_ref(&with_content),
@@ -5934,7 +5971,7 @@ mod tests {
         assert_eq!(cached_content(&storage, &demo_tenant()), (0, 0, 0, 0));
         assert!(
             !storage
-                .list_issues(&demo_tenant(), None, None, 10_000, 0)
+                .blocking_list_issues(&demo_tenant(), None, None, 10_000, 0)
                 .expect("issues")
                 .is_empty(),
             "issue metadata is still cached"
@@ -6033,7 +6070,7 @@ mod tests {
 
     fn cached_project_keys(storage: &SqliteStorage, tenant: &TenantKey) -> Vec<String> {
         let mut keys: Vec<String> = storage
-            .list_projects(tenant)
+            .blocking_list_projects(tenant)
             .expect("projects")
             .into_iter()
             .map(|p| p.key.as_str().to_owned())
@@ -6128,7 +6165,7 @@ mod tests {
     async fn all_cached(svc: &WorkspaceService) -> Vec<Issue> {
         let tenant = svc.active_tenant().await;
         svc.storage
-            .list_issues(&tenant, None, None, 10_000, 0)
+            .blocking_list_issues(&tenant, None, None, 10_000, 0)
             .expect("cached issues")
     }
 
@@ -6178,7 +6215,7 @@ mod tests {
             category: StatusCategory::Done,
         };
         storage
-            .upsert_issues(
+            .blocking_upsert_issues(
                 &snap.site.tenant_key(),
                 snap.site.cache_config.policy,
                 &[resolved_mine],
@@ -6275,7 +6312,7 @@ mod tests {
             })
             .collect();
         storage
-            .upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
+            .blocking_upsert_issues(&tenant, CachePolicy::MetadataOnly, &cached)
             .expect("cache");
     }
 
@@ -7600,14 +7637,14 @@ mod tests {
     fn demo_content(storage: &SqliteStorage) -> DemoContent {
         let tenant = demo_tenant();
         let mut projects: Vec<_> = storage
-            .list_projects(&tenant)
+            .blocking_list_projects(&tenant)
             .expect("projects")
             .into_iter()
             .map(|p| (p.key.as_str().to_owned(), p.name))
             .collect();
         projects.sort();
         let mut issue_rows = storage
-            .list_issues(&tenant, None, None, 10_000, 0)
+            .blocking_list_issues(&tenant, None, None, 10_000, 0)
             .expect("issues");
         issue_rows.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         let mut comments = Vec::new();
@@ -7626,7 +7663,7 @@ mod tests {
             .map(|i| (i.key.as_str().to_owned(), i.summary, i.status.name))
             .collect();
         let mut saved_views: Vec<_> = storage
-            .list_saved_views(&tenant)
+            .blocking_list_saved_views(&tenant)
             .expect("views")
             .into_iter()
             .map(|v| (v.id.as_str().to_owned(), v.name, v.jql))
@@ -7663,14 +7700,14 @@ mod tests {
     fn demo_user_state(storage: &SqliteStorage) -> DemoUserState {
         let tenant = demo_tenant();
         let mut saved_view_names: Vec<_> = storage
-            .list_saved_views(&tenant)
+            .blocking_list_saved_views(&tenant)
             .expect("views")
             .into_iter()
             .map(|v| v.name)
             .collect();
         saved_view_names.sort();
         let favourite_projects = storage
-            .list_projects(&tenant)
+            .blocking_list_projects(&tenant)
             .expect("projects")
             .into_iter()
             .filter(|p| p.is_favourite)
@@ -7696,9 +7733,11 @@ mod tests {
         DemoUserState {
             saved_view_names,
             favourite_projects,
-            favourite_issues: storage.list_favourite_issues(&tenant).expect("favs"),
+            favourite_issues: storage
+                .blocking_list_favourite_issues(&tenant)
+                .expect("favs"),
             recent_issues: storage
-                .list_recent_issues(&tenant, 50)
+                .blocking_list_recent_issues(&tenant, 50)
                 .expect("recents")
                 .into_iter()
                 .map(|r| r.issue_key)

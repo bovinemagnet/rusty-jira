@@ -93,7 +93,7 @@ const FULL: CachePolicy = CachePolicy::FullSelectedProjects;
 
 fn upsert(storage: &SqliteStorage, t: &TenantKey, issues: &[Issue]) {
     storage
-        .upsert_issues(t, FULL, issues)
+        .blocking_upsert_issues(t, FULL, issues)
         .expect("upsert issues");
 }
 
@@ -249,7 +249,7 @@ fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
 fn issues_require_a_registered_tenant() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let unregistered = TenantKey::new("ghost", "nowhere");
-    let result = storage.upsert_issues(
+    let result = storage.blocking_upsert_issues(
         &unregistered,
         FULL,
         &[issue("1", "ARCH-1", "ARCH", "Orphan", None)],
@@ -257,7 +257,7 @@ fn issues_require_a_registered_tenant() {
     assert!(matches!(result, Err(JiraError::Storage(_))));
     assert!(
         storage
-            .list_issues(&unregistered, None, None, 10, 0)
+            .blocking_list_issues(&unregistered, None, None, 10, 0)
             .expect("list")
             .is_empty()
     );
@@ -330,7 +330,7 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
         )
         .expect("sync state");
     storage
-        .save_view(
+        .blocking_save_view(
             &t,
             &SavedView {
                 id: SavedViewId::new("v-1"),
@@ -364,10 +364,12 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
     storage
         .blocking_save_preferences(&t, &prefs)
         .expect("prefs");
-    storage.record_recent_issue(&t, FULL, &i).expect("recent");
+    storage
+        .blocking_record_recent_issue(&t, FULL, &i)
+        .expect("recent");
     assert!(
         storage
-            .toggle_favourite_issue(&t, &i.key)
+            .blocking_toggle_favourite_issue(&t, &i.key)
             .expect("favourite")
     );
     Seeded { tenant: t, word }
@@ -390,7 +392,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
         .expect("present");
     assert_eq!(by_id.summary, summary);
     let listed = storage
-        .list_issues(
+        .blocking_list_issues(
             t,
             Some(&ProjectKey::new("ARCH")),
             Some(&UserAccountId::new("u-shared")),
@@ -404,7 +406,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     assert_eq!(quick.len(), 1);
     assert_eq!(quick[0].summary, summary);
 
-    let projects = storage.list_projects(t).expect("projects");
+    let projects = storage.blocking_list_projects(t).expect("projects");
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].name, format!("{} project", s.word));
 
@@ -421,7 +423,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     assert_eq!(coverage.indexed_issues, 1);
     assert_eq!(coverage.indexed_comments, 1);
 
-    let views = storage.list_saved_views(t).expect("views");
+    let views = storage.blocking_list_saved_views(t).expect("views");
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].name, format!("{} view", s.word));
     let drafts = storage.list_drafts_for_issue(t, &id).expect("drafts");
@@ -429,8 +431,17 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     assert!(drafts[0].payload_json.contains(s.word));
     let prefs = storage.blocking_load_preferences(t).expect("prefs");
     assert_eq!(prefs.selected_project_key, Some(ProjectKey::new(s.word)));
-    assert_eq!(storage.list_recent_issues(t, 10).expect("recent").len(), 1);
-    assert_eq!(storage.list_favourite_issues(t).expect("favs"), vec![key]);
+    assert_eq!(
+        storage
+            .blocking_list_recent_issues(t, 10)
+            .expect("recent")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage.blocking_list_favourite_issues(t).expect("favs"),
+        vec![key]
+    );
 
     assert_eq!(
         hit_keys(storage, t, &format!("\"{}\"", s.word)),
@@ -481,10 +492,10 @@ fn every_repository_is_partitioned_by_account_and_site() {
         .expect("reconcile");
     assert_eq!(evicted, 1);
     storage
-        .set_project_favourite(&a1.tenant, &ProjectKey::new("ARCH"), true)
+        .blocking_set_project_favourite(&a1.tenant, &ProjectKey::new("ARCH"), true)
         .expect("favourite project");
     storage
-        .delete_saved_view(&a1.tenant, &SavedViewId::new("v-1"))
+        .blocking_delete_saved_view(&a1.tenant, &SavedViewId::new("v-1"))
         .expect("delete view");
     storage
         .delete_draft(&a1.tenant, &DraftId::new("d-1"))
@@ -492,19 +503,19 @@ fn every_repository_is_partitioned_by_account_and_site() {
     // The eviction took the issue's favourite with it, so toggling adds it back.
     assert!(
         storage
-            .list_favourite_issues(&a1.tenant)
+            .blocking_list_favourite_issues(&a1.tenant)
             .expect("favourites")
             .is_empty()
     );
     assert!(
         storage
-            .toggle_favourite_issue(&a1.tenant, &IssueKey::new("ARCH-1"))
+            .blocking_toggle_favourite_issue(&a1.tenant, &IssueKey::new("ARCH-1"))
             .expect("favourite again")
     );
 
     assert_sees_only_own_data(&storage, &a2, &["alpha", "charlie"]);
     assert_sees_only_own_data(&storage, &b1, &["alpha", "bravo"]);
-    assert!(!storage.list_projects(&a2.tenant).expect("p")[0].is_favourite);
+    assert!(!storage.blocking_list_projects(&a2.tenant).expect("p")[0].is_favourite);
     assert_fts_consistent(&storage);
 }
 
@@ -534,7 +545,10 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     assert_eq!(coverage.indexed_issues, 0);
     assert!(coverage.last_sync_at.is_none());
     // Without account removal, the site registration, saved views and preferences remain.
-    assert_eq!(storage.list_saved_views(t).expect("views").len(), 1);
+    assert_eq!(
+        storage.blocking_list_saved_views(t).expect("views").len(),
+        1
+    );
     assert_eq!(
         storage
             .blocking_load_preferences(t)
@@ -549,7 +563,12 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     assert_fts_consistent(&storage);
 
     storage.purge_tenant(t, true).expect("purge account");
-    assert!(storage.list_saved_views(t).expect("views").is_empty());
+    assert!(
+        storage
+            .blocking_list_saved_views(t)
+            .expect("views")
+            .is_empty()
+    );
     assert_eq!(
         storage.blocking_load_preferences(t).expect("prefs"),
         WorkspacePreferences::default()
@@ -590,7 +609,7 @@ fn repeated_issue_upsert_is_idempotent() {
     assert_eq!(doc_count(&storage, &t), docs_after_first);
     assert_eq!(
         storage
-            .list_issues(&t, None, None, 10, 0)
+            .blocking_list_issues(&t, None, None, 10, 0)
             .expect("list")
             .len(),
         1
@@ -768,7 +787,7 @@ fn metadata_only_upsert_drops_a_previously_cached_description_and_custom_fields(
 
     // MetadataOnly never keeps issue content, even content cached under a fuller policy.
     storage
-        .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .blocking_upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
         .expect("metadata upsert");
     let stored = storage
         .get_issue_by_id(&t, &i.id)
@@ -797,7 +816,7 @@ fn metadata_only_insert_never_stores_custom_fields() {
         serde_json::json!("secret estimate"),
     );
     storage
-        .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .blocking_upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
         .expect("metadata upsert");
     let stored = storage
         .get_issue_by_id(&t, &i.id)
@@ -914,7 +933,10 @@ fn purging_issue_content_keeps_metadata_and_other_tenants() {
         Some(UserAccountId::new("u-shared"))
     );
     assert!(storage.list_comments(t, &stored.id).expect("c").is_empty());
-    assert_eq!(storage.list_projects(t).expect("projects").len(), 1);
+    assert_eq!(
+        storage.blocking_list_projects(t).expect("projects").len(),
+        1
+    );
     assert_eq!(
         count(
             &storage,
@@ -952,7 +974,7 @@ fn metadata_only_policy_stores_neither_description_nor_comments() {
         Some("confidential body"),
     );
     storage
-        .upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
+        .blocking_upsert_issues(&t, CachePolicy::MetadataOnly, std::slice::from_ref(&i))
         .expect("upsert");
     let stored = storage
         .get_issue_by_id(&t, &i.id)
@@ -1026,16 +1048,21 @@ fn disabled_policy_skips_projects_drafts_and_recents() {
         )
         .expect("draft");
     storage
-        .record_recent_issue(&t, CachePolicy::Disabled, &i)
+        .blocking_record_recent_issue(&t, CachePolicy::Disabled, &i)
         .expect("recent");
-    assert!(storage.list_projects(&t).expect("p").is_empty());
+    assert!(storage.blocking_list_projects(&t).expect("p").is_empty());
     assert!(
         storage
             .list_drafts_for_issue(&t, &i.id)
             .expect("d")
             .is_empty()
     );
-    assert!(storage.list_recent_issues(&t, 10).expect("r").is_empty());
+    assert!(
+        storage
+            .blocking_list_recent_issues(&t, 10)
+            .expect("r")
+            .is_empty()
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -1170,7 +1197,7 @@ fn checkpoint(scope: &str) -> SyncState {
 fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     sorted(
         storage
-            .list_favourite_issues(t)
+            .blocking_list_favourite_issues(t)
             .expect("favourites")
             .into_iter()
             .map(|k| k.as_str().to_owned())
@@ -1181,7 +1208,7 @@ fn favourite_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
 fn recent_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     sorted(
         storage
-            .list_recent_issues(t, 100)
+            .blocking_list_recent_issues(t, 100)
             .expect("recents")
             .into_iter()
             .map(|r| r.issue_key.as_str().to_owned())
@@ -1197,8 +1224,14 @@ fn reconcile_drops_recents_and_favourites_of_evicted_issues_but_keeps_drafts() {
     let gone = issue("2", "ARCH-2", "ARCH", "Deleted", None);
     upsert(&storage, &t, &[keep.clone(), gone.clone()]);
     for i in [&keep, &gone] {
-        storage.record_recent_issue(&t, FULL, i).expect("recent");
-        assert!(storage.toggle_favourite_issue(&t, &i.key).expect("fav"));
+        storage
+            .blocking_record_recent_issue(&t, FULL, i)
+            .expect("recent");
+        assert!(
+            storage
+                .blocking_toggle_favourite_issue(&t, &i.key)
+                .expect("fav")
+        );
     }
     let draft = draft_for(&gone, "unsent reply");
     storage.save_draft(&t, FULL, &draft).expect("draft");
@@ -1267,13 +1300,19 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
             .expect("checkpoint");
     }
     for i in [&kept, &gone] {
-        storage.record_recent_issue(&t, FULL, i).expect("recent");
-        assert!(storage.toggle_favourite_issue(&t, &i.key).expect("fav"));
+        storage
+            .blocking_record_recent_issue(&t, FULL, i)
+            .expect("recent");
+        assert!(
+            storage
+                .blocking_toggle_favourite_issue(&t, &i.key)
+                .expect("fav")
+        );
     }
     // A favourite of an issue in the project that was never cached goes too.
     assert!(
         storage
-            .toggle_favourite_issue(&t, &IssueKey::new("OPS-77"))
+            .blocking_toggle_favourite_issue(&t, &IssueKey::new("OPS-77"))
             .expect("fav")
     );
     let draft = draft_for(&gone, "unsent reply");
@@ -1285,7 +1324,7 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
 
     assert_eq!(evicted, 1);
     let keys: Vec<String> = storage
-        .list_projects(&t)
+        .blocking_list_projects(&t)
         .expect("projects")
         .into_iter()
         .map(|p| p.key.as_str().to_owned())
@@ -1322,7 +1361,10 @@ fn complete_project_listing_evicts_missing_projects_with_their_data() {
     assert_fts_consistent(&storage);
     assert_sees_only_own_data(&storage, &other, &["vanished", "orphanable"]);
     assert_eq!(
-        storage.list_projects(&still_listed).expect("other").len(),
+        storage
+            .blocking_list_projects(&still_listed)
+            .expect("other")
+            .len(),
         1
     );
     assert_eq!(
@@ -1744,7 +1786,7 @@ fn literal_search_tolerates_case_folding_that_changes_byte_length() {
     assert_eq!(matches.len(), 1);
     assert!(matches[0].snippet.contains("çalışma"));
     // The connection must remain usable afterwards (no poisoned mutex).
-    assert!(storage.list_issues(&t, None, None, 10, 0).is_ok());
+    assert!(storage.blocking_list_issues(&t, None, None, 10, 0).is_ok());
 }
 
 #[test]
@@ -1852,7 +1894,7 @@ fn list_issues_filters_and_paginates_newest_first() {
 
     let page = |offset| -> Vec<String> {
         storage
-            .list_issues(&t, Some(&ProjectKey::new("ARCH")), None, 2, offset)
+            .blocking_list_issues(&t, Some(&ProjectKey::new("ARCH")), None, 2, offset)
             .expect("list")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -1875,7 +1917,7 @@ fn query_keys(
     limit: usize,
 ) -> Vec<String> {
     storage
-        .query_cached_issues(t, query, limit, 0)
+        .blocking_query_cached_issues(t, query, limit, 0)
         .expect("cached query")
         .into_iter()
         .map(|i| i.key.as_str().to_owned())
@@ -1898,7 +1940,7 @@ fn cached_query_offsets_page_through_ties_without_gaps_or_repeats() {
     };
     let page = |offset| {
         storage
-            .query_cached_issues(&t, &query, 201, offset)
+            .blocking_query_cached_issues(&t, &query, 201, offset)
             .expect("cached query")
     };
 
@@ -1918,7 +1960,7 @@ fn cached_query_offsets_page_through_ties_without_gaps_or_repeats() {
 
 fn all_cached_keys(storage: &SqliteStorage, t: &TenantKey) -> Vec<String> {
     let mut keys: Vec<String> = storage
-        .list_issues(t, None, None, 10_000, 0)
+        .blocking_list_issues(t, None, None, 10_000, 0)
         .expect("list")
         .into_iter()
         .map(|i| i.key.as_str().to_owned())
@@ -2217,7 +2259,7 @@ fn cached_query_refuses_priority_and_status_sort() {
             sort: (field, SortDirection::Asc),
             ..CachedIssueQuery::default()
         };
-        match storage.query_cached_issues(&t, &query, 50, 0) {
+        match storage.blocking_query_cached_issues(&t, &query, 50, 0) {
             Err(JiraError::Offline { operation: op }) => assert_eq!(op, operation),
             other => panic!("{field:?} sort must be refused offline, got {other:?}"),
         }
@@ -2599,7 +2641,7 @@ fn project_favourite_survives_metadata_refresh() {
         )
         .expect("projects");
     storage
-        .set_project_favourite(&t, &ProjectKey::new("OPS"), true)
+        .blocking_set_project_favourite(&t, &ProjectKey::new("OPS"), true)
         .expect("favourite");
     storage
         .upsert_projects(
@@ -2611,7 +2653,7 @@ fn project_favourite_survives_metadata_refresh() {
             ],
         )
         .expect("refresh");
-    let listed = storage.list_projects(&t).expect("list");
+    let listed = storage.blocking_list_projects(&t).expect("list");
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].key.as_str(), "OPS");
     assert!(listed[0].is_favourite);
@@ -2654,18 +2696,33 @@ fn recent_issues_and_favourites_do_not_duplicate() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     let mut i = issue("1", "ARCH-1", "ARCH", "Old title", None);
-    storage.record_recent_issue(&t, FULL, &i).expect("recent");
+    storage
+        .blocking_record_recent_issue(&t, FULL, &i)
+        .expect("recent");
     i.summary = "New title".into();
     storage
-        .record_recent_issue(&t, FULL, &i)
+        .blocking_record_recent_issue(&t, FULL, &i)
         .expect("recent again");
-    let recents = storage.list_recent_issues(&t, 10).expect("list");
+    let recents = storage.blocking_list_recent_issues(&t, 10).expect("list");
     assert_eq!(recents.len(), 1);
     assert_eq!(recents[0].summary, "New title");
 
-    assert!(storage.toggle_favourite_issue(&t, &i.key).expect("on"));
-    assert!(!storage.toggle_favourite_issue(&t, &i.key).expect("off"));
-    assert!(storage.list_favourite_issues(&t).expect("list").is_empty());
+    assert!(
+        storage
+            .blocking_toggle_favourite_issue(&t, &i.key)
+            .expect("on")
+    );
+    assert!(
+        !storage
+            .blocking_toggle_favourite_issue(&t, &i.key)
+            .expect("off")
+    );
+    assert!(
+        storage
+            .blocking_list_favourite_issues(&t)
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -3218,7 +3275,12 @@ fn a_failed_fts_optimise_on_purge_is_reported() {
         matches!(&result, Err(JiraError::Storage(m)) if m.contains("optimise")),
         "{result:?}"
     );
-    assert!(storage.list_projects(&t).expect("projects").is_empty());
+    assert!(
+        storage
+            .blocking_list_projects(&t)
+            .expect("projects")
+            .is_empty()
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -3294,15 +3356,17 @@ fn recent_issue_follows_a_moved_issue_to_its_new_project() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     let mut i = issue("1", "ARCH-1", "ARCH", "Moved ticket", None);
-    storage.record_recent_issue(&t, FULL, &i).expect("recent");
+    storage
+        .blocking_record_recent_issue(&t, FULL, &i)
+        .expect("recent");
 
     i.key = IssueKey::new("OPS-7");
     i.project_key = ProjectKey::new("OPS");
     storage
-        .record_recent_issue(&t, FULL, &i)
+        .blocking_record_recent_issue(&t, FULL, &i)
         .expect("recent again");
 
-    let recents = storage.list_recent_issues(&t, 10).expect("list");
+    let recents = storage.blocking_list_recent_issues(&t, 10).expect("list");
     assert_eq!(recents.len(), 1);
     assert_eq!(recents[0].issue_key.as_str(), "OPS-7");
     assert_eq!(recents[0].project_key.as_str(), "OPS");
@@ -3320,7 +3384,7 @@ fn a_batch_with_a_reused_key_stores_the_other_issues() {
     );
 
     storage
-        .upsert_issues(
+        .blocking_upsert_issues(
             &t,
             FULL,
             &[
@@ -3436,7 +3500,7 @@ fn a_corrupt_issue_timestamp_is_not_read_as_now() {
     );
 
     assert_corrupt_timestamp_error(storage.get_issue_by_key(&t, &IssueKey::new("ARCH-1")));
-    assert_corrupt_timestamp_error(storage.list_issues(&t, None, None, 10, 0));
+    assert_corrupt_timestamp_error(storage.blocking_list_issues(&t, None, None, 10, 0));
 }
 
 #[test]
@@ -3463,14 +3527,14 @@ fn a_corrupt_recent_issue_time_is_not_read_as_now() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     storage
-        .record_recent_issue(&t, FULL, &issue("1", "ARCH-1", "ARCH", "Ticket", None))
+        .blocking_record_recent_issue(&t, FULL, &issue("1", "ARCH-1", "ARCH", "Ticket", None))
         .expect("recent");
     corrupt(
         &storage,
         &format!("UPDATE recent_issues SET viewed_at = '{CORRUPT}'"),
     );
 
-    assert_corrupt_timestamp_error(storage.list_recent_issues(&t, 10));
+    assert_corrupt_timestamp_error(storage.blocking_list_recent_issues(&t, 10));
 }
 
 /// Stores sites `healthy` (created 30 days ago, used 2 hours ago) and `damaged` (created a
@@ -3537,7 +3601,7 @@ fn a_saved_view_with_a_corrupt_time_is_still_listed() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     storage
-        .save_view(
+        .blocking_save_view(
             &t,
             &SavedView {
                 id: SavedViewId::new("v-1"),
@@ -3556,7 +3620,7 @@ fn a_saved_view_with_a_corrupt_time_is_still_listed() {
     );
 
     let views = storage
-        .list_saved_views(&t)
+        .blocking_list_saved_views(&t)
         .expect("one damaged time does not fail the listing");
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].name, "Open work");
