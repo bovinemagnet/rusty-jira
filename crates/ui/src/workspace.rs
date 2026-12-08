@@ -64,9 +64,9 @@ use hierarchy_menu::HierarchyMenu;
 use link_issue_dialog::LinkIssueForm;
 use new_issue_dialog::{NewIssueForm, ProjectMenu};
 
-/// How long the assignee picker waits after a keystroke before searching, so typing a name
-/// sends one search rather than one per letter.
-const ASSIGNEE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long the assignee picker, quick lookup and content search wait after a keystroke
+/// before searching, so typing a word sends one search rather than one a letter (#120).
+const SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What a sync says when no project is on screen or listed to stand in for one.
 const NO_PROJECT_TO_SYNC: &str =
@@ -414,6 +414,12 @@ pub struct WorkspaceView {
     list_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
     search_task: Option<AbortHandle>,
+    /// Whether the quick lookup or content search for the text typed has not answered yet,
+    /// because it waits for typing to pause or is running.
+    search_pending: bool,
+    /// Set when Enter in quick lookup came before the lookup of the text typed answered; that
+    /// lookup's answer is then opened.
+    quick_lookup_confirm_on_answer: bool,
     /// Like the generations above, for the loads of the Releases and Hierarchy screens, so a
     /// slower load of the project shown before cannot replace the current project's.
     releases_generation: Generation,
@@ -562,6 +568,9 @@ pub struct WorkspaceView {
     /// How many syncs (incremental or full) have been handed to the service.
     #[cfg(test)]
     syncs_started: usize,
+    /// How many quick lookups and content searches have reached the service.
+    #[cfg(test)]
+    searches_run: Arc<std::sync::atomic::AtomicUsize>,
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
@@ -683,7 +692,7 @@ impl WorkspaceView {
                 InputEvent::Change => {
                     this.quick_lookup_selected = 0;
                     let q = input.read(cx).value().to_string();
-                    this.run_quick_lookup(q, window, cx);
+                    this.run_quick_lookup(q, true, window, cx);
                 }
                 InputEvent::PressEnter { .. } => {
                     this.confirm_quick_lookup_selection(window, cx);
@@ -707,10 +716,13 @@ impl WorkspaceView {
             &content_search_input,
             window,
             |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    let q = input.read(cx).value().to_string();
-                    this.run_content_search(q, window, cx);
-                }
+                let debounce = match event {
+                    InputEvent::Change => true,
+                    InputEvent::PressEnter { .. } => false,
+                    _ => return,
+                };
+                let q = input.read(cx).value().to_string();
+                this.run_content_search(q, debounce, window, cx);
             },
         ));
 
@@ -851,6 +863,8 @@ impl WorkspaceView {
             list_task: None,
             detail_task: None,
             search_task: None,
+            search_pending: false,
+            quick_lookup_confirm_on_answer: false,
             releases_generation: Generation::default(),
             hierarchy_generation: Generation::default(),
             releases_task: None,
@@ -944,6 +958,8 @@ impl WorkspaceView {
             writes_sent: 0,
             #[cfg(test)]
             syncs_started: 0,
+            #[cfg(test)]
+            searches_run: Arc::default(),
             #[cfg(test)]
             stale_writes_dropped: 0,
             #[cfg(test)]
@@ -1637,6 +1653,7 @@ impl WorkspaceView {
         self.list_generation.bump();
         self.detail_generation.bump();
         self.search_generation.bump();
+        self.search_pending = false;
         self.releases_generation.bump();
         self.hierarchy_generation.bump();
         for task in [
@@ -3279,7 +3296,7 @@ impl WorkspaceView {
     }
 
     /// Searches the people assignable to the shown issue's project for `query`, after
-    /// [`ASSIGNEE_SEARCH_DELAY`] when `debounce` is set, so typing sends one search. A newer
+    /// [`SEARCH_DELAY`] when `debounce` is set, so typing sends one search. A newer
     /// search supersedes this one: it is aborted and a late result is dropped.
     fn search_assignees(
         &mut self,
@@ -3299,7 +3316,7 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
             if debounce {
-                tokio::time::sleep(ASSIGNEE_SEARCH_DELAY).await;
+                tokio::time::sleep(SEARCH_DELAY).await;
             }
             svc.search_assignable_users(&project, query.trim()).await
         });
@@ -3331,18 +3348,39 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn run_quick_lookup(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Looks up `query`, after [`SEARCH_DELAY`] when `debounce` is set, so typing sends one
+    /// lookup. A newer lookup or search supersedes this one: it is aborted, while it waits or
+    /// runs, and a late result is dropped. Enter pressed while a lookup is outstanding opens
+    /// what it finds, as [`Self::confirm_quick_lookup_selection`] says.
+    fn run_quick_lookup(
+        &mut self,
+        query: String,
+        debounce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let req_gen = self.search_generation.bump();
+        self.search_pending = true;
         let svc = self.service.clone();
-        let handle = self.run_tokio(async move { svc.quick_lookup(&query, 8).await });
+        #[cfg(test)]
+        let searches_run = self.searches_run.clone();
+        let handle = self.run_tokio(async move {
+            if debounce {
+                tokio::time::sleep(SEARCH_DELAY).await;
+            }
+            #[cfg(test)]
+            searches_run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            svc.quick_lookup(&query, 8).await
+        });
         Self::supersede_read(&mut self.search_task, handle.abort_handle());
 
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.search_generation != req_gen {
                     return;
                 }
+                this.search_pending = false;
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
@@ -3358,6 +3396,9 @@ impl WorkspaceView {
                     }
                 }
                 this.quick_lookup_selected = 0;
+                if std::mem::take(&mut this.quick_lookup_confirm_on_answer) {
+                    this.confirm_quick_lookup_selection(window, cx);
+                }
                 cx.notify();
             });
         })
@@ -3367,7 +3408,15 @@ impl WorkspaceView {
     fn confirm_quick_lookup_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // `enter` reaches here twice: through the workspace binding and through the input's
         // `PressEnter` event. Whichever arrives first closes the overlay; ignore the other.
-        if self.overlay != ActiveOverlay::QuickLookup {
+        if self.overlay != ActiveOverlay::QuickLookup || self.quick_lookup_confirm_on_answer {
+            return;
+        }
+        // The hits listed are for text typed before; look up what is in the box now, at once,
+        // and open what that finds.
+        if self.search_pending {
+            self.quick_lookup_confirm_on_answer = true;
+            let q = self.quick_lookup_input.read(cx).value().to_string();
+            self.run_quick_lookup(q, false, window, cx);
             return;
         }
         if let Some(hit) = self
@@ -3389,7 +3438,17 @@ impl WorkspaceView {
         }
     }
 
-    fn run_content_search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Searches for `query` as the dialog's mode and filters say, after [`SEARCH_DELAY`] when
+    /// `debounce` is set, so typing sends one search; Enter and a changed filter search at
+    /// once. A newer search or lookup supersedes this one: it is aborted, while it waits or
+    /// runs, and a late result is dropped.
+    fn run_content_search(
+        &mut self,
+        query: String,
+        debounce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let req_gen = self.search_generation.bump();
         let mode = self.content_search_mode;
         let filter = SearchFilter {
@@ -3402,8 +3461,16 @@ impl WorkspaceView {
         };
         let svc = self.service.clone();
         let started = Instant::now();
+        self.search_pending = true;
+        #[cfg(test)]
+        let searches_run = self.searches_run.clone();
 
         let handle = self.run_tokio(async move {
+            if debounce {
+                tokio::time::sleep(SEARCH_DELAY).await;
+            }
+            #[cfg(test)]
+            searches_run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match mode {
                 ContentSearchMode::LocalFts5 => svc
                     .local_content_search(&query, &filter)
@@ -3436,6 +3503,7 @@ impl WorkspaceView {
                 if this.search_generation != req_gen {
                     return;
                 }
+                this.search_pending = false;
                 let Some(res) = this.task_output(joined) else {
                     return;
                 };
@@ -4149,9 +4217,10 @@ impl WorkspaceView {
         self.quick_lookup_hits.clear();
         self.quick_lookup_error = None;
         self.quick_lookup_selected = 0;
+        self.quick_lookup_confirm_on_answer = false;
         self.quick_lookup_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.run_quick_lookup(String::new(), window, cx);
+        self.run_quick_lookup(String::new(), false, window, cx);
         let fh = self.quick_lookup_input.focus_handle(cx);
         window.focus(&fh, cx);
         cx.notify();
@@ -4165,7 +4234,7 @@ impl WorkspaceView {
     ) {
         self.overlay = ActiveOverlay::ContentSearch;
         let q = self.content_search_input.read(cx).value().to_string();
-        self.run_content_search(q, window, cx);
+        self.run_content_search(q, false, window, cx);
         let fh = self.content_search_input.focus_handle(cx);
         window.focus(&fh, cx);
         cx.notify();
@@ -8504,7 +8573,7 @@ impl WorkspaceView {
                         let q = q_for_cs.clone();
                         this.content_search_input
                             .update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                        this.run_content_search(q, window, cx);
+                        this.run_content_search(q, false, window, cx);
                         let fh = this.content_search_input.focus_handle(cx);
                         window.focus(&fh, cx);
                         cx.notify();
@@ -8640,7 +8709,13 @@ impl WorkspaceView {
                                             .child("open in tab"),
                                     ),
                             )
-                            .child(freshness),
+                            .child(if self.search_pending {
+                                div()
+                                    .debug_selector(|| "ql-searching".to_owned())
+                                    .child("Searching…")
+                            } else {
+                                div().child(freshness)
+                            }),
                     ),
             )
             .into_any_element()
@@ -9175,7 +9250,7 @@ impl WorkspaceView {
                                                     .read(cx)
                                                     .value()
                                                     .to_string();
-                                                this.run_content_search(q, window, cx);
+                                                this.run_content_search(q, false, window, cx);
                                             })),
                                     )
                                     .child(
@@ -9208,7 +9283,7 @@ impl WorkspaceView {
                                                     .read(cx)
                                                     .value()
                                                     .to_string();
-                                                this.run_content_search(q, window, cx);
+                                                this.run_content_search(q, false, window, cx);
                                             })),
                                     ),
                             )
@@ -9242,7 +9317,7 @@ impl WorkspaceView {
                                         }
                                     };
                                     let q = this.content_search_input.read(cx).value().to_string();
-                                    this.run_content_search(q, window, cx);
+                                    this.run_content_search(q, false, window, cx);
                                 }),
                             ))
                             .child(filter_chip(
@@ -9262,7 +9337,7 @@ impl WorkspaceView {
                                         _ => None,
                                     };
                                     let q = this.content_search_input.read(cx).value().to_string();
-                                    this.run_content_search(q, window, cx);
+                                    this.run_content_search(q, false, window, cx);
                                 }),
                             ))
                             .child(filter_chip(
@@ -9279,7 +9354,7 @@ impl WorkspaceView {
                                             _ => None,
                                         };
                                     let q = this.content_search_input.read(cx).value().to_string();
-                                    this.run_content_search(q, window, cx);
+                                    this.run_content_search(q, false, window, cx);
                                 }),
                             ))
                             .when(is_local, |el| {
@@ -9292,7 +9367,7 @@ impl WorkspaceView {
                                         this.content_search_literal = !this.content_search_literal;
                                         let q =
                                             this.content_search_input.read(cx).value().to_string();
-                                        this.run_content_search(q, window, cx);
+                                        this.run_content_search(q, false, window, cx);
                                     }),
                                 ))
                             })
@@ -9301,7 +9376,14 @@ impl WorkspaceView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(pal.text_muted)
-                                    .child(summary_text),
+                                    .when(self.search_pending, |d| {
+                                        d.debug_selector(|| "cs-searching".to_owned())
+                                    })
+                                    .child(if self.search_pending {
+                                        "Searching…".to_owned()
+                                    } else {
+                                        summary_text
+                                    }),
                             ),
                     )
                     .child(body),
@@ -12430,7 +12512,7 @@ mod tests {
 
         supersede_a_search_waiting_for_storage(
             &mut demo,
-            |view, query, window, cx| view.run_content_search(query, window, cx),
+            |view, query, window, cx| view.run_content_search(query, false, window, cx),
             superseded,
             latest,
         );
@@ -12472,7 +12554,7 @@ mod tests {
 
         supersede_a_search_waiting_for_storage(
             &mut demo,
-            |view, query, window, cx| view.run_quick_lookup(query, window, cx),
+            |view, query, window, cx| view.run_quick_lookup(query, false, window, cx),
             superseded,
             latest,
         );
@@ -12498,10 +12580,10 @@ mod tests {
         let (earlier, latest) = demo.cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.load_active_view(None, window, cx);
-                view.run_quick_lookup(String::new(), window, cx);
+                view.run_quick_lookup(String::new(), false, window, cx);
                 let earlier = (view.list_task.clone(), view.search_task.clone());
                 view.load_active_view(None, window, cx);
-                view.run_content_search(String::new(), window, cx);
+                view.run_content_search(String::new(), false, window, cx);
                 (earlier, (view.list_task.clone(), view.search_task.clone()))
             })
         });
@@ -12654,7 +12736,7 @@ mod tests {
         demo.press("secondary-shift-f");
         demo.update_in(|view, window, cx| {
             view.content_search_mode = ContentSearchMode::LiveJql;
-            view.run_content_search("event".into(), window, cx);
+            view.run_content_search("event".into(), false, window, cx);
         });
         demo.run_until("live search results", |view| {
             !view.live_search_issues.is_empty()
@@ -12663,7 +12745,7 @@ mod tests {
         let errors = demo.read(|view| view.error_count);
 
         demo.update_in(|view, window, cx| {
-            view.run_content_search("event".into(), window, cx);
+            view.run_content_search("event".into(), false, window, cx);
         });
         demo.run_until("the live search to fail", |view| view.error_count > errors);
 
@@ -12678,6 +12760,194 @@ mod tests {
             rendered(&mut demo, "cs-live-error"),
             "the error is shown in the content search dialog"
         );
+    }
+
+    /// How many quick lookups and content searches have reached the service so far.
+    fn searches_run(demo: &mut DemoWorkspace) -> usize {
+        demo.read(|view| view.searches_run.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Waits until the Tokio worker has run every task queued before now, so a search started
+    /// without a delay has reached the service.
+    fn drain_tokio(demo: &DemoWorkspace) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        demo.runtime.spawn(async move {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("the tokio worker runs");
+    }
+
+    /// Types `text` into the focused input a character at a time, faster than
+    /// [`SEARCH_DELAY`]: after each character the GPUI tasks run and the Tokio worker is
+    /// drained, so a search started at once would reach the service before the next one.
+    fn type_quickly(demo: &mut DemoWorkspace, text: &str) {
+        for ch in text.chars() {
+            demo.cx.simulate_input(&ch.to_string());
+            demo.cx.run_until_parked();
+            drain_tokio(demo);
+        }
+    }
+
+    /// Opens content search in `mode` and waits for the search its opening runs.
+    fn open_content_search_in(demo: &mut DemoWorkspace, mode: ContentSearchMode) {
+        demo.update(|view| view.content_search_mode = mode);
+        demo.press("secondary-shift-f");
+        drain_tokio(demo);
+        demo.run_until("the opening search", |view| !view.search_pending);
+    }
+
+    /// Typing a word quickly into live content search sends one Jira search, for the whole
+    /// word, not one a letter (#120).
+    #[gpui::test]
+    fn typing_in_live_content_search_sends_one_jira_search(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_content_search_in(&mut demo, ContentSearchMode::LiveJql);
+        let before = searches_run(&mut demo);
+
+        type_quickly(&mut demo, "event");
+        demo.run_until("the live search for the word", |view| {
+            view.live_search_jql.contains("text ~ \"event\"")
+        });
+
+        assert_eq!(
+            searches_run(&mut demo) - before,
+            1,
+            "one search for the word"
+        );
+        demo.read(|view| assert!(!view.live_search_issues.is_empty()));
+    }
+
+    /// Typing a word quickly into local content search runs one search, for the whole word
+    /// (#120).
+    #[gpui::test]
+    fn typing_in_local_content_search_runs_one_search(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_content_search_in(&mut demo, ContentSearchMode::LocalFts5);
+        let before = searches_run(&mut demo);
+
+        type_quickly(&mut demo, "event");
+        demo.run_until("the local search for the word", |view| {
+            view.content_search_response
+                .as_ref()
+                .is_some_and(|response| response.query == "event")
+        });
+
+        assert_eq!(
+            searches_run(&mut demo) - before,
+            1,
+            "one search for the word"
+        );
+    }
+
+    /// Enter in content search searches at once, without waiting for the typing delay, and
+    /// the search waiting for it is not run as well (#120).
+    #[gpui::test]
+    fn enter_in_content_search_searches_at_once(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_content_search_in(&mut demo, ContentSearchMode::LiveJql);
+        let before = searches_run(&mut demo);
+        type_quickly(&mut demo, "event");
+        assert_eq!(searches_run(&mut demo), before, "typing waits");
+
+        demo.cx.simulate_keystrokes("enter");
+        demo.cx.run_until_parked();
+        drain_tokio(&demo);
+        assert_eq!(
+            searches_run(&mut demo) - before,
+            1,
+            "Enter searches at once"
+        );
+
+        demo.run_until("the live search for the word", |view| {
+            view.live_search_jql.contains("text ~ \"event\"") && !view.search_pending
+        });
+        assert_eq!(searches_run(&mut demo) - before, 1, "and only once");
+    }
+
+    /// While content search waits for typing to pause, and until its results arrive, it says
+    /// it is searching, so the results shown are not taken for those of the text in the box.
+    #[gpui::test]
+    fn content_search_says_it_is_searching_while_it_waits(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_content_search_in(&mut demo, ContentSearchMode::LocalFts5);
+        assert!(!rendered(&mut demo, "cs-searching"));
+
+        type_quickly(&mut demo, "event");
+        assert!(
+            rendered(&mut demo, "cs-searching"),
+            "searching while it waits"
+        );
+
+        demo.run_until("the search for the word", |view| {
+            view.content_search_response
+                .as_ref()
+                .is_some_and(|response| response.query == "event")
+        });
+        assert!(!rendered(&mut demo, "cs-searching"));
+    }
+
+    /// Typing an issue key quickly into quick lookup runs one lookup, and Enter straight after
+    /// opens the issue typed, not the first of the hits listed for the text before (#120).
+    #[gpui::test]
+    fn enter_straight_after_typing_in_quick_lookup_opens_what_was_typed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_quick_lookup_with_hits(&mut demo);
+        drain_tokio(&demo);
+        let (first_hit, wanted) = demo.read(|view| {
+            let last = view.issues.last().map(|i| i.key.clone());
+            (
+                view.quick_lookup_hits[0].key.clone(),
+                last.expect("listed issues"),
+            )
+        });
+        assert_ne!(first_hit, wanted);
+        let before = searches_run(&mut demo);
+
+        type_quickly(&mut demo, wanted.as_str());
+        assert!(
+            rendered(&mut demo, "ql-searching"),
+            "searching while it waits"
+        );
+        demo.press("enter");
+        demo.run_until("the typed issue to open", |view| {
+            view.active_tab_key.as_ref() == Some(&wanted)
+        });
+
+        demo.read(|view| assert_eq!(view.overlay, ActiveOverlay::None));
+        assert_eq!(
+            searches_run(&mut demo) - before,
+            1,
+            "one lookup for the key"
+        );
+    }
+
+    /// Typing quickly into quick lookup runs one lookup, for the whole text (#120).
+    #[gpui::test]
+    fn typing_in_quick_lookup_runs_one_lookup(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_quick_lookup_with_hits(&mut demo);
+        drain_tokio(&demo);
+        let wanted = demo.read(|view| view.issues.last().map(|i| i.key.clone()).expect("issues"));
+        let before = searches_run(&mut demo);
+
+        type_quickly(&mut demo, wanted.as_str());
+        demo.run_until("the lookup for the key", |view| {
+            view.quick_lookup_hits.first().map(|i| &i.key) == Some(&wanted) && !view.search_pending
+        });
+
+        assert_eq!(
+            searches_run(&mut demo) - before,
+            1,
+            "one lookup for the key"
+        );
+        assert!(!rendered(&mut demo, "ql-searching"));
     }
 
     /// Mutates the workspace view and redraws it, for arranging state that changes what renders.
@@ -22070,7 +22340,7 @@ mod tests {
             view.search_assignees("mei".into(), false, window, cx);
         });
         let started = Instant::now();
-        while started.elapsed() < ASSIGNEE_SEARCH_DELAY * 3 {
+        while started.elapsed() < SEARCH_DELAY * 3 {
             demo.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(10));
         }
