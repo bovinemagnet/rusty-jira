@@ -6560,15 +6560,23 @@ fn writes_fail_once_the_writer_has_stopped() {
 
 #[test]
 fn dropping_the_writer_waits_for_its_thread_to_stop() {
-    let conn = Arc::new(Mutex::new(
-        Connection::open_in_memory().expect("connection"),
-    ));
-    let writer = Writer::start(Arc::clone(&conn)).expect("start the writer");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("writer.db");
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    let conn = Connection::open(&path).expect("connection");
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .expect("enable WAL");
+    conn.execute_batch("CREATE TABLE t (n INTEGER)")
+        .expect("write");
+    assert!(Path::new(&wal).exists(), "an open connection keeps its WAL");
+
+    let writer = Writer::start(conn).expect("start the writer");
     drop(writer);
-    assert_eq!(
-        Arc::strong_count(&conn),
-        1,
-        "the thread had stopped and let go of the connection when the drop returned"
+    // The last connection to a database removes its WAL as it closes.
+    assert!(
+        !Path::new(&wal).exists(),
+        "the thread had stopped and closed the connection when the drop returned"
     );
 }
 

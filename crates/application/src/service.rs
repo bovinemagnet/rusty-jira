@@ -3255,7 +3255,7 @@ mod tests {
     }
 
     /// A file database, so a second connection can damage it as something outside the app
-    /// would: `lock_conn` is private to the storage crate.
+    /// would.
     fn file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, std::path::PathBuf) {
         let path = dir.path().join("cache.db");
         (SqliteStorage::open_file(&path).expect("db"), path)

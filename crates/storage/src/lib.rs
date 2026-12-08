@@ -42,8 +42,8 @@ pub struct RawSearchMatch {
     pub doc_updated_at: DateTime<Utc>,
     pub snippet: String,
     pub raw_rank: f64,
-    /// Relevance after the field boost, higher first. Only [`SqliteStorage::search_page`]
-    /// ranks documents; the unranked `search_fts` and `search_literal` leave it at `0.0`.
+    /// Relevance after the field boost, higher first, as [`SqliteStorage::search_page`] ranks
+    /// documents.
     pub score: f64,
 }
 
@@ -240,8 +240,11 @@ impl DatabaseLocation {
 const READERS: usize = 4;
 
 /// The read-only connections that reads run on (ADR-011), so a long read does not hold up
-/// the others, and at most [`READERS`] reads run at once. A read checks a connection out,
-/// waiting while every one is in use, and the connection goes back when the read ends.
+/// the others, and at most [`READERS`] reads run at once. A read takes one of the pool's
+/// permits, then checks a connection out, and the connection goes back when the read ends.
+/// There are as many permits as connections, and a permit is given back only after its
+/// connection, so a read waits for a connection only while a scrub drains the pool (see
+/// [`ReadPool::hold_all`]).
 struct ReadPool {
     state: Mutex<ReadPoolState>,
     /// Signalled whenever the state changes: a connection goes back, a read starts waiting, or
@@ -280,6 +283,9 @@ impl ReadPool {
 
     /// Runs `read` for an async read whose caller may go away (see [`ReadCancel`]), in one
     /// read transaction on a pooled connection, waiting on this thread while none is free.
+    /// The transaction lets a read of several statements see the database as it was at its
+    /// first, whatever commits meanwhile, and always ends before this returns: an open one
+    /// would keep a snapshot, and in a memory database it would hold up every later commit.
     ///
     /// If the caller has already gone, no statement of `read` runs. Otherwise the slot holds
     /// the connection's interrupt handle while `read` runs and is disarmed, under the lock
@@ -448,10 +454,9 @@ type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
 /// The dedicated thread, `rusty-jira-db-writer`, that runs async writes (ADR-011), one at a
 /// time in the order they were queued.
 ///
-/// It runs each job with the writer connection, which it shares with the synchronous write
-/// methods through its mutex until those move to [`SqliteStorage::write`]. Either way one
-/// connection does every write, so writes never interleave or meet `SQLITE_BUSY` from each
-/// other. A job that panics stops the thread; later writes then fail.
+/// The thread owns the writer connection and runs each job with it, so one connection does
+/// every write, and writes never interleave or meet `SQLITE_BUSY` from each other. A job that
+/// panics stops the thread; later writes then fail.
 struct Writer {
     /// The queue's only sender. Dropping it lets the thread finish the queued jobs and stop.
     jobs: Option<mpsc::Sender<WriteJob>>,
@@ -459,16 +464,13 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(conn: Arc<Mutex<Connection>>) -> Result<Self, JiraError> {
+    /// Starts the thread, which owns `conn` and closes it when it stops.
+    fn start(mut conn: Connection) -> Result<Self, JiraError> {
         let (jobs, mut queue) = mpsc::channel::<WriteJob>(WRITE_QUEUE);
         let thread = std::thread::Builder::new()
             .name("rusty-jira-db-writer".to_owned())
             .spawn(move || {
                 while let Some(job) = queue.blocking_recv() {
-                    // A poisoned connection stops the writer, as it stops synchronous writes.
-                    let Ok(mut conn) = conn.lock() else {
-                        break;
-                    };
                     job(&mut conn);
                 }
             })
@@ -487,9 +489,9 @@ impl Writer {
 }
 
 impl Drop for Writer {
-    /// Closes the queue and waits for the thread to finish the queued jobs and stop, so the
-    /// writer connection is no longer in use when the storage closes it. A job that drops the
-    /// last handle runs on the thread itself, which then stops once that job ends.
+    /// Closes the queue and waits for the thread to finish the queued jobs, stop and close
+    /// the writer connection. A job that drops the last handle runs on the thread itself,
+    /// which then stops, closing the connection, once that job ends.
     fn drop(&mut self) {
         self.jobs.take();
         if let Some(thread) = self.thread.take()
@@ -542,11 +544,10 @@ pub struct SqliteStorage {
 
 /// What every clone of a [`SqliteStorage`] shares.
 struct StorageInner {
-    /// The thread that runs async writes. Declared first, so that it is stopped and joined
-    /// before the connections close and the instance lock is released.
+    /// The thread that runs writes on the writer connection, which it owns. Declared first,
+    /// so that it is stopped and joined, closing that connection, before the readers close
+    /// and the instance lock is released.
     writer: Writer,
-    /// The connection that writes, and reads that are part of a write.
-    conn: Arc<Mutex<Connection>>,
     /// The read-only connections that reads use.
     readers: ReadPool,
     /// Where the database lives, so another connection to it can be opened.
@@ -602,37 +603,14 @@ impl SqliteStorage {
         let mut conn = location.open_connection()?;
         migrate(&mut conn)?;
         let readers = ReadPool::open(&location)?;
-        let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
             inner: Arc::new(StorageInner {
-                writer: Writer::start(Arc::clone(&conn))?,
-                conn,
+                writer: Writer::start(conn)?,
                 readers,
                 location,
                 _instance_lock: instance_lock,
             }),
         })
-    }
-
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, JiraError> {
-        self.inner
-            .conn
-            .lock()
-            .map_err(|_| JiraError::Storage("sqlite mutex poisoned".to_owned()))
-    }
-
-    /// Runs `read` on a pooled read-only connection (ADR-011), waiting on this thread while
-    /// every reader is in use, in one read transaction (see [`read_in_transaction`]).
-    ///
-    /// This is the synchronous path, until its callers move to [`Self::read`]. It shares the
-    /// pool's connections with async reads but takes none of their permits, so a sync read
-    /// never waits behind async reads queued for a permit; it waits only for a connection.
-    fn with_reader<T>(
-        &self,
-        read: impl FnOnce(&Connection) -> Result<T, JiraError>,
-    ) -> Result<T, JiraError> {
-        let mut reader = self.inner.readers.checkout();
-        read_in_transaction(reader.connection()?, read)
     }
 
     /// Runs `read` on a pooled read-only connection, in one read transaction, without
@@ -739,12 +717,6 @@ impl SqliteStorage {
         self.write(move |tx| write_account_site(tx, &site)).await
     }
 
-    /// [`Self::upsert_account_site`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_upsert_account_site(&self, site: &AccountSite) -> Result<(), JiraError> {
-        write_account_site(&*self.lock_conn()?, site)
-    }
-
     /// Records that the site `tenant` was signed in to at `at`, so startup restores the most
     /// recently used site ([`Self::sites_by_last_use`]).
     pub async fn mark_site_used(
@@ -767,12 +739,6 @@ impl SqliteStorage {
         self.read(read_sites_by_creation).await
     }
 
-    /// [`Self::list_account_sites`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
-        self.with_reader(read_sites_by_creation)
-    }
-
     // -------------------------------------------------------------------------
     // Projects
     // -------------------------------------------------------------------------
@@ -792,24 +758,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::upsert_projects`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_upsert_projects(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-        projects: &[Project],
-    ) -> Result<(), JiraError> {
-        if policy == CachePolicy::Disabled {
-            return Ok(());
-        }
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_projects(&tx, tenant, policy, projects)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
     /// Marks the tenant's project `project_key` favourite, or not.
     pub async fn set_project_favourite(
         &self,
@@ -821,26 +769,9 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::set_project_favourite`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_set_project_favourite(
-        &self,
-        tenant: &TenantKey,
-        project_key: &ProjectKey,
-        favourite: bool,
-    ) -> Result<(), JiraError> {
-        write_project_favourite(&*self.lock_conn()?, tenant, project_key, favourite)
-    }
-
     /// The tenant's cached projects, favourites first, then by name.
     pub async fn list_projects(&self, tenant: TenantKey) -> Result<Vec<Project>, JiraError> {
         self.read(move |conn| read_projects(conn, &tenant)).await
-    }
-
-    /// [`Self::list_projects`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_list_projects(&self, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
-        self.with_reader(|conn| read_projects(conn, tenant))
     }
 
     // -------------------------------------------------------------------------
@@ -871,28 +802,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// [`Self::upsert_issues`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_upsert_issues(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-        issues: &[Issue],
-    ) -> Result<(), JiraError> {
-        if policy == CachePolicy::Disabled || issues.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let dropped_stale = write_issues(&tx, tenant, policy, issues)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        // A dropped stale key holder is an eviction, so its content is scrubbed (ADR-008).
-        if dropped_stale {
-            self.scrub_purged_content(&conn)?;
-        }
-        Ok(())
-    }
-
     /// The tenant's cached issue `key`, matched without regard to case.
     pub async fn get_issue_by_key(
         &self,
@@ -901,16 +810,6 @@ impl SqliteStorage {
     ) -> Result<Option<Issue>, JiraError> {
         self.read(move |conn| read_issue_by_key(conn, &tenant, &key))
             .await
-    }
-
-    /// [`Self::get_issue_by_key`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_get_issue_by_key(
-        &self,
-        tenant: &TenantKey,
-        key: &IssueKey,
-    ) -> Result<Option<Issue>, JiraError> {
-        self.with_reader(|conn| read_issue_by_key(conn, tenant, key))
     }
 
     /// The cached issues among `keys`, matched without regard to case as
@@ -923,47 +822,6 @@ impl SqliteStorage {
     ) -> Result<Vec<Issue>, JiraError> {
         self.read(move |conn| read_issues_by_keys(conn, &tenant, &keys))
             .await
-    }
-
-    /// [`Self::get_issues_by_keys`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_get_issues_by_keys(
-        &self,
-        tenant: &TenantKey,
-        keys: &[IssueKey],
-    ) -> Result<Vec<Issue>, JiraError> {
-        self.with_reader(|conn| read_issues_by_keys(conn, tenant, keys))
-    }
-
-    pub fn get_issue_by_id(
-        &self,
-        tenant: &TenantKey,
-        id: &IssueId,
-    ) -> Result<Option<Issue>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
-                            description_adf_json, status_id, status_name, status_category,
-                            issue_type_json, priority_json, assignee_json, reporter_json,
-                            labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                            custom_fields_json, links_json, comment_count, capabilities_json,
-                            fix_versions_json
-                     FROM issues
-                     WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            stmt.query_row(
-                params![
-                    tenant.account_id.as_str(),
-                    tenant.site_id.as_str(),
-                    id.as_str()
-                ],
-                row_to_issue,
-            )
-            .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))
-        })
     }
 
     /// The tenant's cached issues, optionally only one project's or one assignee's, most
@@ -989,28 +847,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// [`Self::list_issues`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_list_issues(
-        &self,
-        tenant: &TenantKey,
-        project_key: Option<&ProjectKey>,
-        assignee_account_id: Option<&UserAccountId>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Issue>, JiraError> {
-        self.with_reader(|conn| {
-            read_issues(
-                conn,
-                tenant,
-                project_key,
-                assignee_account_id,
-                limit,
-                offset,
-            )
-        })
-    }
-
     /// Lists cached issues matching `query`, sorted as it asks, for offline issue lists.
     ///
     /// Every filter is applied in SQL before `LIMIT`. Key order is numeric within a project
@@ -1026,18 +862,6 @@ impl SqliteStorage {
     ) -> Result<Vec<Issue>, JiraError> {
         self.read(move |conn| read_cached_issues(conn, &tenant, &query, limit, offset))
             .await
-    }
-
-    /// [`Self::query_cached_issues`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_query_cached_issues(
-        &self,
-        tenant: &TenantKey,
-        query: &CachedIssueQuery,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<Issue>, JiraError> {
-        self.with_reader(|conn| read_cached_issues(conn, tenant, query, limit, offset))
     }
 
     /// Evicts issues in a project that are no longer present in a COMPLETE server membership
@@ -1060,31 +884,13 @@ impl SqliteStorage {
         .await
     }
 
-    /// [`Self::reconcile_project_membership`], blocking the calling thread, for callers that
-    /// have not moved to the async entry points yet (ADR-011).
-    pub fn blocking_reconcile_project_membership(
-        &self,
-        tenant: &TenantKey,
-        project_key: &ProjectKey,
-        live_issue_ids: &HashSet<IssueId>,
-    ) -> Result<usize, JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let evicted = evict_issues_missing_from(&tx, tenant, project_key, live_issue_ids)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        if evicted > 0 {
-            self.scrub_purged_content(&conn)?;
-        }
-        Ok(evicted)
-    }
-
     /// Evicts the cached projects of `tenant` that are absent from `listed`, which must be a
     /// COMPLETE project listing: a failed or partial listing proves nothing about the
     /// projects it lacks. Projects are matched by their stable ID. Each evicted project's
     /// issues, comments, search entries, sync record, recents and favourites go with it in
     /// one transaction, unless a listed project now holds its key, in which case they belong
     /// to that project and stay. Drafts are kept (see
-    /// [`Self::blocking_reconcile_project_membership`]). Returns the number of projects evicted; when
+    /// [`Self::reconcile_project_membership`]). Returns the number of projects evicted; when
     /// any were, the removed content is then scrubbed from the database files.
     /// The eviction and its scrub run in one writer job, so the scrub runs even if the caller
     /// has gone by then (see [`Self::write_and_scrub`]).
@@ -1100,23 +906,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// [`Self::evict_projects_missing_from`], blocking the calling thread, for callers that
-    /// have not moved to the async entry points yet (ADR-011).
-    pub fn blocking_evict_projects_missing_from(
-        &self,
-        tenant: &TenantKey,
-        listed: &[Project],
-    ) -> Result<usize, JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let evicted = evict_projects_missing_from(&tx, tenant, listed)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        if evicted > 0 {
-            self.scrub_purged_content(&conn)?;
-        }
-        Ok(evicted)
-    }
-
     /// Records when a complete membership scan of `scope` last reconciled the cache. Only
     /// an existing sync record is updated: this never creates one.
     pub async fn record_reconciled_at(
@@ -1129,17 +918,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::record_reconciled_at`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_record_reconciled_at(
-        &self,
-        tenant: &TenantKey,
-        scope: &str,
-        at: DateTime<Utc>,
-    ) -> Result<(), JiraError> {
-        write_reconciled_at(&*self.lock_conn()?, tenant, scope, at)
-    }
-
     /// When a complete membership scan of `scope` last reconciled the cache, if ever.
     pub async fn last_reconciled_at(
         &self,
@@ -1148,16 +926,6 @@ impl SqliteStorage {
     ) -> Result<Option<DateTime<Utc>>, JiraError> {
         self.read(move |conn| read_reconciled_at(conn, &tenant, &scope))
             .await
-    }
-
-    /// [`Self::last_reconciled_at`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_last_reconciled_at(
-        &self,
-        tenant: &TenantKey,
-        scope: &str,
-    ) -> Result<Option<DateTime<Utc>>, JiraError> {
-        self.with_reader(|conn| read_reconciled_at(conn, tenant, scope))
     }
 
     // -------------------------------------------------------------------------
@@ -1194,35 +962,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// [`Self::replace_issue_comments`], blocking the calling thread, for callers that have
-    /// not moved to the async entry points yet (ADR-011).
-    pub fn blocking_replace_issue_comments(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-        issue_id: &IssueId,
-        issue_key: &IssueKey,
-        project_key: &ProjectKey,
-        comments: &[Comment],
-    ) -> Result<(), JiraError> {
-        if policy == CachePolicy::Disabled {
-            return Ok(());
-        }
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_issue_comments(
-            &tx,
-            tenant,
-            policy,
-            issue_id,
-            issue_key,
-            project_key,
-            comments,
-        )?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
     /// Caches `comment`, which Jira has confirmed, with its search entry, in one transaction.
     /// Under `MetadataOnly` it stores nothing, and removes any copy cached under a fuller
     /// policy. Under `Disabled` nothing is written.
@@ -1241,26 +980,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::upsert_comment`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_upsert_comment(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-        issue_key: &IssueKey,
-        project_key: &ProjectKey,
-        comment: &Comment,
-    ) -> Result<(), JiraError> {
-        if policy == CachePolicy::Disabled {
-            return Ok(());
-        }
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_comment(&tx, tenant, policy, issue_key, project_key, comment)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
     /// The comments cached for the tenant's issue `issue_id`, oldest first.
     pub async fn list_comments(
         &self,
@@ -1271,116 +990,9 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::list_comments`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_list_comments(
-        &self,
-        tenant: &TenantKey,
-        issue_id: &IssueId,
-    ) -> Result<Vec<Comment>, JiraError> {
-        self.with_reader(|conn| read_comments(conn, tenant, issue_id))
-    }
-
     // -------------------------------------------------------------------------
     // Search Queries (FTS5 BM25 + Bounded Literal Substring + Quick Lookup)
     // -------------------------------------------------------------------------
-
-    pub fn search_fts(
-        &self,
-        tenant: &TenantKey,
-        fts_match_expr: &str,
-        filter: &SearchFilter,
-        raw_limit: usize,
-    ) -> Result<Vec<RawSearchMatch>, JiraError> {
-        self.with_reader(|conn| {
-            let mut sql = String::from(
-                "SELECT d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name, i.status_category,
-                        i.updated_at, d.source_type, d.source_id, d.author, d.updated_at,
-                        snippet(search_fts, 0, '«', '»', '…', 20),
-                        bm25(search_fts)
-                 FROM search_fts
-                 JOIN search_documents d ON d.doc_id = search_fts.rowid
-                 JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id
-                 WHERE search_fts MATCH ?1
-                   AND d.account_id = ?2
-                   AND d.site_id = ?3",
-            );
-
-            let mut values: Vec<rusqlite::types::Value> = vec![
-                fts_match_expr.to_owned().into(),
-                tenant.account_id.as_str().to_owned().into(),
-                tenant.site_id.as_str().to_owned().into(),
-            ];
-
-            append_search_filters(&mut sql, &mut values, filter);
-
-            values.push((raw_limit as i64).into());
-            sql.push_str(&format!(
-                " ORDER BY bm25(search_fts) ASC LIMIT ?{}",
-                values.len()
-            ));
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| JiraError::Storage(format!("prepare fts query: {e}")))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(values.iter()), row_to_raw_match)
-                .map_err(|e| JiraError::Storage(format!("execute fts query: {e}")))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
-    }
-
-    /// Bounded literal case-insensitive substring search across local search documents
-    /// for technical identifiers that contain arbitrary punctuation.
-    pub fn search_literal(
-        &self,
-        tenant: &TenantKey,
-        needle: &str,
-        filter: &SearchFilter,
-        raw_limit: usize,
-    ) -> Result<Vec<RawSearchMatch>, JiraError> {
-        self.with_reader(|conn| {
-            let mut sql = String::from(
-                "SELECT d.issue_id, d.issue_key, d.project_key, i.summary, i.status_name, i.status_category,
-                        i.updated_at, d.source_type, d.source_id, d.author, d.updated_at,
-                        d.extracted_text,
-                        0.0
-                 FROM search_documents d
-                 JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id
-                 WHERE d.account_id = ?1
-                   AND d.site_id = ?2
-                   AND instr(rj_casefold(d.extracted_text), ?3) > 0",
-            );
-
-            let mut values: Vec<rusqlite::types::Value> = vec![
-                tenant.account_id.as_str().to_owned().into(),
-                tenant.site_id.as_str().to_owned().into(),
-                fold_case(needle).into(),
-            ];
-
-            append_search_filters(&mut sql, &mut values, filter);
-
-            values.push((raw_limit as i64).into());
-            sql.push_str(&format!(
-                " ORDER BY i.updated_at DESC LIMIT ?{}",
-                values.len()
-            ));
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| JiraError::Storage(format!("prepare literal query: {e}")))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                    let mut m = row_to_raw_match(row)?;
-                    m.snippet = build_literal_excerpt(&m.snippet, needle, 140);
-                    Ok(m)
-                })
-                .map_err(|e| JiraError::Storage(format!("execute literal query: {e}")))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
-    }
 
     /// One page of a local search, ranked by issue.
     ///
@@ -1430,17 +1042,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::quick_lookup_issues`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_quick_lookup_issues(
-        &self,
-        tenant: &TenantKey,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<Issue>, JiraError> {
-        self.with_reader(|conn| read_quick_lookup_issues(conn, tenant, query, limit))
-    }
-
     // -------------------------------------------------------------------------
     // Sync State & Index Coverage
     // -------------------------------------------------------------------------
@@ -1456,16 +1057,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::upsert_sync_state`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_upsert_sync_state(
-        &self,
-        tenant: &TenantKey,
-        state: &SyncState,
-    ) -> Result<(), JiraError> {
-        write_sync_state(&*self.lock_conn()?, tenant, state)
-    }
-
     /// The checkpoint of `scope`, if one is stored.
     pub async fn get_sync_state(
         &self,
@@ -1474,16 +1065,6 @@ impl SqliteStorage {
     ) -> Result<Option<SyncState>, JiraError> {
         self.read(move |conn| read_sync_state(conn, &tenant, &scope))
             .await
-    }
-
-    /// [`Self::get_sync_state`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_get_sync_state(
-        &self,
-        tenant: &TenantKey,
-        scope: &str,
-    ) -> Result<Option<SyncState>, JiraError> {
-        self.with_reader(|conn| read_sync_state(conn, tenant, scope))
     }
 
     /// Clears every sync checkpoint and comment-coverage claim of `tenant`, so the next sync
@@ -1495,12 +1076,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::reset_sync_checkpoints`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_reset_sync_checkpoints(&self, tenant: &TenantKey) -> Result<(), JiraError> {
-        reset_sync_checkpoints(&*self.lock_conn()?, tenant)
-    }
-
     /// Counts the cached issues and comments of one project, as `(issues, comments)`.
     pub async fn project_index_counts(
         &self,
@@ -1509,16 +1084,6 @@ impl SqliteStorage {
     ) -> Result<(u64, u64), JiraError> {
         self.read(move |conn| read_project_index_counts(conn, &tenant, &project_key))
             .await
-    }
-
-    /// [`Self::project_index_counts`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_project_index_counts(
-        &self,
-        tenant: &TenantKey,
-        project_key: &ProjectKey,
-    ) -> Result<(u64, u64), JiraError> {
-        self.with_reader(|conn| read_project_index_counts(conn, tenant, project_key))
     }
 
     /// What the tenant's cache and search index hold under `policy`: how many issues and
@@ -1532,16 +1097,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::index_coverage`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_index_coverage(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-    ) -> Result<IndexCoverage, JiraError> {
-        self.with_reader(|conn| read_index_coverage(conn, tenant, policy))
-    }
-
     // -------------------------------------------------------------------------
     // Saved Views, Drafts, Favourites, Recents, Preferences
     // -------------------------------------------------------------------------
@@ -1552,28 +1107,9 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::save_view`], blocking the calling thread, for callers that have not moved to
-    /// the async entry points yet (ADR-011).
-    pub fn blocking_save_view(
-        &self,
-        tenant: &TenantKey,
-        view: &SavedView,
-    ) -> Result<(), JiraError> {
-        write_saved_view(&*self.lock_conn()?, tenant, view)
-    }
-
     /// The tenant's saved views, by name.
     pub async fn list_saved_views(&self, tenant: TenantKey) -> Result<Vec<SavedView>, JiraError> {
         self.read(move |conn| read_saved_views(conn, &tenant)).await
-    }
-
-    /// [`Self::list_saved_views`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_list_saved_views(
-        &self,
-        tenant: &TenantKey,
-    ) -> Result<Vec<SavedView>, JiraError> {
-        self.with_reader(|conn| read_saved_views(conn, tenant))
     }
 
     /// Deletes the tenant's saved view `id`, if stored.
@@ -1584,16 +1120,6 @@ impl SqliteStorage {
     ) -> Result<(), JiraError> {
         self.write(move |tx| remove_saved_view(tx, &tenant, &id))
             .await
-    }
-
-    /// [`Self::delete_saved_view`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_delete_saved_view(
-        &self,
-        tenant: &TenantKey,
-        id: &SavedViewId,
-    ) -> Result<(), JiraError> {
-        remove_saved_view(&*self.lock_conn()?, tenant, id)
     }
 
     /// Keeps `draft`, replacing the tenant's draft with the same id. Under `Disabled` nothing
@@ -1614,20 +1140,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::save_draft`], blocking the calling thread, for callers that have not moved to
-    /// the async entry points yet (ADR-011).
-    pub fn blocking_save_draft(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-        draft: &Draft,
-    ) -> Result<(), JiraError> {
-        if policy == CachePolicy::Disabled {
-            return Ok(());
-        }
-        write_draft(&*self.lock_conn()?, tenant, policy, draft)
-    }
-
     /// The tenant's drafts kept for `issue_id`.
     pub async fn list_drafts_for_issue(
         &self,
@@ -1636,16 +1148,6 @@ impl SqliteStorage {
     ) -> Result<Vec<Draft>, JiraError> {
         self.read(move |conn| read_drafts_for_issue(conn, &tenant, &issue_id))
             .await
-    }
-
-    /// [`Self::list_drafts_for_issue`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_list_drafts_for_issue(
-        &self,
-        tenant: &TenantKey,
-        issue_id: &IssueId,
-    ) -> Result<Vec<Draft>, JiraError> {
-        self.with_reader(|conn| read_drafts_for_issue(conn, tenant, issue_id))
     }
 
     /// Removes the tenant's draft `draft_id`, if there is one.
@@ -1658,16 +1160,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::delete_draft`], blocking the calling thread, for callers that have not moved to
-    /// the async entry points yet (ADR-011).
-    pub fn blocking_delete_draft(
-        &self,
-        tenant: &TenantKey,
-        draft_id: &DraftId,
-    ) -> Result<(), JiraError> {
-        remove_draft(&*self.lock_conn()?, tenant, draft_id)
-    }
-
     /// Stores the tenant's workspace preferences, replacing any stored before.
     pub async fn save_preferences(
         &self,
@@ -1676,16 +1168,6 @@ impl SqliteStorage {
     ) -> Result<(), JiraError> {
         self.write(move |tx| write_preferences(tx, &tenant, &prefs))
             .await
-    }
-
-    /// [`Self::save_preferences`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_save_preferences(
-        &self,
-        tenant: &TenantKey,
-        prefs: &WorkspacePreferences,
-    ) -> Result<(), JiraError> {
-        write_preferences(&*self.lock_conn()?, tenant, prefs)
     }
 
     /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
@@ -1699,19 +1181,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::upsert_notifications`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_upsert_notifications(
-        &self,
-        tenant: &TenantKey,
-        notifications: &[IssueNotification],
-    ) -> Result<(), JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_notifications(&tx, tenant, notifications)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
-    }
-
     /// The tenant's notifications, newest change first.
     pub async fn notifications(
         &self,
@@ -1719,15 +1188,6 @@ impl SqliteStorage {
     ) -> Result<Vec<IssueNotification>, JiraError> {
         self.read(move |conn| read_notifications(conn, &tenant))
             .await
-    }
-
-    /// [`Self::notifications`], blocking the calling thread, for callers that have not moved to
-    /// the async entry points yet (ADR-011).
-    pub fn blocking_notifications(
-        &self,
-        tenant: &TenantKey,
-    ) -> Result<Vec<IssueNotification>, JiraError> {
-        self.with_reader(|conn| read_notifications(conn, tenant))
     }
 
     /// Marks the notification for `key` read at `read_at`, or unread when `None`.
@@ -1741,20 +1201,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::set_notification_read`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_set_notification_read(
-        &self,
-        tenant: &TenantKey,
-        key: &IssueKey,
-        read_at: Option<DateTime<Utc>>,
-    ) -> Result<(), JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_notification_read(&tx, tenant, key, read_at)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
-    }
-
     /// Marks every unread notification read at `read_at`.
     pub async fn mark_all_notifications_read(
         &self,
@@ -1765,19 +1211,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::mark_all_notifications_read`], blocking the calling thread, for callers that
-    /// have not moved to the async entry points yet (ADR-011).
-    pub fn blocking_mark_all_notifications_read(
-        &self,
-        tenant: &TenantKey,
-        read_at: DateTime<Utc>,
-    ) -> Result<(), JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_all_notifications_read(&tx, tenant, read_at)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
-    }
-
     /// How far the tenant's notification checks have got; `None` before the first.
     pub async fn notification_checkpoint(
         &self,
@@ -1785,15 +1218,6 @@ impl SqliteStorage {
     ) -> Result<Option<NotificationCheckpoint>, JiraError> {
         self.read(move |conn| read_notification_checkpoint(conn, &tenant))
             .await
-    }
-
-    /// [`Self::notification_checkpoint`], blocking the calling thread, for callers that have
-    /// not moved to the async entry points yet (ADR-011).
-    pub fn blocking_notification_checkpoint(
-        &self,
-        tenant: &TenantKey,
-    ) -> Result<Option<NotificationCheckpoint>, JiraError> {
-        self.with_reader(|conn| read_notification_checkpoint(conn, tenant))
     }
 
     /// Stores how far the tenant's notification checks have got.
@@ -1806,31 +1230,12 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::save_notification_checkpoint`], blocking the calling thread, for callers that
-    /// have not moved to the async entry points yet (ADR-011).
-    pub fn blocking_save_notification_checkpoint(
-        &self,
-        tenant: &TenantKey,
-        checkpoint: &NotificationCheckpoint,
-    ) -> Result<(), JiraError> {
-        write_notification_checkpoint(&*self.lock_conn()?, tenant, checkpoint)
-    }
-
     /// The tenant's workspace preferences, or the defaults if none are stored.
     pub async fn load_preferences(
         &self,
         tenant: TenantKey,
     ) -> Result<WorkspacePreferences, JiraError> {
         self.read(move |conn| read_preferences(conn, &tenant)).await
-    }
-
-    /// [`Self::load_preferences`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_load_preferences(
-        &self,
-        tenant: &TenantKey,
-    ) -> Result<WorkspacePreferences, JiraError> {
-        self.with_reader(|conn| read_preferences(conn, tenant))
     }
 
     /// Stores the optional MCP settings of one tenant (account and site), as JSON that this
@@ -1844,29 +1249,10 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::save_mcp_settings`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_save_mcp_settings(
-        &self,
-        tenant: &TenantKey,
-        settings_json: &str,
-    ) -> Result<(), JiraError> {
-        write_mcp_settings(&*self.lock_conn()?, tenant, settings_json)
-    }
-
     /// The MCP settings stored for one tenant, or `None` if it has none.
     pub async fn load_mcp_settings(&self, tenant: TenantKey) -> Result<Option<String>, JiraError> {
         self.read(move |conn| read_mcp_settings(conn, &tenant))
             .await
-    }
-
-    /// [`Self::load_mcp_settings`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_load_mcp_settings(
-        &self,
-        tenant: &TenantKey,
-    ) -> Result<Option<String>, JiraError> {
-        self.with_reader(|conn| read_mcp_settings(conn, tenant))
     }
 
     /// Records that the tenant opened `issue` now, so it heads the recent issues
@@ -1884,20 +1270,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::record_recent_issue`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_record_recent_issue(
-        &self,
-        tenant: &TenantKey,
-        policy: CachePolicy,
-        issue: &Issue,
-    ) -> Result<(), JiraError> {
-        if policy == CachePolicy::Disabled {
-            return Ok(());
-        }
-        write_recent_issue(&*self.lock_conn()?, tenant, policy, issue)
-    }
-
     /// The tenant's most recently opened issues, the latest first, at most `limit`.
     pub async fn list_recent_issues(
         &self,
@@ -1906,16 +1278,6 @@ impl SqliteStorage {
     ) -> Result<Vec<RecentIssue>, JiraError> {
         self.read(move |conn| read_recent_issues(conn, &tenant, limit))
             .await
-    }
-
-    /// [`Self::list_recent_issues`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_list_recent_issues(
-        &self,
-        tenant: &TenantKey,
-        limit: usize,
-    ) -> Result<Vec<RecentIssue>, JiraError> {
-        self.with_reader(|conn| read_recent_issues(conn, tenant, limit))
     }
 
     /// Marks the tenant's issue `key` favourite, or unmarks it if it was. Returns whether it
@@ -1929,16 +1291,6 @@ impl SqliteStorage {
             .await
     }
 
-    /// [`Self::toggle_favourite_issue`], blocking the calling thread, for callers that have
-    /// not moved to the async entry points yet (ADR-011).
-    pub fn blocking_toggle_favourite_issue(
-        &self,
-        tenant: &TenantKey,
-        key: &IssueKey,
-    ) -> Result<bool, JiraError> {
-        write_favourite_toggled(&*self.lock_conn()?, tenant, key)
-    }
-
     /// The tenant's favourite issue keys, the latest marked first.
     pub async fn list_favourite_issues(
         &self,
@@ -1946,15 +1298,6 @@ impl SqliteStorage {
     ) -> Result<Vec<IssueKey>, JiraError> {
         self.read(move |conn| read_favourite_issues(conn, &tenant))
             .await
-    }
-
-    /// [`Self::list_favourite_issues`], blocking the calling thread, for callers that have
-    /// not moved to the async entry points yet (ADR-011).
-    pub fn blocking_list_favourite_issues(
-        &self,
-        tenant: &TenantKey,
-    ) -> Result<Vec<IssueKey>, JiraError> {
-        self.with_reader(|conn| read_favourite_issues(conn, tenant))
     }
 
     // -------------------------------------------------------------------------
@@ -1980,19 +1323,6 @@ impl SqliteStorage {
         .await
     }
 
-    /// [`Self::purge_issue_content`], blocking the calling thread, for callers that have not
-    /// moved to the async entry points yet (ADR-011).
-    pub fn blocking_purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let removed = purge_issue_content_tx(&tx, tenant)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        if removed > 0 {
-            self.scrub_purged_content(&conn)?;
-        }
-        Ok(())
-    }
-
     /// Purges all cached issues, comments, FTS5 entries, drafts, sync checkpoints,
     /// and optionally the account/site record itself for the given tenant.
     ///
@@ -2011,23 +1341,6 @@ impl SqliteStorage {
             Ok(((), removed > 0))
         })
         .await
-    }
-
-    /// [`Self::purge_tenant`], blocking the calling thread, for callers that have not moved
-    /// to the async entry points yet (ADR-011).
-    pub fn blocking_purge_tenant(
-        &self,
-        tenant: &TenantKey,
-        remove_account_record: bool,
-    ) -> Result<(), JiraError> {
-        let mut conn = self.lock_conn()?;
-        let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let removed = purge_tenant_tx(&tx, tenant, remove_account_record)?;
-        tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
-        if removed > 0 {
-            self.scrub_purged_content(&conn)?;
-        }
-        Ok(())
     }
 
     /// Removes committed, purged content from the database files. The FTS5 index is merged
@@ -2187,23 +1500,6 @@ fn purge_tenant_tx(
     }
 
     Ok(removed)
-}
-
-/// Runs `read` in one read transaction, so a read of several statements sees the database as
-/// it was at its first, whatever commits meanwhile. The transaction always ends before this
-/// returns: an open one would keep a snapshot, and in a memory database it would hold up
-/// every later commit.
-fn read_in_transaction<T>(
-    conn: &mut Connection,
-    read: impl FnOnce(&Connection) -> Result<T, JiraError>,
-) -> Result<T, JiraError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Deferred)
-        .map_err(read_err)?;
-    // On an error the transaction is dropped, which rolls it back.
-    let out = read(&tx)?;
-    tx.commit().map_err(read_err)?;
-    Ok(out)
 }
 
 fn read_err(e: rusqlite::Error) -> JiraError {
