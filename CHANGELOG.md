@@ -9,6 +9,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The last view reopens on start** ([#6](https://github.com/bovinemagnet/rusty-jira/issues/6)):
+  a project's issue list with the same preset (All issues, In progress or Open bugs), its
+  Releases or Hierarchy, My Work, or a saved view, with that project expanded in the sidebar.
+  Each site and the demo workspace remember their own. If the project or saved view is no
+  longer there, the app opens the first project, with no error. Recent, Favourites and typed
+  JQL queries are not reopened; the view before them is.
 - **New issue** ([#107](https://github.com/bovinemagnet/rusty-jira/issues/107), ADR-013): right-click
   a project in the sidebar, or press `Ctrl/Cmd+N` (File › New issue…) for the project on screen.
   The form lists the project's issue types from Jira's create metadata and asks for the chosen
@@ -120,6 +126,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Changing two settings at once, such as the theme and the sidebar, could store only one of
+  them: each save wrote back a whole copy of the preferences read before the other's save.
+  Each now changes only its own field, read and written in one storage job
+  ([#6](https://github.com/bovinemagnet/rusty-jira/issues/6)).
 - **Go › Open in Hierarchy** reveals the issue the inspector shows. It used to reveal the issue
   list's selected row instead, which is a different issue after opening one in a tab, through
   quick lookup, from a linked issue or a notification, or after switching tabs. The selected row

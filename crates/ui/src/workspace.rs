@@ -129,6 +129,17 @@ enum ProjectPreset {
     OpenBugs,
 }
 
+impl ProjectPreset {
+    /// The stored screen of a project's list with this preset.
+    fn screen(self) -> ProjectScreen {
+        match self {
+            Self::All => ProjectScreen::AllIssues,
+            Self::InProgress => ProjectScreen::InProgress,
+            Self::OpenBugs => ProjectScreen::OpenBugs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityTab {
     Comments,
@@ -352,6 +363,9 @@ pub struct WorkspaceView {
     /// The project most recently shown as a list, Releases or Hierarchy, which the rail's
     /// Hierarchy and Releases buttons use from views that are not about one project.
     last_project_key: Option<ProjectKey>,
+    /// The view stored, or being stored, as the one to reopen on start (#6), so a reload of
+    /// the view shown does not store it again.
+    stored_last_view: Option<LastView>,
     expanded_projects: HashSet<ProjectKey>,
     density: ListDensity,
     /// The stored theme preference; the theme shown is read from gpui-component's global theme.
@@ -827,6 +841,7 @@ impl WorkspaceView {
             desktop_alert_prompt: false,
             pane_drag_active: false,
             last_project_key: None,
+            stored_last_view: None,
             expanded_projects: HashSet::new(),
             density: ListDensity::Compact,
             theme_preference: ThemePreference::default(),
@@ -1085,9 +1100,8 @@ impl WorkspaceView {
         apply_theme_preference(preference, Some(window), cx);
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
-            let mut prefs = svc.load_preferences().await?;
-            prefs.theme = preference;
-            svc.save_preferences(&prefs).await
+            svc.update_preferences(move |prefs| prefs.theme = preference)
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -1457,9 +1471,8 @@ impl WorkspaceView {
         let settings = self.notification_settings;
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
-            let mut prefs = svc.load_preferences().await?;
-            prefs.notifications = settings;
-            svc.save_preferences(&prefs).await
+            svc.update_preferences(move |prefs| prefs.notifications = settings)
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -1905,11 +1918,17 @@ impl WorkspaceView {
                 apply_theme_preference(prefs.theme, Some(window), cx);
                 this.busy_label = None;
 
-                if let Some(first_proj) = this.projects.first().cloned() {
-                    this.expanded_projects.insert(first_proj.key.clone());
-                    this.select_project(first_proj.key, ProjectPreset::All, window, cx);
-                } else {
-                    this.select_my_work(window, cx);
+                this.stored_last_view = prefs.last_view.clone();
+                // Otherwise the first project, or My Work when none is listed. With none listed,
+                // as when the listing failed, the last view may still be there, so it is kept.
+                if !this.reopen_last_view(&prefs, window, cx) {
+                    match this.projects.first().cloned() {
+                        Some(first_proj) => {
+                            this.expanded_projects.insert(first_proj.key.clone());
+                            this.select_project(first_proj.key, ProjectPreset::All, window, cx);
+                        }
+                        None => this.show_my_work(window, cx),
+                    }
                 }
                 if let Some(message) = projects_error {
                     this.record_error(format!("Projects could not be loaded. {message}"));
@@ -2036,6 +2055,102 @@ impl WorkspaceView {
         self.bootstrap_load(report, window, cx);
     }
 
+    /// Opens the view `prefs` say was open when the app was last used, if it can still be
+    /// shown, and says whether it did (#6). A project's view needs its project listed and a
+    /// saved view needs to exist; without a stored view, the stored project's issue list
+    /// opens. The project last shown is expanded in the sidebar whichever view opens.
+    fn reopen_last_view(
+        &mut self,
+        prefs: &WorkspacePreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let listed = |this: &Self, key: &ProjectKey| this.projects.iter().any(|p| &p.key == key);
+        let last_project = prefs
+            .selected_project_key
+            .clone()
+            .filter(|key| listed(self, key));
+        if let Some(key) = &last_project {
+            self.expanded_projects.insert(key.clone());
+        }
+        match &prefs.last_view {
+            Some(LastView::Project { key, screen }) => {
+                if !listed(self, key) {
+                    return false;
+                }
+                let key = key.clone();
+                self.expanded_projects.insert(key.clone());
+                match screen {
+                    ProjectScreen::AllIssues => {
+                        self.select_project(key, ProjectPreset::All, window, cx)
+                    }
+                    ProjectScreen::InProgress => {
+                        self.select_project(key, ProjectPreset::InProgress, window, cx)
+                    }
+                    ProjectScreen::OpenBugs => {
+                        self.select_project(key, ProjectPreset::OpenBugs, window, cx)
+                    }
+                    ProjectScreen::Releases => self.open_releases(key, window, cx),
+                    ProjectScreen::Hierarchy => self.open_hierarchy(key, None, window, cx),
+                }
+                true
+            }
+            Some(LastView::MyWork) => {
+                self.select_my_work(window, cx);
+                true
+            }
+            Some(LastView::SavedView { id }) => {
+                let Some(saved) = self.saved_views.iter().find(|v| &v.id == id).cloned() else {
+                    return false;
+                };
+                self.open_saved_view(&saved, window, cx);
+                true
+            }
+            None => match last_project {
+                Some(key) => {
+                    self.select_project(key, ProjectPreset::All, window, cx);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Stores the view shown as the one to reopen on start (#6), unless it is already stored
+    /// or is one that is not reopened (Recent, Favourites or a typed query). Storing it is
+    /// not something the user asked for, so a failure is only logged.
+    fn remember_view(&mut self) {
+        let view = match &self.active_view {
+            ActiveView::Project { key, preset } => LastView::Project {
+                key: key.clone(),
+                screen: preset.screen(),
+            },
+            ActiveView::Releases(key) => LastView::Project {
+                key: key.clone(),
+                screen: ProjectScreen::Releases,
+            },
+            ActiveView::Hierarchy(key) => LastView::Project {
+                key: key.clone(),
+                screen: ProjectScreen::Hierarchy,
+            },
+            ActiveView::MyWork => LastView::MyWork,
+            ActiveView::SavedView { id, .. } => LastView::SavedView { id: id.clone() },
+            ActiveView::Recent | ActiveView::Favourites | ActiveView::CustomJql(_) => return,
+        };
+        if self.stored_last_view.as_ref() == Some(&view) {
+            return;
+        }
+        self.stored_last_view = Some(view.clone());
+        let svc = self.service.clone();
+        let session = self.service_session;
+        // The save is a write, so it is left to finish; dropping its handle detaches it.
+        drop(self.run_tokio(async move {
+            if let Err(error) = svc.save_last_view(session, view).await {
+                tracing::warn!(%error, "the last view was not stored");
+            }
+        }));
+    }
+
     fn select_project(
         &mut self,
         project_key: ProjectKey,
@@ -2049,6 +2164,7 @@ impl WorkspaceView {
             key: project_key.clone(),
             preset,
         };
+        self.remember_view();
         let (st, it, only_open) = match preset {
             ProjectPreset::All => ("All", "All", false),
             ProjectPreset::InProgress => ("In Progress", "All", false),
@@ -2074,6 +2190,13 @@ impl WorkspaceView {
     }
 
     fn select_my_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_my_work(window, cx);
+        self.remember_view();
+    }
+
+    /// Lists My Work without storing it as the last view, as start-up does when it has no
+    /// project to fall back on.
+    fn show_my_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::MyWork;
         self.jql_input.update(cx, |s, cx| {
             s.set_value(
@@ -2085,6 +2208,20 @@ impl WorkspaceView {
         self.load_active_view(None, window, cx);
     }
 
+    /// Lists the issues of the saved view `saved`.
+    fn open_saved_view(&mut self, saved: &SavedView, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = ActiveView::SavedView {
+            id: saved.id.clone(),
+            name: saved.name.clone(),
+            jql: saved.jql.clone(),
+        };
+        self.remember_view();
+        let jql = saved.jql.clone();
+        self.jql_input
+            .update(cx, |s, cx| s.set_value(jql, window, cx));
+        self.load_active_view(None, window, cx);
+    }
+
     fn open_releases(
         &mut self,
         project_key: ProjectKey,
@@ -2093,6 +2230,7 @@ impl WorkspaceView {
     ) {
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Releases(project_key.clone());
+        self.remember_view();
         if self.releases_state.project_key.as_ref() != Some(&project_key) {
             // Nothing selected or loaded for the project shown before carries over to this one,
             // but each project's timeline zoom is kept while the app runs.
@@ -2184,6 +2322,7 @@ impl WorkspaceView {
         }
         self.last_project_key = Some(project_key.clone());
         self.active_view = ActiveView::Hierarchy(project_key.clone());
+        self.remember_view();
         if self.hierarchy_state.project_key.as_ref() != Some(&project_key) {
             // The epic selected and expanded before belongs to the project shown before, and
             // would stop this project's default epic being expanded once it loads.
@@ -4851,13 +4990,14 @@ impl WorkspaceView {
         let widths = layout.remember_pane_widths.then_some(self.pane_widths);
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
-            let mut prefs = svc.load_preferences().await?;
-            prefs.layout = layout;
-            prefs.sidebar_collapsed = sidebar_collapsed;
-            if let Some(widths) = widths {
-                prefs.pane_widths = widths;
-            }
-            svc.save_preferences(&prefs).await
+            svc.update_preferences(move |prefs| {
+                prefs.layout = layout;
+                prefs.sidebar_collapsed = sidebar_collapsed;
+                if let Some(widths) = widths {
+                    prefs.pane_widths = widths;
+                }
+            })
+            .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -4937,9 +5077,8 @@ impl WorkspaceView {
         let collapsed = self.sidebar_collapsed;
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
-            let mut prefs = svc.load_preferences().await?;
-            prefs.sidebar_collapsed = collapsed;
-            svc.save_preferences(&prefs).await
+            svc.update_preferences(move |prefs| prefs.sidebar_collapsed = collapsed)
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -4966,9 +5105,8 @@ impl WorkspaceView {
         let density = self.density;
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
-            let mut prefs = svc.load_preferences().await?;
-            prefs.density = density;
-            svc.save_preferences(&prefs).await
+            svc.update_preferences(move |prefs| prefs.density = density)
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
@@ -6161,9 +6299,7 @@ impl WorkspaceView {
             .gap(px(1.0))
             .child(caption_label("SAVED SEARCHES", pal));
         for view in &self.saved_views {
-            let vid = view.id.clone();
-            let vname = view.name.clone();
-            let vjql = view.jql.clone();
+            let saved = view.clone();
             let active =
                 matches!(&self.active_view, ActiveView::SavedView { id, .. } if id == &view.id);
             views_col = views_col.child(sidebar_nav_row(
@@ -6174,15 +6310,7 @@ impl WorkspaceView {
                 active,
                 pal,
                 cx.listener(move |this, _, window, cx| {
-                    this.active_view = ActiveView::SavedView {
-                        id: vid.clone(),
-                        name: vname.clone(),
-                        jql: vjql.clone(),
-                    };
-                    let q = vjql.clone();
-                    this.jql_input
-                        .update(cx, |s, cx| s.set_value(q, window, cx));
-                    this.load_active_view(None, window, cx);
+                    this.open_saved_view(&saved, window, cx);
                 }),
             ));
         }
@@ -12897,6 +13025,357 @@ mod tests {
             rendered(&mut demo, "cs-live-error"),
             "the error is shown in the content search dialog"
         );
+    }
+
+    /// The preferences stored for the workspace's tenant.
+    fn stored_preferences(demo: &mut DemoWorkspace) -> WorkspacePreferences {
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.load_preferences())
+            .expect("stored preferences")
+    }
+
+    /// Changing two preferences at once keeps both: each save changes only its own field of
+    /// the stored preferences, rather than writing back a copy read before the other's save
+    /// (#6).
+    #[gpui::test]
+    fn two_preferences_changed_at_once_are_both_stored(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = stored_preferences(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.set_theme_preference(ThemePreference::Light, window, cx);
+            view.toggle_sidebar(window, cx);
+            view.toggle_density(window, cx);
+        });
+        stored_preferences_when(&mut demo, "all three changes to be stored", |stored| {
+            stored.theme == ThemePreference::Light
+                && stored.sidebar_collapsed != before.sidebar_collapsed
+                && stored.density != before.density
+        });
+    }
+
+    /// The UI changes stored preferences only field by field, never by writing back a whole
+    /// copy it read, which can undo a change made meanwhile (#6). Timing alone cannot show a
+    /// single such save losing a change, so this checks the source.
+    #[test]
+    fn the_ui_never_writes_back_whole_preferences() {
+        // Built at run time so this test's own source does not hold the call it looks for.
+        let needle = ["save_", "preferences("].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        for dir in [src.clone(), src.join("workspace")] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                files.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+            }
+        }
+        files.retain(|p| p.extension().is_some_and(|ext| ext == "rs"));
+        assert!(files.len() > 10, "the scan found the source files");
+        let mut found = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            for (n, line) in production.lines().enumerate() {
+                if line.contains(&needle) {
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "whole-preference saves:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// Restarts `demo` as quitting and opening the app again would: a new service and window
+    /// on the same cache.
+    fn restart(cx: &mut TestAppContext, demo: DemoWorkspace) -> DemoWorkspace {
+        let storage = demo.storage.clone();
+        drop(demo);
+        let runtime = DemoWorkspace::runtime(cx);
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {})
+    }
+
+    /// Waits until start-up has loaded and opened `view`.
+    fn wait_for_start_on(demo: &mut DemoWorkspace, view: ActiveView) {
+        demo.run_until("start-up to open the view", |v| {
+            v.connection.is_some() && v.busy_label.is_none() && v.active_view == view
+        });
+    }
+
+    /// Waits until the stored last view is `view`.
+    fn stored_last_view(demo: &mut DemoWorkspace, view: LastView) -> WorkspacePreferences {
+        stored_preferences_when(demo, &format!("{view:?} to be stored"), |prefs| {
+            prefs.last_view.as_ref() == Some(&view)
+        })
+    }
+
+    fn project_view(key: &str, screen: ProjectScreen) -> LastView {
+        LastView::Project {
+            key: ProjectKey::new(key),
+            screen,
+        }
+    }
+
+    /// A saved view stored for the demo tenant, listed in the sidebar.
+    fn store_saved_view(demo: &mut DemoWorkspace) -> SavedView {
+        let service = demo.read(|view| view.service.clone());
+        let saved = demo
+            .runtime
+            .block_on(service.save_view("Platform work", "project = PLAT", None))
+            .expect("save a view");
+        let listed = saved.clone();
+        demo.update(|view| view.saved_views.push(listed));
+        saved
+    }
+
+    /// Each view the app can reopen is stored as the last view when it opens, and a
+    /// project's view keeps the sidebar's project in step (#6).
+    #[gpui::test]
+    fn opening_a_view_stores_it_as_the_last_view(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.select_project(
+                ProjectKey::new("PLAT"),
+                ProjectPreset::InProgress,
+                window,
+                cx,
+            )
+        });
+        let stored = stored_last_view(&mut demo, project_view("PLAT", ProjectScreen::InProgress));
+        assert_eq!(stored.selected_project_key, Some(ProjectKey::new("PLAT")));
+
+        demo.update_in(|view, window, cx| {
+            view.select_project(ProjectKey::new("PLAT"), ProjectPreset::OpenBugs, window, cx)
+        });
+        stored_last_view(&mut demo, project_view("PLAT", ProjectScreen::OpenBugs));
+
+        demo.update_in(|view, window, cx| view.open_releases(ProjectKey::new("INT"), window, cx));
+        let stored = stored_last_view(&mut demo, project_view("INT", ProjectScreen::Releases));
+        assert_eq!(stored.selected_project_key, Some(ProjectKey::new("INT")));
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        stored_last_view(&mut demo, project_view("ARCH", ProjectScreen::Hierarchy));
+
+        demo.update_in(|view, window, cx| view.select_my_work(window, cx));
+        let stored = stored_last_view(&mut demo, LastView::MyWork);
+        assert_eq!(stored.selected_project_key, Some(ProjectKey::new("ARCH")));
+
+        let saved = store_saved_view(&mut demo);
+        demo.update_in(|view, window, cx| view.open_saved_view(&saved, window, cx));
+        stored_last_view(&mut demo, LastView::SavedView { id: saved.id });
+
+        demo.update_in(|view, window, cx| {
+            view.select_project(ProjectKey::new("ARCH"), ProjectPreset::All, window, cx)
+        });
+        stored_last_view(&mut demo, project_view("ARCH", ProjectScreen::AllIssues));
+    }
+
+    /// Quit with a project's In progress list open, and it is open again after a restart,
+    /// its project expanded in the sidebar (#6).
+    #[gpui::test]
+    fn the_last_project_view_reopens_after_a_restart(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.select_project(
+                ProjectKey::new("PLAT"),
+                ProjectPreset::InProgress,
+                window,
+                cx,
+            )
+        });
+        stored_last_view(&mut demo, project_view("PLAT", ProjectScreen::InProgress));
+
+        let mut restarted = restart(cx, demo);
+        wait_for_start_on(
+            &mut restarted,
+            ActiveView::Project {
+                key: ProjectKey::new("PLAT"),
+                preset: ProjectPreset::InProgress,
+            },
+        );
+        restarted.read(|view| {
+            assert!(view.expanded_projects.contains(&ProjectKey::new("PLAT")));
+            assert_eq!(view.status_filter, "In Progress");
+            assert_eq!(view.error_banner, None);
+        });
+    }
+
+    /// Releases, Hierarchy and My Work reopen on start when they were the last view (#6).
+    #[gpui::test]
+    fn releases_hierarchy_and_my_work_reopen_on_start(cx: &mut TestAppContext) {
+        for (last, expected) in [
+            (
+                project_view("INT", ProjectScreen::Releases),
+                ActiveView::Releases(ProjectKey::new("INT")),
+            ),
+            (
+                project_view("PLAT", ProjectScreen::Hierarchy),
+                ActiveView::Hierarchy(ProjectKey::new("PLAT")),
+            ),
+            (LastView::MyWork, ActiveView::MyWork),
+        ] {
+            let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+                prefs.last_view = Some(last.clone());
+            });
+            wait_for_start_on(&mut demo, expected.clone());
+            if let LastView::Project { key, .. } = &last {
+                assert!(demo.read(|view| view.expanded_projects.contains(key)));
+            }
+            assert_eq!(demo.read(|view| view.error_banner.clone()), None);
+        }
+    }
+
+    /// A saved view reopens on start while it exists; once deleted, start-up opens the first
+    /// project instead, with no error (#6).
+    #[gpui::test]
+    fn a_saved_view_reopens_on_start_only_while_it_exists(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let first = demo.read(|view| view.projects[0].key.clone());
+        let saved = store_saved_view(&mut demo);
+        demo.update_in(|view, window, cx| view.open_saved_view(&saved, window, cx));
+        stored_last_view(
+            &mut demo,
+            LastView::SavedView {
+                id: saved.id.clone(),
+            },
+        );
+
+        let mut restarted = restart(cx, demo);
+        restarted.run_until("the saved view to reopen", |view| {
+            matches!(&view.active_view, ActiveView::SavedView { id, .. } if id == &saved.id)
+                && view.busy_label.is_none()
+        });
+
+        let service = restarted.read(|view| view.service.clone());
+        restarted
+            .runtime
+            .block_on(service.delete_saved_view(&saved.id))
+            .expect("delete the saved view");
+        let mut restarted = restart(cx, restarted);
+        wait_for_start_on(
+            &mut restarted,
+            ActiveView::Project {
+                key: first,
+                preset: ProjectPreset::All,
+            },
+        );
+        assert_eq!(restarted.read(|view| view.error_banner.clone()), None);
+    }
+
+    /// A start-up whose project listing fails opens My Work, but keeps the stored last view:
+    /// the failure says nothing about whether that view is gone, so the next start reopens it
+    /// (#6).
+    #[gpui::test]
+    fn a_failed_project_listing_at_start_keeps_the_last_view(cx: &mut TestAppContext) {
+        let hierarchy = project_view("PLAT", ProjectScreen::Hierarchy);
+        let stored = hierarchy.clone();
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, move |prefs| {
+            prefs.last_view = Some(stored);
+        });
+        wait_for_start_on(&mut demo, ActiveView::Hierarchy(ProjectKey::new("PLAT")));
+        allow_offline_reads(&mut demo, false);
+        go_offline(&mut demo);
+
+        demo.update_in(|view, window, cx| view.bootstrap_load(None, window, cx));
+        demo.run_until("the failed listing", |view| {
+            view.projects_error.is_some()
+                && view.busy_label.is_none()
+                && view.active_view == ActiveView::MyWork
+        });
+
+        // A save made after the failed start lands after any save the start made.
+        let density = demo.read(|view| view.density);
+        demo.update_in(|view, window, cx| view.toggle_density(window, cx));
+        let stored = stored_preferences_when(&mut demo, "the later save", |prefs| {
+            prefs.density != density
+        });
+        assert_eq!(stored.last_view, Some(hierarchy));
+    }
+
+    /// The demo workspace and a connected site each reopen their own last view when switched
+    /// back to (#6).
+    #[gpui::test]
+    fn each_site_reopens_its_own_last_view(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.select_project(
+                ProjectKey::new("PLAT"),
+                ProjectPreset::InProgress,
+                window,
+                cx,
+            )
+        });
+        stored_last_view(&mut demo, project_view("PLAT", ProjectScreen::InProgress));
+
+        let server = mock_live_site(&demo, LiveSite::default());
+        connect_from_settings(&mut demo, &server);
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(ProjectKey::new("ARCH"), None, window, cx)
+        });
+        stored_last_view(&mut demo, project_view("ARCH", ProjectScreen::Hierarchy));
+
+        demo.cx.dispatch_action(UseDemoWorkspace);
+        demo.run_until("the demo's last view", |view| {
+            view.connection.as_ref().is_some_and(|c| c.is_demo)
+                && view.busy_label.is_none()
+                && view.active_view
+                    == ActiveView::Project {
+                        key: ProjectKey::new("PLAT"),
+                        preset: ProjectPreset::InProgress,
+                    }
+        });
+
+        // Not `connect_from_settings`, which waits for an issue list the Hierarchy does not load.
+        fill_connection_form(&mut demo, &server.uri(), "dev@example.com", MOCK_TOKEN);
+        demo.update_in(|view, window, cx| view.connect_jira_from_settings(window, cx));
+        demo.run_until("the live site's last view", |view| {
+            view.connection.as_ref().is_some_and(|c| !c.is_demo)
+                && view.busy_label.is_none()
+                && view.active_view == ActiveView::Hierarchy(ProjectKey::new("ARCH"))
+        });
+    }
+
+    /// A last view whose project is no longer listed falls back to the first project with no
+    /// error; with no last view, a stored project key that is listed opens that project, and
+    /// one that is not falls back too (#6).
+    #[gpui::test]
+    fn a_last_project_no_longer_listed_falls_back_to_the_first(cx: &mut TestAppContext) {
+        let first = ActiveView::Project {
+            key: ProjectKey::new("ARCH"),
+            preset: ProjectPreset::All,
+        };
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.last_view = Some(project_view("GONE", ProjectScreen::Hierarchy));
+        });
+        wait_for_start_on(&mut demo, first.clone());
+        assert_eq!(demo.read(|view| view.error_banner.clone()), None);
+
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.selected_project_key = Some(ProjectKey::new("PLAT"));
+        });
+        wait_for_start_on(
+            &mut demo,
+            ActiveView::Project {
+                key: ProjectKey::new("PLAT"),
+                preset: ProjectPreset::All,
+            },
+        );
+
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.selected_project_key = Some(ProjectKey::new("GONE"));
+        });
+        wait_for_start_on(&mut demo, first);
     }
 
     /// How many quick lookups and content searches have reached the service so far.
@@ -22091,11 +22570,15 @@ mod tests {
         let mut demo = DemoWorkspace::open(cx);
         open_hierarchy_from_the_sidebar(&mut demo);
         demo.press("secondary-,");
+        let session = demo.read(|view| view.session_generation);
 
         demo.cx.dispatch_action(UseDemoWorkspace);
+        // The demo reopens its last view, the Hierarchy (#6).
         demo.run_until("the demo workspace to load", |view| {
             view.overlay == ActiveOverlay::None
-                && !matches!(view.active_view, ActiveView::Hierarchy(_))
+                && view.session_generation != session
+                && view.connection.is_some()
+                && matches!(view.active_view, ActiveView::Hierarchy(_))
                 && view.busy_label.is_none()
         });
 
