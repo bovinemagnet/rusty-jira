@@ -56,6 +56,19 @@ Creating an issue is a write that cannot be repeated safely. A create sent twice
 - **Keyboard.** New issue is `Ctrl/Cmd+N` and File › New issue…, and opens the form for the project on screen, or the last one shown, with focus in the summary. Neither gpui nor gpui-component moves focus with Tab, so the form has keys of its own, which work while typing: `Ctrl/Cmd+Alt+Up` and `Down` change the issue type, `Ctrl/Cmd+Alt+Left` and `Right` the priority, and `Ctrl/Cmd+Enter` creates the issue. `Esc` closes the form, keeping the draft. On Hierarchy, `Shift+F10` and the Menu key open the selected node's menu, below its row (kept within the tree), or at the top of the tree when the row is not shown (its parent collapsed, say, or filtered out). Closing the menu returns focus to the tree, or to the workspace while the tree pane is collapsed.
 - **Demo.** The demo gateway offers its seeded types (Epic, Story, Task, Bug, Sub-task) with their hierarchy levels. A bug requires a priority, and a sub-task its parent, so the required-field paths can be tried without Jira.
 
+### Linking issues
+
+#107 also asks for issues to be linked, from a Hierarchy node and from an issue row's menu.
+
+- **Opening.** **Link issue…** is the last item of both menus. It is disabled offline, and once Jira has said the user lacks Link Issues in the issue's project, naming the reason. The form lists the site's link types (`GET /issueLinkType`; a `404` there means linking is turned off) and asks for `LINK_ISSUES` on the issue's project.
+- **Relation.** Each type is offered both ways, outward wording first ("blocks", "is blocked by"); a type whose two wordings are the same ("relates to") is offered once. `Ctrl/Cmd+Alt+Up` and `Down` change it.
+- **The other issue.** It is found with the quick lookup (exact key or summary), which the form runs with its own hits and request generation, so it never disturbs the workspace's lookup. `Up`/`Down` move the highlight and `Enter` picks it; a key typed in full with no hit can be picked too. Changing the text forgets the pick, so the link never goes to an issue no longer shown. Each new lookup aborts the one before. The issue itself is never offered, and the service refuses a link from an issue to itself.
+- **Sending.** `Ctrl/Cmd+Enter` sends `POST /issueLink` with the type's id. The link is made through the same session and site check as other writes, so a link started before the site changed is refused, and it is refused offline before anything is sent. Like a save or comment, it waits while another change to the same issue is being sent. A `404` is reported as Jira refusing the request, naming its possible causes, not as the issue being gone.
+- **Direction.** Jira's request names an `inwardIssue` and an `outwardIssue`. The specification calls the `outwardIssue` the "from" issue and says to label the `inwardIssue` with the type's inward wording, so `{"inwardIssue": A, "outwardIssue": B}` of type Blocks reads "A blocks B". "X blocks Y" therefore sends X as `inwardIssue`, and "X is blocked by Y" sends Y. This mapping is in one function in the adapter.
+- **Afterwards.** Jira answers `201` with no body (it also answers so for a link that already exists, without making a second). Both issues are read back and cached, and replaced in the list, the open inspector and a loaded hierarchy, so the inspector shows the link and the graph its edges; unsaved field edits are kept. The issue read back is compared with what was asked: a link that shows the other way round, or not at all, is reported as a warning naming it, rather than as linked.
+- **Ambiguous failures.** A link Jira does not confirm is never sent again. The issue is read back; if it shows the link, it is taken as made, and otherwise the user is told to check the issue before linking again.
+- **Demo.** The demo gateway offers Blocks, Duplicate and Relates, adds each link to both issues with the right wording, keeps one link however often it is asked for, and refuses unknown issues and types and links from an issue to itself.
+
 ## Sources and caveats
 
 The endpoints were checked against the published REST v3 OpenAPI specification:
@@ -70,6 +83,9 @@ The endpoints were checked against the published REST v3 OpenAPI specification:
 - Optional fields other than description, priority and labels are left to Jira's defaults.
 - #107 asks both for the new issue to be "selected in Hierarchy" and for the selection to be kept. A new child issue is selected, with its parent expanded; the epic shown in the graph is its own epic, which is the one it was created from.
 - Whether a site's create screen lists `parent` for every type that can take one was not checked against a live site. Nothing is refused when it is not listed, and Jira's answer about `parent`, if any, is shown in the form's general message.
+- **Link direction has not been confirmed on a live site.** It follows the specification's wording above. Should a site record a link the other way round, the issue read back shows it, and the user is warned rather than told it was linked. To confirm it on a test site, link two issues as "X blocks Y" and check that X's view in Jira says "blocks Y".
+- Jira checks Link Issues on the "from" (outward) issue's project, which for "X blocks Y" is Y's. The form asks about X's project only; a refusal for Y's is shown as Jira's error.
+- `POST /issueLink`'s `404` covers linking being turned off, a missing permission, and an issue or type that no longer exists, so its message names all of them.
 - The description and labels inputs, and a type's extra required choice fields, are reached with the mouse; the keys above cover the summary, type and priority, which is enough to create an issue of any type without extra required fields.
 
 ## Consequences
@@ -77,3 +93,5 @@ The endpoints were checked against the published REST v3 OpenAPI specification:
 - Opening the form costs two requests (the types and the permission), and choosing a type at least one more, for its fields. The draft is read from this device. Creating fetches the type's fields again to check the request, then sends it.
 - An issue created during an ambiguous failure, but not yet searchable, is reported as unknown rather than as created. The user checks before resubmitting.
 - A new issue's draft can outlive a revoked permission or a deleted project; submitting it then fails with Jira's error, and the draft is kept.
+- Linking costs one request, then one read of each issue. Opening the link form costs two (the types and the permission), and each lookup one local or remote search.
+- A link has no draft: closing the form forgets it.

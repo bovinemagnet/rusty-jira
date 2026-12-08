@@ -21,6 +21,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   right-click a tree row or graph card, or press `Shift+F10` or the Menu key on the selected
   node. Only the types one hierarchy level down are offered, the parent is sent with the issue,
   and the new issue is selected under its parent. Drafts are kept per parent.
+- **Link issue…** on an issue row's menu and a Hierarchy node's menu ([#107](https://github.com/bovinemagnet/rusty-jira/issues/107)):
+  choose the relation from the site's link types ("blocks", "is blocked by", …) with
+  `Ctrl/Cmd+Alt+Up`/`Down`, find the other issue by key or summary, and press `Ctrl/Cmd+Enter`.
+  Both issues are read back, so the inspector and the hierarchy show the link. Disabled offline
+  and without the Link Issues permission, saying why. A link Jira does not confirm is never sent
+  again: the issue is read first. The demo workspace can link issues too.
 - Pushing a version tag builds release binaries for Linux x86_64, macOS on Apple silicon and
   Windows x86_64, and publishes them as a GitHub release with checksums
   ([#1](https://github.com/bovinemagnet/rusty-jira/issues/1)).

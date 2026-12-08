@@ -62,6 +62,39 @@ impl From<MyselfDto> for UserIdentity {
     }
 }
 
+/// `GET /issueLinkType` response.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueLinkTypesDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub issue_link_types: Vec<IssueLinkTypeDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct IssueLinkTypeDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub inward: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub outward: Option<String>,
+}
+
+impl IssueLinkTypeDto {
+    /// The link type, unless Jira left out its id or either wording, without which it can
+    /// neither be sent nor shown.
+    pub fn into_domain(self) -> Option<IssueLinkType> {
+        Some(IssueLinkType {
+            id: Some(self.id).filter(|id| !id.is_empty())?,
+            name: self.name,
+            inward: self.inward.filter(|w| !w.is_empty())?,
+            outward: self.outward.filter(|w| !w.is_empty())?,
+        })
+    }
+}
+
 /// `GET /mypermissions` response: permission key → the caller's grant.
 #[derive(Debug, Default, Deserialize)]
 pub struct MyPermissionsDto {
@@ -786,6 +819,10 @@ fn parse_issue_links(val: Option<&Value>) -> Vec<IssueLink> {
             .unwrap_or("")
             .to_owned();
         let link_type = item.get("type");
+        let link_type_id = link_type
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         // Jira may send the unused side as `null` rather than leaving it out.
         let side = |name: &str| item.get(name).filter(|v| !v.is_null());
         if let Some(outward) = side("outwardIssue") {
@@ -799,6 +836,8 @@ fn parse_issue_links(val: Option<&Value>) -> Vec<IssueLink> {
                     id,
                     relation,
                     target_key: IssueKey::new(target_key),
+                    link_type_id: link_type_id.clone(),
+                    direction: Some(LinkDirection::Outward),
                     target_summary: outward
                         .get("fields")
                         .and_then(|f| f.get("summary"))
@@ -824,6 +863,8 @@ fn parse_issue_links(val: Option<&Value>) -> Vec<IssueLink> {
                     id,
                     relation,
                     target_key: IssueKey::new(target_key),
+                    link_type_id,
+                    direction: Some(LinkDirection::Inward),
                     target_summary: inward
                         .get("fields")
                         .and_then(|f| f.get("summary"))

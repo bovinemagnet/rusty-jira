@@ -1,7 +1,8 @@
 //! The context menu of a Hierarchy node (#107), opened by right-clicking a row of the tree
 //! or a card of the graph, or with Shift+F10 or the Menu key on the selected node. It offers
-//! a new issue under the node: a child issue under an epic, a sub-issue under a standard
-//! issue. An issue created there is kept in the hierarchy until Jira's search returns it.
+//! a new issue under the node (a child issue under an epic, a sub-issue under a standard
+//! issue) and a link from it. An issue created there is kept in the hierarchy until Jira's
+//! search returns it.
 
 use super::*;
 use crate::new_issue::{NewIssueParent, child_menu_item};
@@ -41,11 +42,13 @@ impl WorkspaceView {
             self.writes_offline(),
             self.create_permission.get(&issue.project_key).copied(),
         );
+        let (link_label, link_enabled) = self.link_menu_item(&issue.project_key);
         let view = cx.entity().downgrade();
         // The tree, or the workspace while the tree pane is collapsed.
         let tree_focus = self.home_focus().clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let (create_view, open_view) = (view.clone(), view.clone());
+            let (create_view, open_view, link_view) = (view.clone(), view.clone(), view.clone());
+            let link_issue = issue.clone();
             let (parent, project) = (parent.clone(), issue.project_key.clone());
             let (open_key, open_summary) = (issue.key.clone(), issue.summary.clone());
             menu.action_context(tree_focus)
@@ -66,6 +69,17 @@ impl WorkspaceView {
                         this.open_issue_in_tab(key, Some(summary), window, cx);
                     });
                 }))
+                .separator()
+                .item(
+                    PopupMenuItem::new(link_label)
+                        .disabled(!link_enabled)
+                        .on_click(move |_, window, cx| {
+                            let issue = link_issue.clone();
+                            let _ = link_view.update(cx, |this, cx| {
+                                this.open_link_issue(issue, window, cx);
+                            });
+                        }),
+                )
         });
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.hierarchy_menu = None;

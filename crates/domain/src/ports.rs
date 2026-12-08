@@ -83,6 +83,13 @@ pub trait JiraGateway: Send + Sync {
     ) -> Result<Vec<FieldMeta>, JiraError>;
     /// Whether the user may create issues in `project` (`CREATE_ISSUES`).
     async fn can_create_issues(&self, project: &ProjectKey) -> Result<bool, JiraError>;
+    /// The site's issue link types.
+    async fn link_types(&self) -> Result<Vec<IssueLinkType>, JiraError>;
+    /// Links two issues. `Ok` means Jira confirmed it, which it also does for a link that
+    /// already exists.
+    async fn link_issues(&self, link: &NewIssueLink) -> Result<(), JiraError>;
+    /// Whether the user may link issues in `project` (`LINK_ISSUES`).
+    async fn can_link_issues(&self, project: &ProjectKey) -> Result<bool, JiraError>;
 }
 
 /// Optional semantic search adapter port (Atlassian Rovo MCP — PRD Section 11).

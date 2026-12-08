@@ -176,6 +176,83 @@ pub struct IssueLink {
     pub target_key: IssueKey,
     pub target_summary: String,
     pub target_status: Option<String>,
+    /// The link type's id, when Jira gave it (links cached before it was kept have none).
+    #[serde(default)]
+    pub link_type_id: Option<String>,
+    /// Which of its type's wordings `relation` is, read from the issue the link is listed on.
+    #[serde(default)]
+    pub direction: Option<LinkDirection>,
+}
+
+/// A kind of link Jira offers, such as Blocks. Its `outward` wording ("blocks") reads from
+/// one issue to the other, and its `inward` wording ("is blocked by") the other way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLinkType {
+    pub id: String,
+    pub name: String,
+    pub inward: String,
+    pub outward: String,
+}
+
+impl IssueLinkType {
+    /// Whether the type reads the same both ways, as "relates to" does.
+    pub fn is_symmetric(&self) -> bool {
+        self.inward == self.outward
+    }
+}
+
+/// Which wording of its type a link reads with, from the issue it is listed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkDirection {
+    /// The type's outward wording: this issue "blocks" the other.
+    Outward,
+    /// The type's inward wording: this issue "is blocked by" the other.
+    Inward,
+}
+
+/// A link to make from `issue_key` to `other_key`, reading `link_type`'s wording in
+/// `direction` from `issue_key`: "ARCH-1 blocks ARCH-2".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewIssueLink {
+    pub issue_key: IssueKey,
+    pub link_type: IssueLinkType,
+    pub direction: LinkDirection,
+    pub other_key: IssueKey,
+}
+
+/// Whether an issue's links show a new link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFound {
+    AsAsked,
+    /// The link is there with its type and other issue, but reads the other way round.
+    Reversed,
+    Missing,
+}
+
+impl NewIssueLink {
+    /// The wording the link reads with from `issue_key`.
+    pub fn relation(&self) -> &str {
+        match self.direction {
+            LinkDirection::Outward => &self.link_type.outward,
+            LinkDirection::Inward => &self.link_type.inward,
+        }
+    }
+
+    /// Whether `links`, the links listed on `issue_key`, show this one: by type, other issue
+    /// and direction, or for a type that reads the same both ways, by type and other issue.
+    pub fn found_in(&self, links: &[IssueLink]) -> LinkFound {
+        let mut found = LinkFound::Missing;
+        for link in links.iter().filter(|l| {
+            l.target_key == self.other_key
+                && l.link_type_id.as_deref() == Some(self.link_type.id.as_str())
+        }) {
+            if self.link_type.is_symmetric() || link.direction == Some(self.direction) {
+                return LinkFound::AsAsked;
+            }
+            found = LinkFound::Reversed;
+        }
+        found
+    }
 }
 
 /// What the signed-in user may do to an issue.
@@ -2026,6 +2103,79 @@ mod tests {
         });
         let old: CreateIssueRequest = serde_json::from_value(old).expect("an earlier draft");
         assert_eq!(old.parent_key, None);
+    }
+
+    fn blocks() -> IssueLinkType {
+        IssueLinkType {
+            id: "10000".into(),
+            name: "Blocks".into(),
+            inward: "is blocked by".into(),
+            outward: "blocks".into(),
+        }
+    }
+
+    fn listed(type_id: &str, direction: LinkDirection, target: &str) -> IssueLink {
+        IssueLink {
+            id: "1".into(),
+            relation: String::new(),
+            target_key: IssueKey::new(target),
+            target_summary: String::new(),
+            target_status: None,
+            link_type_id: Some(type_id.into()),
+            direction: Some(direction),
+        }
+    }
+
+    /// A new link reads with its type's outward or inward wording from the issue it is made
+    /// on, and is found among that issue's links as asked, the other way round, or not at
+    /// all. A symmetric type reads the same both ways.
+    #[test]
+    fn a_new_link_is_found_among_its_issues_links() {
+        let link = NewIssueLink {
+            issue_key: IssueKey::new("ARCH-1"),
+            link_type: blocks(),
+            direction: LinkDirection::Outward,
+            other_key: IssueKey::new("ARCH-2"),
+        };
+        assert_eq!(link.relation(), "blocks");
+        assert_eq!(
+            link.found_in(&[listed("10000", LinkDirection::Outward, "ARCH-2")]),
+            LinkFound::AsAsked
+        );
+        assert_eq!(
+            link.found_in(&[listed("10000", LinkDirection::Inward, "ARCH-2")]),
+            LinkFound::Reversed
+        );
+        assert_eq!(
+            link.found_in(&[
+                listed("10000", LinkDirection::Outward, "ARCH-3"),
+                listed("10001", LinkDirection::Outward, "ARCH-2"),
+            ]),
+            LinkFound::Missing
+        );
+
+        let relates = NewIssueLink {
+            link_type: IssueLinkType {
+                id: "10003".into(),
+                name: "Relates".into(),
+                inward: "relates to".into(),
+                outward: "relates to".into(),
+            },
+            direction: LinkDirection::Inward,
+            ..link
+        };
+        assert_eq!(relates.relation(), "relates to");
+        assert_eq!(
+            relates.found_in(&[listed("10003", LinkDirection::Outward, "ARCH-2")]),
+            LinkFound::AsAsked
+        );
+
+        let cached = serde_json::json!({
+            "id": "1", "relation": "blocks", "target_key": "ARCH-2",
+            "target_summary": "", "target_status": null
+        });
+        let cached: IssueLink = serde_json::from_value(cached).expect("a link cached earlier");
+        assert_eq!((cached.link_type_id, cached.direction), (None, None));
     }
 
     /// Desktop alerts start unasked, so off; every kind is on, and alerts show the key and
