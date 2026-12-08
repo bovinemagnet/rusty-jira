@@ -3502,7 +3502,8 @@ async fn an_async_upsert_dropping_a_stale_key_holder_leaves_no_trace_in_the_data
 }
 
 /// Once its write has committed, an async upsert that dropped a stale key holder scrubs
-/// even if its caller has gone, as when the UI aborts a superseded list load (#16).
+/// even if its caller has gone without being polled again, as when the UI aborts a
+/// superseded list load (#16).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3524,20 +3525,17 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     });
     gate.arrivals(1).await;
 
-    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
-    let upsert = tokio::spawn({
-        let storage = storage.clone();
-        let t = t.clone();
-        async move {
-            storage
-                .upsert_issues(
-                    t,
-                    FULL,
-                    vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
-                )
-                .await
-        }
-    });
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped. The upsert is
+    // polled only here, so once it is dropped nothing it would do next can run.
+    let mut upsert = Box::pin(storage.upsert_issues(
+        t.clone(),
+        FULL,
+        vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
+    ));
+    assert!(
+        poll_once(&mut upsert).await.is_pending(),
+        "the upsert waits for its write"
+    );
     // Seen from outside the pool, the new holder means the upsert's write has committed.
     let outside = Connection::open(dir.path().join("cache.db")).expect("outside connection");
     tokio::time::timeout(HANG_GUARD, async {
@@ -3558,11 +3556,8 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     .await
     .expect("the upsert commits");
     drop(outside);
-    upsert.abort();
-    assert!(
-        upsert.await.is_err_and(|e| e.is_cancelled()),
-        "the caller goes before the scrub has run"
-    );
+    // The caller goes before the scrub has run, as the read still holds it up.
+    drop(upsert);
 
     gate.open();
     read.await.expect("read task").expect("held read");
