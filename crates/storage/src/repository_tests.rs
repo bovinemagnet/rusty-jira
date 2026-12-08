@@ -402,7 +402,9 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
         .expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].summary, summary);
-    let quick = storage.quick_lookup_issues(t, "ARCH", 10).expect("quick");
+    let quick = storage
+        .blocking_quick_lookup_issues(t, "ARCH", 10)
+        .expect("quick");
     assert_eq!(quick.len(), 1);
     assert_eq!(quick[0].summary, summary);
 
@@ -419,7 +421,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
         .expect("state")
         .expect("present");
     assert_eq!(state.last_error.as_deref(), Some(s.word));
-    let coverage = storage.index_coverage(t, FULL).expect("coverage");
+    let coverage = storage.blocking_index_coverage(t, FULL).expect("coverage");
     assert_eq!(coverage.indexed_issues, 1);
     assert_eq!(coverage.indexed_comments, 1);
 
@@ -543,7 +545,7 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
         assert_eq!(count(&storage, &sql, t), 0, "{table} not purged");
     }
     assert!(hits(&storage, t, "\"alpha\"").is_empty());
-    let coverage = storage.index_coverage(t, FULL).expect("coverage");
+    let coverage = storage.blocking_index_coverage(t, FULL).expect("coverage");
     assert_eq!(coverage.indexed_issues, 0);
     assert!(coverage.last_sync_at.is_none());
     // Without account removal, the site registration, saved views and preferences remain.
@@ -1838,7 +1840,7 @@ fn quick_lookup_ranks_exact_key_then_prefix_then_summary() {
     upsert(&storage, &t, &[summary, prefix, exact]);
 
     let keys: Vec<String> = storage
-        .quick_lookup_issues(&t, "  arch-1 ", 10)
+        .blocking_quick_lookup_issues(&t, "  arch-1 ", 10)
         .expect("lookup")
         .into_iter()
         .map(|i| i.key.as_str().to_owned())
@@ -1846,7 +1848,7 @@ fn quick_lookup_ranks_exact_key_then_prefix_then_summary() {
     assert_eq!(keys, vec!["ARCH-1", "ARCH-12", "OPS-5"]);
     assert_eq!(
         storage
-            .quick_lookup_issues(&t, "arch-1", 1)
+            .blocking_quick_lookup_issues(&t, "arch-1", 1)
             .expect("l")
             .len(),
         1
@@ -1883,7 +1885,7 @@ fn quick_lookup_treats_like_wildcards_literally() {
     );
     let lookup = |q: &str| -> Vec<String> {
         let mut keys: Vec<String> = storage
-            .quick_lookup_issues(&t, q, 10)
+            .blocking_quick_lookup_issues(&t, q, 10)
             .expect("lookup")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -2363,7 +2365,7 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
     let t = tenant(&storage, "acc", "site");
 
     let empty = storage
-        .index_coverage(&t, CachePolicy::MetadataOnly)
+        .blocking_index_coverage(&t, CachePolicy::MetadataOnly)
         .expect("coverage");
     assert_eq!(empty.indexed_issues, 0);
     assert!(
@@ -2415,7 +2417,7 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
         )
         .expect("c");
 
-    let coverage = storage.index_coverage(&t, FULL).expect("coverage");
+    let coverage = storage.blocking_index_coverage(&t, FULL).expect("coverage");
     assert_eq!(coverage.indexed_issues, 3);
     assert_eq!(coverage.projects_indexed, vec!["ARCH", "OPS", "WEB"]);
     assert_eq!(
@@ -2438,7 +2440,7 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
         .expect("b complete");
     assert!(
         !storage
-            .index_coverage(&t, FULL)
+            .blocking_index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete,
         "a project whose last sync failed is not complete (#18)"
@@ -2451,7 +2453,7 @@ fn index_coverage_reports_per_project_state_and_oldest_sync() {
         .expect("c recovered");
     assert!(
         storage
-            .index_coverage(&t, FULL)
+            .blocking_index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete
     );
@@ -2493,7 +2495,7 @@ fn coverage_is_stale_while_any_synced_project_has_never_completed() {
         .upsert_sync_state(&t, &synced("project:OPS", None, false, Some("HTTP 503")))
         .expect("ops");
 
-    let coverage = storage.index_coverage(&t, FULL).expect("coverage");
+    let coverage = storage.blocking_index_coverage(&t, FULL).expect("coverage");
     assert_eq!(coverage.last_sync_at, None);
     assert_eq!(
         coverage.project_sync_times,
@@ -2518,7 +2520,7 @@ fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
     );
     assert!(
         !storage
-            .index_coverage(&t, FULL)
+            .blocking_index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete,
         "issues cached without any sync have no comment coverage"
@@ -2532,7 +2534,7 @@ fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
         .expect("arch");
     assert!(
         !storage
-            .index_coverage(&t, FULL)
+            .blocking_index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete,
         "OPS issues are cached but OPS was never synced"
@@ -2546,13 +2548,13 @@ fn comment_coverage_is_never_complete_without_a_complete_comment_pass() {
         .expect("ops");
     assert!(
         storage
-            .index_coverage(&t, FULL)
+            .blocking_index_coverage(&t, FULL)
             .expect("coverage")
             .comments_complete
     );
     assert!(
         !storage
-            .index_coverage(&t, CachePolicy::MetadataOnly)
+            .blocking_index_coverage(&t, CachePolicy::MetadataOnly)
             .expect("coverage")
             .comments_complete,
         "MetadataOnly keeps no comments, so they are never complete"

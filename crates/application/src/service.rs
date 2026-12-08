@@ -1679,7 +1679,7 @@ impl WorkspaceService {
 
     pub async fn index_coverage(&self) -> Result<IndexCoverage, JiraError> {
         let (tenant, policy, _, _, _) = self.session_parts().await;
-        self.storage.index_coverage(&tenant, policy)
+        self.storage.blocking_index_coverage(&tenant, policy)
     }
 
     // -------------------------------------------------------------------------
@@ -4614,7 +4614,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+                .blocking_index_coverage(&tenant, CachePolicy::FullSelectedProjects)
                 .expect("coverage")
                 .indexed_issues,
             0,
@@ -8625,7 +8625,7 @@ mod tests {
             .collect();
         saved_views.sort();
         let cov = storage
-            .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+            .blocking_index_coverage(&tenant, CachePolicy::FullSelectedProjects)
             .expect("coverage");
         DemoContent {
             projects,

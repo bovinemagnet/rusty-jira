@@ -42,7 +42,7 @@ pub struct RawSearchMatch {
     pub doc_updated_at: DateTime<Utc>,
     pub snippet: String,
     pub raw_rank: f64,
-    /// Relevance after the field boost, higher first. Only [`SqliteStorage::search_page`]
+    /// Relevance after the field boost, higher first. Only [`SqliteStorage::blocking_search_page`]
     /// ranks documents; the unranked `search_fts` and `search_literal` leave it at `0.0`.
     pub score: f64,
 }
@@ -70,7 +70,7 @@ pub fn fold_case(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// Most matching documents [`SqliteStorage::search_page`] returns for one issue, best
+/// Most matching documents [`SqliteStorage::blocking_search_page`] returns for one issue, best
 /// first. Ten excerpts show why an issue matched; more would let one issue with hundreds
 /// of matching comments flood the page and the excerpt work done under the lock.
 pub const MAX_EXCERPTS_PER_ISSUE: usize = 10;
@@ -1431,7 +1431,7 @@ impl SqliteStorage {
     /// The page holds up to `limit` issues from `filter.offset`. Its documents come back
     /// grouped by issue in rank order, best first within each issue, with
     /// [`RawSearchMatch::score`] set.
-    pub fn search_page(
+    pub fn blocking_search_page(
         &self,
         tenant: &TenantKey,
         text: TextMatch<'_>,
@@ -1551,7 +1551,7 @@ impl SqliteStorage {
         })
     }
 
-    pub fn quick_lookup_issues(
+    pub fn blocking_quick_lookup_issues(
         &self,
         tenant: &TenantKey,
         query: &str,
@@ -1720,7 +1720,7 @@ impl SqliteStorage {
         })
     }
 
-    pub fn index_coverage(
+    pub fn blocking_index_coverage(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,

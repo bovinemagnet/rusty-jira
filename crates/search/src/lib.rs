@@ -250,7 +250,9 @@ impl SearchService {
             return Ok(cached(recent));
         }
 
-        let local = self.storage.quick_lookup_issues(tenant, q, limit)?;
+        let local = self
+            .storage
+            .blocking_quick_lookup_issues(tenant, q, limit)?;
         let exact_local = local.iter().any(|i| i.key.as_str().eq_ignore_ascii_case(q));
         let mut hits = cached(local);
 
@@ -288,7 +290,9 @@ impl SearchService {
         filter: &SearchFilter,
         cache_config: &CacheConfig,
     ) -> Result<SearchResponse, JiraError> {
-        let coverage = self.storage.index_coverage(tenant, cache_config.policy)?;
+        let coverage = self
+            .storage
+            .blocking_index_coverage(tenant, cache_config.policy)?;
         // A search within one project is as fresh as that project's last sync; any other
         // search is as fresh as the stalest synced project.
         let synced_at = match &filter.project_key {
@@ -322,7 +326,7 @@ impl SearchService {
         let include_content = cache_config.policy != CachePolicy::MetadataOnly;
         let page = |text: TextMatch<'_>| {
             self.storage
-                .search_page(tenant, text, trimmed, filter, include_content, limit)
+                .blocking_search_page(tenant, text, trimmed, filter, include_content, limit)
         };
 
         let page = if filter.literal_substring {

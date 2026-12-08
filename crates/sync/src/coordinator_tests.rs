@@ -727,7 +727,10 @@ async fn failed_traversal_keeps_checkpoint_and_evicts_nothing() {
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(state.last_error.is_some());
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert_eq!(
         coverage.project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::SyncFailed)]
@@ -788,7 +791,10 @@ async fn cancellation_keeps_prior_checkpoint_and_is_not_reported_as_failure() {
     assert_eq!(state.watermark, prior.watermark);
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(state.last_error.is_none(), "{:?}", state.last_error);
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert_eq!(
         coverage.project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::Complete)]
@@ -833,7 +839,10 @@ async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() 
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(!state.comments_complete);
     assert!(state.last_error.is_some());
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert!(!coverage.comments_complete);
     assert_eq!(
         coverage.project_states,
@@ -1093,7 +1102,10 @@ async fn comment_failure_marks_coverage_partial_without_failing_issue_sync() {
     let state = h.state().expect("state");
     assert!(!state.comments_complete);
     assert!(state.watermark.is_some());
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert!(!coverage.comments_complete);
     assert_eq!(
         coverage.project_states,
@@ -1149,7 +1161,7 @@ async fn partial_comment_coverage_is_not_reset_by_an_incremental_run() {
     );
     assert_eq!(
         h.storage
-            .index_coverage(&h.tenant, FULL)
+            .blocking_index_coverage(&h.tenant, FULL)
             .expect("coverage")
             .project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::CommentsPartial)]
