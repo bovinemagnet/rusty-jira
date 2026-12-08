@@ -236,7 +236,7 @@ The middle pane has the header `{Project} / Releases` and an `Active & recent` /
 
 The icon rail stays as on every other screen, and the sidebar panel stays open or hidden as the user left it. The left pane (380 px basis) shows `{Project} / Hierarchy`, `{e} epics · {n} issues`, a tree filter and `Expand all`. The tree has epics at level 1, child issues at level 2 and sub-tasks at level 3; each row shows a chevron, type icon, key, summary and status. A `No epic` group comes last.
 
-The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
+The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. When an issue in the `No epic` group is revealed (Open in Hierarchy), no epic is drawn: the pane says the issue has no epic, above the issue's details and `Open in tab`, until an epic is selected. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
 
 The graph's geometry, in logical pixels, is:
 

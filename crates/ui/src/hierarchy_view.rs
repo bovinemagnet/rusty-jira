@@ -61,8 +61,10 @@ pub enum Reveal {
 }
 
 impl HierarchyState {
+    /// Selects and expands the first epic, and its first child, unless something is already
+    /// selected, as on a reload of the hierarchy shown.
     pub fn seed_defaults(&mut self) {
-        if self.selected_epic_key.is_some() {
+        if self.selected_epic_key.is_some() || self.selected_node_key.is_some() {
             return;
         }
         let Some(first) = self.epics().first().map(|e| e.key.clone()) else {
@@ -85,7 +87,7 @@ impl HierarchyState {
     }
 
     /// Selects `key` in the tree, expanding the rows above it and showing its epic in the
-    /// graph, and asks the next render to scroll it into view.
+    /// graph, or no epic when it has none, and asks the next render to scroll it into view.
     pub fn reveal(&mut self, key: &IssueKey) -> Reveal {
         let Some(issue) = self.issue(key) else {
             return Reveal::NotLoaded;
@@ -115,12 +117,28 @@ impl HierarchyState {
             }
             None => {
                 self.expand_no_epic = true;
+                // Any epic drawn before is not this issue's.
+                self.selected_epic_key = None;
                 Reveal::NoEpic
             }
         };
         self.selected_node_key = Some(key.clone());
         self.scroll_to_selected.set(true);
         outcome
+    }
+
+    /// Why the graph draws no epic, when none is selected because the selected issue has
+    /// none, as after [`HierarchyState::reveal`] finds it in the "No epic" group.
+    pub fn graph_note(&self) -> Option<String> {
+        if self.selected_epic_key.is_some() {
+            return None;
+        }
+        let key = self.selected_node_key.as_ref()?;
+        let at = *self.index.by_key.get(key)?;
+        self.index
+            .no_epic
+            .contains(&at)
+            .then(|| format!("{key} has no epic, so no epic graph is drawn."))
     }
 
     /// Call before the graph pane is resized, as by hiding or showing the sidebar. A pane wide
@@ -949,8 +967,48 @@ pub fn render_hierarchy_panes<V: 'static>(
         .and_then(|k| epics.iter().copied().find(|e| &e.key == k))
         .or_else(|| epics.first().copied());
 
-    let graph_pane = match active_epic {
-        None => div()
+    let graph_note = state.graph_note().map(|note| {
+        // The selected issue is loaded, as the note is only given for one.
+        let selected = state
+            .selected_node_key
+            .as_ref()
+            .and_then(|key| state.issue(key));
+        (note, selected)
+    });
+    let graph_pane = match (graph_note, active_epic) {
+        (Some((note, selected)), _) => div()
+            .debug_selector(|| "hierarchy-graph-pane".to_owned())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(pal.bg_graph)
+            .child(
+                div()
+                    .debug_selector(|| "hierarchy-graph-note".to_owned())
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_4()
+                    .text_size(px(13.0))
+                    .text_color(pal.text_muted)
+                    .child(note),
+            )
+            .when_some(selected, |pane, issue| {
+                pane.child(selected_issue_panel(
+                    issue,
+                    None,
+                    pal,
+                    dark,
+                    &mono,
+                    on_open_in_tab.clone(),
+                    cx,
+                ))
+            })
+            .into_any_element(),
+        (None, None) => div()
             .flex_1()
             .h_full()
             .bg(pal.bg_graph)
@@ -961,7 +1019,7 @@ pub fn render_hierarchy_panes<V: 'static>(
             .text_color(pal.text_muted)
             .child("No epics found in this project.")
             .into_any_element(),
-        Some(epic) => {
+        (None, Some(epic)) => {
             let kids = state.children_of(&epic.key);
             let kid_keys: Vec<IssueKey> = kids.iter().map(|k| k.key.clone()).collect();
             let kid_index: HashMap<&IssueKey, usize> =
@@ -1369,12 +1427,6 @@ pub fn render_hierarchy_panes<V: 'static>(
                 .as_ref()
                 .and_then(|k| state.issue(k))
                 .unwrap_or(epic);
-            let sel_sc = status_pill_colors(selected_issue.status.category, dark);
-            let assignee_name = selected_issue
-                .assignee
-                .as_ref()
-                .map(|a| a.display_name.as_str())
-                .unwrap_or("Unassigned");
 
             let mut epic_member_keys: HashSet<&IssueKey> = HashSet::new();
             epic_member_keys.insert(&epic.key);
@@ -1386,35 +1438,15 @@ pub fn render_hierarchy_panes<V: 'static>(
                     epic_member_keys.insert(s);
                 }
             }
-
-            let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-                .links
-                .iter()
-                .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
-                .map(|l| {
-                    (
-                        &l.target_key,
-                        l.target_summary.as_str(),
-                        !epic_member_keys.contains(&l.target_key),
-                    )
-                })
-                .collect();
-
-            let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-                .links
-                .iter()
-                .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
-                .map(|l| {
-                    (
-                        &l.target_key,
-                        l.target_summary.as_str(),
-                        !epic_member_keys.contains(&l.target_key),
-                    )
-                })
-                .collect();
-
-            let open_key = selected_issue.key.clone();
-            let open_sum = selected_issue.summary.clone();
+            let detail_panel = selected_issue_panel(
+                selected_issue,
+                Some(&epic_member_keys),
+                pal,
+                dark,
+                &mono,
+                on_open_in_tab.clone(),
+                cx,
+            );
 
             div()
                 .debug_selector(|| "hierarchy-graph-pane".to_owned())
@@ -1537,103 +1569,144 @@ pub fn render_hierarchy_panes<V: 'static>(
                         .child(host),
                 )
                 // Bottom detail panel (§2.5)
-                .child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .border_t_1()
-                        .border_color(pal.border)
-                        .bg(pal.bg_inspector)
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_size(px(12.0))
-                                        .text_color(pal.text_muted)
-                                        .child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_color(pal.accent)
-                                                .child(selected_issue.key.as_str().to_owned()),
-                                        )
-                                        .child(selected_issue.issue_type.name.clone())
-                                        .child("·")
-                                        .child(
-                                            div()
-                                                .text_color(sel_sc.text)
-                                                .child(selected_issue.status.name.clone()),
-                                        )
-                                        .child("·")
-                                        .child(assignee_name.to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_strong)
-                                        .child(selected_issue.summary.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap_4()
-                                        .mt_1()
-                                        .text_size(px(12.0))
-                                        .child(dep_list_column(
-                                            "Blocked by",
-                                            &blocked_by_list,
-                                            pal,
-                                            &mono,
-                                        ))
-                                        .child(dep_list_column("Blocks", &blocks_list, pal, &mono)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("hierarchy-open-tab")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(6.0))
-                                .bg(pal.accent)
-                                .text_color(pal.accent_on)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .child("Open in tab")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_open_in_tab(
-                                        open_key.clone(),
-                                        open_sum.clone(),
-                                        this,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+                .child(detail_panel)
                 .into_any_element()
         }
     };
 
     (tree_pane, graph_pane)
+}
+
+/// The bottom panel (§2.5) for `selected_issue`: its key, type, status, assignee, summary,
+/// what blocks it and what it blocks, and Open in tab. With `epic_members`, the epic drawn
+/// above, dependencies outside that epic are marked.
+fn selected_issue_panel<V: 'static>(
+    selected_issue: &Issue,
+    epic_members: Option<&HashSet<&IssueKey>>,
+    pal: &Palette,
+    dark: bool,
+    mono: &SharedString,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let sel_sc = status_pill_colors(selected_issue.status.category, dark);
+    let assignee_name = selected_issue
+        .assignee
+        .as_ref()
+        .map(|a| a.display_name.as_str())
+        .unwrap_or("Unassigned");
+    let outside = |key: &IssueKey| epic_members.is_some_and(|members| !members.contains(key));
+
+    let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
+        .links
+        .iter()
+        .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
+        .map(|l| {
+            (
+                &l.target_key,
+                l.target_summary.as_str(),
+                outside(&l.target_key),
+            )
+        })
+        .collect();
+
+    let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
+        .links
+        .iter()
+        .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
+        .map(|l| {
+            (
+                &l.target_key,
+                l.target_summary.as_str(),
+                outside(&l.target_key),
+            )
+        })
+        .collect();
+
+    let open_key = selected_issue.key.clone();
+    let open_sum = selected_issue.summary.clone();
+
+    div()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(pal.border)
+        .bg(pal.bg_inspector)
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_color(pal.accent)
+                                .child(selected_issue.key.as_str().to_owned()),
+                        )
+                        .child(selected_issue.issue_type.name.clone())
+                        .child("·")
+                        .child(
+                            div()
+                                .text_color(sel_sc.text)
+                                .child(selected_issue.status.name.clone()),
+                        )
+                        .child("·")
+                        .child(assignee_name.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_strong)
+                        .child(selected_issue.summary.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_4()
+                        .mt_1()
+                        .text_size(px(12.0))
+                        .child(dep_list_column("Blocked by", &blocked_by_list, pal, &mono))
+                        .child(dep_list_column("Blocks", &blocks_list, pal, &mono)),
+                ),
+        )
+        .child(
+            div()
+                .id("hierarchy-open-tab")
+                .debug_selector(|| "hierarchy-open-tab".to_owned())
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(6.0))
+                .bg(pal.accent)
+                .text_color(pal.accent_on)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .child("Open in tab")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_open_in_tab(open_key.clone(), open_sum.clone(), this, window, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 /// A right-click handler that opens `key`'s node menu where the pointer is.
@@ -1981,7 +2054,7 @@ mod tests {
     #[test]
     fn revealing_an_issue_without_an_epic_opens_the_no_epic_group() {
         let mut state = loaded_state();
-        let epic_before = state.selected_epic_key.clone();
+        assert_eq!(state.graph_note(), None, "the seeded epic is drawn");
 
         let outcome = state.reveal(&IssueKey::new("ARCH-20"));
 
@@ -1989,9 +2062,42 @@ mod tests {
         assert!(state.expand_no_epic);
         assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
         assert_eq!(
-            state.selected_epic_key, epic_before,
-            "the graph keeps its epic"
+            state.selected_epic_key, None,
+            "the graph no longer shows an epic the issue is not under"
         );
+        let note = state
+            .graph_note()
+            .expect("the graph says why it shows no epic");
+        assert!(
+            note.contains("ARCH-20") && note.contains("no epic"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_a_revealed_issue_without_an_epic_selected() {
+        let mut state = loaded_state();
+        state.reveal(&IssueKey::new("ARCH-20"));
+
+        let issues = state.issues().to_vec();
+        state.set_issues(issues);
+        state.seed_defaults();
+
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
+        assert_eq!(state.selected_epic_key, None);
+        assert!(state.graph_note().is_some());
+    }
+
+    #[test]
+    fn selecting_an_epic_after_a_reveal_without_one_draws_it_again() {
+        let mut state = loaded_state();
+        state.reveal(&IssueKey::new("ARCH-20"));
+
+        state.step_selection("", false);
+
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(state.graph_note(), None);
     }
 
     fn keys(rows: &[&str]) -> Vec<IssueKey> {

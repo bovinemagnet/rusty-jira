@@ -14864,6 +14864,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn open_in_hierarchy_without_an_epic_draws_no_other_epic(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_in_tab_and_wait(&mut demo, "ARCH-118");
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.cx.run_until_parked();
+
+        let epics: Vec<IssueKey> = demo.read(|view| {
+            view.hierarchy_state
+                .epics()
+                .iter()
+                .map(|epic| epic.key.clone())
+                .collect()
+        });
+        assert!(!epics.is_empty(), "the demo project has epics");
+        for epic in epics {
+            assert!(
+                !rendered(&mut demo, format!("g-epic-{epic}").leak()),
+                "the graph should not draw {epic}, which ARCH-118 is not under"
+            );
+        }
+        assert!(
+            rendered(&mut demo, "hierarchy-graph-note"),
+            "the graph pane should say why no epic is drawn"
+        );
+        assert!(
+            rendered(&mut demo, "hierarchy-open-tab"),
+            "the revealed issue's panel, with Open in tab, is still shown"
+        );
+    }
+
+    #[gpui::test]
     fn open_in_hierarchy_scrolls_the_tree_to_the_issue(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);

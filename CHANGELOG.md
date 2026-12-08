@@ -96,6 +96,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   quick lookup, from a linked issue or a notification, or after switching tabs. The selected row
   is revealed only when no issue is open; the row menu's **Open in Hierarchy** still reveals the
   row that was right-clicked ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
+- Revealing an issue that has no epic in the Hierarchy no longer leaves another epic in the
+  graph pane, where it looked as though that epic were the issue's. The pane says the issue has
+  no epic, above the issue's details and **Open in tab**, until an epic is selected; a refresh
+  keeps the issue selected ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
 - Settings no longer runs off the top and bottom of a short window: it fits the window, and its
   sections scroll between the title and the sign-out row.
 
