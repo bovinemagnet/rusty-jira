@@ -5124,8 +5124,14 @@ impl WorkspaceView {
         self.set_theme_preference(ThemePreference::System, window, cx);
     }
 
-    /// Reveals the selected list row's issue, or else the open issue, in its project's
-    /// hierarchy.
+    /// Reveals the issue the inspector shows, in its project's hierarchy, or the selected list
+    /// row's issue when no issue is open.
+    ///
+    /// Selecting a row opens its issue in the inspector, so the two agree after a selection;
+    /// an issue opened any other way (a tab, quick lookup, a linked issue, a notification)
+    /// leaves the row selected, and the inspector then shows what the user is looking at. The
+    /// active tab is used rather than the loaded detail, which still holds the issue before
+    /// while the next one loads.
     fn on_open_in_hierarchy(
         &mut self,
         _: &OpenInHierarchy,
@@ -5136,12 +5142,21 @@ impl WorkspaceView {
             self.active_view,
             ActiveView::Releases(_) | ActiveView::Hierarchy(_)
         );
-        let issue = self
-            .selected_index
-            .filter(|_| in_list)
-            .and_then(|pos| self.filtered_issue(pos))
-            .or(self.active_detail.as_ref().map(|detail| &detail.issue))
-            .map(|issue| (issue.project_key.clone(), issue.key.clone()));
+        let issue = match &self.active_tab_key {
+            Some(key) => self
+                .active_detail
+                .as_ref()
+                .map(|detail| &detail.issue)
+                .filter(|issue| &issue.key == key)
+                .map(|issue| issue.project_key.clone())
+                .or_else(|| key.project_key())
+                .map(|project| (project, key.clone())),
+            None => self
+                .selected_index
+                .filter(|_| in_list)
+                .and_then(|pos| self.filtered_issue(pos))
+                .map(|issue| (issue.project_key.clone(), issue.key.clone())),
+        };
         if let Some((project, key)) = issue {
             self.open_hierarchy(project, Some(key), window, cx);
         }
@@ -15854,8 +15869,18 @@ mod tests {
     fn open_in_hierarchy_reveals_the_selected_issue(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
+        // Selecting a row opens its issue, so the list and the inspector agree.
         let pos = list_position(&mut demo, "ARCH-131");
-        demo.update(|view| view.selected_index = Some(pos));
+        update_and_redraw(&mut demo, |view| {
+            view.list_scroll
+                .scroll_to_item(pos, gpui::ScrollStrategy::Center)
+        });
+        click(&mut demo, "issue-row-ARCH-131".to_owned());
+        wait_until_idle(&mut demo, "the clicked row's issue to load");
+        assert_eq!(
+            demo.read(|view| (view.selected_index, view.active_tab_key.clone())),
+            (Some(pos), Some(IssueKey::new("ARCH-131")))
+        );
 
         demo.cx.dispatch_action(OpenInHierarchy);
         wait_for_hierarchy(&mut demo, "ARCH");
@@ -15863,6 +15888,65 @@ mod tests {
         assert_eq!(
             demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
             Some(IssueKey::new("ARCH-131"))
+        );
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_with_no_issue_open_reveals_the_selected_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = list_position(&mut demo, "ARCH-131");
+        // As when every tab has been closed and a row is still selected.
+        demo.update(|view| {
+            view.open_tabs.clear();
+            view.active_tab_key = None;
+            view.active_detail = None;
+            view.selected_index = Some(pos);
+        });
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-131"))
+        );
+    }
+
+    /// Opens `key` in a tab, as quick lookup, a linked issue or a notification do, and waits
+    /// until the inspector shows it.
+    fn open_in_tab_and_wait(demo: &mut DemoWorkspace, key: &str) {
+        let opened = IssueKey::new(key);
+        let key = opened.clone();
+        demo.update_in(|view, window, cx| view.open_issue_in_tab(key, None, window, cx));
+        demo.run_until("the issue opened in a tab to load", |view| {
+            view.busy_label.is_none()
+                && view
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.issue.key == opened)
+        });
+    }
+
+    #[gpui::test]
+    fn open_in_hierarchy_reveals_the_issue_shown_not_the_list_row(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let pos = list_position(&mut demo, "ARCH-131");
+        demo.update(|view| view.selected_index = Some(pos));
+        open_in_tab_and_wait(&mut demo, "ARCH-118");
+        assert_eq!(
+            demo.read(|view| view.selected_index),
+            Some(pos),
+            "opening a tab leaves the list row selected"
+        );
+
+        demo.cx.dispatch_action(OpenInHierarchy);
+        wait_for_hierarchy(&mut demo, "ARCH");
+
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-118"))
         );
     }
 

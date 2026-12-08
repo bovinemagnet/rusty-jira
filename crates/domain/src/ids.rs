@@ -53,6 +53,16 @@ opaque_id!(ProjectId);
 opaque_id!(ProjectKey);
 opaque_id!(IssueId);
 opaque_id!(IssueKey);
+
+impl IssueKey {
+    /// The project the key names, the part before its `-` (`ARCH` in `ARCH-124`), if it has
+    /// one.
+    pub fn project_key(&self) -> Option<ProjectKey> {
+        let (project, number) = self.0.split_once('-')?;
+        (!project.is_empty() && !number.is_empty()).then(|| ProjectKey::new(project))
+    }
+}
+
 opaque_id!(CommentId);
 opaque_id!(StatusId);
 opaque_id!(TransitionId);
@@ -154,6 +164,25 @@ mod tests {
         // Quick lookup accepts lower-case typing; the server canonicalises the key.
         assert!(is_valid_issue_key("arch-124"));
         assert!(is_valid_issue_key("Arch-7"));
+    }
+
+    #[test]
+    fn an_issue_key_names_its_project() {
+        assert_eq!(
+            IssueKey::new("ARCH-124").project_key(),
+            Some(ProjectKey::new("ARCH"))
+        );
+        assert_eq!(
+            IssueKey::new("CORE_2-9").project_key(),
+            Some(ProjectKey::new("CORE_2"))
+        );
+        for malformed in ["ARCH", "-12", "ARCH-", ""] {
+            assert_eq!(
+                IssueKey::new(malformed).project_key(),
+                None,
+                "{malformed:?}"
+            );
+        }
     }
 
     #[test]

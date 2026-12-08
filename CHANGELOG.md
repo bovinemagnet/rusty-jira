@@ -91,6 +91,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Go › Open in Hierarchy** reveals the issue the inspector shows. It used to reveal the issue
+  list's selected row instead, which is a different issue after opening one in a tab, through
+  quick lookup, from a linked issue or a notification, or after switching tabs. The selected row
+  is revealed only when no issue is open; the row menu's **Open in Hierarchy** still reveals the
+  row that was right-clicked ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
 - Settings no longer runs off the top and bottom of a short window: it fits the window, and its
   sections scroll between the title and the sign-out row.
 
