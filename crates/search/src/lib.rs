@@ -25,6 +25,14 @@ pub fn escape_jql_string(raw: &str) -> String {
     out
 }
 
+/// `keys` as a comma-separated list of quoted JQL values.
+fn quoted_keys(keys: &[IssueKey]) -> String {
+    keys.iter()
+        .map(|k| format!("\"{}\"", escape_jql_string(k.as_str())))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Builds deterministic JQL queries without forcing users to hand-write JQL for ordinary filters.
 #[derive(Debug, Default, Clone)]
 pub struct JqlBuilder {
@@ -40,6 +48,28 @@ impl JqlBuilder {
     pub fn project(mut self, key: &ProjectKey) -> Self {
         self.clauses
             .push(format!("project = \"{}\"", escape_jql_string(key.as_str())));
+        self
+    }
+
+    /// Issues in any project but `key`.
+    pub fn not_project(mut self, key: &ProjectKey) -> Self {
+        self.clauses.push(format!(
+            "project != \"{}\"",
+            escape_jql_string(key.as_str())
+        ));
+        self
+    }
+
+    /// The issues with one of `keys`. The keys come from Jira's answers, so each is quoted.
+    pub fn keys_in(mut self, keys: &[IssueKey]) -> Self {
+        self.clauses.push(format!("key in ({})", quoted_keys(keys)));
+        self
+    }
+
+    /// The issues whose parent is one of `keys`, each quoted.
+    pub fn parents_in(mut self, keys: &[IssueKey]) -> Self {
+        self.clauses
+            .push(format!("parent in ({})", quoted_keys(keys)));
         self
     }
 

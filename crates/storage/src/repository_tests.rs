@@ -6712,3 +6712,57 @@ async fn notification_reads_do_not_wait_for_the_writer() {
     assert!(checkpoint.expect("checkpoint").is_none());
     assert!(!gate.gave_up());
 }
+
+#[tokio::test]
+async fn cached_children_are_the_other_projects_issues_under_the_given_parents() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let mine = tenant(&storage, "acc", "site").await;
+    let theirs = tenant(&storage, "other", "site").await;
+    let child = |id: &str, key: &str, project: &str, parent: &str| {
+        let mut issue = issue(id, key, project, &format!("{key} summary"), None);
+        issue.parent_key = Some(IssueKey::new(parent));
+        issue
+    };
+    upsert(
+        &storage,
+        &mine,
+        &[
+            issue("1", "ARCH-1", "ARCH", "Epic", None),
+            child("2", "PLAT-7", "PLAT", "ARCH-1"),
+            child("3", "OPS-2", "OPS", "arch-2"),
+            // In the project itself, and under a parent not asked for.
+            child("4", "ARCH-3", "ARCH", "ARCH-1"),
+            child("5", "PLAT-8", "PLAT", "ARCH-9"),
+        ],
+    )
+    .await;
+    upsert(
+        &storage,
+        &theirs,
+        &[child("6", "PLAT-70", "PLAT", "ARCH-1")],
+    )
+    .await;
+    let parents = vec![IssueKey::new("ARCH-1"), IssueKey::new("ARCH-2")];
+    let arch = ProjectKey::new("ARCH");
+    let keys = |issues: Vec<Issue>| issues.into_iter().map(|i| i.key).collect::<Vec<_>>();
+
+    let found = storage
+        .cached_children(mine.clone(), parents.clone(), arch.clone(), 10)
+        .await
+        .expect("read");
+    assert_eq!(
+        keys(found),
+        vec![IssueKey::new("OPS-2"), IssueKey::new("PLAT-7")]
+    );
+
+    let first = storage
+        .cached_children(mine.clone(), parents, arch.clone(), 1)
+        .await
+        .expect("read");
+    assert_eq!(keys(first), vec![IssueKey::new("OPS-2")], "at most `limit`");
+    let none = storage
+        .cached_children(mine, Vec::new(), arch, 10)
+        .await
+        .expect("read");
+    assert!(none.is_empty());
+}
