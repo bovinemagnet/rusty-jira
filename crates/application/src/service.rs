@@ -22,9 +22,15 @@ use tracing::{info, warn};
 mod links;
 mod new_issues;
 mod notification_checks;
+mod relatives;
 pub use links::LinkResult;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
+pub use relatives::{
+    CrossProjectRelatives, KEYS_PER_SEARCH, MAX_OTHER_PROJECT_CHILDREN, MAX_OTHER_PROJECT_PARENTS,
+    MAX_RELATIVE_SEARCHES, MissingParent, ProjectHierarchy, RELATIVE_FIELDS, RELATIVES_TIME_LIMIT,
+    RelativesLookup,
+};
 
 #[derive(Debug, Clone)]
 pub struct IssueDetailBundle {
@@ -949,17 +955,38 @@ impl WorkspaceService {
         project_key: &ProjectKey,
     ) -> Result<ProjectIssueSnapshot, JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
+        self.hierarchy_snapshot(
+            &tenant,
+            policy,
+            offline,
+            allow_offline,
+            gateway.as_ref(),
+            project_key,
+        )
+        .await
+    }
+
+    /// [`Self::load_project_hierarchy`] for the session whose parts are given.
+    async fn hierarchy_snapshot(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        offline: bool,
+        allow_offline: bool,
+        gateway: &dyn JiraGateway,
+        project_key: &ProjectKey,
+    ) -> Result<ProjectIssueSnapshot, JiraError> {
         if offline {
             let operation = format!("load hierarchy for {project_key}");
             return self
-                .cached_project_issues(&tenant, project_key, policy, allow_offline, operation)
+                .cached_project_issues(tenant, project_key, policy, allow_offline, operation)
                 .await;
         }
         let jql = JqlBuilder::new()
             .project(project_key)
             .order_by(SortField::Key, SortDirection::Asc)
             .build();
-        self.read_project_snapshot(&tenant, policy, gateway.as_ref(), jql)
+        self.read_project_snapshot(tenant, policy, gateway, jql)
             .await
     }
 
@@ -2400,6 +2427,8 @@ mod tests {
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod relatives_tests;
 
     const LIVE_ACCOUNT: &str = "acc-live";
     const LIVE_KEY: &str = "ARCH-501";
