@@ -1072,6 +1072,54 @@ pub struct WorkspacePreferences {
     pub notifications: NotificationSettings,
     /// The view open when the app was last used, reopened on start (#6).
     pub last_view: Option<LastView>,
+    /// How the issue lists' column sorts behave: the Settings › Issue list options (#4).
+    pub list_sort: ListSortSettings,
+    /// The sorts chosen for the issue lists, kept as [`Self::list_sort`] says.
+    pub list_sorts: RememberedListSorts,
+}
+
+/// The Settings › Issue list options (#4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ListSortSettings {
+    /// Whether, and how, a sort chosen with the column headings is remembered.
+    pub remember: RememberListSort,
+    /// Whether the headings re-sort saved views and typed JQL queries.
+    pub query_lists: QueryListSort,
+}
+
+/// How a sort chosen with the column headings is remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RememberListSort {
+    /// Each view keeps its own sort, between sessions too.
+    #[default]
+    PerView,
+    /// One sort for every list, kept between sessions.
+    OneForAllLists,
+    /// Nothing is kept: each list opens in its default order.
+    DontRemember,
+}
+
+/// What the column headings do to a saved view or typed JQL query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum QueryListSort {
+    /// A heading replaces the query's `ORDER BY`; the saved view itself is not changed.
+    #[default]
+    ReplaceOrder,
+    /// The query keeps its own `ORDER BY`, and the headings are unavailable.
+    KeepOwnOrder,
+}
+
+/// The sorts chosen with the column headings, as Settings › Issue list keeps them (#4). A view
+/// with none is in its default order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RememberedListSorts {
+    /// The sort for every list, under [`RememberListSort::OneForAllLists`].
+    pub all_lists: Option<(SortField, SortDirection)>,
+    /// Each view's sort under [`RememberListSort::PerView`], by the view's name, such as
+    /// `project:ARCH` or `saved:<id>`. Strings, as JSON object keys must be.
+    pub by_view: BTreeMap<String, (SortField, SortDirection)>,
 }
 
 /// A view the app reopens on start (#6). Recent, Favourites and a typed JQL query are not
@@ -1384,6 +1432,8 @@ impl Default for WorkspacePreferences {
             layout: LayoutSettings::default(),
             notifications: NotificationSettings::default(),
             last_view: None,
+            list_sort: ListSortSettings::default(),
+            list_sorts: RememberedListSorts::default(),
         }
     }
 }
@@ -2011,6 +2061,50 @@ mod tests {
             let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
             assert_eq!(back, stored);
         }
+    }
+
+    /// The Settings › Issue list options default to remembering each view's sort and to
+    /// replacing a query's ORDER BY. Preferences saved before them load with those defaults
+    /// and no remembered sorts, and remembered sorts round-trip through JSON (#4).
+    #[test]
+    fn list_sort_settings_default_and_load_from_older_preferences() {
+        let defaults = ListSortSettings::default();
+        assert_eq!(defaults.remember, RememberListSort::PerView);
+        assert_eq!(defaults.query_lists, QueryListSort::ReplaceOrder);
+
+        let old = r#"{"density":"Comfortable","theme":"Light"}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(old).expect("old preferences");
+        assert_eq!(prefs.list_sort, ListSortSettings::default());
+        assert_eq!(prefs.list_sorts, RememberedListSorts::default());
+
+        let partial = r#"{"list_sort":{"query_lists":"KeepOwnOrder"}}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(partial).expect("partial");
+        assert_eq!(prefs.list_sort.query_lists, QueryListSort::KeepOwnOrder);
+        assert_eq!(prefs.list_sort.remember, RememberListSort::PerView);
+
+        let stored = WorkspacePreferences {
+            list_sort: ListSortSettings {
+                remember: RememberListSort::OneForAllLists,
+                query_lists: QueryListSort::KeepOwnOrder,
+            },
+            list_sorts: RememberedListSorts {
+                all_lists: Some((SortField::Status, SortDirection::Asc)),
+                by_view: BTreeMap::from([
+                    (
+                        "project:ARCH".to_owned(),
+                        (SortField::Key, SortDirection::Desc),
+                    ),
+                    (
+                        "saved:sv-1".to_owned(),
+                        (SortField::Assignee, SortDirection::Asc),
+                    ),
+                ]),
+            },
+            ..WorkspacePreferences::default()
+        };
+        let json = serde_json::to_string(&stored).expect("serialise");
+        let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back, stored);
     }
 
     /// The Settings › Layout options default to a shared sidebar width, widths remembered

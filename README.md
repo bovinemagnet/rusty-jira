@@ -139,7 +139,14 @@ Settings › Layout changes how the panes behave:
 
 Choose a column heading to sort a project's issue list or My Work by that column; choose it again to reverse the order. KEY, SUMMARY, the type (**T**), STATUS and the assignee (**A**) start ascending, and the priority (**P**) and UPD. descending, with the highest and the newest first. Jira decides how each column orders: status, priority and type follow its site's settings rather than their names. The sorted heading shows ▲ or ▼, and each heading's tooltip says how it sorts. The list is read again from Jira in the new order, keeping the selected issue, and later pages continue in that order. Ties are broken by the issue key. From the keyboard, use View › Sort by key, type, summary, status, priority, assignee or updated; choosing the sorted column again reverses it. The **Sort** button on a project list steps through Updated, Priority and Key, and shows the heading's sort when one is chosen.
 
-The cache does not have those settings, so offline the status, priority and type headings are unavailable, and a list sorted by one of them is listed by updated, newest first, with a message. Offline, assignees are sorted by name with unassigned issues last. Saved views, typed JQL queries, Recent and Favourites keep their own order for now.
+The cache does not have those settings, so offline the status, priority and type headings are unavailable, and a list sorted by one of them is listed by updated, newest first, with a message. Offline, assignees are sorted by name with unassigned issues last.
+
+Saved views and typed JQL queries open in their own order, the query's `ORDER BY`. A heading sorts them by replacing that `ORDER BY` (only a trailing one, outside quotes and brackets), and the JQL bar shows the query as read; the view as saved is unchanged unless you save it again. When the `ORDER BY` cannot be found safely, as when a quote or bracket is left open, or Jira does not accept the query in the new order, the list keeps its own order and says why. Recent and Favourites are kept on this device, so they are sorted here by key, summary, assignee or updated; status, priority and type need Jira's site settings. View › Sort by own order puts a saved view, typed query, Recent or Favourites back in its own order. Project lists and My Work have no order of their own.
+
+Settings › Issue list changes how lists are sorted:
+
+- **Remember list sort:** *Per view* (the default) reopens each project, My Work, saved view, Recent and Favourites in the sort last chosen for it, including after a restart. *One sort for all lists* uses the last sort chosen on any list for every list. *Don't remember* opens every list in its default order, and forgets the sorts kept so far. Typed JQL queries always open in their own order.
+- **Column sort in saved views and custom JQL:** *Replace the view's order* (the default) lets the headings sort them as above. *Keep the view's own order* leaves their `ORDER BY` alone, and their headings say so.
 
 ### Favourites
 
