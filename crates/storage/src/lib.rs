@@ -701,146 +701,44 @@ impl SqliteStorage {
     // Accounts & Sites
     // -------------------------------------------------------------------------
 
-    pub fn upsert_account_site(&self, site: &AccountSite) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        let auth_json = serde_json::to_string(&site.auth_mode)
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-        let cache_json = serde_json::to_string(&site.cache_config)
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO accounts_sites
-             (account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(account_id, site_id) DO UPDATE SET
-               display_name = excluded.display_name,
-               base_url = excluded.base_url,
-               cloud_id = excluded.cloud_id,
-               auth_mode_json = excluded.auth_mode_json,
-               cache_config_json = excluded.cache_config_json",
-            params![
-                site.account_id.as_str(),
-                site.site_id.as_str(),
-                &site.display_name,
-                &site.base_url,
-                &site.cloud_id,
-                auth_json,
-                cache_json,
-                site.created_at.to_rfc3339(),
-            ],
-        )
-        .map_err(|e| JiraError::Storage(format!("upsert account_site: {e}")))?;
-        Ok(())
+    /// Stores `site`, or updates the stored one's details and cache settings, keeping when it
+    /// was created and last used.
+    pub async fn upsert_account_site(&self, site: AccountSite) -> Result<(), JiraError> {
+        self.write(move |tx| write_account_site(tx, &site)).await
+    }
+
+    /// [`Self::upsert_account_site`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
+    pub fn blocking_upsert_account_site(&self, site: &AccountSite) -> Result<(), JiraError> {
+        write_account_site(&*self.lock_conn()?, site)
     }
 
     /// Records that the site `tenant` was signed in to at `at`, so startup restores the most
     /// recently used site ([`Self::sites_by_last_use`]).
-    pub fn mark_site_used(&self, tenant: &TenantKey, at: DateTime<Utc>) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE accounts_sites SET last_used_at = ?3 WHERE account_id = ?1 AND site_id = ?2",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                at.to_rfc3339()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(format!("mark site used: {e}")))?;
-        Ok(())
+    pub async fn mark_site_used(
+        &self,
+        tenant: TenantKey,
+        at: DateTime<Utc>,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_site_used(tx, &tenant, at)).await
     }
 
     /// The stored sites, the most recently used first. A site never marked used (one stored
     /// before last use was recorded) counts from when it was created. A site whose stored
     /// times cannot be read comes after every other site, since when it was used is unknown.
-    pub fn sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
-        let mut sites = self.read_account_sites()?;
-        // Stable, so sites used at the same moment keep their creation order.
-        sites.sort_by(|a, b| {
-            a.damaged.cmp(&b.damaged).then_with(|| {
-                b.last_used_at
-                    .unwrap_or(b.site.created_at)
-                    .cmp(&a.last_used_at.unwrap_or(a.site.created_at))
-            })
-        });
-        Ok(sites.into_iter().map(|row| row.site).collect())
+    pub async fn sites_by_last_use(&self) -> Result<Vec<AccountSite>, JiraError> {
+        self.read(read_sites_by_last_use).await
     }
 
     /// The stored sites, oldest created first.
-    pub fn list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
-        Ok(self
-            .read_account_sites()?
-            .into_iter()
-            .map(|row| row.site)
-            .collect())
+    pub async fn list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
+        self.read(read_sites_by_creation).await
     }
 
-    /// The stored sites, oldest created first, each with when it was last used, if recorded.
-    ///
-    /// A site whose stored times cannot be read is still listed, so its cache policy keeps
-    /// governing what is purged and reconnecting finds it: its creation time reads as
-    /// [`UNKNOWN_TIME`], its last use as unrecorded, and it is marked damaged. A count of
-    /// such sites is logged, without any site detail or stored value.
-    fn read_account_sites(&self) -> Result<Vec<SiteRow>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at, last_used_at
-                     FROM accounts_sites ORDER BY created_at ASC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let auth_json: String = row.get(5)?;
-                    let cache_json: String = row.get(6)?;
-                    let created_str: String = row.get(7)?;
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        auth_json,
-                        cache_json,
-                        created_str,
-                        row.get::<_, Option<String>>(8)?,
-                    ))
-                })
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let mut out = Vec::new();
-            for row in rows {
-                let (acc, site, name, url, cloud_id, auth_json, cache_json, created_str, used_str) =
-                    row.map_err(|e| JiraError::Storage(e.to_string()))?;
-                let auth_mode: AuthMode =
-                    serde_json::from_str(&auth_json).map_err(|e| JiraError::Storage(e.to_string()))?;
-                let cache_config: CacheConfig =
-                    serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
-                let created_at = parse_rfc3339(&created_str);
-                let last_used_at = used_str.as_deref().map(parse_rfc3339).transpose();
-                let damaged = created_at.is_err() || last_used_at.is_err();
-                out.push(SiteRow {
-                    site: AccountSite {
-                        account_id: AccountId::new(acc),
-                        site_id: SiteId::new(site),
-                        display_name: name,
-                        base_url: url,
-                        cloud_id,
-                        auth_mode,
-                        cache_config,
-                        created_at: created_at.unwrap_or(UNKNOWN_TIME),
-                    },
-                    last_used_at: last_used_at.ok().flatten(),
-                    damaged,
-                });
-            }
-            let damaged = out.iter().filter(|row| row.damaged).count();
-            if damaged > 0 {
-                warn!(
-                    damaged,
-                    "saved sites with an unreadable stored time are listed last"
-                );
-            }
-            Ok(out)
-        })
+    /// [`Self::list_account_sites`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
+    pub fn blocking_list_account_sites(&self) -> Result<Vec<AccountSite>, JiraError> {
+        self.with_reader(read_sites_by_creation)
     }
 
     // -------------------------------------------------------------------------
@@ -2258,28 +2156,24 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn save_preferences(
+    /// Stores the tenant's workspace preferences, replacing any stored before.
+    pub async fn save_preferences(
+        &self,
+        tenant: TenantKey,
+        prefs: WorkspacePreferences,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_preferences(tx, &tenant, &prefs))
+            .await
+    }
+
+    /// [`Self::save_preferences`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
+    pub fn blocking_save_preferences(
         &self,
         tenant: &TenantKey,
         prefs: &WorkspacePreferences,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        let json = serde_json::to_string(prefs).map_err(|e| JiraError::Storage(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO preferences (account_id, site_id, prefs_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, site_id) DO UPDATE SET
-               prefs_json = excluded.prefs_json,
-               updated_at = excluded.updated_at",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                json,
-                Utc::now().to_rfc3339()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_preferences(&*self.lock_conn()?, tenant, prefs)
     }
 
     /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
@@ -2396,21 +2290,21 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub fn load_preferences(&self, tenant: &TenantKey) -> Result<WorkspacePreferences, JiraError> {
-        self.with_reader(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT prefs_json FROM preferences WHERE account_id = ?1 AND site_id = ?2",
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            match raw {
-                Some(s) => serde_json::from_str(&s).map_err(|e| JiraError::Storage(e.to_string())),
-                None => Ok(WorkspacePreferences::default()),
-            }
-        })
+    /// The tenant's workspace preferences, or the defaults if none are stored.
+    pub async fn load_preferences(
+        &self,
+        tenant: TenantKey,
+    ) -> Result<WorkspacePreferences, JiraError> {
+        self.read(move |conn| read_preferences(conn, &tenant)).await
+    }
+
+    /// [`Self::load_preferences`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
+    pub fn blocking_load_preferences(
+        &self,
+        tenant: &TenantKey,
+    ) -> Result<WorkspacePreferences, JiraError> {
+        self.with_reader(|conn| read_preferences(conn, tenant))
     }
 
     /// Stores the optional MCP settings of one tenant (account and site), as JSON that this
@@ -2841,6 +2735,186 @@ fn read_notifications(
     rows.iter()
         .map(|json| serde_json::from_str(json).map_err(|e| JiraError::Storage(e.to_string())))
         .collect()
+}
+
+/// Stores `site`, or updates the stored one's details and cache settings, keeping when it was
+/// created and last used.
+fn write_account_site(conn: &Connection, site: &AccountSite) -> Result<(), JiraError> {
+    let auth_json =
+        serde_json::to_string(&site.auth_mode).map_err(|e| JiraError::Storage(e.to_string()))?;
+    let cache_json =
+        serde_json::to_string(&site.cache_config).map_err(|e| JiraError::Storage(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO accounts_sites
+         (account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(account_id, site_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           base_url = excluded.base_url,
+           cloud_id = excluded.cloud_id,
+           auth_mode_json = excluded.auth_mode_json,
+           cache_config_json = excluded.cache_config_json",
+        params![
+            site.account_id.as_str(),
+            site.site_id.as_str(),
+            &site.display_name,
+            &site.base_url,
+            &site.cloud_id,
+            auth_json,
+            cache_json,
+            site.created_at.to_rfc3339(),
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("upsert account_site: {e}")))?;
+    Ok(())
+}
+
+fn write_site_used(
+    conn: &Connection,
+    tenant: &TenantKey,
+    at: DateTime<Utc>,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "UPDATE accounts_sites SET last_used_at = ?3 WHERE account_id = ?1 AND site_id = ?2",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            at.to_rfc3339()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("mark site used: {e}")))?;
+    Ok(())
+}
+
+/// The stored sites, the most recently used first; see [`SqliteStorage::sites_by_last_use`].
+fn read_sites_by_last_use(conn: &Connection) -> Result<Vec<AccountSite>, JiraError> {
+    let mut sites = read_account_sites(conn)?;
+    // Stable, so sites used at the same moment keep their creation order.
+    sites.sort_by(|a, b| {
+        a.damaged.cmp(&b.damaged).then_with(|| {
+            b.last_used_at
+                .unwrap_or(b.site.created_at)
+                .cmp(&a.last_used_at.unwrap_or(a.site.created_at))
+        })
+    });
+    Ok(sites.into_iter().map(|row| row.site).collect())
+}
+
+/// The stored sites, oldest created first.
+fn read_sites_by_creation(conn: &Connection) -> Result<Vec<AccountSite>, JiraError> {
+    Ok(read_account_sites(conn)?
+        .into_iter()
+        .map(|row| row.site)
+        .collect())
+}
+
+/// The stored sites, oldest created first, each with when it was last used, if recorded.
+///
+/// A site whose stored times cannot be read is still listed, so its cache policy keeps
+/// governing what is purged and reconnecting finds it: its creation time reads as
+/// [`UNKNOWN_TIME`], its last use as unrecorded, and it is marked damaged. A count of such
+/// sites is logged, without any site detail or stored value.
+fn read_account_sites(conn: &Connection) -> Result<Vec<SiteRow>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT account_id, site_id, display_name, base_url, cloud_id, auth_mode_json, cache_config_json, created_at, last_used_at
+             FROM accounts_sites ORDER BY created_at ASC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let auth_json: String = row.get(5)?;
+            let cache_json: String = row.get(6)?;
+            let created_str: String = row.get(7)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                auth_json,
+                cache_json,
+                created_str,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (acc, site, name, url, cloud_id, auth_json, cache_json, created_str, used_str) =
+            row.map_err(|e| JiraError::Storage(e.to_string()))?;
+        let auth_mode: AuthMode =
+            serde_json::from_str(&auth_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+        let cache_config: CacheConfig =
+            serde_json::from_str(&cache_json).map_err(|e| JiraError::Storage(e.to_string()))?;
+        let created_at = parse_rfc3339(&created_str);
+        let last_used_at = used_str.as_deref().map(parse_rfc3339).transpose();
+        let damaged = created_at.is_err() || last_used_at.is_err();
+        out.push(SiteRow {
+            site: AccountSite {
+                account_id: AccountId::new(acc),
+                site_id: SiteId::new(site),
+                display_name: name,
+                base_url: url,
+                cloud_id,
+                auth_mode,
+                cache_config,
+                created_at: created_at.unwrap_or(UNKNOWN_TIME),
+            },
+            last_used_at: last_used_at.ok().flatten(),
+            damaged,
+        });
+    }
+    let damaged = out.iter().filter(|row| row.damaged).count();
+    if damaged > 0 {
+        warn!(
+            damaged,
+            "saved sites with an unreadable stored time are listed last"
+        );
+    }
+    Ok(out)
+}
+
+fn read_preferences(
+    conn: &Connection,
+    tenant: &TenantKey,
+) -> Result<WorkspacePreferences, JiraError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT prefs_json FROM preferences WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    match raw {
+        Some(s) => serde_json::from_str(&s).map_err(|e| JiraError::Storage(e.to_string())),
+        None => Ok(WorkspacePreferences::default()),
+    }
+}
+
+fn write_preferences(
+    conn: &Connection,
+    tenant: &TenantKey,
+    prefs: &WorkspacePreferences,
+) -> Result<(), JiraError> {
+    let json = serde_json::to_string(prefs).map_err(|e| JiraError::Storage(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO preferences (account_id, site_id, prefs_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(account_id, site_id) DO UPDATE SET
+           prefs_json = excluded.prefs_json,
+           updated_at = excluded.updated_at",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            json,
+            Utc::now().to_rfc3339()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
 }
 
 /// Begins a transaction that writes with `BEGIN IMMEDIATE` (ADR-011), so it takes the write
@@ -3861,7 +3935,7 @@ mod tests {
         let mine = sample_site("acc-1", "site-1");
         let other = sample_site("acc-2", "site-1");
         for site in [&mine, &other] {
-            storage.upsert_account_site(site).expect("site");
+            storage.blocking_upsert_account_site(site).expect("site");
         }
         let issues: Vec<Issue> = (1..=3)
             .map(|n| sample_issue("site-1", &format!("{n}"), &format!("ARCH-{n}"), "s", "d"))
@@ -3904,8 +3978,8 @@ mod tests {
         let storage = SqliteStorage::open_in_memory().expect("open mem db");
         let s1 = sample_site("acc-1", "site-1");
         let s2 = sample_site("acc-2", "site-2");
-        storage.upsert_account_site(&s1).expect("s1");
-        storage.upsert_account_site(&s2).expect("s2");
+        storage.blocking_upsert_account_site(&s1).expect("s1");
+        storage.blocking_upsert_account_site(&s2).expect("s2");
 
         let t1 = s1.tenant_key();
         let t2 = s2.tenant_key();
@@ -4011,7 +4085,7 @@ mod tests {
     fn cache_policy_disabled_never_writes_issues() {
         let storage = SqliteStorage::open_in_memory().expect("open");
         let s1 = sample_site("acc-1", "site-1");
-        storage.upsert_account_site(&s1).expect("site");
+        storage.blocking_upsert_account_site(&s1).expect("site");
         let t1 = s1.tenant_key();
 
         let issue = sample_issue("site-1", "101", "ARCH-1", "Secret", "Body");

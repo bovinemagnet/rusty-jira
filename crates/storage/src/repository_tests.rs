@@ -24,7 +24,9 @@ fn site(acc: &str, site_id: &str) -> AccountSite {
 
 fn tenant(storage: &SqliteStorage, acc: &str, site_id: &str) -> TenantKey {
     let s = site(acc, site_id);
-    storage.upsert_account_site(&s).expect("register site");
+    storage
+        .blocking_upsert_account_site(&s)
+        .expect("register site");
     s.tenant_key()
 }
 
@@ -359,7 +361,9 @@ fn seed_tenant(storage: &SqliteStorage, acc: &str, site_id: &str, word: &'static
         selected_project_key: Some(ProjectKey::new(word)),
         ..WorkspacePreferences::default()
     };
-    storage.save_preferences(&t, &prefs).expect("prefs");
+    storage
+        .blocking_save_preferences(&t, &prefs)
+        .expect("prefs");
     storage.record_recent_issue(&t, FULL, &i).expect("recent");
     assert!(
         storage
@@ -423,7 +427,7 @@ fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str
     let drafts = storage.list_drafts_for_issue(t, &id).expect("drafts");
     assert_eq!(drafts.len(), 1);
     assert!(drafts[0].payload_json.contains(s.word));
-    let prefs = storage.load_preferences(t).expect("prefs");
+    let prefs = storage.blocking_load_preferences(t).expect("prefs");
     assert_eq!(prefs.selected_project_key, Some(ProjectKey::new(s.word)));
     assert_eq!(storage.list_recent_issues(t, 10).expect("recent").len(), 1);
     assert_eq!(storage.list_favourite_issues(t).expect("favs"), vec![key]);
@@ -533,21 +537,24 @@ fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
     assert_eq!(storage.list_saved_views(t).expect("views").len(), 1);
     assert_eq!(
         storage
-            .load_preferences(t)
+            .blocking_load_preferences(t)
             .expect("prefs")
             .selected_project_key,
         Some(ProjectKey::new("alpha"))
     );
-    assert_eq!(storage.list_account_sites().expect("sites").len(), 2);
+    assert_eq!(
+        storage.blocking_list_account_sites().expect("sites").len(),
+        2
+    );
     assert_fts_consistent(&storage);
 
     storage.purge_tenant(t, true).expect("purge account");
     assert!(storage.list_saved_views(t).expect("views").is_empty());
     assert_eq!(
-        storage.load_preferences(t).expect("prefs"),
+        storage.blocking_load_preferences(t).expect("prefs"),
         WorkspacePreferences::default()
     );
-    let sites = storage.list_account_sites().expect("sites");
+    let sites = storage.blocking_list_account_sites().expect("sites");
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].tenant_key(), a2.tenant);
 
@@ -2666,7 +2673,7 @@ fn preferences_default_until_saved() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let t = tenant(&storage, "acc", "site");
     assert_eq!(
-        storage.load_preferences(&t).expect("load"),
+        storage.blocking_load_preferences(&t).expect("load"),
         WorkspacePreferences::default()
     );
     let prefs = WorkspacePreferences {
@@ -2697,8 +2704,8 @@ fn preferences_default_until_saved() {
             pause: rusty_jira_domain::NotificationPause::UntilResumed,
         },
     };
-    storage.save_preferences(&t, &prefs).expect("save");
-    assert_eq!(storage.load_preferences(&t).expect("load"), prefs);
+    storage.blocking_save_preferences(&t, &prefs).expect("save");
+    assert_eq!(storage.blocking_load_preferences(&t).expect("load"), prefs);
 }
 
 #[test]
@@ -2753,14 +2760,17 @@ fn sign_out_removes_only_that_tenants_mcp_settings() {
 fn account_site_upsert_updates_in_place() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let mut s = site("acc", "site");
-    storage.upsert_account_site(&s).expect("insert");
+    storage.blocking_upsert_account_site(&s).expect("insert");
     s.display_name = "Renamed".into();
     s.auth_mode = AuthMode::PersonalApiToken {
         email: "someone@example.com".into(),
     };
     s.cache_config.policy = CachePolicy::MetadataOnly;
-    storage.upsert_account_site(&s).expect("update");
-    assert_eq!(storage.list_account_sites().expect("list"), vec![s]);
+    storage.blocking_upsert_account_site(&s).expect("update");
+    assert_eq!(
+        storage.blocking_list_account_sites().expect("list"),
+        vec![s]
+    );
 }
 
 /// The site record `site(acc, site_id)` created at `created`.
@@ -2775,71 +2785,82 @@ fn site_ids(sites: &[AccountSite]) -> Vec<&str> {
     sites.iter().map(|s| s.site_id.as_str()).collect()
 }
 
-#[test]
-fn sites_are_listed_most_recently_used_first() {
+#[tokio::test]
+async fn sites_are_listed_most_recently_used_first() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let oldest = site_created("acc", "oldest", "2026-01-01T00:00:00Z");
     let never_used = site_created("acc", "never-used", "2026-01-02T00:00:00Z");
     let newest = site_created("acc", "newest", "2026-01-03T00:00:00Z");
     for s in [&oldest, &never_used, &newest] {
-        storage.upsert_account_site(s).expect("register site");
+        storage
+            .upsert_account_site(s.clone())
+            .await
+            .expect("register site");
     }
     storage
-        .mark_site_used(&newest.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .mark_site_used(newest.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .await
         .expect("mark used");
     storage
-        .mark_site_used(&oldest.tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .mark_site_used(oldest.tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .await
         .expect("mark used");
 
     // A site never used counts from when it was created.
     assert_eq!(
-        site_ids(&storage.sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["oldest", "newest", "never-used"]
     );
     // The full listing keeps its order.
     assert_eq!(
-        site_ids(&storage.list_account_sites().expect("list")),
+        site_ids(&storage.list_account_sites().await.expect("list")),
         ["oldest", "never-used", "newest"]
     );
 }
 
-#[test]
-fn updating_a_site_keeps_when_it_was_last_used() {
+#[tokio::test]
+async fn updating_a_site_keeps_when_it_was_last_used() {
     let storage = SqliteStorage::open_in_memory().expect("open");
     let other = site_created("acc", "other", "2026-01-01T00:00:00Z");
     let used = site_created("acc", "used", "2026-01-02T00:00:00Z");
     for s in [&other, &used] {
-        storage.upsert_account_site(s).expect("register site");
+        storage
+            .blocking_upsert_account_site(s)
+            .expect("register site");
     }
     // Ordered by creation alone, `other` would now come first.
     storage
-        .mark_site_used(&other.tenant_key(), ts("2026-01-05T00:00:00Z"))
+        .mark_site_used(other.tenant_key(), ts("2026-01-05T00:00:00Z"))
+        .await
         .expect("mark used");
     storage
-        .mark_site_used(&used.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .mark_site_used(used.tenant_key(), ts("2026-02-01T00:00:00Z"))
+        .await
         .expect("mark used");
 
     let mut changed = used.clone();
     changed.cache_config.policy = CachePolicy::FullSelectedProjects;
-    storage.upsert_account_site(&changed).expect("update");
+    storage
+        .blocking_upsert_account_site(&changed)
+        .expect("update");
 
     assert_eq!(
-        site_ids(&storage.sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["used", "other"]
     );
 }
 
-#[test]
-fn reopening_a_database_from_before_last_use_times_adds_the_column() {
+#[tokio::test]
+async fn reopening_a_database_from_before_last_use_times_adds_the_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     {
         let storage = SqliteStorage::open_file(&path).expect("first open");
         storage
-            .upsert_account_site(&site_created("acc", "a", "2026-01-01T00:00:00Z"))
+            .blocking_upsert_account_site(&site_created("acc", "a", "2026-01-01T00:00:00Z"))
             .expect("register site");
         storage
-            .upsert_account_site(&site_created("acc", "b", "2026-01-02T00:00:00Z"))
+            .blocking_upsert_account_site(&site_created("acc", "b", "2026-01-02T00:00:00Z"))
             .expect("register site");
         // Recreate the table as an older version of the schema had it.
         storage
@@ -2851,16 +2872,64 @@ fn reopening_a_database_from_before_last_use_times_adds_the_column() {
 
     let storage = SqliteStorage::open_file(&path).expect("second open");
     assert_eq!(
-        site_ids(&storage.sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["b", "a"]
     );
     storage
-        .mark_site_used(&site("acc", "a").tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .mark_site_used(site("acc", "a").tenant_key(), ts("2026-03-01T00:00:00Z"))
+        .await
         .expect("mark used");
     assert_eq!(
-        site_ids(&storage.sites_by_last_use().expect("list")),
+        site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["a", "b"]
     );
+}
+
+/// The async site and preference calls and their blocking twins share one query each, so
+/// either sees what the other stored.
+#[tokio::test]
+async fn async_site_and_preference_calls_agree_with_the_blocking_ones() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let first = site_created("acc", "first", "2026-01-01T00:00:00Z");
+    let second = site_created("acc", "second", "2026-01-02T00:00:00Z");
+    storage
+        .upsert_account_site(first.clone())
+        .await
+        .expect("register site");
+    storage
+        .blocking_upsert_account_site(&second)
+        .expect("register site");
+    let listed = storage.list_account_sites().await.expect("list");
+    assert_eq!(site_ids(&listed), ["first", "second"]);
+    assert_eq!(
+        listed,
+        storage.blocking_list_account_sites().expect("list"),
+        "both listings read the same sites"
+    );
+
+    let t = first.tenant_key();
+    assert_eq!(
+        storage.load_preferences(t.clone()).await.expect("load"),
+        WorkspacePreferences::default()
+    );
+    let saved = WorkspacePreferences {
+        sidebar_collapsed: true,
+        selected_project_key: Some(ProjectKey::new("ARCH")),
+        ..WorkspacePreferences::default()
+    };
+    storage
+        .save_preferences(t.clone(), saved.clone())
+        .await
+        .expect("save");
+    assert_eq!(storage.blocking_load_preferences(&t).expect("load"), saved);
+    let resaved = WorkspacePreferences {
+        theme: ThemePreference::Light,
+        ..saved
+    };
+    storage
+        .blocking_save_preferences(&t, &resaved)
+        .expect("save");
+    assert_eq!(storage.load_preferences(t).await.expect("load"), resaved);
 }
 
 #[test]
@@ -3406,7 +3475,7 @@ fn a_corrupt_recent_issue_time_is_not_read_as_now() {
 
 /// Stores sites `healthy` (created 30 days ago, used 2 hours ago) and `damaged` (created a
 /// day ago, used an hour ago, so it would sort first), then corrupts `column` of `damaged`.
-fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, TenantKey) {
+async fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, TenantKey) {
     let now = Utc::now();
     let healthy = AccountSite {
         created_at: now - chrono::Duration::days(30),
@@ -3417,9 +3486,10 @@ fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, 
         ..site("damaged", "site")
     };
     for (s, used) in [(&healthy, 2), (&damaged, 1)] {
-        storage.upsert_account_site(s).expect("site");
+        storage.blocking_upsert_account_site(s).expect("site");
         storage
-            .mark_site_used(&s.tenant_key(), now - chrono::Duration::hours(used))
+            .mark_site_used(s.tenant_key(), now - chrono::Duration::hours(used))
+            .await
             .expect("mark used");
     }
     corrupt(
@@ -3429,14 +3499,15 @@ fn sites_with_one_damaged(storage: &SqliteStorage, column: &str) -> (TenantKey, 
     (healthy.tenant_key(), damaged.tenant_key())
 }
 
-#[test]
-fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
+#[tokio::test]
+async fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
     for column in ["last_used_at", "created_at"] {
         let storage = SqliteStorage::open_in_memory().expect("open");
-        let (healthy, damaged) = sites_with_one_damaged(&storage, column);
+        let (healthy, damaged) = sites_with_one_damaged(&storage, column).await;
 
         let by_use: Vec<TenantKey> = storage
             .sites_by_last_use()
+            .await
             .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"))
             .iter()
             .map(AccountSite::tenant_key)
@@ -3445,6 +3516,7 @@ fn a_site_with_a_corrupt_time_is_still_listed_and_ordered_last() {
 
         let listed = storage
             .list_account_sites()
+            .await
             .unwrap_or_else(|e| panic!("{column}: one damaged row fails the listing: {e:?}"));
         assert_eq!(listed.len(), 2, "{column}");
         let damaged_site = listed
@@ -3835,7 +3907,7 @@ fn separate_memory_databases_do_not_share_data() {
         &[issue("1", "ARCH-1", "ARCH", "Only in one", None)],
     );
 
-    assert!(two.list_account_sites().expect("sites").is_empty());
+    assert!(two.blocking_list_account_sites().expect("sites").is_empty());
     assert_eq!(
         two.get_issue_by_key(&t, &IssueKey::new("ARCH-1"))
             .expect("read")
@@ -4123,7 +4195,7 @@ fn a_slow_read_does_not_block_a_concurrent_read() {
     tenant(&storage, "acc", "site");
     let slow = hold_read(&storage);
 
-    let sites = in_background(&storage, |s| s.list_account_sites())
+    let sites = in_background(&storage, |s| s.blocking_list_account_sites())
         .recv_timeout(HANG_GUARD)
         .expect("a second read completes while the first is still running")
         .expect("list sites");
@@ -4139,7 +4211,7 @@ fn four_reads_run_at_once_and_a_fifth_waits_for_a_free_reader() {
     let mut held: Vec<HeldRead> = (0..4).map(|_| hold_read(&storage)).collect();
     assert_eq!(idle_readers(&storage), 0, "the four reads use every reader");
 
-    let fifth = in_background(&storage, |s| s.list_account_sites());
+    let fifth = in_background(&storage, |s| s.blocking_list_account_sites());
     assert!(
         wait_for_pool(&storage, |s| s.waiting == 1),
         "the fifth read waits while four are running"
@@ -4177,7 +4249,10 @@ fn a_pooled_read_cannot_write() {
         Some(rusqlite::ErrorCode::ReadOnly),
         "{refused}"
     );
-    assert_eq!(storage.list_account_sites().expect("sites").len(), 1);
+    assert_eq!(
+        storage.blocking_list_account_sites().expect("sites").len(),
+        1
+    );
 }
 
 /// A read that runs several statements, such as `index_coverage` or `search_page`, sees the
@@ -4331,7 +4406,7 @@ fn reads_still_run_after_a_scrub_fails() {
         other => panic!("expected the scrub to fail as busy, got {other:?}"),
     }
 
-    let sites = in_background(&storage, |s| s.list_account_sites())
+    let sites = in_background(&storage, |s| s.blocking_list_account_sites())
         .recv_timeout(HANG_GUARD)
         .expect("a read runs after the failed scrub")
         .expect("list sites");
@@ -4845,7 +4920,7 @@ fn writes_queued_together_run_in_order_each_in_one_transaction_without_busy_erro
         assert_eq!(other_task.expect("task"), 8);
         // A sync write meanwhile waits for the writer connection rather than failing busy.
         let sync_write = in_background(&storage, |s| {
-            s.upsert_account_site(&site("acc-sync", "sync.example.net"))
+            s.blocking_upsert_account_site(&site("acc-sync", "sync.example.net"))
         });
 
         gate.open();

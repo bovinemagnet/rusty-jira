@@ -16742,7 +16742,7 @@ mod tests {
     /// The cache policy stored for `tenant`, if the site is stored.
     fn stored_policy(demo: &DemoWorkspace, tenant: &TenantKey) -> Option<CachePolicy> {
         demo.storage
-            .list_account_sites()
+            .blocking_list_account_sites()
             .expect("stored sites")
             .into_iter()
             .find(|s| s.tenant_key() == *tenant)
@@ -17063,7 +17063,9 @@ mod tests {
             cache_config: CacheConfig::default(),
             created_at: Utc::now(),
         };
-        storage.upsert_account_site(&site).expect("saved site");
+        storage
+            .blocking_upsert_account_site(&site)
+            .expect("saved site");
         // A failing store refuses this too; restoring then reports it.
         let _ = credentials.store(
             &site.tenant_key(),
@@ -17149,7 +17151,9 @@ mod tests {
             cache_config: CacheConfig::default(),
             created_at: Utc::now(),
         };
-        storage.upsert_account_site(&site).expect("saved site");
+        storage
+            .blocking_upsert_account_site(&site)
+            .expect("saved site");
         let service = Arc::new(
             runtime
                 .block_on(WorkspaceService::bootstrap(

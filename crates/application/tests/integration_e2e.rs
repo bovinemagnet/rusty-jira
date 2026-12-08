@@ -166,7 +166,7 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
         cache_config: CacheConfig::default(),
         created_at: Utc::now(),
     };
-    storage.upsert_account_site(&site).expect("site");
+    storage.blocking_upsert_account_site(&site).expect("site");
     let tenant = site.tenant_key();
 
     let now = Utc::now();
