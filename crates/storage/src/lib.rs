@@ -1231,6 +1231,21 @@ impl SqliteStorage {
     }
 
     /// The tenant's workspace preferences, or the defaults if none are stored.
+    /// Changes the tenant's stored preferences with `edit`, reading and writing them in one
+    /// writer job, so updates made at once each keep the others' changes (#6).
+    pub async fn update_preferences(
+        &self,
+        tenant: TenantKey,
+        edit: impl FnOnce(&mut WorkspacePreferences) + Send + 'static,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| {
+            let mut prefs = read_preferences(tx, &tenant)?;
+            edit(&mut prefs);
+            write_preferences(tx, &tenant, &prefs)
+        })
+        .await
+    }
+
     pub async fn load_preferences(
         &self,
         tenant: TenantKey,

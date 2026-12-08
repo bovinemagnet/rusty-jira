@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 mod links;
 mod new_issues;
@@ -1848,6 +1848,42 @@ impl WorkspaceService {
     pub async fn save_preferences(&self, prefs: &WorkspacePreferences) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
         self.storage.save_preferences(tenant, prefs.clone()).await
+    }
+
+    /// Stores `view` as the view to reopen on start (#6), and for a project's view its project
+    /// as the one the sidebar shows. A view opened in an earlier `session`, before the site
+    /// changed, belongs to that site, so it is not stored for the one now active.
+    pub async fn save_last_view(
+        &self,
+        session: Generation,
+        view: rusty_jira_domain::LastView,
+    ) -> Result<(), JiraError> {
+        let tenant = {
+            let s = self.session.read().await;
+            if Generation(s.site_changes) != session {
+                debug!("did not store a last view opened before the site changed");
+                return Ok(());
+            }
+            s.site.tenant_key()
+        };
+        self.storage
+            .update_preferences(tenant, move |prefs| {
+                if let rusty_jira_domain::LastView::Project { key, .. } = &view {
+                    prefs.selected_project_key = Some(key.clone());
+                }
+                prefs.last_view = Some(view);
+            })
+            .await
+    }
+
+    /// Changes the active tenant's stored preferences with `edit`, keeping changes made to
+    /// other fields meanwhile, as two settings changed at once would otherwise lose one (#6).
+    pub async fn update_preferences(
+        &self,
+        edit: impl FnOnce(&mut WorkspacePreferences) + Send + 'static,
+    ) -> Result<(), JiraError> {
+        let tenant = self.active_tenant().await;
+        self.storage.update_preferences(tenant, edit).await
     }
 
     /// Stores the MCP settings of the active tenant (account and site). They apply to that
@@ -3750,6 +3786,44 @@ mod tests {
             .await
             .expect("update the cache settings");
         assert_eq!(svc.connection_snapshot().await.site.cache_config, config);
+    }
+
+    /// The last view is stored for the session it was opened in, with the project key kept
+    /// in step for a project's view; a view opened before the site changed is not stored for
+    /// the site now active (#6).
+    #[tokio::test]
+    async fn the_last_view_is_stored_only_for_its_own_session() {
+        use rusty_jira_domain::{LastView, ProjectScreen};
+        let (svc, _, _) = demo_service().await;
+        let session = svc.connection_snapshot().await.session;
+        let hierarchy = LastView::Project {
+            key: ProjectKey::new("PLAT"),
+            screen: ProjectScreen::Hierarchy,
+        };
+        svc.save_last_view(session, hierarchy.clone())
+            .await
+            .expect("store the last view");
+        let stored = svc.load_preferences().await.expect("preferences");
+        assert_eq!(stored.last_view, Some(hierarchy.clone()));
+        assert_eq!(stored.selected_project_key, Some(ProjectKey::new("PLAT")));
+
+        // My Work keeps the project the sidebar last showed.
+        svc.save_last_view(session, LastView::MyWork)
+            .await
+            .expect("store My Work");
+        let stored = svc.load_preferences().await.expect("preferences");
+        assert_eq!(stored.last_view, Some(LastView::MyWork));
+        assert_eq!(stored.selected_project_key, Some(ProjectKey::new("PLAT")));
+
+        let mut earlier = session;
+        earlier.0 = earlier.0.wrapping_sub(1);
+        svc.save_last_view(earlier, hierarchy)
+            .await
+            .expect("a stale view is ignored, not an error");
+        assert_eq!(
+            svc.load_preferences().await.expect("preferences").last_view,
+            Some(LastView::MyWork)
+        );
     }
 
     #[tokio::test]
@@ -9592,6 +9666,7 @@ mod tests {
             },
             layout: rusty_jira_domain::LayoutSettings::default(),
             notifications: rusty_jira_domain::NotificationSettings::default(),
+            last_view: Some(rusty_jira_domain::LastView::MyWork),
         }
     }
 

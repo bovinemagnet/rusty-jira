@@ -3364,6 +3364,10 @@ async fn preferences_default_until_saved() {
             alert_content: rusty_jira_domain::AlertContent::KeyOnly,
             pause: rusty_jira_domain::NotificationPause::UntilResumed,
         },
+        last_view: Some(rusty_jira_domain::LastView::Project {
+            key: ProjectKey::new("ARCH"),
+            screen: rusty_jira_domain::ProjectScreen::Releases,
+        }),
     };
     storage
         .save_preferences(t.clone(), prefs.clone())
@@ -3373,6 +3377,24 @@ async fn preferences_default_until_saved() {
         storage.load_preferences(t.clone()).await.expect("load"),
         prefs
     );
+}
+
+/// Two updates of different preferences made at once both persist: each reads and writes
+/// the stored preferences in one writer job, so neither writes back a copy read before the
+/// other's (#6).
+#[tokio::test]
+async fn overlapping_preference_updates_both_persist() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    let (theme, sidebar) = tokio::join!(
+        storage.update_preferences(t.clone(), |prefs| prefs.theme = ThemePreference::Light),
+        storage.update_preferences(t.clone(), |prefs| prefs.sidebar_collapsed = true),
+    );
+    theme.expect("update the theme");
+    sidebar.expect("update the sidebar");
+    let stored = storage.load_preferences(t.clone()).await.expect("load");
+    assert_eq!(stored.theme, ThemePreference::Light);
+    assert!(stored.sidebar_collapsed);
 }
 
 #[tokio::test]

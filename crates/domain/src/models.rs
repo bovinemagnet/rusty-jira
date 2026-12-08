@@ -1051,6 +1051,37 @@ pub struct WorkspacePreferences {
     pub layout: LayoutSettings,
     /// How notifications are checked: the Settings › Notifications options (#32).
     pub notifications: NotificationSettings,
+    /// The view open when the app was last used, reopened on start (#6).
+    pub last_view: Option<LastView>,
+}
+
+/// A view the app reopens on start (#6). Recent, Favourites and a typed JQL query are not
+/// kept: the last of these views opened before them is reopened instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LastView {
+    /// One of a project's screens.
+    Project {
+        key: ProjectKey,
+        screen: ProjectScreen,
+    },
+    MyWork,
+    /// A saved view, reopened only while it still exists.
+    SavedView {
+        id: SavedViewId,
+    },
+}
+
+/// Which of a project's screens a [`LastView::Project`] is: its issue list with one of the
+/// sidebar's presets, its Releases, or its Hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScreen {
+    AllIssues,
+    InProgress,
+    OpenBugs,
+    Releases,
+    Hierarchy,
 }
 
 /// The Settings › Notifications options.
@@ -1333,6 +1364,7 @@ impl Default for WorkspacePreferences {
             pane_widths: PaneWidths::default(),
             layout: LayoutSettings::default(),
             notifications: NotificationSettings::default(),
+            last_view: None,
         }
     }
 }
@@ -1927,6 +1959,39 @@ mod tests {
         let json = serde_json::to_string(&stored).expect("serialise");
         let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(back, stored);
+    }
+
+    /// The last view is kept in the preferences, as each kind round-trips, and preferences
+    /// saved before it existed load with none (#6).
+    #[test]
+    fn the_last_view_round_trips_and_older_preferences_load_without_one() {
+        let old = r#"{"density":"Comfortable","theme":"Light","selected_project_key":"ARCH"}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(old).expect("old preferences");
+        assert_eq!(prefs.last_view, None);
+        assert_eq!(prefs.selected_project_key, Some(ProjectKey::new("ARCH")));
+
+        for view in [
+            LastView::Project {
+                key: ProjectKey::new("PLAT"),
+                screen: ProjectScreen::InProgress,
+            },
+            LastView::Project {
+                key: ProjectKey::new("ARCH"),
+                screen: ProjectScreen::Hierarchy,
+            },
+            LastView::MyWork,
+            LastView::SavedView {
+                id: SavedViewId::new("sv-1"),
+            },
+        ] {
+            let stored = WorkspacePreferences {
+                last_view: Some(view),
+                ..WorkspacePreferences::default()
+            };
+            let json = serde_json::to_string(&stored).expect("serialise");
+            let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
+            assert_eq!(back, stored);
+        }
     }
 
     /// The Settings › Layout options default to a shared sidebar width, widths remembered
