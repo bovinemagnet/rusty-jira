@@ -829,6 +829,10 @@ impl SqliteStorage {
     /// `Disabled` nothing is stored. When a cached issue held a key Jira has since given to
     /// another, it is dropped, and the removed content is then scrubbed from the database
     /// files, as after any eviction (ADR-008).
+    ///
+    /// The scrub runs in the same writer job, straight after the commit, so it happens even
+    /// if the caller has gone by then, as when the UI aborts a superseded list load. Like any
+    /// queued write, the job is never cancelled. A failure whose caller has gone is logged.
     pub async fn upsert_issues(
         &self,
         tenant: TenantKey,
@@ -838,13 +842,28 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled || issues.is_empty() {
             return Ok(());
         }
-        let dropped_stale = self
-            .write(move |tx| write_issues(tx, &tenant, policy, &issues))
+        let (reply, answer) = oneshot::channel();
+        let storage = self.clone();
+        self.inner
+            .writer
+            .queue(Box::new(move |conn: &mut Connection| {
+                let cached =
+                    write_in_transaction(conn, |tx| write_issues(tx, &tenant, policy, &issues))
+                        .and_then(|dropped_stale| {
+                            // The scrub waits for running reads, which never wait for the
+                            // writer, so it cannot deadlock (ADR-011).
+                            if dropped_stale {
+                                storage.scrub_purged_content(conn)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                if let Err(Err(e)) = reply.send(cached) {
+                    warn!(error = %e, "caching issues failed after its caller had gone");
+                }
+            }))
             .await?;
-        if dropped_stale {
-            self.scrub().await?;
-        }
-        Ok(())
+        answer.await.map_err(|_| writer_stopped())?
     }
 
     /// [`Self::upsert_issues`], blocking the calling thread, for callers that have not moved
@@ -2438,26 +2457,6 @@ impl SqliteStorage {
             self.scrub_purged_content(&conn)?;
         }
         Ok(())
-    }
-
-    /// Runs [`Self::scrub_purged_content`] on the writer thread, after the write that removed
-    /// the content has committed (ADR-011). It first takes every read permit, so reads that
-    /// start meanwhile wait without a thread; the scrub itself still waits for running reads.
-    async fn scrub(&self) -> Result<(), JiraError> {
-        let _no_reads = Arc::clone(&self.inner.readers.permits)
-            .acquire_many_owned(READERS as u32)
-            .await
-            .map_err(|_| JiraError::Storage("the read pool is closed".to_owned()))?;
-        let (reply, answer) = oneshot::channel();
-        let storage = self.clone();
-        self.inner
-            .writer
-            .queue(Box::new(move |conn: &mut Connection| {
-                // A caller that has gone no longer wants the result.
-                let _ = reply.send(storage.scrub_purged_content(conn));
-            }))
-            .await?;
-        answer.await.map_err(|_| writer_stopped())?
     }
 
     /// Removes committed, purged content from the database files. The FTS5 index is merged

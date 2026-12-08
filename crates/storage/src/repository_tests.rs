@@ -3247,6 +3247,82 @@ async fn an_async_upsert_dropping_a_stale_key_holder_leaves_no_trace_in_the_data
     drop(storage);
 }
 
+/// Once its write has committed, an async upsert that dropped a stale key holder scrubs
+/// even if its caller has gone, as when the UI aborts a superseded list load (#16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    // A running read holds a snapshot from before the upsert, so the scrub has to wait.
+    let gate = Gate::new();
+    let read = tokio::spawn({
+        let storage = storage.clone();
+        let gate = Arc::clone(&gate);
+        async move {
+            storage
+                .read(move |conn| {
+                    count_sites(conn)?;
+                    gate.pass();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    gate.arrivals(1).await;
+
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
+    let upsert = tokio::spawn({
+        let storage = storage.clone();
+        let t = t.clone();
+        async move {
+            storage
+                .upsert_issues(
+                    t,
+                    FULL,
+                    vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
+                )
+                .await
+        }
+    });
+    // Seen from outside the pool, the new holder means the upsert's write has committed.
+    let outside = Connection::open(dir.path().join("cache.db")).expect("outside connection");
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let holders: i64 = outside
+                .query_row(
+                    "SELECT COUNT(*) FROM issues WHERE issue_id = '2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count");
+            if holders == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the upsert commits");
+    drop(outside);
+    upsert.abort();
+    assert!(
+        upsert.await.is_err_and(|e| e.is_cancelled()),
+        "the caller goes before the scrub has run"
+    );
+
+    gate.open();
+    read.await.expect("read task").expect("held read");
+    // Writes run in order, so this one runs after anything the upsert left on the writer.
+    storage.write(|_| Ok(())).await.expect("a later write");
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    assert!(!gate.gave_up());
+    drop(storage);
+}
+
 #[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
