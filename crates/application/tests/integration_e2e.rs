@@ -213,7 +213,7 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
         });
     }
     storage
-        .upsert_issues(&tenant, CachePolicy::FullSelectedProjects, &batch)
+        .blocking_upsert_issues(&tenant, CachePolicy::FullSelectedProjects, &batch)
         .expect("bulk upsert");
 
     let search = rusty_jira_search::SearchService::new(storage);

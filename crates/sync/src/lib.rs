@@ -204,7 +204,8 @@ impl SyncCoordinator {
                     }
                 }
 
-                self.storage.upsert_issues(tenant, policy, &batch)?;
+                self.storage
+                    .blocking_upsert_issues(tenant, policy, &batch)?;
                 synced_issues.extend(batch);
 
                 if page.is_last || page.next_page_token.is_none() {
@@ -445,9 +446,13 @@ impl SyncCoordinator {
         const PAGE: usize = 500;
         let mut all = Vec::new();
         loop {
-            let page =
-                self.storage
-                    .list_issues(tenant, Some(project_key), None, PAGE, all.len())?;
+            let page = self.storage.blocking_list_issues(
+                tenant,
+                Some(project_key),
+                None,
+                PAGE,
+                all.len(),
+            )?;
             let count = page.len();
             all.extend(page);
             if count < PAGE {

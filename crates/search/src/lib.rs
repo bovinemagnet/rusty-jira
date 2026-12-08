@@ -244,7 +244,9 @@ impl SearchService {
             return Ok(Vec::new());
         }
         if q.is_empty() {
-            let recent = self.storage.list_issues(tenant, None, None, limit, 0)?;
+            let recent = self
+                .storage
+                .blocking_list_issues(tenant, None, None, limit, 0)?;
             return Ok(cached(recent));
         }
 
@@ -485,7 +487,7 @@ mod tests {
         };
 
         storage
-            .upsert_issues(
+            .blocking_upsert_issues(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 &[

@@ -12015,6 +12015,85 @@ mod tests {
         );
     }
 
+    /// Holds every read connection of `demo`'s storage, through its async entry point, until
+    /// the returned senders are dropped. They give up after three wait limits, so a test that
+    /// waits for something they block times out first.
+    fn hold_storage_readers(demo: &DemoWorkspace) -> Vec<std::sync::mpsc::Sender<()>> {
+        /// How many read connections a storage has (ADR-011).
+        const READERS: usize = 4;
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let releases = (0..READERS)
+            .map(|_| {
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let arrived = arrived_tx.clone();
+                let storage = demo.storage.clone();
+                demo.runtime.spawn(async move {
+                    storage
+                        .read(move |_| {
+                            let _ = arrived.send(());
+                            let _ = release_rx.recv_timeout(DemoWorkspace::WAIT_LIMIT * 3);
+                            Ok(())
+                        })
+                        .await
+                });
+                release_tx
+            })
+            .collect();
+        for _ in 0..READERS {
+            arrived_rx
+                .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+                .expect("a storage reader held");
+        }
+        releases
+    }
+
+    /// A list load superseded while it waits for storage is cancelled at once, and ends
+    /// without an error: the latest load is the one shown (ADR-011).
+    #[gpui::test]
+    fn a_list_load_superseded_while_it_waits_for_storage_is_cancelled_without_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        // Offline, the list is read from the cache, so it waits for the held readers.
+        demo.runtime.block_on(service.set_offline(true));
+        let errors_before = demo.read(|view| view.error_count);
+        let held = hold_storage_readers(&demo);
+
+        let superseded = demo.update_in(|view, window, cx| {
+            view.load_active_view(None, window, cx);
+            view.list_task.clone()
+        });
+        let superseded = superseded.expect("list load recorded");
+        // Queued after the load, so it runs once the load waits for the held readers, unless
+        // the load holds the runtime's only worker while it waits.
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        demo.runtime.spawn(async move {
+            let _ = ran_tx.send(());
+        });
+        ran_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("another task runs while the list load waits for storage");
+        assert!(!superseded.is_finished(), "the load waits for storage");
+
+        demo.update_in(|view, window, cx| view.load_active_view(None, window, cx));
+        demo.run_until("the superseded list load to end", |_| {
+            superseded.is_finished()
+        });
+        drop(held);
+
+        demo.run_until("the latest list load", |view| {
+            view.busy_label.is_none() && view.issues_source == DataSource::LocalCache
+        });
+        demo.read(|view| {
+            assert_eq!(view.error_count, errors_before, "{:?}", view.error_banner);
+            assert_eq!(view.error_banner, None);
+            assert_eq!(view.list_error, None);
+            assert!(!view.issues.is_empty(), "the latest load lists the cache");
+        });
+    }
+
     #[gpui::test]
     fn list_and_search_reads_record_their_in_flight_task(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
@@ -16731,7 +16810,7 @@ mod tests {
         );
         assert!(
             demo.storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty()
         );
@@ -16797,7 +16876,7 @@ mod tests {
         assert!(
             !demo
                 .storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty(),
             "connecting caches the site's projects"
@@ -16813,7 +16892,7 @@ mod tests {
         assert!(
             !demo
                 .storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty(),
             "Cancel keeps the cache"
@@ -16831,7 +16910,7 @@ mod tests {
         assert!(!token_kept(&credentials), "confirming deletes the token");
         assert!(
             demo.storage
-                .list_projects(&live_tenant)
+                .blocking_list_projects(&live_tenant)
                 .expect("projects")
                 .is_empty(),
             "confirming purges the cache"

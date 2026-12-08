@@ -413,7 +413,7 @@ impl Harness {
     fn cached_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
             .storage
-            .list_issues(&self.tenant, None, None, 1000, 0)
+            .blocking_list_issues(&self.tenant, None, None, 1000, 0)
             .expect("list")
             .into_iter()
             .map(|i| i.key.as_str().to_owned())
@@ -424,7 +424,7 @@ impl Harness {
 
     fn seed(&self, issues: &[Issue]) {
         self.storage
-            .upsert_issues(&self.tenant, FULL, issues)
+            .blocking_upsert_issues(&self.tenant, FULL, issues)
             .expect("seed");
     }
 
@@ -461,7 +461,7 @@ impl Harness {
     fn cached_project_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
             .storage
-            .list_projects(&self.tenant)
+            .blocking_list_projects(&self.tenant)
             .expect("projects")
             .into_iter()
             .map(|p| p.key.as_str().to_owned())
@@ -498,7 +498,13 @@ async fn project_sync_paginates_until_last_page() {
         .expect("sync projects");
     assert_eq!(projects.len(), 5);
     assert_eq!(*fake.project_requests.lock().expect("lock"), vec![0, 2, 4]);
-    assert_eq!(h.storage.list_projects(&h.tenant).expect("list").len(), 5);
+    assert_eq!(
+        h.storage
+            .blocking_list_projects(&h.tenant)
+            .expect("list")
+            .len(),
+        5
+    );
 }
 
 #[tokio::test]
@@ -517,7 +523,12 @@ async fn cancelled_project_sync_stores_nothing() {
         .await;
     assert!(matches!(result, Err(JiraError::Cancelled)));
     assert!(fake.project_requests.lock().expect("lock").is_empty());
-    assert!(h.storage.list_projects(&h.tenant).expect("list").is_empty());
+    assert!(
+        h.storage
+            .blocking_list_projects(&h.tenant)
+            .expect("list")
+            .is_empty()
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -928,7 +939,7 @@ async fn truncated_sync_resumes_where_it_stopped_on_the_next_run() {
     let state = h.state().expect("state");
     let committed: Vec<Issue> = h
         .storage
-        .list_issues(&h.tenant, None, None, 1000, 0)
+        .blocking_list_issues(&h.tenant, None, None, 1000, 0)
         .expect("cached");
     let newest_committed = committed.iter().map(|i| i.updated_at).max();
     assert_eq!(
@@ -1444,10 +1455,10 @@ fn seed_three_projects(h: &Harness) -> Issue {
         )
         .expect("sync record");
     h.storage
-        .record_recent_issue(&h.tenant, FULL, &in_p3)
+        .blocking_record_recent_issue(&h.tenant, FULL, &in_p3)
         .expect("recent");
     h.storage
-        .toggle_favourite_issue(&h.tenant, &in_p3.key)
+        .blocking_toggle_favourite_issue(&h.tenant, &in_p3.key)
         .expect("favourite");
     in_p3
 }
@@ -1481,13 +1492,13 @@ async fn complete_project_listing_evicts_projects_no_longer_listed() {
     );
     assert!(
         h.storage
-            .list_recent_issues(&h.tenant, 10)
+            .blocking_list_recent_issues(&h.tenant, 10)
             .expect("recents")
             .is_empty()
     );
     assert!(
         !h.storage
-            .list_favourite_issues(&h.tenant)
+            .blocking_list_favourite_issues(&h.tenant)
             .expect("favourites")
             .contains(&gone.key)
     );
