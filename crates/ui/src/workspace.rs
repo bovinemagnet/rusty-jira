@@ -10,7 +10,9 @@ use crate::actions::*;
 use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
 use crate::help::{HELP_SECTIONS, HelpLine, help_text};
-use crate::hierarchy_view::{HierarchyState, Reveal, render_hierarchy_panes};
+use crate::hierarchy_view::{
+    HierarchyState, Reveal, missing_parent_reason, render_hierarchy_panes,
+};
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
 use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
@@ -2177,7 +2179,10 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let pk = project_key.clone();
-        let handle = self.run_tokio(async move { svc.load_project_hierarchy(&pk).await });
+        // The issues in other projects it refers to are read in the same request, so a
+        // superseded or left-behind load drops them too.
+        let handle =
+            self.run_tokio(async move { svc.load_project_hierarchy_with_relatives(&pk).await });
         Self::supersede_read(&mut self.hierarchy_task, handle.abort_handle());
         let pk = project_key;
 
@@ -2195,9 +2200,11 @@ impl WorkspaceView {
                 };
                 this.busy_label = None;
                 match res {
-                    Ok(snapshot) => {
+                    Ok(hierarchy) => {
+                        let snapshot = hierarchy.project;
                         let issues = this.with_created_issues(&pk, snapshot.issues);
-                        this.hierarchy_state.set_issues(issues);
+                        this.hierarchy_state
+                            .set_hierarchy(issues, hierarchy.relatives);
                         this.hierarchy_state.fetched_at = Some(snapshot.fetched_at);
                         this.hierarchy_state.incomplete = !snapshot.complete;
                         this.hierarchy_state.seed_defaults();
@@ -2230,18 +2237,30 @@ impl WorkspaceView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.toast_banner = match self.hierarchy_state.reveal(key) {
             Reveal::InEpic => None,
+            Reveal::UnderOtherProjectEpic { epic } => Some(format!(
+                "{key}'s epic {epic} is in another project; it is shown under that epic."
+            )),
             Reveal::NoEpic => Some(format!("{key} has no epic; it is listed under No epic.")),
-            Reveal::ParentInOtherProject { parent, via: None } => Some(format!(
-                "{key}'s parent {parent} is in another project; it is listed under Parent in \
-                 another project."
-            )),
-            Reveal::ParentInOtherProject {
-                parent,
-                via: Some(via),
-            } => Some(format!(
-                "{key}'s parent {via} is under {parent}, which is in another project; both are \
-                 listed under Parent in another project."
-            )),
+            Reveal::ParentInOtherProject { parent, via } => {
+                // Why it was not loaded, when it was looked up.
+                let elsewhere = match self.hierarchy_state.missing_parent(&parent) {
+                    Some(why) => format!(
+                        "is in another project and was not loaded ({})",
+                        missing_parent_reason(why)
+                    ),
+                    None => "is in another project".to_owned(),
+                };
+                Some(match via {
+                    None => format!(
+                        "{key}'s parent {parent} {elsewhere}; it is listed under Parent in \
+                         another project."
+                    ),
+                    Some(via) => format!(
+                        "{key}'s parent {via} is under {parent}, which {elsewhere}; both are \
+                         listed under Parent in another project."
+                    ),
+                })
+            }
             Reveal::ParentNotLoaded { parent, via: None } => Some(format!(
                 "{key}'s parent {parent} was not loaded, so its epic is not known; it is listed \
                  under No epic."
@@ -14120,6 +14139,32 @@ mod tests {
             .expect("draft read")
     }
 
+    /// The menu of an epic from another project, shown in this project's hierarchy, creates
+    /// its child in the epic's own project, as Jira would.
+    #[gpui::test]
+    fn the_menu_of_an_epic_from_another_project_creates_its_child_there(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        right_click(&mut demo, "tr-epic-PLAT-5");
+        assert!(
+            demo.read(|view| view.hierarchy_menu.is_some()),
+            "the menu opens"
+        );
+
+        demo.press("down enter");
+        wait_for_new_issue_form(&mut demo);
+
+        let (project, parent) = demo.read(|view| {
+            let form = view.new_issue.as_ref().expect("form open");
+            (
+                form.project.clone(),
+                form.parent.as_ref().map(|p| p.key.clone()),
+            )
+        });
+        assert_eq!(project, ProjectKey::new("PLAT"));
+        assert_eq!(parent, Some(IssueKey::new("PLAT-5")));
+    }
+
     /// Right-clicking an epic in Hierarchy offers a child issue under it: the form shows the
     /// parent and offers only the types one level down. The issue created is selected under
     /// its parent, not opened in a tab.
@@ -23193,6 +23238,162 @@ mod tests {
                 .await;
         });
         server
+    }
+
+    #[gpui::test]
+    fn the_demo_hierarchy_shows_a_parent_and_a_child_from_another_project(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ARCH"),
+                Some(IssueKey::new("ARCH-150")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ARCH");
+        demo.cx.run_until_parked();
+
+        let (toast, error, epic) = demo.read(|view| {
+            (
+                view.toast_banner.clone(),
+                view.error_banner.clone(),
+                view.hierarchy_state.selected_epic_key.clone(),
+            )
+        });
+        assert_eq!(error, None);
+        assert_eq!(epic, Some(IssueKey::new("PLAT-5")), "its epic is drawn");
+        let toast = toast.expect("a status message says its epic is elsewhere");
+        assert!(
+            toast.contains("ARCH-150")
+                && toast.contains("PLAT-5")
+                && toast.contains("another project"),
+            "{toast}"
+        );
+        assert!(rendered(&mut demo, "tr-epic-PLAT-5"));
+        assert!(
+            rendered(&mut demo, "tr-epic-PLAT-5-note"),
+            "marked in words"
+        );
+        assert!(rendered(&mut demo, "tr-kid-ARCH-150"));
+        assert!(rendered(&mut demo, "g-epic-PLAT-5"));
+        assert!(rendered(&mut demo, "g-epic-other-project"));
+        assert!(
+            !rendered(&mut demo, "hierarchy-relatives-note"),
+            "all were found"
+        );
+
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("PLAT-12"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+        assert!(rendered(&mut demo, "tr-kid-PLAT-12"), "a child from PLAT");
+        assert!(rendered(&mut demo, "tr-kid-PLAT-12-note"));
+        assert!(rendered(&mut demo, "g-child-PLAT-12"));
+        assert!(rendered(&mut demo, "g-child-other-project-PLAT-12"));
+    }
+
+    #[gpui::test]
+    fn a_failed_lookup_in_other_projects_keeps_the_tree_with_a_note(cx: &mut TestAppContext) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let server = connect_to_alpha_with(
+            &mut demo,
+            vec![
+                hierarchy_issue_json("ALPHA-1", "61001", "ALPHA", "Epic", None),
+                hierarchy_issue_json("ALPHA-2", "61002", "ALPHA", "Story", Some("ALPHA-1")),
+                hierarchy_issue_json("ALPHA-3", "61003", "ALPHA", "Story", Some("PLAT-5")),
+            ],
+        );
+        demo.runtime.block_on(async {
+            for list in ["key in", "parent in"] {
+                Mock::given(method("POST"))
+                    .and(path("/rest/api/3/search/jql"))
+                    .and(body_string_contains(list))
+                    .respond_with(
+                        ResponseTemplate::new(403)
+                            .set_body_json(serde_json::json!({ "errorMessages": ["refused"] })),
+                    )
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+        });
+
+        demo.update_in(|view, window, cx| {
+            view.open_hierarchy(
+                ProjectKey::new("ALPHA"),
+                Some(IssueKey::new("ALPHA-3")),
+                window,
+                cx,
+            )
+        });
+        wait_for_hierarchy(&mut demo, "ALPHA");
+        demo.cx.run_until_parked();
+
+        let (toast, error) =
+            demo.read(|view| (view.toast_banner.clone(), view.error_banner.clone()));
+        assert_eq!(error, None, "the lookup's failure does not hide the tree");
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.issues().len()),
+            3,
+            "the project's own hierarchy is shown"
+        );
+        assert!(rendered(&mut demo, "hierarchy-relatives-note"));
+        assert!(rendered(&mut demo, "tr-other-project-ALPHA-3"));
+        let toast = toast.expect("a status message says where the issue is");
+        assert!(
+            toast.contains("PLAT-5")
+                && toast.contains("another project")
+                && toast.contains("not loaded"),
+            "{toast}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_superseded_hierarchy_load_drops_its_issues_from_other_projects(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let plat = ProjectKey::new("PLAT");
+
+        arch_load_arrives_after_plats(
+            &mut demo,
+            |view, key, window, cx| view.open_hierarchy(key, None, window, cx),
+            |view| {
+                view.active_view == ActiveView::Hierarchy(ProjectKey::new("PLAT"))
+                    && view.hierarchy_state.fetched_at.is_some()
+                    && view.busy_label.is_none()
+            },
+            |view| {
+                view.hierarchy_state
+                    .relatives()
+                    .iter()
+                    .any(|i| i.project_key.as_str() == "PLAT")
+            },
+        );
+
+        let relatives: Vec<String> = demo.read(|view| {
+            view.hierarchy_state
+                .relatives()
+                .iter()
+                .map(|i| i.key.as_str().to_owned())
+                .collect()
+        });
+        assert_eq!(
+            relatives,
+            vec!["ARCH-125".to_owned(), "ARCH-150".to_owned()],
+            "PLAT's own relatives, and none of ARCH's"
+        );
+        assert!(demo.read(|view| view.hierarchy_state.project_key.as_ref() == Some(&plat)));
     }
 
     #[gpui::test]
