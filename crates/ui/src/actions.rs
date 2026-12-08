@@ -61,6 +61,9 @@ actions!(
         PrevNewIssueType,
         NextNewIssuePriority,
         PrevNewIssuePriority,
+        NextLinkRelation,
+        PrevLinkRelation,
+        SubmitLink,
     ]
 );
 
@@ -303,6 +306,24 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(PrevNewIssuePriority),
             "NewIssue",
             "New issue: previous priority",
+        ),
+        binding(
+            "secondary-alt-down",
+            Box::new(NextLinkRelation),
+            "LinkIssue",
+            "Link issue: next relation",
+        ),
+        binding(
+            "secondary-alt-up",
+            Box::new(PrevLinkRelation),
+            "LinkIssue",
+            "Link issue: previous relation",
+        ),
+        binding(
+            "secondary-enter",
+            Box::new(SubmitLink),
+            "LinkIssue",
+            "Link the issues",
         ),
         binding(
             "down",
@@ -656,6 +677,33 @@ mod tests {
     /// New issue opens from anywhere in the workspace. The form submits with the same keys as
     /// a comment, and its type and priority change from the keyboard, but only while the form
     /// has focus (#107).
+    /// The Link issue form chooses its relation and links from the keyboard, only while the
+    /// form has focus (#107).
+    #[test]
+    fn link_issue_keys_are_bound() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| {
+                [
+                    &NextLinkRelation as &dyn Action,
+                    &PrevLinkRelation,
+                    &SubmitLink,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
+            })
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(
+            bound,
+            vec![
+                ("secondary-alt-down", "LinkIssue"),
+                ("secondary-alt-up", "LinkIssue"),
+                ("secondary-enter", "LinkIssue"),
+            ]
+        );
+    }
+
     #[test]
     fn new_issue_keys_are_bound() {
         let bound: Vec<(&str, &str)> = default_bindings()

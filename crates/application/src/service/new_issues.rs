@@ -143,7 +143,10 @@ impl WorkspaceService {
     }
 
     /// The active gateway, refusing `operation` offline.
-    async fn online_gateway(&self, operation: &str) -> Result<Arc<dyn JiraGateway>, JiraError> {
+    pub(super) async fn online_gateway(
+        &self,
+        operation: &str,
+    ) -> Result<Arc<dyn JiraGateway>, JiraError> {
         let (_, _, offline, _, gateway) = self.session_parts().await;
         if offline {
             return Err(JiraError::Offline {

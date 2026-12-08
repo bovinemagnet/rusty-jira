@@ -948,6 +948,60 @@ impl JiraGateway for JiraCloudClient {
             .unwrap_or(false))
     }
 
+    async fn link_types(&self) -> Result<Vec<IssueLinkType>, JiraError> {
+        let dto: IssueLinkTypesDto = self
+            .send_read::<(), _>(Method::GET, "issueLinkType", &[], None)
+            .await
+            .map_err(|e| match e {
+                JiraError::NotFound(_) => {
+                    JiraError::NotFound("issue linking, which is turned off on this site".into())
+                }
+                other => other,
+            })?;
+        Ok(dto
+            .issue_link_types
+            .into_iter()
+            .filter_map(IssueLinkTypeDto::into_domain)
+            .collect())
+    }
+
+    async fn link_issues(&self, link: &NewIssueLink) -> Result<(), JiraError> {
+        let (inward, outward) = link_request_sides(link);
+        let body = json!({
+            "type": { "id": link.link_type.id },
+            "inwardIssue": { "key": inward.as_str() },
+            "outwardIssue": { "key": outward.as_str() }
+        });
+        // Jira confirmed the link; its answer is empty.
+        let _answer = self
+            .send_mutation(Method::POST, "issueLink", &body)
+            .await
+            .map_err(|e| match e {
+                JiraError::NotFound(_) => JiraError::NotFound(format!(
+                    "the link from {} to {} (issue linking may be turned off, you may lack the \
+                     Link Issues permission, or an issue or the link type no longer exists)",
+                    link.issue_key, link.other_key
+                )),
+                other => other,
+            })?;
+        Ok(())
+    }
+
+    async fn can_link_issues(&self, project: &ProjectKey) -> Result<bool, JiraError> {
+        let query = [
+            ("projectKey", project.as_str().to_owned()),
+            ("permissions", "LINK_ISSUES".to_owned()),
+        ];
+        let dto: MyPermissionsDto = self
+            .send_read::<(), _>(Method::GET, "mypermissions", &query, None)
+            .await?;
+        Ok(dto
+            .permissions
+            .get("LINK_ISSUES")
+            .and_then(|p| p.have_permission)
+            .unwrap_or(false))
+    }
+
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError> {
         // An extra field naming the project or summary would overwrite the one set below.
         request.check_own_field_keys()?;
@@ -1018,6 +1072,18 @@ impl JiraGateway for JiraCloudClient {
                 Ok(map_issue_dto(&self.config.site_id, dto))
             }
         }
+    }
+}
+
+/// The issues of a link request, `(inwardIssue, outwardIssue)`. Jira reads a link type's
+/// outward wording from the request's `inwardIssue` to its `outwardIssue`, which it calls the
+/// "from" issue: `{"inwardIssue": A, "outwardIssue": B}` of type Blocks makes "A blocks B".
+/// See ADR-013: this follows the REST v3 specification's wording and has not been confirmed
+/// on a live site, so it is kept here, in one place.
+fn link_request_sides(link: &NewIssueLink) -> (&IssueKey, &IssueKey) {
+    match link.direction {
+        LinkDirection::Outward => (&link.issue_key, &link.other_key),
+        LinkDirection::Inward => (&link.other_key, &link.issue_key),
     }
 }
 
@@ -3514,6 +3580,135 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         server.verify().await;
     }
 
+    fn blocks() -> IssueLinkType {
+        IssueLinkType {
+            id: "10000".into(),
+            name: "Blocks".into(),
+            inward: "is blocked by".into(),
+            outward: "blocks".into(),
+        }
+    }
+
+    /// The site's link types are listed; a 404 means issue linking is turned off.
+    #[tokio::test]
+    async fn link_types_are_listed_or_turned_off() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issueLinkType"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issueLinkTypes": [
+                    { "id": "10000", "name": "Blocks", "inward": "is blocked by",
+                      "outward": "blocks", "self": "https://example.invalid/x" },
+                    { "id": "10003", "name": "Relates" }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let types = test_client(&server.uri())
+            .link_types()
+            .await
+            .expect("link types");
+        assert_eq!(types, vec![blocks()], "a type without wordings is left out");
+
+        let off = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issueLinkType"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&off)
+            .await;
+        let result = test_client(&off.uri()).link_types().await;
+        assert!(
+            matches!(&result, Err(JiraError::NotFound(why)) if why.contains("linking")),
+            "{result:?}"
+        );
+        server.verify().await;
+    }
+
+    /// Jira reads a new link's type's outward wording from `inwardIssue` to `outwardIssue`
+    /// (the "from" issue, which the spec calls outward). So "ARCH-1 blocks ARCH-2" names
+    /// ARCH-1 as the inward issue, and "ARCH-1 is blocked by ARCH-2" names it as the outward
+    /// one. The type goes by id. Jira's 201 has no body.
+    #[tokio::test]
+    async fn a_link_names_its_issues_as_jira_reads_them() {
+        let server = MockServer::start().await;
+        for (inward, outward) in [("ARCH-1", "ARCH-2"), ("ARCH-2", "ARCH-1")] {
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issueLink"))
+                .and(body_json(json!({
+                    "type": { "id": "10000" },
+                    "inwardIssue": { "key": inward },
+                    "outwardIssue": { "key": outward }
+                })))
+                .respond_with(ResponseTemplate::new(201))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = test_client(&server.uri());
+        for direction in [LinkDirection::Outward, LinkDirection::Inward] {
+            client
+                .link_issues(&NewIssueLink {
+                    issue_key: IssueKey::new("ARCH-1"),
+                    link_type: blocks(),
+                    direction,
+                    other_key: IssueKey::new("ARCH-2"),
+                })
+                .await
+                .expect("linked");
+        }
+        server.verify().await;
+    }
+
+    /// Jira answers 404 for several reasons when linking, so the message names them all
+    /// rather than saying an issue is missing.
+    #[tokio::test]
+    async fn a_refused_link_says_why_it_may_be() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let result = test_client(&server.uri())
+            .link_issues(&NewIssueLink {
+                issue_key: IssueKey::new("ARCH-1"),
+                link_type: blocks(),
+                direction: LinkDirection::Outward,
+                other_key: IssueKey::new("ARCH-2"),
+            })
+            .await;
+        let Err(JiraError::NotFound(why)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            why.contains("Link Issues") && why.contains("ARCH-2"),
+            "{why}"
+        );
+    }
+
+    /// Permission to link is asked for the project.
+    #[tokio::test]
+    async fn link_permission_is_asked_for_the_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/mypermissions"))
+            .and(query_param("projectKey", "ARCH"))
+            .and(query_param("permissions", "LINK_ISSUES"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "permissions": { "LINK_ISSUES": { "havePermission": true } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let allowed = test_client(&server.uri())
+            .can_link_issues(&ProjectKey::new("ARCH"))
+            .await
+            .expect("permission");
+        assert!(allowed);
+        server.verify().await;
+    }
+
     /// A new issue names its type by id when the metadata gave one.
     #[tokio::test]
     async fn create_issue_names_its_type_by_id_when_known() {
@@ -4160,7 +4355,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 "issuelinks": [
                     {
                         "id": "l1",
-                        "type": { "inward": "is blocked by", "outward": "blocks" },
+                        "type": { "id": "10000", "inward": "is blocked by", "outward": "blocks" },
                         "outwardIssue": { "key": "ARCH-8", "fields": { "summary": "Next", "status": { "name": "To Do" } } }
                     },
                     {
@@ -4195,6 +4390,20 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert_eq!(issue.links[0].target_status.as_deref(), Some("To Do"));
         assert_eq!(issue.links[1].relation, "is blocked by");
         assert_eq!(issue.links[1].target_summary, "");
+        assert_eq!(
+            (
+                issue.links[0].link_type_id.as_deref(),
+                issue.links[0].direction
+            ),
+            (Some("10000"), Some(LinkDirection::Outward))
+        );
+        assert_eq!(
+            (
+                issue.links[1].link_type_id.as_deref(),
+                issue.links[1].direction
+            ),
+            (None, Some(LinkDirection::Inward))
+        );
     }
 
     #[tokio::test]

@@ -642,6 +642,8 @@ fn issue_round_trips_all_persisted_fields() {
         target_key: IssueKey::new("ARCH-2"),
         target_summary: "Other".into(),
         target_status: Some("Open".into()),
+        link_type_id: None,
+        direction: None,
     }];
     i.status.category = StatusCategory::InProgress;
     i.comment_count = 4;

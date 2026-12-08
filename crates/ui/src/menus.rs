@@ -148,6 +148,9 @@ const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::PrevNewIssueType",
     "rusty_jira::NextNewIssuePriority",
     "rusty_jira::PrevNewIssuePriority",
+    "rusty_jira::NextLinkRelation",
+    "rusty_jira::PrevLinkRelation",
+    "rusty_jira::SubmitLink",
 ];
 
 /// An item of a menu as shown.

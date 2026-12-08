@@ -53,8 +53,10 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
 mod hierarchy_menu;
+mod link_issue_dialog;
 mod new_issue_dialog;
 use hierarchy_menu::HierarchyMenu;
+use link_issue_dialog::LinkIssueForm;
 use new_issue_dialog::{NewIssueForm, ProjectMenu};
 
 /// How long the assignee picker waits after a keystroke before searching, so typing a name
@@ -163,6 +165,7 @@ enum ActiveOverlay {
     Help,
     Notifications,
     NewIssue,
+    LinkIssue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +472,13 @@ pub struct WorkspaceView {
     /// Issues created in the project whose hierarchy is shown that Jira's search has not
     /// returned yet, kept in the hierarchy until it does.
     hierarchy_created: Vec<Issue>,
+    /// The Link issue form, while open.
+    link_issue: Option<LinkIssueForm>,
+    /// Bumped whenever the Link issue form opens or closes, so answers for an earlier form
+    /// are dropped.
+    link_generation: Generation,
+    /// Whether Jira lets the user link issues in each project, once asked.
+    link_permission: BTreeMap<ProjectKey, bool>,
     /// The New issue form, while open (#107).
     new_issue: Option<NewIssueForm>,
     /// Bumped whenever the New issue form opens or closes, so results for an earlier form are
@@ -864,6 +874,9 @@ impl WorkspaceView {
             project_menu: None,
             hierarchy_menu: None,
             hierarchy_created: Vec::new(),
+            link_issue: None,
+            link_generation: Generation::default(),
+            link_permission: BTreeMap::new(),
             new_issue: None,
             new_issue_generation: Generation::default(),
             new_issue_draft_save: None,
@@ -1663,6 +1676,12 @@ impl WorkspaceView {
         self.project_menu = None;
         self.hierarchy_menu = None;
         self.hierarchy_created.clear();
+        self.link_issue = None;
+        self.link_generation.bump();
+        if self.overlay == ActiveOverlay::LinkIssue {
+            self.overlay = ActiveOverlay::None;
+        }
+        self.link_permission.clear();
         // A form for the site left is dropped unsaved: its draft would land on the next site.
         self.new_issue = None;
         self.new_issue_generation.bump();
@@ -3980,6 +3999,7 @@ impl WorkspaceView {
     ) {
         let view = cx.entity().downgrade();
         let workspace_focus = self.focus_handle.clone();
+        let (link_label, link_enabled) = self.link_menu_item(&issue.project_key);
         let for_items = issue.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let item = |label: &'static str,
@@ -4008,6 +4028,13 @@ impl WorkspaceView {
                 .item(item("Copy link", |this, issue, _, cx| {
                     this.copy_issue_link(&issue, cx);
                 }))
+                .separator()
+                .item(
+                    item(link_label, |this, issue, window, cx| {
+                        this.open_link_issue(issue, window, cx);
+                    })
+                    .disabled(!link_enabled),
+                )
         });
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.row_menu = None;
@@ -4164,6 +4191,10 @@ impl WorkspaceView {
     }
 
     fn on_select_next(&mut self, _: &SelectNextIssue, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == ActiveOverlay::LinkIssue {
+            self.step_link_hit(true, cx);
+            return;
+        }
         if self.overlay == ActiveOverlay::QuickLookup {
             if !self.quick_lookup_hits.is_empty() {
                 self.quick_lookup_selected =
@@ -4196,6 +4227,10 @@ impl WorkspaceView {
     }
 
     fn on_select_prev(&mut self, _: &SelectPrevIssue, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == ActiveOverlay::LinkIssue {
+            self.step_link_hit(false, cx);
+            return;
+        }
         if self.overlay == ActiveOverlay::QuickLookup {
             self.quick_lookup_selected = self.quick_lookup_selected.saturating_sub(1);
             cx.notify();
@@ -10474,6 +10509,11 @@ impl Render for WorkspaceView {
         if self.overlay != ActiveOverlay::NewIssue && self.new_issue.is_some() {
             self.keep_new_issue_draft(cx);
         }
+        // However the Link issue form was closed, it is forgotten; a link has no draft.
+        if self.overlay != ActiveOverlay::LinkIssue && self.link_issue.is_some() {
+            self.link_issue = None;
+            self.link_generation.bump();
+        }
         if (self.overlay != ActiveOverlay::None
             || !matches!(self.active_view, ActiveView::Releases(_)))
             && let Some(release_menu) = self.release_menu.take()
@@ -10668,6 +10708,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_row_menu))
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
+            .on_action(cx.listener(Self::on_next_link_relation))
+            .on_action(cx.listener(Self::on_prev_link_relation))
+            .on_action(cx.listener(Self::on_submit_link))
             .on_action(cx.listener(Self::on_next_new_issue_type))
             .on_action(cx.listener(Self::on_prev_new_issue_type))
             .on_action(cx.listener(Self::on_next_new_issue_priority))
@@ -10781,6 +10824,9 @@ impl Render for WorkspaceView {
             }
             ActiveOverlay::NewIssue => {
                 root = root.child(self.render_new_issue_overlay(&pal, cx));
+            }
+            ActiveOverlay::LinkIssue => {
+                root = root.child(self.render_link_issue_overlay(&pal, cx));
             }
         }
 
@@ -13988,6 +14034,134 @@ mod tests {
                 ["ALPHA-2", "ALPHA-3"]
             );
         });
+    }
+
+    fn wait_for_link_form(demo: &mut DemoWorkspace) {
+        demo.run_until("the Link issue form to load", |view| {
+            view.link_issue
+                .as_ref()
+                .is_some_and(|f| matches!(f.relations, Some(Ok(_))))
+        });
+    }
+
+    fn link_form_issue(demo: &mut DemoWorkspace) -> Option<IssueKey> {
+        demo.read(|view| {
+            (view.overlay == ActiveOverlay::LinkIssue)
+                .then(|| view.link_issue.as_ref().map(|f| f.issue.key.clone()))
+                .flatten()
+        })
+    }
+
+    fn link_target(demo: &mut DemoWorkspace) -> Option<IssueKey> {
+        demo.read(|view| {
+            view.link_issue
+                .as_ref()
+                .and_then(|f| f.target.as_ref().map(|t| t.0.clone()))
+        })
+    }
+
+    fn wait_for_link_hit(demo: &mut DemoWorkspace, key: &str) {
+        let key = IssueKey::new(key);
+        demo.run_until("the issue to be found", |view| {
+            view.link_issue
+                .as_ref()
+                .is_some_and(|f| f.hits.first().is_some_and(|h| h.0 == key))
+        });
+    }
+
+    /// Link issue on an issue row's menu opens the form for that issue. The relation is
+    /// chosen with the keyboard, the other issue through lookup, and once Jira has
+    /// confirmed the link, the inspector shows it. Changing the text forgets the issue
+    /// picked, so the link never goes to an issue no longer shown.
+    #[gpui::test]
+    fn linking_from_the_row_menu_shows_the_link_in_the_inspector(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.open_issue_in_tab(IssueKey::new("ARCH-131"), None, window, cx)
+        });
+        demo.run_until("ARCH-131 to load", |view| {
+            view.active_detail
+                .as_ref()
+                .is_some_and(|d| d.issue.key.as_str() == "ARCH-131")
+        });
+        right_click_row(&mut demo, "ARCH-131");
+        demo.press("up enter");
+        assert_eq!(link_form_issue(&mut demo), Some(IssueKey::new("ARCH-131")));
+        wait_for_link_form(&mut demo);
+        let relation = |demo: &mut DemoWorkspace| {
+            demo.read(|view| {
+                let form = view.link_issue.as_ref().expect("form");
+                match &form.relations {
+                    Some(Ok(relations)) => relations[form.relation].label().to_owned(),
+                    _ => String::new(),
+                }
+            })
+        };
+        assert_eq!(relation(&mut demo), "blocks");
+        demo.press("secondary-alt-down");
+        assert_eq!(relation(&mut demo), "is blocked by");
+
+        focus_input(&mut demo, |view| {
+            view.link_issue.as_ref().expect("form").target_input.clone()
+        });
+        demo.cx.simulate_input("ARCH-118");
+        wait_for_link_hit(&mut demo, "ARCH-118");
+        demo.press("enter");
+        assert_eq!(link_target(&mut demo), Some(IssueKey::new("ARCH-118")));
+        demo.cx.simulate_input("9");
+        assert_eq!(link_target(&mut demo), None, "the text changed");
+        demo.press("backspace");
+        wait_for_link_hit(&mut demo, "ARCH-118");
+        demo.press("enter");
+        assert_eq!(link_target(&mut demo), Some(IssueKey::new("ARCH-118")));
+
+        demo.press("secondary-enter");
+        demo.run_until("the inspector to show the link", |view| {
+            view.link_issue.is_none()
+                && view.active_detail.as_ref().is_some_and(|d| {
+                    d.issue.links.iter().any(|l| {
+                        l.target_key.as_str() == "ARCH-118" && l.relation == "is blocked by"
+                    })
+                })
+        });
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()).as_deref(),
+            Some("ARCH-131 is blocked by ARCH-118")
+        );
+    }
+
+    /// A Hierarchy node's menu offers Link issue too, after its other items.
+    #[gpui::test]
+    fn the_hierarchy_menu_offers_link_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.update(|view| {
+            view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-124"));
+        });
+        demo.press("shift-f10");
+        demo.press("up enter");
+        assert_eq!(link_form_issue(&mut demo), Some(IssueKey::new("ARCH-124")));
+    }
+
+    /// Offline, the Link issue form says why nothing can be linked, and offers no Link button.
+    #[gpui::test]
+    fn offline_the_link_form_says_why(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        go_offline(&mut demo);
+        demo.update(|view| {
+            if let Some(c) = view.connection.as_mut() {
+                c.offline = true;
+            }
+        });
+        demo.update_in(|view, window, cx| {
+            let issue = view.issues.first().cloned().expect("a listed issue");
+            view.open_link_issue(issue, window, cx);
+        });
+        demo.cx.run_until_parked();
+        assert!(rendered(&mut demo, "link-offline"));
+        assert!(!rendered(&mut demo, "link-submit"));
     }
 
     #[gpui::test]

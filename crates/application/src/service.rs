@@ -19,8 +19,10 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+mod links;
 mod new_issues;
 mod notification_checks;
+pub use links::LinkResult;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
 
@@ -8023,6 +8025,201 @@ mod tests {
     /// Answers `POST /issue` with a gateway timeout, which leaves it unknown whether Jira
     /// created the issue, and `search` with `found` for the reconciling search, which asks for
     /// the user's recent issues in the project.
+    fn blocks_type() -> IssueLinkType {
+        IssueLinkType {
+            id: "10000".into(),
+            name: "Blocks".into(),
+            inward: "is blocked by".into(),
+            outward: "blocks".into(),
+        }
+    }
+
+    /// "ARCH-1 blocks ARCH-2".
+    fn arch_1_blocks_arch_2() -> NewIssueLink {
+        NewIssueLink {
+            issue_key: IssueKey::new("ARCH-1"),
+            link_type: blocks_type(),
+            direction: LinkDirection::Outward,
+            other_key: IssueKey::new("ARCH-2"),
+        }
+    }
+
+    /// `key` on a mock site, listing a Blocks link to ARCH-2 on its `side`
+    /// (`outwardIssue` for "blocks"), or none.
+    fn issue_with_link_json(key: &str, side: Option<&str>) -> Value {
+        let links = match side {
+            Some(side) => json!([{
+                "id": "20001",
+                "type": { "id": "10000", "inward": "is blocked by", "outward": "blocks" },
+                side: { "key": "ARCH-2" }
+            }]),
+            None => json!([]),
+        };
+        json!({
+            "id": "40001",
+            "key": key,
+            "fields": {
+                "summary": "Linked",
+                "project": { "id": "10001", "key": "ARCH" },
+                "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+                "issuetype": { "id": "10", "name": "Task", "subtask": false },
+                "labels": [],
+                "issuelinks": links
+            }
+        })
+    }
+
+    /// A live site answering the link with `status`, whose ARCH-1 lists a link on `side`.
+    async fn live_link_site(status: u16, side: Option<&str>) -> (MockServer, WorkspaceService) {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(issue_with_link_json("ARCH-1", side)),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        (server, svc)
+    }
+
+    /// A link is refused, before anything is sent, offline, from an earlier session, and
+    /// from an issue to itself.
+    #[tokio::test]
+    async fn a_link_is_refused_before_sending_when_it_cannot_be_made() {
+        let (svc, _, _) = demo_service().await;
+        let site = site_id(&svc).await;
+        let link = NewIssueLink {
+            issue_key: IssueKey::new("ARCH-124"),
+            other_key: IssueKey::new("ARCH-118"),
+            ..arch_1_blocks_arch_2()
+        };
+        let earlier = svc
+            .link_issue(Generation(u64::MAX), &site, link.clone())
+            .await;
+        assert!(
+            matches!(earlier, Err(JiraError::WrongSite { .. })),
+            "{earlier:?}"
+        );
+        let to_itself = svc
+            .link_issue(
+                session(&svc).await,
+                &site,
+                NewIssueLink {
+                    other_key: IssueKey::new("ARCH-124"),
+                    ..link.clone()
+                },
+            )
+            .await;
+        assert!(
+            matches!(to_itself, Err(JiraError::Validation { .. })),
+            "{to_itself:?}"
+        );
+        svc.set_offline(true).await;
+        let offline = svc.link_issue(session(&svc).await, &site, link).await;
+        assert!(
+            matches!(offline, Err(JiraError::Offline { .. })),
+            "{offline:?}"
+        );
+    }
+
+    /// A link Jira confirms is read back on both issues, and reported as shown.
+    #[tokio::test]
+    async fn a_link_is_read_back_on_both_issues() {
+        let (svc, _, _) = demo_service().await;
+        let types = svc.link_types().await.expect("types");
+        let link = NewIssueLink {
+            issue_key: IssueKey::new("ARCH-126"),
+            link_type: types
+                .into_iter()
+                .find(|t| t.name == "Blocks")
+                .expect("Blocks"),
+            direction: LinkDirection::Outward,
+            other_key: IssueKey::new("ARCH-112"),
+        };
+        let result = svc
+            .link_issue(session(&svc).await, &site_id(&svc).await, link)
+            .await
+            .expect("linked");
+        assert_eq!(result.shown, LinkFound::AsAsked);
+        let issue = result.issue.expect("re-read");
+        assert!(
+            issue
+                .links
+                .iter()
+                .any(|l| l.target_key.as_str() == "ARCH-112")
+        );
+        let other = result.other.expect("other re-read");
+        assert!(
+            other
+                .links
+                .iter()
+                .any(|l| l.target_key.as_str() == "ARCH-126")
+        );
+    }
+
+    /// When Jira does not confirm a link, it is not sent again: the issue's links are read,
+    /// and a link found there is taken as made.
+    #[tokio::test]
+    async fn an_ambiguous_link_found_on_the_issue_is_made() {
+        let (server, svc) = live_link_site(504, Some("outwardIssue")).await;
+        let result = svc
+            .link_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                arch_1_blocks_arch_2(),
+            )
+            .await
+            .expect("found");
+        assert_eq!(result.shown, LinkFound::AsAsked);
+        server.verify().await;
+    }
+
+    /// A link Jira did not confirm and the issue does not show stays unknown.
+    #[tokio::test]
+    async fn an_ambiguous_link_not_found_says_to_check_first() {
+        let (server, svc) = live_link_site(504, None).await;
+        let result = svc
+            .link_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                arch_1_blocks_arch_2(),
+            )
+            .await;
+        let Err(JiraError::AmbiguousMutation(why)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            why.contains("ARCH-1") && why.contains("before linking"),
+            "{why}"
+        );
+        server.verify().await;
+    }
+
+    /// Should Jira record a link the other way round from the one asked for, the result
+    /// says so, rather than that it was made as asked.
+    #[tokio::test]
+    async fn a_link_recorded_the_other_way_round_is_reported() {
+        let (_server, svc) = live_link_site(201, Some("inwardIssue")).await;
+        let result = svc
+            .link_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                arch_1_blocks_arch_2(),
+            )
+            .await
+            .expect("confirmed");
+        assert_eq!(result.shown, LinkFound::Reversed);
+    }
+
     async fn mount_ambiguous_create(server: &MockServer, found: Value) {
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue"))

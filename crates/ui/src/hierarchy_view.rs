@@ -191,6 +191,16 @@ impl HierarchyState {
         self.issues = issues;
     }
 
+    /// Replaces the loaded issue with `updated`'s key, if there is one, as when it has been
+    /// read again after a change.
+    pub fn replace_issue(&mut self, updated: Issue) {
+        if let Some(&at) = self.index.by_key.get(&updated.key) {
+            let mut issues = std::mem::take(&mut self.issues);
+            issues[at] = updated;
+            self.set_issues(issues);
+        }
+    }
+
     /// The loaded issue with `key`, if any.
     pub fn issue(&self, key: &IssueKey) -> Option<&Issue> {
         self.index.by_key.get(key).map(|&at| &self.issues[at])
