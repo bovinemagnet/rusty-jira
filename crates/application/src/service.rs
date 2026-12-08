@@ -6723,7 +6723,9 @@ mod tests {
             .blocking_upsert_issues(&demo, full, std::slice::from_ref(&issue))
             .expect("demo custom field");
 
-        let other = live_site_record("https://other.example.net");
+        let mut other = live_site_record("https://other.example.net");
+        // The content below was cached under this policy.
+        other.cache_config = full_content_config();
         storage
             .blocking_upsert_account_site(&other)
             .expect("other site");

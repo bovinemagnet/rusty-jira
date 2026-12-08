@@ -396,7 +396,11 @@ fn harness_on(storage: SqliteStorage) -> Harness {
         base_url: "https://example.atlassian.net".into(),
         cloud_id: None,
         auth_mode: AuthMode::Demo,
-        cache_config: CacheConfig::default(),
+        // Writes keep to the site's stored policy; each test passes the policy it syncs under.
+        cache_config: CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..CacheConfig::default()
+        },
         created_at: ts("2026-01-01T00:00:00Z"),
     };
     storage.blocking_upsert_account_site(&site).expect("site");

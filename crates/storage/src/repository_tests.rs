@@ -17,7 +17,12 @@ fn site(acc: &str, site_id: &str) -> AccountSite {
         base_url: "https://example.atlassian.net".into(),
         cloud_id: None,
         auth_mode: AuthMode::Demo,
-        cache_config: CacheConfig::default(),
+        // Writes keep to the site's stored policy (see `policy_in_force`), and most tests
+        // cache full content.
+        cache_config: CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..CacheConfig::default()
+        },
         created_at: ts("2026-01-01T00:00:00Z"),
     }
 }
@@ -3143,7 +3148,7 @@ async fn updating_a_site_keeps_when_it_was_last_used() {
         .expect("mark used");
 
     let mut changed = used.clone();
-    changed.cache_config.policy = CachePolicy::FullSelectedProjects;
+    changed.cache_config.policy = CachePolicy::MetadataOnly;
     storage
         .blocking_upsert_account_site(&changed)
         .expect("update");
@@ -3931,6 +3936,206 @@ fn an_async_purge_runs_after_the_writes_queued_before_it() {
             drop(storage);
         });
     }
+}
+
+/// Stores `lowered` as the policy of the site [`file_db_with_sentinel`] made, as lowering
+/// the policy in the cache settings does before it purges.
+async fn lower_policy(storage: &SqliteStorage, lowered: CachePolicy) {
+    let mut lowered_site = site("acc", "site");
+    lowered_site.cache_config.policy = lowered;
+    storage
+        .upsert_account_site(lowered_site)
+        .await
+        .expect("store the lower policy");
+}
+
+/// A sync, list load or comment that started under a fuller policy and is still running when
+/// the user lowers the policy queues its writes after the purge, with the policy it started
+/// with. They must not bring back what the lower policy does not allow (ADR-004).
+#[tokio::test]
+async fn a_write_queued_after_lowering_to_metadata_only_stores_no_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    lower_policy(&storage, CachePolicy::MetadataOnly).await;
+    storage
+        .purge_issue_content(t.clone())
+        .await
+        .expect("purge content");
+
+    // Started under `FullSelectedProjects`, so they still carry it.
+    let mut late = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        "Harmless summary",
+        Some(&format!("Late {SENTINEL} description")),
+    );
+    late.custom_fields.insert(
+        "customfield_1".into(),
+        serde_json::json!(format!("late {SENTINEL}")),
+    );
+    storage
+        .upsert_issues(t.clone(), FULL, vec![late.clone()])
+        .await
+        .expect("late issue");
+    storage
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            late.id.clone(),
+            late.key.clone(),
+            late.project_key.clone(),
+            vec![comment(
+                "c-1",
+                "1",
+                &format!("Late {SENTINEL} remark"),
+                "Alice",
+                "2026-02-03T00:00:00Z",
+            )],
+        )
+        .await
+        .expect("late comments");
+    storage
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            late.key.clone(),
+            late.project_key.clone(),
+            comment(
+                "c-2",
+                "1",
+                &format!("Late {SENTINEL} reply"),
+                "Bo",
+                "2026-02-04T00:00:00Z",
+            ),
+        )
+        .await
+        .expect("late comment");
+
+    AsyncPurge::IssueContent.assert_no_content_left(&storage, &t);
+    let custom_fields = count(
+        &storage,
+        "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2
+         AND custom_fields_json != '{}'",
+        &t,
+    );
+    assert_eq!(custom_fields, 0, "custom fields came back");
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+            &t
+        ),
+        1,
+        "the issue's metadata is still cached"
+    );
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} holds it", f.display());
+    }
+    drop(storage);
+}
+
+/// As [`a_write_queued_after_lowering_to_metadata_only_stores_no_content`], for a lowering
+/// to `Disabled`, which keeps nothing of the site's issues on disk.
+#[tokio::test]
+async fn a_write_queued_after_lowering_to_disabled_stores_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    lower_policy(&storage, CachePolicy::Disabled).await;
+    storage
+        .purge_tenant(t.clone(), false)
+        .await
+        .expect("purge the cache");
+
+    // Started under `FullSelectedProjects`, so they still carry it.
+    let late = issue(
+        "1",
+        "ARCH-1",
+        "ARCH",
+        &format!("Late {SENTINEL} summary"),
+        Some(&format!("Late {SENTINEL} description")),
+    );
+    storage
+        .upsert_projects(t.clone(), FULL, vec![project_record("ARCH")])
+        .await
+        .expect("late projects");
+    storage
+        .upsert_issues(t.clone(), FULL, vec![late.clone()])
+        .await
+        .expect("late issue");
+    storage
+        .replace_issue_comments(
+            t.clone(),
+            FULL,
+            late.id.clone(),
+            late.key.clone(),
+            late.project_key.clone(),
+            vec![comment(
+                "c-1",
+                "1",
+                &format!("Late {SENTINEL} remark"),
+                "Alice",
+                "2026-02-03T00:00:00Z",
+            )],
+        )
+        .await
+        .expect("late comments");
+    storage
+        .upsert_comment(
+            t.clone(),
+            FULL,
+            late.key.clone(),
+            late.project_key.clone(),
+            comment(
+                "c-2",
+                "1",
+                &format!("Late {SENTINEL} reply"),
+                "Bo",
+                "2026-02-04T00:00:00Z",
+            ),
+        )
+        .await
+        .expect("late comment");
+    storage
+        .record_recent_issue(t.clone(), FULL, late.clone())
+        .await
+        .expect("late recent issue");
+    storage
+        .save_draft(
+            t.clone(),
+            FULL,
+            draft_for(&late, &format!("late {SENTINEL} draft")),
+        )
+        .await
+        .expect("late draft");
+    let mut noticed = notification("ARCH-1", 1);
+    noticed.summary = format!("Late {SENTINEL} summary");
+    storage
+        .upsert_notifications(t.clone(), vec![noticed])
+        .await
+        .expect("late notification");
+
+    for table in [
+        "issues",
+        "search_documents",
+        "comments",
+        "projects",
+        "recent_issues",
+        "drafts",
+        "notifications",
+    ] {
+        let rows = count(
+            &storage,
+            &format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+            &t,
+        );
+        assert_eq!(rows, 0, "{table} came back");
+    }
+    assert_fts_consistent(&storage);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} holds it", f.display());
+    }
+    drop(storage);
 }
 
 #[test]

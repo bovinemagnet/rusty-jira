@@ -788,7 +788,7 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        self.write(move |tx| write_projects(tx, &tenant, &projects))
+        self.write(move |tx| write_projects(tx, &tenant, policy, &projects))
             .await
     }
 
@@ -805,7 +805,7 @@ impl SqliteStorage {
         }
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        write_projects(&tx, tenant, projects)?;
+        write_projects(&tx, tenant, policy, projects)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -1610,7 +1610,8 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        self.write(move |tx| write_draft(tx, &tenant, &draft)).await
+        self.write(move |tx| write_draft(tx, &tenant, policy, &draft))
+            .await
     }
 
     /// [`Self::save_draft`], blocking the calling thread, for callers that have not moved to
@@ -1624,7 +1625,7 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        write_draft(&*self.lock_conn()?, tenant, draft)
+        write_draft(&*self.lock_conn()?, tenant, policy, draft)
     }
 
     /// The tenant's drafts kept for `issue_id`.
@@ -1879,7 +1880,7 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        self.write(move |tx| write_recent_issue(tx, &tenant, &issue))
+        self.write(move |tx| write_recent_issue(tx, &tenant, policy, &issue))
             .await
     }
 
@@ -1894,7 +1895,7 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled {
             return Ok(());
         }
-        write_recent_issue(&*self.lock_conn()?, tenant, issue)
+        write_recent_issue(&*self.lock_conn()?, tenant, policy, issue)
     }
 
     /// The tenant's most recently opened issues, the latest first, at most `limit`.
@@ -2223,12 +2224,58 @@ fn write_in_transaction<T>(
     Ok(out)
 }
 
+/// The cache policy a write for `tenant` keeps to: the lower of `policy`, which its caller
+/// read when it started, and the policy stored for the site now, read in the write's own
+/// transaction (ADR-004).
+///
+/// A sync, list load or confirmed edit that started before the user lowered the policy
+/// still carries the policy it started with, and its writes queue after the purge that
+/// the lowering ran. The site's new policy is stored before that purge is queued, so each
+/// such write finds it here and keeps nothing the purge removed. A site with no stored
+/// record keeps `policy`; a write for it is refused by its foreign key.
+fn policy_in_force(
+    conn: &Connection,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+) -> Result<CachePolicy, JiraError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT cache_config_json FROM accounts_sites WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("read the cache policy: {e}")))?;
+    let Some(stored) = stored else {
+        return Ok(policy);
+    };
+    let stored: CacheConfig = serde_json::from_str(&stored)
+        .map_err(|e| JiraError::Storage(format!("read the cache policy: {e}")))?;
+    Ok(lower_policy(policy, stored.policy))
+}
+
+/// The lower of two cache policies: the one that keeps less.
+fn lower_policy(a: CachePolicy, b: CachePolicy) -> CachePolicy {
+    fn keeps(policy: CachePolicy) -> u8 {
+        match policy {
+            CachePolicy::Disabled => 0,
+            CachePolicy::MetadataOnly => 1,
+            CachePolicy::FullSelectedProjects => 2,
+        }
+    }
+    if keeps(b) < keeps(a) { b } else { a }
+}
+
 /// Caches the listed `projects`, keeping each one's favourite mark.
 fn write_projects(
     conn: &Connection,
     tenant: &TenantKey,
+    policy: CachePolicy,
     projects: &[Project],
 ) -> Result<(), JiraError> {
+    if policy_in_force(conn, tenant, policy)? == CachePolicy::Disabled {
+        return Ok(());
+    }
     let now = Utc::now().to_rfc3339();
     for p in projects {
         conn.execute(
@@ -2500,6 +2547,10 @@ fn write_notifications(
     tenant: &TenantKey,
     notifications: &[IssueNotification],
 ) -> Result<(), JiraError> {
+    // A site whose policy is `Disabled` keeps its notifications in memory, not here.
+    if policy_in_force(conn, tenant, CachePolicy::FullSelectedProjects)? == CachePolicy::Disabled {
+        return Ok(());
+    }
     for n in notifications {
         write_notification(conn, tenant, n)?;
     }
@@ -2732,6 +2783,10 @@ fn write_issues(
     policy: CachePolicy,
     issues: &[Issue],
 ) -> Result<bool, JiraError> {
+    let policy = policy_in_force(tx, tenant, policy)?;
+    if policy == CachePolicy::Disabled {
+        return Ok(false);
+    }
     let mut dropped_stale = false;
     for issue in issues {
         dropped_stale |= upsert_issue_tx(tx, tenant, policy, issue)?;
@@ -3358,6 +3413,10 @@ fn write_issue_comments(
     project_key: &ProjectKey,
     comments: &[Comment],
 ) -> Result<(), JiraError> {
+    let policy = policy_in_force(tx, tenant, policy)?;
+    if policy == CachePolicy::Disabled {
+        return Ok(());
+    }
     let stores_comments = policy == CachePolicy::FullSelectedProjects;
     // Remove stale comment search docs first
     delete_comment_search_docs_for_issue_tx(tx, tenant, issue_id.as_str())?;
@@ -3401,6 +3460,10 @@ fn write_comment(
     project_key: &ProjectKey,
     comment: &Comment,
 ) -> Result<(), JiraError> {
+    let policy = policy_in_force(tx, tenant, policy)?;
+    if policy == CachePolicy::Disabled {
+        return Ok(());
+    }
     if policy == CachePolicy::FullSelectedProjects {
         upsert_comment_tx(tx, tenant, issue_key, project_key, comment)?;
     } else {
@@ -3484,7 +3547,15 @@ fn read_comments(
 }
 
 /// Stores `draft`, replacing the tenant's draft with the same id.
-fn write_draft(conn: &Connection, tenant: &TenantKey, draft: &Draft) -> Result<(), JiraError> {
+fn write_draft(
+    conn: &Connection,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+    draft: &Draft,
+) -> Result<(), JiraError> {
+    if policy_in_force(conn, tenant, policy)? == CachePolicy::Disabled {
+        return Ok(());
+    }
     let kind = match draft.kind {
         DraftKind::IssueEdit => "issue_edit",
         DraftKind::Comment => "comment",
@@ -3575,8 +3646,12 @@ fn remove_draft(
 fn write_recent_issue(
     conn: &Connection,
     tenant: &TenantKey,
+    policy: CachePolicy,
     issue: &Issue,
 ) -> Result<(), JiraError> {
+    if policy_in_force(conn, tenant, policy)? == CachePolicy::Disabled {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO recent_issues (account_id, site_id, issue_id, issue_key, summary, project_key, viewed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -4837,7 +4912,10 @@ mod tests {
             base_url: "https://example.atlassian.net".into(),
             cloud_id: None,
             auth_mode: AuthMode::Demo,
-            cache_config: CacheConfig::default(),
+            cache_config: CacheConfig {
+                policy: CachePolicy::FullSelectedProjects,
+                ..CacheConfig::default()
+            },
             created_at: Utc::now(),
         }
     }
