@@ -6,6 +6,10 @@
 use super::*;
 use crate::new_issue::{NewIssueParent, child_menu_item};
 
+/// How long an issue created in a hierarchy is kept there while Jira's search does not
+/// return it. Search usually catches up within seconds.
+const KEEP_CREATED_FOR: chrono::Duration = chrono::Duration::minutes(15);
+
 /// The context menu open on a Hierarchy node, which is the selected node.
 pub(super) struct HierarchyMenu {
     /// Where the menu's top-left corner sits, in window coordinates.
@@ -38,7 +42,8 @@ impl WorkspaceView {
             self.create_permission.get(&issue.project_key).copied(),
         );
         let view = cx.entity().downgrade();
-        let tree_focus = self.tree_focus_handle.clone();
+        // The tree, or the workspace while the tree pane is collapsed.
+        let tree_focus = self.home_focus().clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let (create_view, open_view) = (view.clone(), view.clone());
             let (parent, project) = (parent.clone(), issue.project_key.clone());
@@ -98,9 +103,15 @@ impl WorkspaceView {
                 scroll.scroll_to_item(ix);
                 scroll.bounds_for_item(ix)
             });
+        // A row being scrolled into view is measured where it was, so the menu is kept within
+        // the tree.
+        let tree = scroll.bounds();
         let position = match row {
-            Some(row) => gpui::point(row.left() + px(24.0), row.bottom()),
-            None => scroll.bounds().origin + gpui::point(px(24.0), px(24.0)),
+            Some(row) => gpui::point(
+                row.left() + px(24.0),
+                row.bottom().max(tree.top()).min(tree.bottom()),
+            ),
+            None => tree.origin + gpui::point(px(24.0), px(24.0)),
         };
         self.open_hierarchy_menu(key, position, window, cx);
     }
@@ -130,15 +141,19 @@ impl WorkspaceView {
     }
 
     /// `issues`, as Jira's search returned them for `project`'s hierarchy, with the issues
-    /// created there that the search does not include yet. Those it does include, and those
-    /// of any other project, are no longer kept.
+    /// created there that the search does not include yet. Those it does include, those of
+    /// any other project, and those created more than [`KEEP_CREATED_FOR`] ago (which may
+    /// since have been deleted) are no longer kept.
     pub(super) fn with_created_issues(
         &mut self,
         project: &ProjectKey,
         mut issues: Vec<Issue>,
     ) -> Vec<Issue> {
+        let now = Utc::now();
         self.hierarchy_created.retain(|created| {
-            &created.project_key == project && !issues.iter().any(|i| i.key == created.key)
+            &created.project_key == project
+                && now - created.fetched_at < KEEP_CREATED_FOR
+                && !issues.iter().any(|i| i.key == created.key)
         });
         issues.extend(self.hierarchy_created.iter().cloned());
         issues

@@ -8106,6 +8106,29 @@ mod tests {
         );
     }
 
+    /// An issue found by the search with the same parent is taken for a child issue Jira
+    /// did not confirm.
+    #[tokio::test]
+    async fn an_ambiguous_child_create_finds_the_child_jira_created() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let mut child = reconciled_issue_json("Created once", "10");
+        child["fields"]["parent"] = json!({ "key": "ARCH-1" });
+        mount_ambiguous_create(&server, child).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_create_fields(&server).await;
+
+        let request = CreateIssueRequest {
+            parent_key: Some(IssueKey::new("ARCH-1")),
+            ..new_issue("ARCH", "10", "Created once")
+        };
+        let created = svc
+            .create_issue(session(&svc).await, &site_id(&svc).await, request)
+            .await
+            .expect("the child Jira created is found");
+        assert_eq!(created.parent_key, Some(IssueKey::new("ARCH-1")));
+    }
+
     /// An issue found by the search is not taken for a child issue unless it has the same
     /// parent.
     #[tokio::test]

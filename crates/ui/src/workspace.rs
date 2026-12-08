@@ -10466,7 +10466,7 @@ impl Render for WorkspaceView {
             && hierarchy_menu.menu.focus_handle(cx).is_focused(window)
         {
             cx.defer_in(window, |this, window, cx| {
-                window.focus(&this.tree_focus_handle, cx);
+                window.focus(&this.home_focus().clone(), cx);
             });
         }
         // However the New issue form was closed (escape, or another dialog opened over it),
@@ -13681,6 +13681,15 @@ mod tests {
         });
 
         demo.press("down enter");
+        let summary =
+            demo.read(|view| view.new_issue.as_ref().expect("form").summary_input.clone());
+        let focused = demo
+            .cx
+            .update(|window, cx| summary.focus_handle(cx).is_focused(window));
+        assert!(
+            focused,
+            "typing goes into the summary, not back to the tree"
+        );
         wait_for_new_issue_form(&mut demo);
         assert!(
             demo.read(|view| view.hierarchy_menu.is_none()),
@@ -13709,6 +13718,54 @@ mod tests {
             tabs,
             "no tab is opened"
         );
+        let (selected, toast) = demo.read(|view| {
+            (
+                view.hierarchy_state.selected_node_key.clone(),
+                view.toast_banner.clone(),
+            )
+        });
+        assert_eq!(toast, selected.map(|key| format!("Created {key}")));
+    }
+
+    /// A sub-issue under a story with no epic is selected in the No epic group, where it is
+    /// listed, and the status bar says it was created.
+    #[gpui::test]
+    fn a_sub_issue_under_a_story_without_an_epic_is_selected_there(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.update(|view| {
+            view.hierarchy_state.reveal(&IssueKey::new("ARCH-118"));
+        });
+        // One frame scrolls the row into view, the next draws it there.
+        for _ in 0..2 {
+            demo.cx.update(|window, _| window.refresh());
+            demo.cx.run_until_parked();
+        }
+        right_click(&mut demo, "tr-orphan-ARCH-118");
+        demo.press("down enter");
+        wait_for_new_issue_form(&mut demo);
+        assert_eq!(
+            new_issue_parent_and_types(&mut demo),
+            (Some(IssueKey::new("ARCH-118")), vec!["Sub-task".to_owned()])
+        );
+        type_new_issue_summary(&mut demo, "Under a story with no epic");
+        demo.press("secondary-enter");
+        demo.run_until("the sub-issue to be selected", |view| {
+            view.hierarchy_state
+                .selected_node_key
+                .as_ref()
+                .and_then(|key| view.hierarchy_state.issue(key))
+                .is_some_and(|issue| issue.summary == "Under a story with no epic")
+        });
+        let key = demo
+            .read(|view| view.hierarchy_state.selected_node_key.clone())
+            .expect("selected");
+        assert_eq!(
+            demo.read(|view| view.toast_banner.clone()),
+            Some(format!("Created {key}"))
+        );
+        let row: &'static str = format!("tr-orphan-{key}").leak();
+        assert!(rendered(&mut demo, row));
     }
 
     /// Shift+F10 on a story in Hierarchy offers a sub-issue under it, with only sub-task
@@ -13751,6 +13808,10 @@ mod tests {
 
         type_new_issue_summary(&mut demo, "Half typed");
         demo.press("escape");
+        let focused = demo
+            .cx
+            .update(|window, cx| demo.view.read(cx).tree_focus_handle.is_focused(window));
+        assert!(focused, "closing the form returns to the tree");
         assert_eq!(
             stored_child_draft(&mut demo, "ARCH", "ARCH-124").map(|d| d.summary),
             Some("Half typed".to_owned())
@@ -13778,6 +13839,32 @@ mod tests {
         });
         demo.press("escape");
         assert_eq!(stored_new_issue_draft(&mut demo, "ARCH"), Some(stored));
+    }
+
+    /// An issue created in a hierarchy is kept while Jira's search does not return it, but
+    /// not for ever: it may since have been deleted.
+    #[gpui::test]
+    fn a_created_issue_is_kept_in_the_hierarchy_for_a_while(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let arch = ProjectKey::new("ARCH");
+        let kept = demo.update(|view| {
+            let mut recent = view
+                .hierarchy_state
+                .issue(&IssueKey::new("ARCH-124"))
+                .expect("loaded")
+                .clone();
+            recent.key = IssueKey::new("ARCH-901");
+            let mut old = recent.clone();
+            old.key = IssueKey::new("ARCH-902");
+            old.fetched_at = Utc::now() - chrono::Duration::minutes(20);
+            view.hierarchy_created = vec![recent, old];
+            view.with_created_issues(&arch, Vec::new())
+                .into_iter()
+                .map(|i| i.key)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(kept, [IssueKey::new("ARCH-901")]);
     }
 
     /// Closing a Hierarchy node's menu returns focus to the tree, so its arrow keys work.

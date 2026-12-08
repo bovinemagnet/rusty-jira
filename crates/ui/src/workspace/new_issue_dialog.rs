@@ -649,7 +649,6 @@ impl WorkspaceView {
                 self.close_overlay(window, cx);
             }
         }
-        self.toast_banner = Some(format!("Created {}", issue.key));
         let in_hierarchy = self.active_view == ActiveView::Hierarchy(issue.project_key.clone());
         let selected_there = in_hierarchy && issue.parent_key.is_some();
         if in_hierarchy {
@@ -659,6 +658,8 @@ impl WorkspaceView {
         {
             self.load_active_view(None, window, cx);
         }
+        // Set after selecting the issue in Hierarchy, which says where an issue is.
+        self.toast_banner = Some(format!("Created {}", issue.key));
         if !selected_there {
             self.open_issue_in_tab(issue.key, Some(issue.summary), window, cx);
         }
