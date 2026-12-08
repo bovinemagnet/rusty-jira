@@ -35,6 +35,8 @@ pub struct HierarchyState {
     pub expanded_epics: HashSet<IssueKey>,
     pub expanded_children: HashSet<IssueKey>,
     pub expand_no_epic: bool,
+    /// Whether the "Parent in another project" group's rows are shown.
+    pub expand_other_project: bool,
     pub selected_epic_key: Option<IssueKey>,
     pub selected_node_key: Option<IssueKey>,
     /// Scroll state of the tree pane's rows.
@@ -50,19 +52,28 @@ pub struct HierarchyState {
 }
 
 /// Where [`HierarchyState::reveal`] found an issue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reveal {
     /// The issue is an epic, or sits under one; its epic is shown in the graph.
     InEpic,
     /// The issue has no epic and is listed in the "No epic" group.
     NoEpic,
+    /// The issue sits under `parent`, an issue in another project, which the hierarchy does
+    /// not load: directly, or `via` its own parent in this project. It is listed in the
+    /// "Parent in another project" group.
+    ParentInOtherProject {
+        parent: IssueKey,
+        via: Option<IssueKey>,
+    },
     /// The issue is not among the issues loaded for the hierarchy.
     NotLoaded,
 }
 
 impl HierarchyState {
+    /// Selects and expands the first epic, and its first child, unless something is already
+    /// selected, as on a reload of the hierarchy shown.
     pub fn seed_defaults(&mut self) {
-        if self.selected_epic_key.is_some() {
+        if self.selected_epic_key.is_some() || self.selected_node_key.is_some() {
             return;
         }
         let Some(first) = self.epics().first().map(|e| e.key.clone()) else {
@@ -85,11 +96,21 @@ impl HierarchyState {
     }
 
     /// Selects `key` in the tree, expanding the rows above it and showing its epic in the
-    /// graph, and asks the next render to scroll it into view.
+    /// graph, or no epic when it has none, and asks the next render to scroll it into view.
     pub fn reveal(&mut self, key: &IssueKey) -> Reveal {
         let Some(issue) = self.issue(key) else {
             return Reveal::NotLoaded;
         };
+        if let Some(parent) = self.other_project_parent(key) {
+            let via = issue.parent_key.clone().filter(|p| p != parent);
+            let parent = parent.clone();
+            self.expand_other_project = true;
+            // Any epic drawn before is not this issue's.
+            self.selected_epic_key = None;
+            self.selected_node_key = Some(key.clone());
+            self.scroll_to_selected.set(true);
+            return Reveal::ParentInOtherProject { parent, via };
+        }
         let parent = issue.parent_key.as_ref().and_then(|k| self.issue(k));
         let grandparent = parent
             .and_then(|p| p.parent_key.as_ref())
@@ -115,12 +136,46 @@ impl HierarchyState {
             }
             None => {
                 self.expand_no_epic = true;
+                // Any epic drawn before is not this issue's.
+                self.selected_epic_key = None;
                 Reveal::NoEpic
             }
         };
         self.selected_node_key = Some(key.clone());
         self.scroll_to_selected.set(true);
         outcome
+    }
+
+    /// Why the graph draws no epic, when none is selected because the selected issue has
+    /// none here, as after [`HierarchyState::reveal`] finds it in the "No epic" or "Parent in
+    /// another project" group.
+    pub fn graph_note(&self) -> Option<String> {
+        if self.selected_epic_key.is_some() {
+            return None;
+        }
+        let key = self.selected_node_key.as_ref()?;
+        if let Some(parent) = self.other_project_parent(key) {
+            return Some(format!(
+                "{key} is under {parent}, which is in another project, so its epic is not \
+                 drawn here."
+            ));
+        }
+        let at = *self.index.by_key.get(key)?;
+        self.index
+            .no_epic
+            .contains(&at)
+            .then(|| format!("{key} has no epic, so no epic graph is drawn."))
+    }
+
+    /// The issue in another project that loaded `key` sits under, directly or through its
+    /// parent, when it is in the "Parent in another project" group.
+    fn other_project_parent(&self, key: &IssueKey) -> Option<&IssueKey> {
+        let at = *self.index.by_key.get(key)?;
+        self.index
+            .other_project
+            .iter()
+            .find(|(member, _)| *member == at)
+            .map(|(_, parent)| parent)
     }
 
     /// Call before the graph pane is resized, as by hiding or showing the sidebar. A pane wide
@@ -156,6 +211,7 @@ impl HierarchyState {
             }
         }
         self.expand_no_epic = true;
+        self.expand_other_project = true;
     }
 
     pub fn collapse_selected(&mut self) {
@@ -234,6 +290,24 @@ impl HierarchyState {
         })
     }
 
+    /// The "Parent in another project" group for the tree filter `filter`, or `None` when it
+    /// has no rows to show. A filter keeps only the issues it matches, and opens the group as
+    /// it opens the epics.
+    pub fn other_project_group(&self, filter: &str) -> Option<OtherProjectGroup<'_>> {
+        let filter_q = filter.trim().to_lowercase();
+        let issues: Vec<(&Issue, &IssueKey)> = self
+            .index
+            .other_project
+            .iter()
+            .map(|(at, parent)| (&self.issues[*at], parent))
+            .filter(|(i, _)| matches_tree_filter(i, &filter_q))
+            .collect();
+        (!issues.is_empty()).then_some(OtherProjectGroup {
+            issues,
+            open: self.expand_other_project || !filter_q.is_empty(),
+        })
+    }
+
     /// The issues at `positions` in `issues`.
     fn at(&self, positions: &[usize]) -> Vec<&Issue> {
         positions.iter().map(|&at| &self.issues[at]).collect()
@@ -246,8 +320,9 @@ impl HierarchyState {
             TreeRow::Epic { issue, .. }
             | TreeRow::Child { issue, .. }
             | TreeRow::SubTask { issue, .. }
+            | TreeRow::OtherProject { issue, .. }
             | TreeRow::NoEpic { issue } => &issue.key == key,
-            TreeRow::NoEpicHeader { .. } => false,
+            TreeRow::OtherProjectHeader { .. } | TreeRow::NoEpicHeader { .. } => false,
         })
     }
 
@@ -292,6 +367,20 @@ impl HierarchyState {
                 }
             }
         }
+        if let Some(group) = self.other_project_group(filter) {
+            rows.push(TreeRow::OtherProjectHeader {
+                count: group.issues.len(),
+                open: group.open,
+            });
+            if group.open {
+                rows.extend(
+                    group
+                        .issues
+                        .into_iter()
+                        .map(|(issue, parent)| TreeRow::OtherProject { issue, parent }),
+                );
+            }
+        }
         if let Some(group) = self.no_epic_group(filter) {
             rows.push(TreeRow::NoEpicHeader {
                 count: group.issues.len(),
@@ -319,8 +408,10 @@ impl HierarchyState {
                 TreeRow::Child { issue, epic, .. } | TreeRow::SubTask { issue, epic } => {
                     Some((issue.key.clone(), Some(epic.clone())))
                 }
-                TreeRow::NoEpic { issue } => Some((issue.key.clone(), None)),
-                TreeRow::NoEpicHeader { .. } => None,
+                TreeRow::OtherProject { issue, .. } | TreeRow::NoEpic { issue } => {
+                    Some((issue.key.clone(), None))
+                }
+                TreeRow::OtherProjectHeader { .. } | TreeRow::NoEpicHeader { .. } => None,
             })
             .collect()
     }
@@ -370,8 +461,13 @@ struct HierarchyIndex {
     /// load order.
     children: HashMap<IssueKey, Vec<usize>>,
     /// The positions of the issues with no epic above them, in load order: not epics, not
-    /// directly under an epic, and not under an issue that is.
+    /// directly under an epic, not under an issue that is, and not in `other_project`.
     no_epic: Vec<usize>,
+    /// The positions of the issues other than epics under an issue in another project, in
+    /// load order, each with that issue's key: their parent was not loaded and its key names
+    /// another project, or their parent is such an issue. A parent in this project that was
+    /// not loaded, as when the load was cut off, is not taken to be elsewhere.
+    other_project: Vec<(usize, IssueKey)>,
 }
 
 impl HierarchyIndex {
@@ -396,20 +492,36 @@ impl HierarchyIndex {
                 .as_ref()
                 .is_some_and(|p| epic_keys.contains(p))
         };
-        index.no_epic = issues
-            .iter()
-            .enumerate()
-            .filter(|(_, issue)| {
-                !is_epic(issue)
-                    && !under_epic(issue)
-                    && !issue
-                        .parent_key
-                        .as_ref()
-                        .and_then(|p| index.by_key.get(p))
-                        .is_some_and(|&parent| under_epic(&issues[parent]))
-            })
-            .map(|(at, _)| at)
-            .collect();
+        // The parent of `issue` when it is not loaded and its key names another project.
+        let parent_elsewhere = |issue: &Issue| {
+            issue
+                .parent_key
+                .as_ref()
+                .filter(|p| {
+                    !index.by_key.contains_key(*p) && p.project_key() != issue.key.project_key()
+                })
+                .cloned()
+        };
+        let mut no_epic = Vec::new();
+        let mut other_project = Vec::new();
+        for (at, issue) in issues.iter().enumerate() {
+            if is_epic(issue) || under_epic(issue) {
+                continue;
+            }
+            let parent = issue
+                .parent_key
+                .as_ref()
+                .and_then(|p| index.by_key.get(p))
+                .map(|&parent| &issues[parent]);
+            let elsewhere = parent_elsewhere(issue).or_else(|| parent.and_then(parent_elsewhere));
+            if let Some(elsewhere) = elsewhere {
+                other_project.push((at, elsewhere));
+            } else if !parent.is_some_and(under_epic) {
+                no_epic.push(at);
+            }
+        }
+        index.no_epic = no_epic;
+        index.other_project = other_project;
         index
     }
 }
@@ -429,6 +541,14 @@ enum TreeRow<'a> {
     SubTask {
         issue: &'a Issue,
         epic: &'a IssueKey,
+    },
+    /// The "Parent in another project" group's heading, with how many of its issues the filter
+    /// shows.
+    OtherProjectHeader { count: usize, open: bool },
+    /// An issue in the "Parent in another project" group, under `parent`, in another project.
+    OtherProject {
+        issue: &'a Issue,
+        parent: &'a IssueKey,
     },
     /// The "No epic" group's heading, with how many of its issues the filter shows.
     NoEpicHeader { count: usize, open: bool },
@@ -460,6 +580,16 @@ pub(crate) fn full_scans() -> usize {
 pub struct NoEpicGroup<'a> {
     /// The issues without an epic that match the filter, in load order.
     pub issues: Vec<&'a Issue>,
+    /// Whether the group's rows are shown.
+    pub open: bool,
+}
+
+/// The "Parent in another project" group as the tree shows it for a filter.
+#[derive(Debug)]
+pub struct OtherProjectGroup<'a> {
+    /// The issues under a parent in another project that match the filter, in load order,
+    /// each with that parent's key.
+    pub issues: Vec<(&'a Issue, &'a IssueKey)>,
     /// Whether the group's rows are shown.
     pub open: bool,
 }
@@ -694,6 +824,7 @@ pub fn render_hierarchy_panes<V: 'static>(
     on_toggle_child: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_select_node: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_toggle_no_epic: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_other_project: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_expand_all: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
@@ -727,8 +858,9 @@ pub fn render_hierarchy_panes<V: 'static>(
             TreeRow::Epic { issue, .. }
             | TreeRow::Child { issue, .. }
             | TreeRow::SubTask { issue, .. }
+            | TreeRow::OtherProject { issue, .. }
             | TreeRow::NoEpic { issue } => Some(&issue.key),
-            TreeRow::NoEpicHeader { .. } => None,
+            TreeRow::OtherProjectHeader { .. } | TreeRow::NoEpicHeader { .. } => None,
         };
         if scroll_pending && row_key.is_some_and(is_selected) {
             state.tree_scroll.scroll_to_item(row_ix);
@@ -744,6 +876,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     epic,
                     is_selected(&epic.key),
                     Some(open),
+                    None,
                     pal,
                     dark,
                     &mono,
@@ -767,6 +900,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     kid,
                     is_selected(&kid.key),
                     open,
+                    None,
                     pal,
                     dark,
                     &mono,
@@ -788,6 +922,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     sub,
                     is_selected(&sub.key),
                     None,
+                    None,
                     pal,
                     dark,
                     &mono,
@@ -798,38 +933,52 @@ pub fn render_hierarchy_panes<V: 'static>(
                 )
             }
             // No epic group at bottom (§2.5)
+            TreeRow::OtherProjectHeader { count, open } => {
+                let toggle = on_toggle_other_project.clone();
+                group_header(
+                    "tr-other-project-toggle",
+                    "Parent in another project",
+                    count,
+                    open,
+                    pal,
+                    cx.listener(move |this, _, window, cx| toggle(this, window, cx)),
+                )
+            }
+            TreeRow::OtherProject { issue, parent } => {
+                let ik = issue.key.clone();
+                let sel_cb = on_select_node.clone();
+                // Named by key, as the parent is not loaded.
+                let note = if issue.parent_key.as_ref() == Some(parent) {
+                    format!("parent {parent}")
+                } else {
+                    format!("under {parent}")
+                };
+                tree_row(
+                    SharedString::from(format!("tr-other-project-{}", issue.key)),
+                    2,
+                    issue,
+                    is_selected(&issue.key),
+                    None,
+                    Some(note),
+                    pal,
+                    dark,
+                    &mono,
+                    node_menu_listener(issue.key.clone(), on_node_menu.clone(), cx),
+                    cx.listener(move |this, _, window, cx| {
+                        sel_cb(ik.clone(), this, window, cx);
+                    }),
+                )
+            }
             TreeRow::NoEpicHeader { count, open } => {
                 let tog_no_epic = on_toggle_no_epic.clone();
-                div()
-                    .id("tr-no-epic-toggle")
-                    .debug_selector(|| "tr-no-epic-toggle".to_owned())
-                    .mt_2()
-                    .h(px(34.0))
-                    .px(px(10.0))
-                    .border_t_1()
-                    .border_color(pal.border)
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(12.5))
-                    .text_color(pal.text_muted)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        tog_no_epic(this, window, cx);
-                    }))
-                    .child(stroke_icon(
-                        if open {
-                            StrokeIcon::ChevronDown
-                        } else {
-                            StrokeIcon::ChevronRight
-                        },
-                        12.0,
-                        pal.text_caption,
-                    ))
-                    .child(div().flex_1().child("No epic"))
-                    .child(div().text_size(px(11.0)).child(format!("{count} issues")))
-                    .into_any_element()
+                group_header(
+                    "tr-no-epic-toggle",
+                    "No epic",
+                    count,
+                    open,
+                    pal,
+                    cx.listener(move |this, _, window, cx| tog_no_epic(this, window, cx)),
+                )
             }
             TreeRow::NoEpic { issue } => {
                 let ik = issue.key.clone();
@@ -839,6 +988,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     2,
                     issue,
                     is_selected(&issue.key),
+                    None,
                     None,
                     pal,
                     dark,
@@ -949,8 +1099,48 @@ pub fn render_hierarchy_panes<V: 'static>(
         .and_then(|k| epics.iter().copied().find(|e| &e.key == k))
         .or_else(|| epics.first().copied());
 
-    let graph_pane = match active_epic {
-        None => div()
+    let graph_note = state.graph_note().map(|note| {
+        // The selected issue is loaded, as the note is only given for one.
+        let selected = state
+            .selected_node_key
+            .as_ref()
+            .and_then(|key| state.issue(key));
+        (note, selected)
+    });
+    let graph_pane = match (graph_note, active_epic) {
+        (Some((note, selected)), _) => div()
+            .debug_selector(|| "hierarchy-graph-pane".to_owned())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(pal.bg_graph)
+            .child(
+                div()
+                    .debug_selector(|| "hierarchy-graph-note".to_owned())
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_4()
+                    .text_size(px(13.0))
+                    .text_color(pal.text_muted)
+                    .child(note),
+            )
+            .when_some(selected, |pane, issue| {
+                pane.child(selected_issue_panel(
+                    issue,
+                    None,
+                    pal,
+                    dark,
+                    &mono,
+                    on_open_in_tab.clone(),
+                    cx,
+                ))
+            })
+            .into_any_element(),
+        (None, None) => div()
             .flex_1()
             .h_full()
             .bg(pal.bg_graph)
@@ -961,7 +1151,7 @@ pub fn render_hierarchy_panes<V: 'static>(
             .text_color(pal.text_muted)
             .child("No epics found in this project.")
             .into_any_element(),
-        Some(epic) => {
+        (None, Some(epic)) => {
             let kids = state.children_of(&epic.key);
             let kid_keys: Vec<IssueKey> = kids.iter().map(|k| k.key.clone()).collect();
             let kid_index: HashMap<&IssueKey, usize> =
@@ -1369,12 +1559,6 @@ pub fn render_hierarchy_panes<V: 'static>(
                 .as_ref()
                 .and_then(|k| state.issue(k))
                 .unwrap_or(epic);
-            let sel_sc = status_pill_colors(selected_issue.status.category, dark);
-            let assignee_name = selected_issue
-                .assignee
-                .as_ref()
-                .map(|a| a.display_name.as_str())
-                .unwrap_or("Unassigned");
 
             let mut epic_member_keys: HashSet<&IssueKey> = HashSet::new();
             epic_member_keys.insert(&epic.key);
@@ -1386,35 +1570,15 @@ pub fn render_hierarchy_panes<V: 'static>(
                     epic_member_keys.insert(s);
                 }
             }
-
-            let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-                .links
-                .iter()
-                .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
-                .map(|l| {
-                    (
-                        &l.target_key,
-                        l.target_summary.as_str(),
-                        !epic_member_keys.contains(&l.target_key),
-                    )
-                })
-                .collect();
-
-            let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-                .links
-                .iter()
-                .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
-                .map(|l| {
-                    (
-                        &l.target_key,
-                        l.target_summary.as_str(),
-                        !epic_member_keys.contains(&l.target_key),
-                    )
-                })
-                .collect();
-
-            let open_key = selected_issue.key.clone();
-            let open_sum = selected_issue.summary.clone();
+            let detail_panel = selected_issue_panel(
+                selected_issue,
+                Some(&epic_member_keys),
+                pal,
+                dark,
+                &mono,
+                on_open_in_tab.clone(),
+                cx,
+            );
 
             div()
                 .debug_selector(|| "hierarchy-graph-pane".to_owned())
@@ -1537,103 +1701,144 @@ pub fn render_hierarchy_panes<V: 'static>(
                         .child(host),
                 )
                 // Bottom detail panel (§2.5)
-                .child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .border_t_1()
-                        .border_color(pal.border)
-                        .bg(pal.bg_inspector)
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_size(px(12.0))
-                                        .text_color(pal.text_muted)
-                                        .child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_color(pal.accent)
-                                                .child(selected_issue.key.as_str().to_owned()),
-                                        )
-                                        .child(selected_issue.issue_type.name.clone())
-                                        .child("·")
-                                        .child(
-                                            div()
-                                                .text_color(sel_sc.text)
-                                                .child(selected_issue.status.name.clone()),
-                                        )
-                                        .child("·")
-                                        .child(assignee_name.to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_strong)
-                                        .child(selected_issue.summary.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap_4()
-                                        .mt_1()
-                                        .text_size(px(12.0))
-                                        .child(dep_list_column(
-                                            "Blocked by",
-                                            &blocked_by_list,
-                                            pal,
-                                            &mono,
-                                        ))
-                                        .child(dep_list_column("Blocks", &blocks_list, pal, &mono)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("hierarchy-open-tab")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(px(6.0))
-                                .bg(pal.accent)
-                                .text_color(pal.accent_on)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .child("Open in tab")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_open_in_tab(
-                                        open_key.clone(),
-                                        open_sum.clone(),
-                                        this,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+                .child(detail_panel)
                 .into_any_element()
         }
     };
 
     (tree_pane, graph_pane)
+}
+
+/// The bottom panel (§2.5) for `selected_issue`: its key, type, status, assignee, summary,
+/// what blocks it and what it blocks, and Open in tab. With `epic_members`, the epic drawn
+/// above, dependencies outside that epic are marked.
+fn selected_issue_panel<V: 'static>(
+    selected_issue: &Issue,
+    epic_members: Option<&HashSet<&IssueKey>>,
+    pal: &Palette,
+    dark: bool,
+    mono: &SharedString,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let sel_sc = status_pill_colors(selected_issue.status.category, dark);
+    let assignee_name = selected_issue
+        .assignee
+        .as_ref()
+        .map(|a| a.display_name.as_str())
+        .unwrap_or("Unassigned");
+    let outside = |key: &IssueKey| epic_members.is_some_and(|members| !members.contains(key));
+
+    let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
+        .links
+        .iter()
+        .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
+        .map(|l| {
+            (
+                &l.target_key,
+                l.target_summary.as_str(),
+                outside(&l.target_key),
+            )
+        })
+        .collect();
+
+    let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
+        .links
+        .iter()
+        .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
+        .map(|l| {
+            (
+                &l.target_key,
+                l.target_summary.as_str(),
+                outside(&l.target_key),
+            )
+        })
+        .collect();
+
+    let open_key = selected_issue.key.clone();
+    let open_sum = selected_issue.summary.clone();
+
+    div()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(pal.border)
+        .bg(pal.bg_inspector)
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_muted)
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_color(pal.accent)
+                                .child(selected_issue.key.as_str().to_owned()),
+                        )
+                        .child(selected_issue.issue_type.name.clone())
+                        .child("·")
+                        .child(
+                            div()
+                                .text_color(sel_sc.text)
+                                .child(selected_issue.status.name.clone()),
+                        )
+                        .child("·")
+                        .child(assignee_name.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_strong)
+                        .child(selected_issue.summary.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_4()
+                        .mt_1()
+                        .text_size(px(12.0))
+                        .child(dep_list_column("Blocked by", &blocked_by_list, pal, mono))
+                        .child(dep_list_column("Blocks", &blocks_list, pal, mono)),
+                ),
+        )
+        .child(
+            div()
+                .id("hierarchy-open-tab")
+                .debug_selector(|| "hierarchy-open-tab".to_owned())
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(6.0))
+                .bg(pal.accent)
+                .text_color(pal.accent_on)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .child("Open in tab")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_open_in_tab(open_key.clone(), open_sum.clone(), this, window, cx);
+                })),
+        )
+        .into_any_element()
 }
 
 /// A right-click handler that opens `key`'s node menu where the pointer is.
@@ -1648,6 +1853,46 @@ fn node_menu_listener<V: 'static>(
     })
 }
 
+/// The heading of a group of issues at the foot of the tree, such as "No epic": a chevron
+/// for whether its rows are shown, its label, and how many issues it shows.
+fn group_header(
+    id: &'static str,
+    label: &'static str,
+    count: usize,
+    open: bool,
+    pal: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .mt_2()
+        .h(px(34.0))
+        .px(px(10.0))
+        .border_t_1()
+        .border_color(pal.border)
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .text_size(px(12.5))
+        .text_color(pal.text_muted)
+        .on_click(on_click)
+        .child(stroke_icon(
+            if open {
+                StrokeIcon::ChevronDown
+            } else {
+                StrokeIcon::ChevronRight
+            },
+            12.0,
+            pal.text_caption,
+        ))
+        .child(div().flex_1().child(label))
+        .child(div().text_size(px(11.0)).child(format!("{count} issues")))
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     id: SharedString,
@@ -1655,6 +1900,7 @@ fn tree_row(
     issue: &Issue,
     selected: bool,
     expanded: Option<bool>,
+    note: Option<String>,
     pal: &Palette,
     dark: bool,
     mono: &SharedString,
@@ -1724,6 +1970,16 @@ fn tree_row(
                 .text_color(pal.text_primary)
                 .child(issue.summary.clone()),
         )
+        .when_some(note, |row, note| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child(note),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -1839,7 +2095,34 @@ mod tests {
             .collect()
     }
 
+    /// The issues other than epics under a parent that is not loaded and whose key names
+    /// another project, directly or through their loaded parent, each with that parent.
+    fn collect_other_project_issues(issues: &[Issue]) -> Vec<(&Issue, IssueKey)> {
+        let outside = |issue: &Issue| -> Option<IssueKey> {
+            let parent = issue.parent_key.as_ref()?;
+            (!issues.iter().any(|i| &i.key == parent)
+                && parent.project_key() != issue.key.project_key())
+            .then(|| parent.clone())
+        };
+        issues
+            .iter()
+            .filter(|i| !is_epic(i))
+            .filter_map(|i| {
+                let via_parent = || {
+                    let parent = i.parent_key.as_ref()?;
+                    let parent = issues.iter().find(|p| &p.key == parent)?;
+                    (!is_epic(parent)).then(|| outside(parent)).flatten()
+                };
+                outside(i).or_else(via_parent).map(|o| (i, o))
+            })
+            .collect()
+    }
+
     fn collect_no_epic_issues(issues: &[Issue]) -> Vec<&Issue> {
+        let elsewhere: HashSet<&IssueKey> = collect_other_project_issues(issues)
+            .into_iter()
+            .map(|(i, _)| &i.key)
+            .collect();
         let epic_keys: HashSet<&IssueKey> = issues
             .iter()
             .filter(|i| is_epic(i))
@@ -1854,6 +2137,7 @@ mod tests {
             .iter()
             .filter(|i| {
                 !is_epic(i)
+                    && !elsewhere.contains(&i.key)
                     && !child_keys.contains(&i.key)
                     && !i
                         .parent_key
@@ -1981,7 +2265,7 @@ mod tests {
     #[test]
     fn revealing_an_issue_without_an_epic_opens_the_no_epic_group() {
         let mut state = loaded_state();
-        let epic_before = state.selected_epic_key.clone();
+        assert_eq!(state.graph_note(), None, "the seeded epic is drawn");
 
         let outcome = state.reveal(&IssueKey::new("ARCH-20"));
 
@@ -1989,9 +2273,161 @@ mod tests {
         assert!(state.expand_no_epic);
         assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
         assert_eq!(
-            state.selected_epic_key, epic_before,
-            "the graph keeps its epic"
+            state.selected_epic_key, None,
+            "the graph no longer shows an epic the issue is not under"
         );
+        let note = state
+            .graph_note()
+            .expect("the graph says why it shows no epic");
+        assert!(
+            note.contains("ARCH-20") && note.contains("no epic"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_a_revealed_issue_without_an_epic_selected() {
+        let mut state = loaded_state();
+        state.reveal(&IssueKey::new("ARCH-20"));
+
+        let issues = state.issues().to_vec();
+        state.set_issues(issues);
+        state.seed_defaults();
+
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-20")));
+        assert_eq!(state.selected_epic_key, None);
+        assert!(state.graph_note().is_some());
+    }
+
+    /// `loaded_state`, with a story whose parent is in another project and a sub-task under
+    /// it, a story whose parent in this project was not loaded, and an epic under another
+    /// project's issue.
+    fn state_with_parents_elsewhere() -> HierarchyState {
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![
+            issue("ARCH-1", "Epic", None),
+            issue("ARCH-2", "Story", Some("ARCH-1")),
+            issue("ARCH-20", "Story", None),
+            issue("ARCH-30", "Story", Some("PLAT-5")),
+            issue("ARCH-31", "Sub-task", Some("ARCH-30")),
+            issue("ARCH-40", "Story", Some("ARCH-999")),
+            issue("ARCH-50", "Epic", Some("INIT-1")),
+        ]);
+        state.seed_defaults();
+        state
+    }
+
+    #[test]
+    fn an_issue_whose_parent_is_in_another_project_is_not_listed_as_having_no_epic() {
+        let state = state_with_parents_elsewhere();
+
+        let no_epic: Vec<IssueKey> = state
+            .no_epic_group("")
+            .map(|g| g.issues.iter().map(|i| i.key.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            no_epic,
+            keys(&["ARCH-20", "ARCH-40"]),
+            "a parent in this project that was not loaded is not known to be elsewhere"
+        );
+        let group = state
+            .other_project_group("")
+            .expect("two issues sit under PLAT-5");
+        let listed: Vec<(&str, &str)> = group
+            .issues
+            .iter()
+            .map(|(i, parent)| (i.key.as_str(), parent.as_str()))
+            .collect();
+        assert_eq!(listed, vec![("ARCH-30", "PLAT-5"), ("ARCH-31", "PLAT-5")]);
+        assert!(!group.open, "closed until opened");
+        let epics: Vec<&str> = state.epics().iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(epics, vec!["ARCH-1", "ARCH-50"], "an epic stays an epic");
+    }
+
+    #[test]
+    fn the_other_project_group_is_shown_filtered_and_stepped_through() {
+        let mut state = state_with_parents_elsewhere();
+        state.expand_all();
+        assert!(state.expand_other_project, "Expand all opens it");
+        assert_eq!(
+            state.shown_row_keys(""),
+            keys(&[
+                "ARCH-1", "ARCH-2", "ARCH-50", "ARCH-30", "ARCH-31", "ARCH-20", "ARCH-40"
+            ]),
+            "the group comes after the epics and before No epic"
+        );
+        // Its heading is a row too, so the issue rows' positions count it.
+        assert_eq!(state.tree_row_index("", &IssueKey::new("ARCH-30")), Some(4));
+
+        state.expand_other_project = false;
+        state.expand_no_epic = false;
+        assert_eq!(
+            state.shown_row_keys("arch-31"),
+            keys(&["ARCH-31"]),
+            "a filter opens the group to its matches"
+        );
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-50"));
+        state.selected_epic_key = Some(IssueKey::new("ARCH-50"));
+        state.expand_other_project = true;
+        state.step_selection("", true);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-30")));
+
+        // Left and Right on one of its rows leave the tree as it is.
+        let rows = state.shown_row_keys("");
+        state.collapse_selected();
+        assert_eq!(state.shown_row_keys(""), rows);
+        state.expand_selected();
+        assert_eq!(state.shown_row_keys(""), rows);
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-30")));
+    }
+
+    #[test]
+    fn revealing_an_issue_whose_parent_is_in_another_project_names_the_parent() {
+        let mut state = state_with_parents_elsewhere();
+
+        let outcome = state.reveal(&IssueKey::new("ARCH-30"));
+
+        assert_eq!(
+            outcome,
+            Reveal::ParentInOtherProject {
+                parent: IssueKey::new("PLAT-5"),
+                via: None,
+            }
+        );
+        assert!(state.expand_other_project);
+        assert!(!state.expand_no_epic, "No epic is not opened for it");
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-30")));
+        assert_eq!(state.selected_epic_key, None, "no unrelated epic is drawn");
+        let note = state
+            .graph_note()
+            .expect("the graph says why it shows no epic");
+        assert!(
+            note.contains("PLAT-5") && note.contains("another project"),
+            "{note}"
+        );
+        assert!(!note.contains("no epic"), "{note}");
+
+        assert_eq!(
+            state.reveal(&IssueKey::new("ARCH-31")),
+            Reveal::ParentInOtherProject {
+                parent: IssueKey::new("PLAT-5"),
+                via: Some(IssueKey::new("ARCH-30")),
+            }
+        );
+        assert_eq!(state.reveal(&IssueKey::new("ARCH-40")), Reveal::NoEpic);
+    }
+
+    #[test]
+    fn selecting_an_epic_after_a_reveal_without_one_draws_it_again() {
+        let mut state = loaded_state();
+        state.reveal(&IssueKey::new("ARCH-20"));
+
+        state.step_selection("", false);
+
+        assert_eq!(state.selected_node_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(state.selected_epic_key, Some(IssueKey::new("ARCH-10")));
+        assert_eq!(state.graph_note(), None);
     }
 
     fn keys(rows: &[&str]) -> Vec<IssueKey> {
@@ -2222,6 +2658,7 @@ mod tests {
         assert_eq!(all_rows.len(), 2_000, "every issue is a shown row");
         state.shown_row_keys("big-1");
         state.no_epic_group("big-9");
+        state.other_project_group("big-9");
         state.step_selection("", true);
         state.reveal(&IssueKey::new("BIG-94502"));
         state.expand_selected();
@@ -2239,6 +2676,11 @@ mod tests {
         issues.push(issue("BIG-7000", "Story", Some("BIG-1")));
         issues.push(issue("BIG-7001", "Epic", Some("BIG-0")));
         issues.push(issue("BIG-7002", "Story", Some("GONE-1")));
+        // A sub-task under that, a story whose parent in this project was not loaded, and an
+        // epic under another project's issue.
+        issues.push(issue("BIG-7003", "Sub-task", Some("BIG-7002")));
+        issues.push(issue("BIG-7004", "Story", Some("BIG-99999")));
+        issues.push(issue("BIG-7005", "Epic", Some("GONE-2")));
         let mut state = HierarchyState::default();
         state.set_issues(issues.clone());
 
@@ -2259,6 +2701,19 @@ mod tests {
             .map(|g| g.issues)
             .unwrap_or_default();
         assert_eq!(keys_of(no_epic), keys_of(collect_no_epic_issues(&issues)));
+        let other_project: Vec<(IssueKey, IssueKey)> = state
+            .other_project_group("")
+            .map(|g| g.issues)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(i, parent)| (i.key.clone(), parent.clone()))
+            .collect();
+        let expected: Vec<(IssueKey, IssueKey)> = collect_other_project_issues(&issues)
+            .into_iter()
+            .map(|(i, parent)| (i.key.clone(), parent))
+            .collect();
+        assert_eq!(other_project, expected);
+        assert_eq!(expected.len(), 2, "BIG-7002 and its sub-task");
     }
 
     #[test]

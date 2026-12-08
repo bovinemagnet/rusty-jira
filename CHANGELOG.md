@@ -95,6 +95,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Go › Open in Hierarchy** reveals the issue the inspector shows. It used to reveal the issue
+  list's selected row instead, which is a different issue after opening one in a tab, through
+  quick lookup, from a linked issue or a notification, or after switching tabs. The selected row
+  is revealed only when no issue is open; the row menu's **Open in Hierarchy** still reveals the
+  row that was right-clicked ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
+- Revealing an issue that has no epic in the Hierarchy no longer leaves another epic in the
+  graph pane, where it looked as though that epic were the issue's. The pane says the issue has
+  no epic, above the issue's details and **Open in tab**, until an epic is selected; a refresh
+  keeps the issue selected ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
+- The Hierarchy no longer says an issue has no epic when its parent is in another project. Such
+  issues, and the sub-tasks under them, are listed in a **Parent in another project** group, after
+  the epics and before **No epic**, each naming the parent's key. Revealing one says that its
+  parent is in another project, and the graph pane says so instead of drawing another epic. The
+  hierarchy still loads only the project's own issues, so the parent itself is not shown; a
+  parent in the same project that was not loaded is still listed under **No epic**
+  ([#124](https://github.com/bovinemagnet/rusty-jira/issues/124)).
 - Lowering the cache policy now holds for work already running. A sync, list load, notification
   check or saved edit that started under the old policy could store descriptions, custom fields
   and comments again after the purge, or anything at all under **Disabled**. Each of its writes
