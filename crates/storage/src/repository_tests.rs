@@ -3675,6 +3675,37 @@ async fn an_async_project_eviction_whose_caller_goes_after_it_commits_still_scru
     .await;
 }
 
+/// Once its write has committed, an async upsert that dropped a stale key holder scrubs even
+/// if its caller has gone without being polled again, as when a sync is dropped (#16).
+#[tokio::test]
+async fn an_async_upsert_dropping_a_stale_key_holder_scrubs_after_its_caller_goes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    // Jira has given ARCH-1 to another issue, so the cached holder is dropped.
+    let evict = {
+        let storage = storage.clone();
+        async move {
+            storage
+                .upsert_issues(
+                    t,
+                    FULL,
+                    vec![issue("2", "ARCH-1", "ARCH", "New holder", None)],
+                )
+                .await
+                .map(|()| 1)
+        }
+    };
+    assert_an_eviction_scrubs_after_its_caller_goes(
+        dir.path(),
+        storage,
+        files,
+        "SELECT COUNT(*) FROM issues WHERE issue_id = '2'",
+        evict,
+    )
+    .await;
+}
+
 /// The async reconcile and project eviction evict and scrub as the blocking ones do.
 #[tokio::test]
 async fn async_evictions_leave_no_trace_in_the_database_files() {
