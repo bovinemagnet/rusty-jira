@@ -5,7 +5,7 @@
 
 ## Context
 
-[#107](https://github.com/bovinemagnet/rusty-jira/issues/107) asks for issues to be created without leaving the workspace: from a project in the sidebar, as a child of an item in Hierarchy, and with links to other issues. `JiraGateway::create_issue` already existed, but nothing in the UI called it, and Rusty Jira had no way to learn which issue types a project offers or which fields each type requires. The issue is delivered in three pull requests. This record covers the first two: the create metadata and New issue from the project sidebar, then child issues and sub-issues from Hierarchy. Links will be recorded here when they are added.
+[#107](https://github.com/bovinemagnet/rusty-jira/issues/107) asks for issues to be created without leaving the workspace: from a project in the sidebar, as a child of an item in Hierarchy, and with links to other issues. `JiraGateway::create_issue` already existed, but nothing in the UI called it, and Rusty Jira had no way to learn which issue types a project offers or which fields each type requires. The issue was delivered in several pull requests: the create metadata and New issue from the project sidebar, child issues and sub-issues from Hierarchy, links, then the command palette entry ([ADR-014](ADR-014-command-palette.md)) and keyboard access to the sidebar's projects.
 
 Creating an issue is a write that cannot be repeated safely. A create sent twice makes two issues, so the rules for ambiguous writes in AGENTS.md and [ADR-008](ADR-008-synchronization-and-conflict-policy.md) apply.
 
@@ -79,7 +79,7 @@ The endpoints were checked against the published REST v3 OpenAPI specification:
 `creator` is a user field in Atlassian's Jira Cloud JQL fields reference. The relative `created >= -15m` form has the same caveat as in [ADR-012](ADR-012-notifications-by-polling.md): it is documented for Server and Data Center and widely used on Cloud.
 
 - The project sidebar has no keyboard focus, so `Shift+F10` and the Menu key, which open the issue row's menu, have no project to act on. Keyboard users reach New issue with `Ctrl/Cmd+N` and the File menu instead.
-- There is no command palette yet. The File menu entry stands in for the palette entry #107 asks for.
+- New issue is in the command palette ([ADR-014](ADR-014-command-palette.md)) as File › New issue…, since the palette offers what the menus offer.
 - Optional fields other than description, priority and labels are left to Jira's defaults.
 - #107 asks both for the new issue to be "selected in Hierarchy" and for the selection to be kept. A new child issue is selected, with its parent expanded; the epic shown in the graph is its own epic, which is the one it was created from.
 - Whether a site's create screen lists `parent` for every type that can take one was not checked against a live site. Nothing is refused when it is not listed, and Jira's answer about `parent`, if any, is shown in the form's general message.
