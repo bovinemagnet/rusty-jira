@@ -13,8 +13,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a project in the sidebar, or press `Ctrl/Cmd+N` (File › New issue…) for the project on screen.
   The form lists the project's issue types from Jira's create metadata and asks for the chosen
   type's required fields; missing fields and Jira's field errors are shown against the fields.
-  The new issue opens in a tab. What is typed is kept as the project's draft when the form is
-  closed, offline or if creating fails. A create Jira does not confirm is never sent again: the
+  `Ctrl/Cmd+Alt+Up`/`Down` change the type and `Ctrl/Cmd+Alt+Left`/`Right` the priority, and
+  `Ctrl/Cmd+Enter` creates the issue, which opens in a tab. What is typed is kept as the project's
+  draft when the form is closed, offline or if creating fails. A create Jira does not confirm is never sent again: the
   project is searched for it first. The demo workspace can create issues too.
 - Pushing a version tag builds release binaries for Linux x86_64, macOS on Apple silicon and
   Windows x86_64, and publishes them as a GitHub release with checksums

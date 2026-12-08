@@ -949,6 +949,8 @@ impl JiraGateway for JiraCloudClient {
     }
 
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError> {
+        // An extra field naming the project or summary would overwrite the one set below.
+        request.check_own_field_keys()?;
         let mut fields = Map::new();
         fields.insert(
             "project".into(),
@@ -3539,6 +3541,50 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .create_issue(request)
             .await
             .expect("create ok");
+        server.verify().await;
+    }
+
+    /// `fields` cannot overwrite the fields a new issue carries itself, such as its summary
+    /// or project, even when the client is called directly; nothing is sent.
+    #[tokio::test]
+    async fn create_issue_refuses_fields_that_overwrite_its_own() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut request = create_request();
+        request
+            .fields
+            .insert("project".into(), json!({ "key": "OTHER" }));
+        let result = test_client(&server.uri()).create_issue(request).await;
+        assert!(
+            matches!(&result, Err(JiraError::Validation { field_errors, .. }) if field_errors.contains_key("project")),
+            "{result:?}"
+        );
+        server.verify().await;
+    }
+
+    /// A create that times out may still have been made, so it is ambiguous, and sent once.
+    #[tokio::test]
+    async fn a_create_that_times_out_is_ambiguous_and_sent_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(201).set_delay(Duration::from_secs(2)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client_with(&server.uri(), |c| {
+            c.request_timeout = Duration::from_millis(200);
+        });
+        let result = client.create_issue(create_request()).await;
+        assert!(
+            matches!(result, Err(JiraError::AmbiguousMutation(_))),
+            "{result:?}"
+        );
         server.verify().await;
     }
 

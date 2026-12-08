@@ -7434,6 +7434,24 @@ mod tests {
         assert_eq!(svc.new_issue_draft(&arch).await.expect("read"), None);
     }
 
+    /// The draft is kept before anything else is asked of Jira, so it survives a failure to
+    /// read the type's fields, or a check the request fails.
+    #[tokio::test]
+    async fn a_new_issue_is_kept_as_a_draft_before_its_fields_are_read() {
+        let (svc, _, _) = demo_service().await;
+        let request = new_issue("ARCH", "nope", "Unknown type");
+        let result = svc
+            .create_issue(session(&svc).await, &site_id(&svc).await, request.clone())
+            .await;
+        assert!(matches!(result, Err(JiraError::NotFound(_))), "{result:?}");
+        assert_eq!(
+            svc.new_issue_draft(&ProjectKey::new("ARCH"))
+                .await
+                .expect("draft"),
+            Some(request)
+        );
+    }
+
     /// Answers `POST /issue` with a gateway timeout, which leaves it unknown whether Jira
     /// created the issue, and `search` with `found` for the reconciling search, which asks for
     /// the user's recent issues in the project.
@@ -7518,6 +7536,36 @@ mod tests {
                 .await
                 .expect("draft"),
             Some(request)
+        );
+        server.verify().await;
+    }
+
+    /// An issue with the same summary and type that the user created before this one was sent
+    /// is not taken for it: the outcome stays unknown.
+    #[tokio::test]
+    async fn an_ambiguous_create_does_not_take_an_older_identical_issue_for_it() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let mut older = reconciled_issue_json("Created once", "10");
+        older["fields"]["created"] = json!(
+            (Utc::now() - chrono::Duration::hours(1))
+                .format("%Y-%m-%dT%H:%M:%S%.3f%z")
+                .to_string()
+        );
+        mount_ambiguous_create(&server, older).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_create_fields(&server).await;
+
+        let result = svc
+            .create_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                new_issue("ARCH", "10", "Created once"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(JiraError::AmbiguousMutation(_))),
+            "{result:?}"
         );
         server.verify().await;
     }

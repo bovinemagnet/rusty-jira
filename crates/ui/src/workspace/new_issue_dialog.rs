@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::new_issue::{
-    FormValues, NewIssuePlan, blocked_message, new_issue_menu_item, new_issue_request,
-    place_field_errors, plan_new_issue, top_level_types, values_from_draft,
+    FormValues, NewIssuePlan, blocked_message, cycle, new_issue_menu_item, new_issue_request,
+    overlay_draft, place_field_errors, plan_new_issue, top_level_types, values_from_draft,
 };
 
 /// The New issue form, open for one project.
@@ -35,8 +35,15 @@ pub(super) struct NewIssueForm {
     /// An error not tied to a field shown.
     pub(super) error: Option<String>,
     pub(super) submitting: bool,
+    /// Whether the project's draft has been read. Until it has, closing the form leaves the
+    /// stored draft alone.
+    pub(super) draft_loaded: bool,
     /// Whether the project's draft was found and shown when the form opened.
     pub(super) draft_restored: bool,
+    /// The draft shown, kept whole until its type's fields load.
+    pub(super) restored: Option<CreateIssueRequest>,
+    /// Whether the user has chosen a type, which a draft arriving later then leaves alone.
+    pub(super) type_chosen: bool,
     /// A restored draft's extra field values, applied once its type's fields have loaded.
     pub(super) pending_extra: BTreeMap<String, String>,
 }
@@ -84,6 +91,15 @@ impl NewIssueForm {
             request.issue_type_id = None;
         }
         request
+    }
+
+    /// The draft to keep for what has been entered. Until the type's fields load, the restored
+    /// draft's type, priority and extra fields are kept, as the form cannot yet show them.
+    fn draft_request(&self, cx: &App) -> CreateIssueRequest {
+        match (&self.plan, &self.restored) {
+            (Some(Ok(_)), _) | (_, None) => self.request(cx),
+            (_, Some(restored)) => overlay_draft(restored, &self.values(cx)),
+        }
     }
 }
 
@@ -165,6 +181,75 @@ impl WorkspaceView {
         }
     }
 
+    pub(super) fn on_next_new_issue_type(
+        &mut self,
+        _: &NextNewIssueType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_type(true, window, cx);
+    }
+
+    pub(super) fn on_prev_new_issue_type(
+        &mut self,
+        _: &PrevNewIssueType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_type(false, window, cx);
+    }
+
+    pub(super) fn on_next_new_issue_priority(
+        &mut self,
+        _: &NextNewIssuePriority,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_priority(true, cx);
+    }
+
+    pub(super) fn on_prev_new_issue_priority(
+        &mut self,
+        _: &PrevNewIssuePriority,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_new_issue_priority(false, cx);
+    }
+
+    /// Chooses the next issue type offered, or the previous one, from the keyboard.
+    fn step_new_issue_type(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.new_issue.as_mut().filter(|f| !f.submitting) else {
+            return;
+        };
+        let Some(Ok(types)) = &form.types else {
+            return;
+        };
+        let ids: Vec<String> = types.iter().map(|t| t.id.clone()).collect();
+        let Some(next) = cycle(&ids, form.type_id.as_deref(), forward).cloned() else {
+            return;
+        };
+        form.type_chosen = true;
+        self.choose_new_issue_type(next, window, cx);
+    }
+
+    /// Chooses the next priority the type allows, or the previous one, from the keyboard.
+    fn step_new_issue_priority(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(form) = self.new_issue.as_mut().filter(|f| !f.submitting) else {
+            return;
+        };
+        let Some(Ok(NewIssuePlan {
+            priority: Some((allowed, _)),
+            ..
+        })) = &form.plan
+        else {
+            return;
+        };
+        form.priority = cycle(allowed, form.priority.as_deref(), forward).cloned();
+        form.field_errors.remove("priority");
+        cx.notify();
+    }
+
     pub(super) fn on_submit_new_issue(
         &mut self,
         _: &SubmitNewIssue,
@@ -217,46 +302,117 @@ impl WorkspaceView {
             field_errors: BTreeMap::new(),
             error: None,
             submitting: false,
+            draft_loaded: false,
             draft_restored: false,
+            restored: None,
+            type_chosen: false,
             pending_extra: BTreeMap::new(),
         });
         self.overlay = ActiveOverlay::NewIssue;
         cx.notify();
 
+        // The draft is read from this device, so it shows without waiting for Jira. A draft
+        // still being saved, as when the form was closed a moment ago, is read back.
         let svc = self.service.clone();
-        // A draft still being saved, as when the form was closed a moment ago, is read back.
         let saving = self.new_issue_draft_save.take();
-        let handle = self.run_tokio(async move {
+        let pk = project.clone();
+        let draft = self.run_tokio(async move {
             if let Some(saving) = saving {
                 let _ = saving.await;
             }
-            tokio::join!(
-                svc.create_issue_types(&project),
-                svc.can_create_issues(&project),
-                svc.new_issue_draft(&project),
-            )
+            svc.new_issue_draft(&pk).await
         });
         cx.spawn_in(window, async move |this, cx| {
-            let joined = handle.await;
+            let joined = draft.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.new_issue_generation != generation {
                     return;
                 }
-                let Some((types, allowed, draft)) = this.task_output(joined) else {
+                if let Some(draft) = this.task_output(joined) {
+                    this.apply_new_issue_draft(draft, window, cx);
+                }
+            });
+        })
+        .detach();
+
+        let svc = self.service.clone();
+        let metadata = self.run_tokio(async move {
+            tokio::join!(
+                svc.create_issue_types(&project),
+                svc.can_create_issues(&project),
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = metadata.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.new_issue_generation != generation {
+                    return;
+                }
+                let Some((types, allowed)) = this.task_output(joined) else {
                     return;
                 };
-                this.apply_new_issue_start(types, allowed, draft, window, cx);
+                this.apply_new_issue_metadata(types, allowed, window, cx);
             });
         })
         .detach();
     }
 
-    /// Shows what opening the form found: the types offered, the permission, and the draft.
-    fn apply_new_issue_start(
+    /// Shows the project's draft, if one was kept, filling only the fields still empty, so
+    /// nothing typed meanwhile is lost. Its type is chosen unless the user has chosen one.
+    pub(super) fn apply_new_issue_draft(
+        &mut self,
+        draft: Result<Option<CreateIssueRequest>, JiraError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.new_issue.as_mut() else {
+            return;
+        };
+        form.draft_loaded = true;
+        let draft = match draft {
+            Ok(Some(draft)) => draft,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the new issue draft");
+                return;
+            }
+        };
+        let values = values_from_draft(&draft);
+        let fill =
+            |input: &Entity<InputState>, value: String, window: &mut Window, cx: &mut App| {
+                if input.read(cx).value().trim().is_empty() {
+                    input.update(cx, |s, cx| s.set_value(value, window, cx));
+                }
+            };
+        fill(&form.summary_input, values.summary, window, cx);
+        fill(&form.labels_input, values.labels, window, cx);
+        if form.description_input.read(cx).value().trim().is_empty() {
+            form.description_input
+                .update(cx, |s, cx| s.set_value(values.description, window, cx));
+        }
+        if form.priority.is_none() {
+            form.priority = values.priority;
+        }
+        form.pending_extra = values.extra;
+        form.draft_restored = true;
+        let offered = draft.issue_type_id.clone().filter(
+            |id| matches!(&form.types, Some(Ok(types)) if types.iter().any(|t| &t.id == id)),
+        );
+        form.restored = Some(draft);
+        match offered {
+            Some(id) if !form.type_chosen && form.type_id.as_ref() != Some(&id) => {
+                self.choose_new_issue_type(id, window, cx);
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    /// Shows the types offered and whether the user may create issues, and chooses a type:
+    /// the draft's, else the first standard type, else the first.
+    fn apply_new_issue_metadata(
         &mut self,
         types: Result<Vec<CreateIssueType>, JiraError>,
         allowed: Result<bool, JiraError>,
-        draft: Result<Option<CreateIssueRequest>, JiraError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -269,20 +425,7 @@ impl WorkspaceView {
         let types = types
             .map(|t| top_level_types(&t))
             .map_err(|e| e.actionable_message());
-        let mut preferred = None;
-        if let Ok(Some(draft)) = draft {
-            let values = values_from_draft(&draft);
-            form.summary_input
-                .update(cx, |s, cx| s.set_value(values.summary, window, cx));
-            form.description_input
-                .update(cx, |s, cx| s.set_value(values.description, window, cx));
-            form.labels_input
-                .update(cx, |s, cx| s.set_value(values.labels, window, cx));
-            form.priority = values.priority;
-            form.pending_extra = values.extra;
-            form.draft_restored = true;
-            preferred = draft.issue_type_id;
-        }
+        let preferred = form.restored.as_ref().and_then(|d| d.issue_type_id.clone());
         let chosen = types.as_ref().ok().and_then(|types| {
             types
                 .iter()
@@ -510,14 +653,16 @@ impl WorkspaceView {
             return;
         };
         self.new_issue_generation.bump();
-        if form.submitting {
+        // While submitting, the service holds the draft; before the draft has been read,
+        // anything kept now could replace it.
+        if form.submitting || !form.draft_loaded {
             return;
         }
         let values = form.values(cx);
         let empty = values.summary.trim().is_empty()
             && values.description.trim().is_empty()
             && values.labels.trim().is_empty();
-        let request = form.request(cx);
+        let request = form.draft_request(cx);
         let svc = self.service.clone();
         let (session, site_id) = (form.session, form.site_id);
         let saving = self.run_tokio(async move {
@@ -636,6 +781,9 @@ impl WorkspaceView {
                                 form.type_id.as_ref() == Some(&issue_type.id),
                                 pal,
                                 cx.listener(move |this, _, window, cx| {
+                                    if let Some(form) = this.new_issue.as_mut() {
+                                        form.type_chosen = true;
+                                    }
                                     this.choose_new_issue_type(id.clone(), window, cx);
                                 }),
                             )),
@@ -873,6 +1021,20 @@ impl WorkspaceView {
                             .child(kbd_cap("Esc", pal, &mono)),
                     )
                     .child(body)
+                    .child(
+                        div()
+                            .debug_selector(|| "new-issue-keys".to_owned())
+                            .text_size(px(11.0))
+                            .text_color(pal.text_muted)
+                            .child(format!(
+                                "{} / {} issue type · {} / {} priority · {} create",
+                                shortcut_label("secondary-alt-up"),
+                                shortcut_label("secondary-alt-down"),
+                                shortcut_label("secondary-alt-left"),
+                                shortcut_label("secondary-alt-right"),
+                                shortcut_label("secondary-enter"),
+                            )),
+                    )
                     .child(footer),
             )
             .into_any_element()

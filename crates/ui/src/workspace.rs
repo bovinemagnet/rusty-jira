@@ -10643,6 +10643,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_row_menu))
             .on_action(cx.listener(Self::on_new_issue))
             .on_action(cx.listener(Self::on_submit_new_issue))
+            .on_action(cx.listener(Self::on_next_new_issue_type))
+            .on_action(cx.listener(Self::on_prev_new_issue_type))
+            .on_action(cx.listener(Self::on_next_new_issue_priority))
+            .on_action(cx.listener(Self::on_prev_new_issue_priority))
             .on_action(cx.listener(Self::on_open_help))
             .on_action(cx.listener(Self::on_connect_to_jira))
             .on_action(cx.listener(Self::on_verify_connection))
@@ -13259,6 +13263,48 @@ mod tests {
         assert!(demo.read(|view| view.new_issue.is_none()));
     }
 
+    /// The type and priority can be chosen from the keyboard while typing the summary, so an
+    /// issue can be created without the mouse.
+    #[gpui::test]
+    fn the_type_and_priority_can_be_chosen_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        let type_id = |demo: &mut DemoWorkspace| {
+            demo.read(|view| view.new_issue.as_ref().and_then(|f| f.type_id.clone()))
+        };
+        assert_eq!(type_id(&mut demo).as_deref(), Some("story"));
+        demo.press("secondary-alt-down secondary-alt-down");
+        assert_eq!(type_id(&mut demo).as_deref(), Some("bug"));
+        demo.press("secondary-alt-up");
+        assert_eq!(type_id(&mut demo).as_deref(), Some("task"));
+        demo.press("secondary-alt-down");
+        wait_for_new_issue_form(&mut demo);
+
+        let priority = |demo: &mut DemoWorkspace| {
+            demo.read(|view| view.new_issue.as_ref().and_then(|f| f.priority.clone()))
+        };
+        demo.press("secondary-alt-right");
+        assert_eq!(priority(&mut demo).as_deref(), Some("Highest"));
+        demo.press("secondary-alt-right");
+        assert_eq!(priority(&mut demo).as_deref(), Some("High"));
+        demo.press("secondary-alt-left secondary-alt-left");
+        assert_eq!(
+            priority(&mut demo).as_deref(),
+            Some("Lowest"),
+            "it wraps round"
+        );
+
+        type_new_issue_summary(&mut demo, "Made from the keyboard");
+        demo.press("secondary-enter");
+        demo.run_until("the new issue to open", |view| {
+            view.open_tabs
+                .iter()
+                .any(|t| t.summary == "Made from the keyboard")
+        });
+    }
+
     /// Escape closes the form and keeps what was typed as the project's draft, which the
     /// form shows when it is opened again.
     #[gpui::test]
@@ -13277,6 +13323,130 @@ mod tests {
             view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
         });
         assert_eq!(new_issue_summary_text(&mut demo), "Half typed");
+    }
+
+    /// A stored draft for the open form's site and session, as the form would have kept it.
+    fn store_new_issue_draft(demo: &mut DemoWorkspace, request: &CreateIssueRequest) {
+        let (service, session, site) = demo.read(|view| {
+            let c = view.connection.as_ref().expect("connected");
+            (view.service.clone(), c.session, c.site.site_id.clone())
+        });
+        demo.runtime
+            .block_on(service.save_new_issue_draft(session, &site, request))
+            .expect("draft stored");
+    }
+
+    /// The project's stored draft, once the form's last save has finished.
+    fn stored_new_issue_draft(
+        demo: &mut DemoWorkspace,
+        project: &str,
+    ) -> Option<CreateIssueRequest> {
+        demo.run_until("the draft save to finish", |view| {
+            view.new_issue_draft_save
+                .as_ref()
+                .is_none_or(|h| h.is_finished())
+        });
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.new_issue_draft(&ProjectKey::new(project)))
+            .expect("draft read")
+    }
+
+    fn bug_draft(project: &str) -> CreateIssueRequest {
+        CreateIssueRequest {
+            project_key: ProjectKey::new(project),
+            issue_type_name: "Bug".into(),
+            issue_type_id: Some("bug".into()),
+            summary: "Stored summary".into(),
+            description_adf: None,
+            priority_name: Some("High".into()),
+            labels: vec!["auth".into()],
+            fields: BTreeMap::new(),
+        }
+    }
+
+    /// The draft shows at once, without waiting for Jira, and closing the form while Jira
+    /// has not answered keeps it.
+    #[gpui::test]
+    fn the_draft_shows_while_jira_is_still_answering(cx: &mut TestAppContext) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (mut demo, jira) = restart_with_saved_site(
+            cx,
+            Some(live_myself()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let jira = jira.expect("the saved site's Jira");
+        wait_for_live_site(&mut demo);
+        demo.runtime.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/issue/createmeta/ARCH/issuetypes"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "issueTypes": [], "total": 0 }))
+                        .set_delay(Duration::from_secs(3)),
+                )
+                .mount(&jira.server)
+                .await;
+        });
+        let mut stored = bug_draft("ARCH");
+        stored.issue_type_id = Some("10004".into());
+        store_new_issue_draft(&mut demo, &stored);
+
+        demo.press("secondary-n");
+        demo.run_until("the draft to show", |view| {
+            view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
+        });
+        assert!(
+            demo.read(|view| view.new_issue.as_ref().is_some_and(|f| f.types.is_none())),
+            "the draft did not wait for Jira's issue types"
+        );
+        assert_eq!(new_issue_summary_text(&mut demo), "Stored summary");
+        demo.press("escape");
+        assert_eq!(stored_new_issue_draft(&mut demo, "ARCH"), Some(stored));
+    }
+
+    /// Text typed before the draft arrives is kept; the draft fills only what is empty.
+    #[gpui::test]
+    fn a_late_draft_does_not_overwrite_what_was_typed(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.press("secondary-n");
+        wait_for_new_issue_form(&mut demo);
+        type_new_issue_summary(&mut demo, "Typed now");
+        demo.update_in(|view, window, cx| {
+            view.apply_new_issue_draft(Ok(Some(bug_draft("ARCH"))), window, cx);
+        });
+        assert_eq!(new_issue_summary_text(&mut demo), "Typed now");
+        let labels = input_text(&mut demo, |view| {
+            view.new_issue.as_ref().expect("form").labels_input.clone()
+        });
+        assert_eq!(labels, "auth", "an empty field takes the draft's value");
+    }
+
+    /// Offline, the type's fields never load; closing the form keeps the draft's type,
+    /// priority and labels all the same.
+    #[gpui::test]
+    fn an_offline_draft_keeps_its_type_priority_and_labels(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let stored = bug_draft("ARCH");
+        store_new_issue_draft(&mut demo, &stored);
+        go_offline(&mut demo);
+        demo.update(|view| {
+            if let Some(c) = view.connection.as_mut() {
+                c.offline = true;
+            }
+        });
+        demo.update_in(|view, window, cx| {
+            view.open_new_issue(ProjectKey::new("ARCH"), window, cx);
+        });
+        demo.run_until("the draft to show", |view| {
+            view.new_issue.as_ref().is_some_and(|f| f.draft_restored)
+        });
+        demo.press("escape");
+        assert_eq!(stored_new_issue_draft(&mut demo, "ARCH"), Some(stored));
     }
 
     /// Offline, the form says why nothing can be created and offers no Create button.

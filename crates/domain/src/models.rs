@@ -504,10 +504,9 @@ impl CreateIssueRequest {
     /// only fields the screen lists (and none the request carries itself), and every field it
     /// requires must be filled in. Each problem is reported against its field.
     pub fn check_fields(&self, screen: &[FieldMeta]) -> Result<(), crate::JiraError> {
-        let mut field_errors = BTreeMap::new();
+        let mut field_errors = self.own_field_errors();
         for key in self.fields.keys() {
-            let listed = screen.iter().any(|f| &f.key == key);
-            if !listed || Self::OWN_FIELDS.contains(&key.as_str()) {
+            if !screen.iter().any(|f| &f.key == key) {
                 field_errors.insert(
                     key.clone(),
                     "Not a field this issue type can be created with".to_owned(),
@@ -535,6 +534,35 @@ impl CreateIssueRequest {
                 field_errors,
             })
         }
+    }
+}
+
+impl CreateIssueRequest {
+    /// Refuses `fields` that would overwrite a field the request carries itself, such as its
+    /// project or summary, which would skip the checks those fields have.
+    pub fn check_own_field_keys(&self) -> Result<(), crate::JiraError> {
+        let field_errors = self.own_field_errors();
+        if field_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::JiraError::Validation {
+                message: "The new issue sets one of its own fields as an extra field".into(),
+                field_errors,
+            })
+        }
+    }
+
+    fn own_field_errors(&self) -> BTreeMap<String, String> {
+        self.fields
+            .keys()
+            .filter(|key| Self::OWN_FIELDS.contains(&key.as_str()))
+            .map(|key| {
+                (
+                    key.clone(),
+                    "Set by the new issue itself, not as an extra field".to_owned(),
+                )
+            })
+            .collect()
     }
 }
 

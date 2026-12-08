@@ -128,7 +128,7 @@ const MENUS: &[(&str, &[Entry])] = &[
 ];
 
 /// Actions no menu offers, with why: the arrow keys and Esc act on whatever has focus, the
-/// row menu belongs to a row, and the New issue form's submit belongs to the form.
+/// row menu belongs to a row, and the New issue form's keys belong to the form.
 #[cfg(test)]
 const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::SelectNextIssue",
@@ -144,6 +144,10 @@ const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::OpenSelectedNotification",
     "rusty_jira::ToggleNotificationRead",
     "rusty_jira::SubmitNewIssue",
+    "rusty_jira::NextNewIssueType",
+    "rusty_jira::PrevNewIssueType",
+    "rusty_jira::NextNewIssuePriority",
+    "rusty_jira::PrevNewIssuePriority",
 ];
 
 /// An item of a menu as shown.

@@ -3,10 +3,15 @@
 //! does not say whether it created the issue.
 
 use super::*;
+use chrono::DateTime;
 use rusty_jira_search::escape_jql_string;
 
 /// How far back, in minutes, the search for an issue Jira may have created looks.
 const RECONCILE_WINDOW_MINUTES: u32 = 15;
+
+/// How much earlier than it was sent, by this device's clock, an issue found by that search
+/// may have been created and still be taken for it, allowing for the clocks differing.
+const RECONCILE_CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(2);
 
 impl WorkspaceService {
     /// The issue types `project`'s issues can be created with.
@@ -55,13 +60,15 @@ impl WorkspaceService {
         let project = request.project_key.clone();
         let (tenant, policy, offline, gateway) =
             self.create_session(session, site_id, &project).await?;
+        // Kept until Jira confirms the issue, so no failure loses what was typed.
+        let draft = new_issue_draft(&request)?;
         if offline {
-            self.storage
-                .save_draft(&tenant, policy, &new_issue_draft(&request)?)?;
+            self.storage.save_draft(&tenant, policy, &draft)?;
             return Err(JiraError::Offline {
                 operation: format!("create an issue in {project} (draft saved locally)"),
             });
         }
+        let _ = self.storage.save_draft(&tenant, policy, &draft);
         let screen = match &request.issue_type_id {
             Some(id) => gateway.create_fields(&project, id).await?,
             // Without a type there is no screen, so no further field can be checked.
@@ -69,14 +76,12 @@ impl WorkspaceService {
         };
         request.check_fields(&screen)?;
 
-        // Kept until Jira confirms the issue, so a failure loses nothing typed.
-        let draft = new_issue_draft(&request)?;
-        let _ = self.storage.save_draft(&tenant, policy, &draft);
+        let sent_at = Utc::now();
         let created = match gateway.create_issue(request.clone()).await {
             Ok(created) => created,
             Err(JiraError::AmbiguousMutation(_)) => {
                 warn!(project = %project, "Jira did not confirm a new issue; searching for it");
-                created_recently(gateway.as_ref(), &request)
+                created_recently(gateway.as_ref(), &request, sent_at)
                     .await
                     .ok_or_else(|| {
                         JiraError::AmbiguousMutation(format!(
@@ -183,11 +188,13 @@ fn new_issue_draft(request: &CreateIssueRequest) -> Result<Draft, JiraError> {
 }
 
 /// The issue `request` created, if a search for the user's issues created in its project in
-/// the last few minutes finds one with the same summary and type. Search lags behind creation,
-/// so finding none says nothing either way.
+/// the last few minutes finds one with the same summary and type, created no earlier than it
+/// was sent at `sent_at` (less [`RECONCILE_CLOCK_SKEW`]). Search lags behind creation, so
+/// finding none says nothing either way.
 async fn created_recently(
     gateway: &dyn JiraGateway,
     request: &CreateIssueRequest,
+    sent_at: DateTime<Utc>,
 ) -> Option<Issue> {
     let jql = format!(
         "project = \"{}\" AND creator = currentUser() AND created >= -{RECONCILE_WINDOW_MINUTES}m ORDER BY created DESC",
@@ -209,6 +216,8 @@ async fn created_recently(
                 .name
                 .eq_ignore_ascii_case(&request.issue_type_name),
         };
-        issue.summary == request.summary && same_type
+        issue.summary == request.summary
+            && same_type
+            && issue.created_at >= sent_at - RECONCILE_CLOCK_SKEW
     })
 }

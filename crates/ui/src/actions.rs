@@ -57,6 +57,10 @@ actions!(
         MarkAllNotificationsRead,
         NewIssue,
         SubmitNewIssue,
+        NextNewIssueType,
+        PrevNewIssueType,
+        NextNewIssuePriority,
+        PrevNewIssuePriority,
     ]
 );
 
@@ -275,6 +279,30 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(SubmitNewIssue),
             "NewIssue",
             "Create the new issue",
+        ),
+        binding(
+            "secondary-alt-down",
+            Box::new(NextNewIssueType),
+            "NewIssue",
+            "New issue: next issue type",
+        ),
+        binding(
+            "secondary-alt-up",
+            Box::new(PrevNewIssueType),
+            "NewIssue",
+            "New issue: previous issue type",
+        ),
+        binding(
+            "secondary-alt-right",
+            Box::new(NextNewIssuePriority),
+            "NewIssue",
+            "New issue: next priority",
+        ),
+        binding(
+            "secondary-alt-left",
+            Box::new(PrevNewIssuePriority),
+            "NewIssue",
+            "New issue: previous priority",
         ),
         binding(
             "down",
@@ -625,16 +653,24 @@ mod tests {
         );
     }
 
-    /// New issue opens from anywhere in the workspace, and the form submits with the same
-    /// keys as a comment, but only while the form has focus (#107).
+    /// New issue opens from anywhere in the workspace. The form submits with the same keys as
+    /// a comment, and its type and priority change from the keyboard, but only while the form
+    /// has focus (#107).
     #[test]
     fn new_issue_keys_are_bound() {
         let bound: Vec<(&str, &str)> = default_bindings()
             .iter()
             .filter(|b| {
-                [&NewIssue as &dyn Action, &SubmitNewIssue]
-                    .iter()
-                    .any(|action| b.action.partial_eq(*action))
+                [
+                    &NewIssue as &dyn Action,
+                    &SubmitNewIssue,
+                    &NextNewIssueType,
+                    &PrevNewIssueType,
+                    &NextNewIssuePriority,
+                    &PrevNewIssuePriority,
+                ]
+                .iter()
+                .any(|action| b.action.partial_eq(*action))
             })
             .map(|b| (b.keys, b.context))
             .collect();
@@ -642,7 +678,11 @@ mod tests {
             bound,
             vec![
                 ("secondary-n", "Workspace"),
-                ("secondary-enter", "NewIssue")
+                ("secondary-enter", "NewIssue"),
+                ("secondary-alt-down", "NewIssue"),
+                ("secondary-alt-up", "NewIssue"),
+                ("secondary-alt-right", "NewIssue"),
+                ("secondary-alt-left", "NewIssue"),
             ]
         );
     }

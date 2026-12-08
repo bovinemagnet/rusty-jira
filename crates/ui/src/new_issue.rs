@@ -163,6 +163,40 @@ pub fn values_from_draft(request: &CreateIssueRequest) -> FormValues {
     }
 }
 
+/// The item after `current` in `items`, or before it when `forward` is false, wrapping round;
+/// with nothing current, the first or the last.
+pub fn cycle<'a>(items: &'a [String], current: Option<&str>, forward: bool) -> Option<&'a String> {
+    let len = items.len();
+    if len == 0 {
+        return None;
+    }
+    let next = match items.iter().position(|i| Some(i.as_str()) == current) {
+        Some(at) if forward => (at + 1) % len,
+        Some(at) => (at + len - 1) % len,
+        None if forward => 0,
+        None => len - 1,
+    };
+    items.get(next)
+}
+
+/// The draft to keep for a form whose type's fields have not loaded: the draft it restored,
+/// `restored`, with the summary, description and labels in `values` laid over it, and the
+/// priority if one was chosen. The type and extra fields stay as they were.
+pub fn overlay_draft(restored: &CreateIssueRequest, values: &FormValues) -> CreateIssueRequest {
+    let description = values.description.trim();
+    CreateIssueRequest {
+        summary: values.summary.trim().to_owned(),
+        description_adf: (!description.is_empty())
+            .then(|| AdfDocument::from_plain_text(description).into_value()),
+        priority_name: values
+            .priority
+            .clone()
+            .or_else(|| restored.priority_name.clone()),
+        labels: parse_labels(&values.labels),
+        ..restored.clone()
+    }
+}
+
 /// Labels typed as a comma-separated list. Jira labels hold no spaces, so a space also
 /// separates them.
 fn parse_labels(text: &str) -> Vec<String> {
@@ -381,6 +415,36 @@ mod tests {
             new_issue_menu_item(false, Some(false)),
             ("New issue… (no permission here)", false)
         );
+    }
+
+    /// A draft closed before its type's fields loaded keeps what it had, with the text typed
+    /// since laid over it.
+    #[test]
+    fn a_draft_closed_before_its_fields_load_keeps_what_it_had() {
+        let restored = CreateIssueRequest {
+            project_key: ProjectKey::new("ARCH"),
+            issue_type_name: "Bug".into(),
+            issue_type_id: Some("bug".into()),
+            summary: "Old".into(),
+            description_adf: None,
+            priority_name: Some("High".into()),
+            labels: vec!["auth".into()],
+            fields: BTreeMap::from([("customfield_10020".into(), json!({ "id": "7" }))]),
+        };
+        let values = FormValues {
+            summary: "New summary".into(),
+            description: "Steps".into(),
+            priority: None,
+            labels: "auth, web".into(),
+            extra: BTreeMap::new(),
+        };
+        let kept = overlay_draft(&restored, &values);
+        assert_eq!(kept.summary, "New summary");
+        assert_eq!(kept.labels, ["auth", "web"]);
+        assert_eq!(kept.priority_name.as_deref(), Some("High"));
+        assert_eq!(kept.issue_type_id.as_deref(), Some("bug"));
+        assert_eq!(kept.fields, restored.fields);
+        assert!(kept.description_adf.is_some());
     }
 
     /// Jira's errors for fields the form shows go against those fields; the rest go in the

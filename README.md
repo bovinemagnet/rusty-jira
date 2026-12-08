@@ -96,7 +96,7 @@ git push origin vX.Y.Z
 |---|---|
 | `Ctrl/Cmd+K` | Global quick lookup |
 | `Ctrl/Cmd+Shift+F` | Content search (SQLite FTS5 & Live JQL) |
-| `Ctrl/Cmd+N` | New issue in the project on screen (also File › New issue…, or right-click a project in the sidebar); `Ctrl/Cmd+Enter` creates it |
+| `Ctrl/Cmd+N` | New issue in the project on screen (also File › New issue…, or right-click a project in the sidebar). In the form, `Ctrl/Cmd+Alt+Up` / `Down` change the type, `Ctrl/Cmd+Alt+Left` / `Right` the priority, and `Ctrl/Cmd+Enter` creates it |
 | `Ctrl/Cmd+Shift+N` | Notifications; in the panel, `Up` / `Down` move, `Enter` opens the issue and `R` marks it read or unread |
 | `Ctrl/Cmd+F` | Filter loaded ticket list |
 | `Up` / `Down` / `Enter` | Navigate & open focused issue |
