@@ -1912,6 +1912,43 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     // Offset pagination for projects and comments
     // ---------------------------------------------------------------------
 
+    /// Jira's `favourite` is the user's star in Jira, kept apart from the app's own favourite,
+    /// which a listing never sets (#3).
+    #[tokio::test]
+    async fn a_project_starred_in_jira_is_marked_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [
+                    { "id": "1", "key": "ARCH", "name": "Architecture", "favourite": true },
+                    { "id": "2", "key": "OPS", "name": "Operations", "favourite": null },
+                    { "id": "3", "key": "INT", "name": "Integration" }
+                ],
+                "isLast": true
+            })))
+            .mount(&server)
+            .await;
+
+        let page = test_client(&server.uri())
+            .projects(PageRequest::default())
+            .await
+            .expect("projects ok");
+        let marks: Vec<_> = page
+            .projects
+            .iter()
+            .map(|p| (p.key.as_str(), p.starred_in_jira, p.is_favourite))
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                ("ARCH", true, false),
+                ("OPS", false, false),
+                ("INT", false, false)
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn projects_paginate_with_offsets_and_optional_query() {
         let server = MockServer::start().await;

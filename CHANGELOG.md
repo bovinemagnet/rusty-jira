@@ -9,6 +9,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Favourite projects** ([#3](https://github.com/bovinemagnet/rusty-jira/issues/3)): right-click
+  a project in the sidebar, or press `Shift+F10` on it, to add it to or remove it from the
+  favourites, which are listed under a new **Favourites** section above **Projects** and marked
+  with ★. They are kept on this device for each site and account. Projects starred in Jira are
+  listed there too, marked **Jira**: Jira's REST API can read a star but not change one, so the
+  menu says to change it in Jira. Under the `Disabled` cache policy, where no project is stored,
+  the app says a favourite cannot be kept rather than showing one that is not saved.
 - **The last view reopens on start** ([#6](https://github.com/bovinemagnet/rusty-jira/issues/6)):
   a project's issue list with the same preset (All issues, In progress or Open bugs), its
   Releases or Hierarchy, My Work, or a saved view, with that project expanded in the sidebar.
@@ -110,6 +117,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The sidebar lists projects by name, as favourites now have a section of their own; with no
+  last view to reopen, start-up still opens the first favourite. `Ctrl/Cmd+R` now also reads
+  the project list again, for Jira's stars, names and new projects, without removing any;
+  only a full resync, and start-up, remove projects Jira no longer lists. Jira's star is no
+  longer copied into the app's own favourite when a project is first listed
+  ([#3](https://github.com/bovinemagnet/rusty-jira/issues/3)).
 - Quick lookup and content search wait for typing to pause (250 ms, as the assignee picker
   already did) before searching, so typing a word sends one search rather than one a letter. In
   live JQL mode that was a Jira request per keystroke. Enter, and changing a filter, search at

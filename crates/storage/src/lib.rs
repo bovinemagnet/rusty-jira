@@ -764,12 +764,12 @@ impl SqliteStorage {
         tenant: TenantKey,
         project_key: ProjectKey,
         favourite: bool,
-    ) -> Result<(), JiraError> {
+    ) -> Result<bool, JiraError> {
         self.write(move |tx| write_project_favourite(tx, &tenant, &project_key, favourite))
             .await
     }
 
-    /// The tenant's cached projects, favourites first, then by name.
+    /// The tenant's cached projects, by name.
     pub async fn list_projects(&self, tenant: TenantKey) -> Result<Vec<Project>, JiraError> {
         self.read(move |conn| read_projects(conn, &tenant)).await
     }
@@ -1604,14 +1604,15 @@ fn write_projects(
     for p in projects {
         conn.execute(
             "INSERT INTO projects
-             (account_id, site_id, project_id, project_key, name, project_type_key, style, avatar_url, is_favourite, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             (account_id, site_id, project_id, project_key, name, project_type_key, style, avatar_url, is_favourite, starred_in_jira, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(account_id, site_id, project_id) DO UPDATE SET
                project_key = excluded.project_key,
                name = excluded.name,
                project_type_key = excluded.project_type_key,
                style = excluded.style,
                avatar_url = excluded.avatar_url,
+               starred_in_jira = excluded.starred_in_jira,
                updated_at = excluded.updated_at",
             params![
                 tenant.account_id.as_str(),
@@ -1623,6 +1624,7 @@ fn write_projects(
                 &p.style,
                 &p.avatar_url,
                 i32::from(p.is_favourite),
+                i32::from(p.starred_in_jira),
                 &now,
             ],
         )
@@ -2047,14 +2049,15 @@ fn read_notifications(
         .collect()
 }
 
-/// Marks the tenant's project `project_key` favourite, or not.
+/// Marks the tenant's project `project_key` favourite, or not, and says whether it was stored:
+/// a project not in the cache, as under `Disabled`, keeps no favourite.
 fn write_project_favourite(
     conn: &Connection,
     tenant: &TenantKey,
     project_key: &ProjectKey,
     favourite: bool,
-) -> Result<(), JiraError> {
-    conn.execute(
+) -> Result<bool, JiraError> {
+    let changed = conn.execute(
         "UPDATE projects SET is_favourite = ?1 WHERE account_id = ?2 AND site_id = ?3 AND project_key = ?4",
         params![
             i32::from(favourite),
@@ -2064,17 +2067,19 @@ fn write_project_favourite(
         ],
     )
     .map_err(|e| JiraError::Storage(e.to_string()))?;
-    Ok(())
+    Ok(changed > 0)
 }
 
-/// The tenant's cached projects, favourites first, then by name.
+/// The tenant's cached projects, by name. Favourites have a sidebar section of their own, so
+/// they keep their place here (#3).
 fn read_projects(conn: &Connection, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
     let mut stmt = conn
         .prepare(
-            "SELECT project_id, project_key, name, project_type_key, style, avatar_url, is_favourite
+            "SELECT project_id, project_key, name, project_type_key, style, avatar_url, is_favourite,
+                    starred_in_jira
              FROM projects
              WHERE account_id = ?1 AND site_id = ?2
-             ORDER BY is_favourite DESC, name ASC",
+             ORDER BY name ASC, project_key ASC",
         )
         .map_err(|e| JiraError::Storage(e.to_string()))?;
     let rows = stmt
@@ -2089,6 +2094,7 @@ fn read_projects(conn: &Connection, tenant: &TenantKey) -> Result<Vec<Project>, 
                     style: row.get(4)?,
                     avatar_url: row.get(5)?,
                     is_favourite: row.get::<_, i32>(6)? != 0,
+                    starred_in_jira: row.get::<_, i32>(7)? != 0,
                 })
             },
         )
@@ -3344,6 +3350,10 @@ fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
     add_column_if_missing(
         &tx,
         "ALTER TABLE accounts_sites ADD COLUMN last_used_at TEXT",
+    )?;
+    add_column_if_missing(
+        &tx,
+        "ALTER TABLE projects ADD COLUMN starred_in_jira INTEGER NOT NULL DEFAULT 0",
     )?;
     tx.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",

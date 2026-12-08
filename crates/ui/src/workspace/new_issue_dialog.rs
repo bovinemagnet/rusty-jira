@@ -122,7 +122,8 @@ pub(super) struct ProjectMenu {
 impl WorkspaceView {
     /// Opens `project`'s context menu with its top-left corner at `position`; closing it gives
     /// focus to `return_focus`. Its New issue item is disabled offline, or once Jira has said
-    /// the user cannot create issues there, and says which.
+    /// the user cannot create issues there, and says which. Its favourite item adds or removes
+    /// the app's own favourite, with a note below it when Jira has the project starred (#3).
     pub(super) fn open_project_menu(
         &mut self,
         project: ProjectKey,
@@ -136,20 +137,43 @@ impl WorkspaceView {
             self.writes_offline(),
             self.create_permission.get(&project).copied(),
         );
+        let favourite = self.projects.iter().find(|p| p.key == project).map(|p| {
+            (
+                p.is_favourite,
+                crate::favourites::project_favourite_items(p),
+            )
+        });
         let for_item = project.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let view = view.clone();
-            let project = for_item.clone();
-            menu.action_context(return_focus).item(
+            let (new_view, favourite_view) = (view.clone(), view.clone());
+            let (project, favourite_project) = (for_item.clone(), for_item.clone());
+            let menu = menu.action_context(return_focus).item(
                 PopupMenuItem::new(label)
                     .disabled(!enabled)
                     .on_click(move |_, window, cx| {
                         let project = project.clone();
-                        let _ = view.update(cx, |this, cx| {
+                        let _ = new_view.update(cx, |this, cx| {
                             this.open_new_issue(project, None, window, cx);
                         });
                     }),
-            )
+            );
+            let Some((is_favourite, (favourite_label, jira_note))) = favourite else {
+                return menu;
+            };
+            let menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new(favourite_label).on_click(move |_, window, cx| {
+                        let project = favourite_project.clone();
+                        let _ = favourite_view.update(cx, |this, cx| {
+                            this.set_project_favourite(project, !is_favourite, window, cx);
+                        });
+                    }),
+                );
+            match jira_note {
+                Some(note) => menu.item(PopupMenuItem::new(note).disabled(true)),
+                None => menu,
+            }
         });
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.project_menu = None;

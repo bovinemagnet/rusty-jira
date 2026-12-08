@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS projects (
     style TEXT,
     avatar_url TEXT,
     is_favourite INTEGER NOT NULL DEFAULT 0,
+    starred_in_jira INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (account_id, site_id, project_id),
     FOREIGN KEY (account_id, site_id) REFERENCES accounts_sites(account_id, site_id) ON DELETE CASCADE

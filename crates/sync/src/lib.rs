@@ -61,6 +61,48 @@ pub struct SyncReport {
     pub truncated: bool,
 }
 
+/// Lists every project Jira gives access to, page by page, and says whether the listing is
+/// complete: absence from it is proof of removal only when the server marked the last page
+/// and the listing holds as many projects as any total it reported. Anything less, such as
+/// an empty page that was not marked last, is inconclusive.
+async fn list_all_projects(
+    gateway: &Arc<dyn JiraGateway>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<Project>, bool), JiraError> {
+    let mut all = Vec::new();
+    let mut start_at = 0u32;
+    let mut reached_last_page = false;
+    let mut reported_total = None;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(JiraError::Cancelled);
+        }
+        let page = gateway
+            .projects(PageRequest {
+                cursor: None,
+                start_at,
+                max_results: 50,
+                query: None,
+            })
+            .await?;
+        let count = page.projects.len() as u32;
+        all.extend(page.projects);
+        reported_total = page.total.or(reported_total);
+        if page.is_last {
+            reached_last_page = true;
+            break;
+        }
+        if count == 0 {
+            break;
+        }
+        start_at = start_at.saturating_add(count);
+    }
+    let distinct = all.iter().map(|p| &p.id).collect::<HashSet<_>>().len();
+    let complete =
+        reached_last_page && reported_total.is_none_or(|total| distinct == total as usize);
+    Ok((all, complete))
+}
+
 #[derive(Clone)]
 pub struct SyncCoordinator {
     storage: SqliteStorage,
@@ -81,46 +123,10 @@ impl SyncCoordinator {
         gateway: &Arc<dyn JiraGateway>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Project>, JiraError> {
-        let mut all = Vec::new();
-        let mut start_at = 0u32;
-        let mut reached_last_page = false;
-        let mut reported_total = None;
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(JiraError::Cancelled);
-            }
-            let page = gateway
-                .projects(PageRequest {
-                    cursor: None,
-                    start_at,
-                    max_results: 50,
-                    query: None,
-                })
-                .await?;
-            let count = page.projects.len() as u32;
-            all.extend(page.projects);
-            reported_total = page.total.or(reported_total);
-            if page.is_last {
-                reached_last_page = true;
-                break;
-            }
-            if count == 0 {
-                break;
-            }
-            start_at = start_at.saturating_add(count);
-        }
-
+        let (all, complete) = list_all_projects(gateway, cancel).await?;
         self.storage
             .upsert_projects(tenant.clone(), policy, all.clone())
             .await?;
-
-        // Absence is proof of removal only when the server marked the last page and the
-        // listing holds as many projects as any total it reported. Anything less, such as
-        // an empty page that was not marked last, is inconclusive.
-        let distinct = all.iter().map(|p| &p.id).collect::<HashSet<_>>().len();
-        let complete =
-            reached_last_page && reported_total.is_none_or(|total| distinct == total as usize);
         if complete {
             let evicted = self
                 .storage
@@ -131,10 +137,26 @@ impl SyncCoordinator {
             }
         } else {
             warn!(
-                listed = distinct,
+                listed = all.len(),
                 "project listing incomplete; no projects evicted"
             );
         }
+        Ok(all)
+    }
+
+    /// Lists all accessible projects and stores them, updating their names and Jira stars and
+    /// adding new ones, but evicts nothing, as an incremental refresh should not (#3).
+    pub async fn refresh_projects(
+        &self,
+        tenant: &TenantKey,
+        policy: CachePolicy,
+        gateway: &Arc<dyn JiraGateway>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Project>, JiraError> {
+        let (all, _) = list_all_projects(gateway, cancel).await?;
+        self.storage
+            .upsert_projects(tenant.clone(), policy, all.clone())
+            .await?;
         Ok(all)
     }
 

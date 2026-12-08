@@ -85,6 +85,7 @@ fn project(n: usize) -> Project {
         style: None,
         avatar_url: None,
         is_favourite: false,
+        starred_in_jira: false,
     }
 }
 
@@ -1586,6 +1587,43 @@ async fn complete_project_listing_evicts_projects_no_longer_listed() {
             .expect("favourites")
             .contains(&gone.key)
     );
+}
+
+/// A refresh of the project list, as Refresh makes, stores what Jira lists, new projects
+/// and stars included, but removes nothing, even when the listing is complete: only a full
+/// resync or start-up removes projects (#3).
+#[tokio::test]
+async fn a_project_refresh_stores_the_listing_without_removing_projects() {
+    let h = harness().await;
+    seed_three_projects(&h).await;
+    let mut starred = project(2);
+    starred.starred_in_jira = true;
+    let fake = Arc::new(FakeJira {
+        projects: vec![project(1), starred, project(4)],
+        project_page_size: 1,
+        ..FakeJira::with_pages(Vec::new())
+    });
+    let port: Arc<dyn JiraGateway> = fake.clone();
+
+    let listed = h
+        .coordinator
+        .refresh_projects(&h.tenant, FULL, &port, &CancellationToken::new())
+        .await
+        .expect("refresh projects");
+
+    assert_eq!(listed.len(), 3);
+    assert_eq!(h.cached_project_keys().await, vec!["P1", "P2", "P3", "P4"]);
+    let stored = h
+        .storage
+        .list_projects(h.tenant.clone())
+        .await
+        .expect("projects");
+    assert!(
+        stored
+            .iter()
+            .any(|p| p.key.as_str() == "P2" && p.starred_in_jira)
+    );
+    assert!(!h.cached_keys().await.is_empty(), "P3's issue stays");
 }
 
 #[tokio::test]

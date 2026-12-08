@@ -3,6 +3,7 @@ pub mod adf_view;
 pub mod already_running;
 pub mod appearance;
 pub mod command_palette;
+pub mod favourites;
 pub mod help;
 pub mod hierarchy_view;
 pub mod icons;

@@ -62,7 +62,9 @@ impl DemoJiraGateway {
                 project_type_key: Some("software".into()),
                 style: Some("classic".into()),
                 avatar_url: None,
-                is_favourite: true,
+                is_favourite: false,
+                // Starred in the demo's "Jira", which the app shows but cannot change.
+                starred_in_jira: true,
             },
             Project {
                 id: ProjectId::new("10002"),
@@ -71,7 +73,10 @@ impl DemoJiraGateway {
                 project_type_key: Some("software".into()),
                 style: Some("next-gen".into()),
                 avatar_url: None,
+                // Seeds an app favourite the first time the demo lists its projects, so the
+                // sidebar shows both kinds; a Jira listing never sets one.
                 is_favourite: true,
+                starred_in_jira: false,
             },
             Project {
                 id: ProjectId::new("10003"),
@@ -81,6 +86,7 @@ impl DemoJiraGateway {
                 style: Some("classic".into()),
                 avatar_url: None,
                 is_favourite: false,
+                starred_in_jira: false,
             },
         ];
 

@@ -800,6 +800,23 @@ impl WorkspaceService {
     /// stands in when offline, or when Jira fails for a reason other than rejected access,
     /// but only where [`cached_reads_allowed`] permits it.
     pub async fn list_projects_with_source(&self) -> Result<(Vec<Project>, DataSource), JiraError> {
+        self.read_project_list(true).await
+    }
+
+    /// Like [`Self::list_projects_with_source`], for a Refresh: names, new projects and Jira's
+    /// stars are brought up to date, but no project is removed, as only a complete resync or
+    /// start-up does that (#3).
+    pub async fn refresh_project_list(&self) -> Result<(Vec<Project>, DataSource), JiraError> {
+        self.read_project_list(false).await
+    }
+
+    /// The project list from Jira, stored as it is read, or from the cache offline or when
+    /// Jira cannot be reached. With `evict`, a complete listing also removes the cached
+    /// projects it no longer holds.
+    async fn read_project_list(
+        &self,
+        evict: bool,
+    ) -> Result<(Vec<Project>, DataSource), JiraError> {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
             if !cached_reads_allowed(policy, allow_offline, true) {
@@ -814,11 +831,16 @@ impl WorkspaceService {
         }
 
         let cancel = CancellationToken::new();
-        match self
-            .sync
-            .sync_projects(&tenant, policy, &gateway, &cancel)
-            .await
-        {
+        let listing = if evict {
+            self.sync
+                .sync_projects(&tenant, policy, &gateway, &cancel)
+                .await
+        } else {
+            self.sync
+                .refresh_projects(&tenant, policy, &gateway, &cancel)
+                .await
+        };
+        match listing {
             // `Disabled` stores nothing, so the live list is the only one there is.
             Ok(live) if policy == CachePolicy::Disabled => Ok((live, self.live_source().await)),
             // Stored projects carry the user's favourites and their order.
@@ -840,11 +862,13 @@ impl WorkspaceService {
         }
     }
 
+    /// Makes `project_key` one of the app's favourites, or not, and says whether it was stored:
+    /// a project not stored on this device, as under the `Disabled` cache policy, keeps none.
     pub async fn toggle_project_favourite(
         &self,
         project_key: &ProjectKey,
         favourite: bool,
-    ) -> Result<(), JiraError> {
+    ) -> Result<bool, JiraError> {
         let tenant = self.active_tenant().await;
         self.storage
             .set_project_favourite(tenant, project_key.clone(), favourite)

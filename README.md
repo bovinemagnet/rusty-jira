@@ -134,6 +134,12 @@ Settings › Layout changes how the panes behave:
 - **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
 - **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
 
+### Favourite projects
+
+The sidebar lists favourite projects under **Favourites**, above **Projects**, where every project keeps its place by name and a favourite is marked with ★. Right-click a project, in either list, and choose **Add to favourites** or **Remove from favourites** (from the keyboard, press `Ctrl/Cmd+Shift+E`, move to the project and press `Shift+F10`). These favourites are kept on this device for each site and account, and signing out clears them. Under the `Disabled` cache policy no project is stored, so none can be kept as a favourite.
+
+Projects you starred in Jira are listed under Favourites too, marked **Jira**. Jira's REST API can read a star but not change one, so the menu says to change it in Jira. Stars are read again at start-up and on each sync: `Ctrl/Cmd+R` reads the project list without removing any project, and a full resync also removes projects Jira no longer lists. With no last view to reopen, start-up opens the first favourite.
+
 ### New issues
 
 Right-click a project in the sidebar and choose **New issue…** (from the keyboard, press `Ctrl/Cmd+Shift+E`, move to the project and press `Shift+F10`), or press `Ctrl/Cmd+N` for the project on screen. The form offers the project's issue types except sub-tasks, and asks for the summary and description, plus the priority and labels when the type has them. It also asks for any other required field it can set; a required field it cannot set yet, such as a user picker, is named instead. Missing fields, and Jira's own field errors, are shown against the fields. The new issue opens in a tab.
