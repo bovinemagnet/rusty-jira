@@ -11,7 +11,7 @@ use crate::adf_view::render_adf_value;
 use crate::appearance::{apply_theme_preference, mono_font};
 use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{
-    HierarchyState, Reveal, missing_parent_reason, render_hierarchy_panes,
+    HierarchyState, Reveal, link_label, missing_parent_reason, render_hierarchy_panes,
 };
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
 use crate::menus::AppMenu;
@@ -309,6 +309,8 @@ pub struct WorkspaceView {
     /// The inspector pane, where focus goes when an inline edit is cancelled with escape.
     inspector_focus_handle: FocusHandle,
     tree_focus_handle: FocusHandle,
+    /// The Hierarchy graph's list of the selected issue's links, reached from the tree with Tab.
+    links_focus_handle: FocusHandle,
     list_scroll: UniformListScrollHandle,
 
     // Global state
@@ -790,6 +792,7 @@ impl WorkspaceView {
             list_focus_handle: cx.focus_handle(),
             inspector_focus_handle: cx.focus_handle(),
             tree_focus_handle: cx.focus_handle(),
+            links_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             connection: None,
             coverage: None,
@@ -4131,6 +4134,10 @@ impl WorkspaceView {
         {
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            self.open_linked_issue_menu(window, cx);
+            return;
+        }
         if let ActiveView::Hierarchy(_) = self.active_view {
             self.open_selected_hierarchy_menu(window, cx);
             return;
@@ -4283,6 +4290,11 @@ impl WorkspaceView {
             // Another overlay has focus; do not move or open issues hidden behind it.
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            self.hierarchy_state.step_link_cursor(true);
+            cx.notify();
+            return;
+        }
         if self.step_view_selection(true, cx) {
             return;
         }
@@ -4323,6 +4335,11 @@ impl WorkspaceView {
         if self.overlay != ActiveOverlay::None {
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            self.hierarchy_state.step_link_cursor(false);
+            cx.notify();
+            return;
+        }
         if self.step_view_selection(false, cx) {
             return;
         }
@@ -4360,6 +4377,12 @@ impl WorkspaceView {
             // on after handling it); do not open the issue selected behind it.
             return;
         }
+        if self.hierarchy_links_have_focus(window) {
+            if let Some(link) = self.hierarchy_state.link_at_cursor().cloned() {
+                self.open_linked_issue(&link, window, cx);
+            }
+            return;
+        }
         if matches!(self.active_view, ActiveView::Hierarchy(_)) {
             if let Some(key) = self.hierarchy_state.selected_node_key.clone() {
                 let sum = self.hierarchy_state.issue(&key).map(|i| i.summary.clone());
@@ -4390,6 +4413,75 @@ impl WorkspaceView {
         ]
         .into_iter()
         .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    /// Whether the keyboard is in the Hierarchy graph's list of the selected issue's links.
+    fn hierarchy_links_have_focus(&self, window: &Window) -> bool {
+        matches!(self.active_view, ActiveView::Hierarchy(_))
+            && self.links_focus_handle.is_focused(window)
+    }
+
+    /// Tab in the Hierarchy tree: moves to the selected issue's links, on the first, or says
+    /// it has none.
+    fn on_focus_hierarchy_links(
+        &mut self,
+        _: &FocusHierarchyLinks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_view, ActiveView::Hierarchy(_)) {
+            return;
+        }
+        if self.hierarchy_state.start_link_cursor() {
+            window.focus(&self.links_focus_handle, cx);
+        } else if let Some(key) = &self.hierarchy_state.selected_node_key {
+            self.toast_banner = Some(format!("{key} has no linked issues."));
+        }
+        cx.notify();
+    }
+
+    /// Shift+Tab in the selected issue's links: back to the Hierarchy tree.
+    fn on_focus_hierarchy_tree(
+        &mut self,
+        _: &FocusHierarchyTree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(self.home_focus(), cx);
+        cx.notify();
+    }
+
+    /// Opens the issue at the other end of `link` in a tab, as a click on its row or Enter on
+    /// it does.
+    fn open_linked_issue(&mut self, link: &IssueLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_issue_in_tab(
+            link.target_key.clone(),
+            Some(link.target_summary.clone()),
+            window,
+            cx,
+        );
+    }
+
+    /// Shift+F10 or the Menu key on a link: the linked issue's node menu, under the link, when
+    /// the issue is in the hierarchy; otherwise the status bar says why there is none.
+    fn open_linked_issue_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.hierarchy_state.link_at_cursor().cloned() else {
+            return;
+        };
+        if self.hierarchy_state.issue(&link.target_key).is_none() {
+            self.toast_banner = Some(format!(
+                "{} is not in this hierarchy, so it has no menu here; Enter opens it in a tab.",
+                link.target_key
+            ));
+            cx.notify();
+            return;
+        }
+        let position = self
+            .hierarchy_state
+            .link_menu_anchor
+            .get()
+            .unwrap_or_else(|| gpui::point(px(24.0), px(24.0)));
+        self.open_hierarchy_menu(link.target_key, position, window, cx);
     }
 
     fn on_tree_collapse(
@@ -7251,7 +7343,7 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(pal.text_muted)
-                                .child(lnk.relation.clone()),
+                                .child(link_label(lnk).to_owned()),
                         )
                         .child(
                             div()
@@ -10684,10 +10776,21 @@ impl Render for WorkspaceView {
         // replaced it, as when an issue opens from the tree.
         if !matches!(self.active_view, ActiveView::Hierarchy(_))
             && (self.tree_focus_handle.is_focused(window)
+                || self.links_focus_handle.is_focused(window)
                 || self.tree_filter_input.focus_handle(cx).is_focused(window))
         {
             cx.defer_in(window, |this, window, cx| {
                 window.focus(&this.focus_handle, cx);
+            });
+        }
+        // And focus in the selected issue's links once they are gone, as when another node is
+        // selected, goes back to the tree.
+        if matches!(self.active_view, ActiveView::Hierarchy(_))
+            && self.links_focus_handle.is_focused(window)
+            && self.hierarchy_state.link_at_cursor().is_none()
+        {
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(this.home_focus(), cx);
             });
         }
         // Likewise focus left in the assignee picker's search box once the picker has closed.
@@ -10765,6 +10868,8 @@ impl Render for WorkspaceView {
                     &self.tree_filter_input,
                     &tree_filter_text,
                     &self.tree_focus_handle,
+                    &self.links_focus_handle,
+                    self.links_focus_handle.is_focused(window),
                     &pal,
                     dark,
                     cx,
@@ -10857,6 +10962,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_selected))
             .on_action(cx.listener(Self::on_tree_collapse))
             .on_action(cx.listener(Self::on_tree_expand))
+            .on_action(cx.listener(Self::on_focus_hierarchy_links))
+            .on_action(cx.listener(Self::on_focus_hierarchy_tree))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_close_active_tab))
             .on_action(cx.listener(Self::on_save_active_edit))
@@ -23394,6 +23501,127 @@ mod tests {
             "PLAT's own relatives, and none of ARCH's"
         );
         assert!(demo.read(|view| view.hierarchy_state.project_key.as_ref() == Some(&plat)));
+    }
+
+    /// Opens the ARCH hierarchy with ARCH-124 selected: it blocks ARCH-121 and INT-42, and
+    /// relates to ARCH-118.
+    fn hierarchy_on_arch_124(demo: &mut DemoWorkspace) {
+        open_hierarchy_from_the_sidebar(demo);
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-124"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+    }
+
+    fn links_focused(demo: &mut DemoWorkspace) -> bool {
+        let view = demo.view.clone();
+        demo.cx
+            .update(|window, cx| view.read(cx).links_focus_handle.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn clicking_a_dependency_row_opens_its_issue_in_a_tab(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        assert!(rendered(&mut demo, "g-link-lnk-1"), "blocks ARCH-121");
+        assert!(
+            rendered(&mut demo, "g-link-lnk-3"),
+            "relates to ARCH-118 is listed with the other links"
+        );
+
+        click(&mut demo, "g-link-lnk-2".to_owned());
+
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("INT-42"))
+        );
+    }
+
+    #[gpui::test]
+    fn dependency_rows_are_reached_stepped_and_opened_from_the_keyboard(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+
+        demo.press("tab");
+        assert!(
+            links_focused(&mut demo),
+            "Tab moves from the tree to the links"
+        );
+        assert!(
+            rendered(&mut demo, "g-link-cursor-lnk-1"),
+            "the first is shown as current"
+        );
+        demo.press("down");
+        assert!(rendered(&mut demo, "g-link-cursor-lnk-2"));
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-124")),
+            "the arrows move through the links, not the tree"
+        );
+
+        demo.press("shift-tab");
+        assert!(tree_focused(&mut demo), "Shift+Tab goes back to the tree");
+        assert!(!rendered(&mut demo, "g-link-cursor-lnk-2"));
+
+        demo.press("tab");
+        demo.press("down");
+        demo.press("enter");
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("INT-42")),
+            "Enter opens the link's issue"
+        );
+    }
+
+    #[gpui::test]
+    fn the_menu_key_on_a_dependency_row_opens_its_issues_node_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        hierarchy_on_arch_124(&mut demo);
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        demo.press("tab");
+
+        demo.press("shift-f10");
+        assert!(
+            demo.read(|view| view.hierarchy_menu.is_some()),
+            "the menu opens"
+        );
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-121")),
+            "for the linked issue"
+        );
+        demo.press("escape");
+
+        // INT-42 is not in the hierarchy, so it has no node menu here; the status bar says so.
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-124"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        let tree = demo.read(|view| view.tree_focus_handle.clone());
+        demo.cx.update(|window, cx| window.focus(&tree, cx));
+        demo.press("tab");
+        demo.press("down");
+        demo.press("shift-f10");
+        assert!(demo.read(|view| view.hierarchy_menu.is_none()));
+        let toast = demo
+            .read(|view| view.toast_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("INT-42") && toast.contains("Enter"),
+            "{toast}"
+        );
     }
 
     #[gpui::test]

@@ -21,6 +21,7 @@ use rusty_jira_application::{CrossProjectRelatives, MissingParent, RelativesLook
 use rusty_jira_domain::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
 pub struct HierarchyState {
@@ -60,6 +61,11 @@ pub struct HierarchyState {
     /// Set by [`HierarchyState::reveal`]; the next render scrolls the selected row into view and
     /// clears it.
     pub scroll_to_selected: Cell<bool>,
+    /// The link the keyboard is on among the links of the issue named, in the order
+    /// [`LinkGroups::in_order`] lists them. Only counts while that issue is selected.
+    link_cursor: Option<(IssueKey, usize)>,
+    /// Where the link at the cursor was drawn, for a menu opened on it from the keyboard.
+    pub link_menu_anchor: Rc<Cell<Option<Point<Pixels>>>>,
 }
 
 /// Where [`HierarchyState::reveal`] found an issue.
@@ -407,6 +413,58 @@ impl HierarchyState {
     /// to say.
     pub fn relatives_note(&self, now: DateTime<Utc>) -> Option<String> {
         relatives_note(&self.relatives_lookup, now)
+    }
+
+    /// The selected issue's links, in the order the graph lists them.
+    fn selected_links(&self) -> Vec<&IssueLink> {
+        self.selected_node_key
+            .as_ref()
+            .and_then(|key| self.issue(key))
+            .map(|issue| group_links(&issue.links).in_order())
+            .unwrap_or_default()
+    }
+
+    /// Puts the link cursor on the selected issue's first link. Says whether it has one.
+    pub fn start_link_cursor(&mut self) -> bool {
+        let Some(key) = self.selected_node_key.clone() else {
+            return false;
+        };
+        if self.selected_links().is_empty() {
+            return false;
+        }
+        self.link_cursor = Some((key, 0));
+        true
+    }
+
+    /// Where the link cursor is among the selected issue's links, if it is on them.
+    fn link_cursor_index(&self) -> Option<usize> {
+        self.link_cursor
+            .as_ref()
+            .filter(|(key, _)| self.selected_node_key.as_ref() == Some(key))
+            .map(|(_, at)| *at)
+    }
+
+    /// Moves the link cursor to the next or previous of the selected issue's links, stopping
+    /// at either end.
+    pub fn step_link_cursor(&mut self, forward: bool) {
+        let Some(at) = self.link_cursor_index() else {
+            return;
+        };
+        let last = self.selected_links().len().saturating_sub(1);
+        let next = if forward {
+            (at + 1).min(last)
+        } else {
+            at.saturating_sub(1)
+        };
+        if let Some((_, at)) = &mut self.link_cursor {
+            *at = next;
+        }
+    }
+
+    /// The selected issue's link the cursor is on, if the cursor is on one of its links.
+    pub fn link_at_cursor(&self) -> Option<&IssueLink> {
+        let at = self.link_cursor_index()?;
+        self.selected_links().get(at).copied()
     }
 
     /// The epics, in load order.
@@ -828,6 +886,60 @@ fn counts_label(counts: HierarchyCounts) -> String {
     }
 }
 
+/// An issue's links as the graph lists them: what blocks it, what it blocks, and the rest.
+pub struct LinkGroups<'a> {
+    pub blocked_by: Vec<&'a IssueLink>,
+    pub blocks: Vec<&'a IssueLink>,
+    pub others: Vec<&'a IssueLink>,
+}
+
+impl<'a> LinkGroups<'a> {
+    /// The links in the order they are listed and stepped through.
+    pub fn in_order(&self) -> Vec<&'a IssueLink> {
+        self.blocked_by
+            .iter()
+            .chain(&self.blocks)
+            .chain(&self.others)
+            .copied()
+            .collect()
+    }
+}
+
+/// Sorts `links` into [`LinkGroups`], keeping their order within each group.
+pub fn group_links(links: &[IssueLink]) -> LinkGroups<'_> {
+    let mut groups = LinkGroups {
+        blocked_by: Vec::new(),
+        blocks: Vec::new(),
+        others: Vec::new(),
+    };
+    for link in links {
+        if link.relation.eq_ignore_ascii_case("blocks") {
+            groups.blocks.push(link);
+        } else if link.relation.to_ascii_lowercase().contains("blocked by") {
+            groups.blocked_by.push(link);
+        } else {
+            groups.others.push(link);
+        }
+    }
+    groups
+}
+
+/// How a link is labelled: its relation, in Jira's words, as the issue's Linked issues list
+/// shows it.
+pub fn link_label(link: &IssueLink) -> &str {
+    &link.relation
+}
+
+/// What assistive technology announces for a link's row, which opens its issue.
+pub fn link_aria_label(link: &IssueLink) -> String {
+    format!(
+        "{} {}: {}. Opens in a tab.",
+        link_label(link),
+        link.target_key,
+        link.target_summary
+    )
+}
+
 /// The words that mark a row, card or panel as showing an issue from another project, so it
 /// is not told by colour alone.
 pub const OTHER_PROJECT_MARK: &str = "other project";
@@ -1103,6 +1215,8 @@ pub fn render_hierarchy_panes<V: 'static>(
     tree_filter_input: &Entity<InputState>,
     tree_filter_text: &str,
     tree_focus_handle: &FocusHandle,
+    links_focus_handle: &FocusHandle,
+    links_focused: bool,
     pal: &Palette,
     dark: bool,
     cx: &mut Context<V>,
@@ -1120,6 +1234,12 @@ pub fn render_hierarchy_panes<V: 'static>(
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
     let epics = state.epics();
+    let links_focus = LinksFocus {
+        handle: links_focus_handle,
+        cursor: links_focused.then(|| state.link_cursor_index()).flatten(),
+        project: state.project_key.as_ref(),
+        menu_anchor: state.link_menu_anchor.clone(),
+    };
 
     // -------------------------------------------------------------------------
     // Left Issue Tree Pane (380 px basis)
@@ -1430,10 +1550,12 @@ pub fn render_hierarchy_panes<V: 'static>(
                 pane.child(selected_issue_panel(
                     issue,
                     None,
+                    &links_focus,
                     pal,
                     dark,
                     &mono,
                     on_open_in_tab.clone(),
+                    on_node_menu.clone(),
                     cx,
                 ))
             })
@@ -1892,10 +2014,12 @@ pub fn render_hierarchy_panes<V: 'static>(
             let detail_panel = selected_issue_panel(
                 selected_issue,
                 Some(&epic_member_keys),
+                &links_focus,
                 pal,
                 dark,
                 &mono,
                 on_open_in_tab.clone(),
+                on_node_menu.clone(),
                 cx,
             );
 
@@ -2037,15 +2161,21 @@ pub fn render_hierarchy_panes<V: 'static>(
 }
 
 /// The bottom panel (§2.5) for `selected_issue`: its key, type, status, assignee, summary,
-/// what blocks it and what it blocks, and Open in tab. With `epic_members`, the epic drawn
-/// above, dependencies outside that epic are marked.
+/// what blocks it, what it blocks and its other links, and Open in tab. With `epic_members`,
+/// the epic drawn above, dependencies outside that epic are marked. Each link opens its issue
+/// on a click, and on Enter at the keyboard's link cursor.
+#[allow(clippy::too_many_arguments)]
 fn selected_issue_panel<V: 'static>(
     selected_issue: &Issue,
     epic_members: Option<&HashSet<&IssueKey>>,
+    links_focus: &LinksFocus<'_>,
     pal: &Palette,
     dark: bool,
     mono: &SharedString,
-    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    on_open_in_tab: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let sel_sc = status_pill_colors(selected_issue.status.category, dark);
@@ -2055,32 +2185,48 @@ fn selected_issue_panel<V: 'static>(
         .map(|a| a.display_name.as_str())
         .unwrap_or("Unassigned");
     let outside = |key: &IssueKey| epic_members.is_some_and(|members| !members.contains(key));
+    let other_project = |key: &IssueKey| {
+        links_focus
+            .project
+            .is_some_and(|project| key.project_key().is_some_and(|p| p != *project))
+    };
 
-    let blocks_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-        .links
-        .iter()
-        .filter(|l| l.relation.eq_ignore_ascii_case("blocks"))
-        .map(|l| {
-            (
-                &l.target_key,
-                l.target_summary.as_str(),
-                outside(&l.target_key),
-            )
-        })
-        .collect();
-
-    let blocked_by_list: Vec<(&IssueKey, &str, bool)> = selected_issue
-        .links
-        .iter()
-        .filter(|l| l.relation.to_ascii_lowercase().contains("blocked by"))
-        .map(|l| {
-            (
-                &l.target_key,
-                l.target_summary.as_str(),
-                outside(&l.target_key),
-            )
-        })
-        .collect();
+    let groups = group_links(&selected_issue.links);
+    let mut columns = Vec::new();
+    let mut first = 0;
+    for (title, links, show_relation) in [
+        ("Blocked by", &groups.blocked_by, false),
+        ("Blocks", &groups.blocks, false),
+        ("Other links", &groups.others, true),
+    ] {
+        if links.is_empty() && show_relation {
+            continue;
+        }
+        let rows: Vec<AnyElement> = links
+            .iter()
+            .enumerate()
+            .map(|(at, link)| {
+                let at_cursor = links_focus.cursor == Some(first + at);
+                link_row(
+                    link,
+                    LinkRowMarks {
+                        show_relation,
+                        at_cursor,
+                        outside: outside(&link.target_key),
+                        other_project: other_project(&link.target_key),
+                    },
+                    at_cursor.then(|| links_focus.menu_anchor.clone()),
+                    pal,
+                    mono,
+                    on_open_in_tab.clone(),
+                    on_node_menu.clone(),
+                    cx,
+                )
+            })
+            .collect();
+        first += links.len();
+        columns.push(link_column(title, rows, pal));
+    }
 
     let open_key = selected_issue.key.clone();
     let open_sum = selected_issue.summary.clone();
@@ -2135,15 +2281,18 @@ fn selected_issue_panel<V: 'static>(
                         .child(selected_issue.summary.clone()),
                 )
                 .child(
+                    // Reached from the tree with Tab; the arrows step through the links.
                     div()
+                        .debug_selector(|| "hierarchy-links".to_owned())
+                        .key_context("HierarchyLinks")
+                        .track_focus(links_focus.handle)
                         .flex()
                         .flex_row()
                         .flex_wrap()
                         .gap_4()
                         .mt_1()
                         .text_size(px(12.0))
-                        .child(dep_list_column("Blocked by", &blocked_by_list, pal, mono))
-                        .child(dep_list_column("Blocks", &blocks_list, pal, mono)),
+                        .children(columns),
                 ),
         )
         .child(
@@ -2165,6 +2314,159 @@ fn selected_issue_panel<V: 'static>(
                     on_open_in_tab(open_key.clone(), open_sum.clone(), this, window, cx);
                 })),
         )
+        .into_any_element()
+}
+
+/// What the selected issue panel's links need from the hierarchy besides the issue.
+struct LinksFocus<'a> {
+    /// Focused while the keyboard is in the links.
+    handle: &'a FocusHandle,
+    /// The link the keyboard is on, while the links have focus, in
+    /// [`LinkGroups::in_order`]'s order.
+    cursor: Option<usize>,
+    /// The hierarchy's project, so links to issues in others are marked.
+    project: Option<&'a ProjectKey>,
+    /// Where a menu opened from the keyboard on the link at the cursor goes, as drawn.
+    menu_anchor: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
+/// A titled list of link rows, or "None".
+fn link_column(title: &str, rows: Vec<AnyElement>, pal: &Palette) -> AnyElement {
+    let empty = rows.is_empty();
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_caption)
+                .child(format!("{title}:")),
+        )
+        .when(empty, |col| {
+            col.child(div().text_color(pal.text_muted).child("None"))
+        })
+        .children(rows)
+        .into_any_element()
+}
+
+/// What a link's row says besides its issue's key and summary, in words.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinkRowMarks {
+    /// Its relation, in Jira's words, where the list's title does not say it.
+    pub show_relation: bool,
+    /// Whether the keyboard is on it: outlined and marked "›".
+    pub at_cursor: bool,
+    /// Whether its issue is outside the epic drawn above.
+    pub outside: bool,
+    /// Whether its issue is in another project.
+    pub other_project: bool,
+}
+
+/// One link of the selected issue, as a button that opens the linked issue in a tab, labelled
+/// for assistive technology by [`link_aria_label`]. A right-click opens the linked issue's
+/// node menu, when it is in the hierarchy. `menu_anchor`, given at the cursor, records where a
+/// menu opened from the keyboard goes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn link_row<V: 'static>(
+    link: &IssueLink,
+    marks: LinkRowMarks,
+    menu_anchor: Option<Rc<Cell<Option<Point<Pixels>>>>>,
+    pal: &Palette,
+    mono: &SharedString,
+    on_open: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + 'static,
+    on_node_menu: impl Fn(IssueKey, Point<Pixels>, &mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let selector = format!("g-link-{}", link.id);
+    let key_selector = if marks.at_cursor {
+        format!("g-link-cursor-{}", link.id)
+    } else {
+        format!("g-link-key-{}", link.id)
+    };
+    let (key, summary) = (link.target_key.clone(), link.target_summary.clone());
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .role(gpui::Role::Button)
+        .aria_label(link_aria_label(link))
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(pal.bg_raised)
+        .border_1()
+        .border_color(if marks.at_cursor {
+            pal.accent
+        } else {
+            pal.border
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_open(key.clone(), summary.clone(), this, window, cx);
+        }))
+        .on_mouse_down(
+            gpui::MouseButton::Right,
+            node_menu_listener(link.target_key.clone(), on_node_menu, cx),
+        )
+        .when(marks.show_relation, |row| {
+            row.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text_muted)
+                    .child(link_label(link).to_owned()),
+            )
+        })
+        .child(
+            div()
+                .debug_selector(move || key_selector)
+                .font_family(mono.clone())
+                .text_size(px(11.5))
+                .text_color(pal.warning_text)
+                .child(if marks.at_cursor {
+                    format!("› {}", link.target_key)
+                } else {
+                    link.target_key.as_str().to_owned()
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.text_secondary)
+                .child(link.target_summary.clone()),
+        )
+        .when(marks.other_project, |row| {
+            row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(pal.text_muted)
+                    .child(format!("({OTHER_PROJECT_MARK})")),
+            )
+        })
+        .when(marks.outside, |row| {
+            row.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(pal.text_muted)
+                    .child("(outside this epic)"),
+            )
+        })
+        .when_some(menu_anchor, |row, anchor| {
+            row.child(
+                canvas(
+                    move |bounds, _, _| anchor.set(Some(bounds.bottom_left())),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+        })
         .into_any_element()
 }
 
@@ -2322,67 +2624,6 @@ fn tree_row(
                 .child(issue.status.name.clone()),
         )
         .into_any_element()
-}
-
-fn dep_list_column(
-    title: &str,
-    items: &[(&IssueKey, &str, bool)],
-    pal: &Palette,
-    mono: &SharedString,
-) -> AnyElement {
-    let mut col = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.text_caption)
-                .child(format!("{title}:")),
-        );
-    if items.is_empty() {
-        col = col.child(div().text_color(pal.text_muted).child("None"));
-    } else {
-        for (key, summary, outside) in items {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(pal.bg_raised)
-                    .border_1()
-                    .border_color(pal.border)
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(11.5))
-                            .text_color(pal.warning_text)
-                            .child(key.as_str().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.text_secondary)
-                            .child((*summary).to_owned()),
-                    )
-                    .when(*outside, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(pal.text_muted)
-                                .child("(outside this epic)"),
-                        )
-                    }),
-            );
-        }
-    }
-    col.into_any_element()
 }
 
 /// Adds a 5 px dash / 4 px gap axis-aligned dashed segment to `PathBuilder` (§2.5).
@@ -2981,6 +3222,75 @@ mod tests {
         assert!(
             state.is_from_other_project(&IssueKey::new("PLAT-5")),
             "the relatives are kept"
+        );
+    }
+
+    fn link(id: &str, relation: &str, target: &str) -> IssueLink {
+        IssueLink {
+            id: id.into(),
+            relation: relation.into(),
+            target_key: IssueKey::new(target),
+            target_summary: format!("Summary of {target}"),
+            target_status: None,
+            link_type_id: None,
+            direction: None,
+        }
+    }
+
+    fn link_ids(links: &[&IssueLink]) -> Vec<String> {
+        links.iter().map(|l| l.id.clone()).collect()
+    }
+
+    #[test]
+    fn links_are_listed_blocked_by_then_blocks_then_the_rest_in_jiras_words() {
+        let links = vec![
+            link("1", "relates to", "ARCH-9"),
+            link("2", "blocks", "ARCH-3"),
+            link("3", "is blocked by", "PLAT-4"),
+            link("4", "Blocks", "ARCH-5"),
+            link("5", "is cloned by", "ARCH-6"),
+        ];
+        let groups = group_links(&links);
+        assert_eq!(link_ids(&groups.blocked_by), ["3"]);
+        assert_eq!(link_ids(&groups.blocks), ["2", "4"]);
+        assert_eq!(link_ids(&groups.others), ["1", "5"]);
+        assert_eq!(link_ids(&groups.in_order()), ["3", "2", "4", "1", "5"]);
+        assert_eq!(link_label(&links[4]), "is cloned by");
+        assert_eq!(link_label(&links[3]), "Blocks", "Jira's words, as given");
+        assert_eq!(
+            link_aria_label(&links[2]),
+            "is blocked by PLAT-4: Summary of PLAT-4. Opens in a tab."
+        );
+    }
+
+    #[test]
+    fn the_link_cursor_steps_through_the_selected_issues_links_only() {
+        let mut first = issue("ARCH-1", "Story", None);
+        first.links = vec![
+            link("1", "blocks", "ARCH-2"),
+            link("2", "relates to", "ARCH-3"),
+        ];
+        let mut state = HierarchyState::default();
+        state.set_issues(vec![first, issue("ARCH-2", "Story", None)]);
+        state.selected_node_key = Some(IssueKey::new("ARCH-1"));
+        let at = |state: &HierarchyState| state.link_at_cursor().map(|l| l.id.clone());
+
+        assert_eq!(at(&state), None, "no link until the links are entered");
+        assert!(state.start_link_cursor());
+        assert_eq!(at(&state).as_deref(), Some("1"));
+        state.step_link_cursor(true);
+        assert_eq!(at(&state).as_deref(), Some("2"));
+        state.step_link_cursor(true);
+        assert_eq!(at(&state).as_deref(), Some("2"), "stays on the last");
+        state.step_link_cursor(false);
+        state.step_link_cursor(false);
+        assert_eq!(at(&state).as_deref(), Some("1"), "stays on the first");
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-2"));
+        assert_eq!(at(&state), None, "another issue's links are not stepped");
+        assert!(
+            !state.start_link_cursor(),
+            "an issue without links has none"
         );
     }
 

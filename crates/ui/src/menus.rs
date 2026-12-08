@@ -131,13 +131,16 @@ const MENUS: &[(&str, &[Entry])] = &[
 ];
 
 /// Actions no menu offers, with why: the arrow keys and Esc act on whatever has focus, the
-/// row menu belongs to a row, and the New issue form's keys belong to the form.
+/// row menu belongs to a row, Tab and Shift+Tab move between the Hierarchy tree and the
+/// selected issue's links, and the New issue form's keys belong to the form.
 #[cfg(test)]
 const NOT_IN_MENUS: &[&str] = &[
     "rusty_jira::SelectNextIssue",
     "rusty_jira::SelectPrevIssue",
     "rusty_jira::TreeCollapseNode",
     "rusty_jira::TreeExpandNode",
+    "rusty_jira::FocusHierarchyLinks",
+    "rusty_jira::FocusHierarchyTree",
     "rusty_jira::DismissOverlay",
     "rusty_jira::OpenRowMenu",
     "rusty_jira::PanTimelineEarlier",
