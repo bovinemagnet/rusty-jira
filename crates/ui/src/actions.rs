@@ -64,6 +64,7 @@ actions!(
         NextLinkRelation,
         PrevLinkRelation,
         SubmitLink,
+        FocusProjects,
         OpenCommandPalette,
     ]
 );
@@ -271,6 +272,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(OpenNotifications),
             "Workspace",
             "Notifications: what others changed on your issues",
+        ),
+        binding(
+            "secondary-shift-e",
+            Box::new(FocusProjects),
+            "Workspace",
+            "Focus the sidebar's projects: Up / Down move, Enter opens, Shift+F10 opens the menu",
         ),
         binding(
             "secondary-shift-p",
@@ -709,6 +716,18 @@ mod tests {
                 ("secondary-enter", "LinkIssue"),
             ]
         );
+    }
+
+    /// The sidebar's projects take keyboard focus with Ctrl/Cmd+Shift+E, as Zed's project
+    /// panel does (#107).
+    #[test]
+    fn the_projects_sidebar_key_is_bound() {
+        let bound: Vec<(&str, &str)> = default_bindings()
+            .iter()
+            .filter(|b| b.action.partial_eq(&FocusProjects))
+            .map(|b| (b.keys, b.context))
+            .collect();
+        assert_eq!(bound, vec![("secondary-shift-e", "Workspace")]);
     }
 
     #[test]
