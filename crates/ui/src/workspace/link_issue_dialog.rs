@@ -133,12 +133,16 @@ impl WorkspaceView {
         let lookup = form.lookup_generation.bump();
         if query.trim().is_empty() {
             form.hits.clear();
+            if let Some(task) = self.link_lookup_task.take() {
+                task.abort();
+            }
             cx.notify();
             return;
         }
         let from = form.issue.key.clone();
         let svc = self.service.clone();
         let handle = self.run_tokio(async move { svc.quick_lookup(&query, 8).await });
+        Self::supersede_read(&mut self.link_lookup_task, handle.abort_handle());
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {
@@ -283,6 +287,12 @@ impl WorkspaceView {
         let Some(link) = self.link_ready() else {
             return;
         };
+        let key = link.issue_key.clone();
+        if !self.begin_write(&key, cx) {
+            return;
+        }
+        let busy = format!("Linking {key} to {}…", link.other_key);
+        self.busy_label = Some(busy.clone());
         let Some(form) = self.link_issue.as_mut() else {
             return;
         };
@@ -300,9 +310,15 @@ impl WorkspaceView {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(view_session) {
+                    this.drop_stale_write();
                     return;
                 }
+                this.finish_write(&key, &busy);
                 let Some(result) = this.task_output(joined) else {
+                    if let Some(form) = this.link_issue.as_mut() {
+                        form.submitting = false;
+                    }
+                    cx.notify();
                     return;
                 };
                 let form_open = this.link_generation == generation;

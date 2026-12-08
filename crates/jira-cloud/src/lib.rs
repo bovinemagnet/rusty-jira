@@ -953,9 +953,10 @@ impl JiraGateway for JiraCloudClient {
             .send_read::<(), _>(Method::GET, "issueLinkType", &[], None)
             .await
             .map_err(|e| match e {
-                JiraError::NotFound(_) => {
-                    JiraError::NotFound("issue linking, which is turned off on this site".into())
-                }
+                JiraError::NotFound(_) => JiraError::ClientError {
+                    status: 404,
+                    message: "issue linking is turned off on this site".into(),
+                },
                 other => other,
             })?;
         Ok(dto
@@ -977,11 +978,15 @@ impl JiraGateway for JiraCloudClient {
             .send_mutation(Method::POST, "issueLink", &body)
             .await
             .map_err(|e| match e {
-                JiraError::NotFound(_) => JiraError::NotFound(format!(
-                    "the link from {} to {} (issue linking may be turned off, you may lack the \
-                     Link Issues permission, or an issue or the link type no longer exists)",
-                    link.issue_key, link.other_key
-                )),
+                JiraError::NotFound(_) => JiraError::ClientError {
+                    status: 404,
+                    message: format!(
+                        "{} could not be linked to {}. Issue linking may be turned off, you may \
+                         lack the Link Issues permission, or an issue or the link type may no \
+                         longer exist",
+                        link.issue_key, link.other_key
+                    ),
+                },
                 other => other,
             })?;
         Ok(())
@@ -3619,7 +3624,12 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .await;
         let result = test_client(&off.uri()).link_types().await;
         assert!(
-            matches!(&result, Err(JiraError::NotFound(why)) if why.contains("linking")),
+            matches!(
+                &result,
+                Err(e @ JiraError::ClientError { status: 404, message })
+                    if message.contains("linking is turned off")
+                        && e.actionable_message().contains("linking is turned off")
+            ),
             "{result:?}"
         );
         server.verify().await;
@@ -3678,7 +3688,11 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 other_key: IssueKey::new("ARCH-2"),
             })
             .await;
-        let Err(JiraError::NotFound(why)) = result else {
+        let Err(JiraError::ClientError {
+            status: 404,
+            message: why,
+        }) = result
+        else {
             panic!("{result:?}");
         };
         assert!(

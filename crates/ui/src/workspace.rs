@@ -479,6 +479,8 @@ pub struct WorkspaceView {
     link_generation: Generation,
     /// Whether Jira lets the user link issues in each project, once asked.
     link_permission: BTreeMap<ProjectKey, bool>,
+    /// The Link issue form's lookup in flight, aborted when the text changes again.
+    link_lookup_task: Option<AbortHandle>,
     /// The New issue form, while open (#107).
     new_issue: Option<NewIssueForm>,
     /// Bumped whenever the New issue form opens or closes, so results for an earlier form are
@@ -877,6 +879,7 @@ impl WorkspaceView {
             link_issue: None,
             link_generation: Generation::default(),
             link_permission: BTreeMap::new(),
+            link_lookup_task: None,
             new_issue: None,
             new_issue_generation: Generation::default(),
             new_issue_draft_save: None,
@@ -1622,6 +1625,7 @@ impl WorkspaceView {
             self.list_task.take(),
             self.detail_task.take(),
             self.search_task.take(),
+            self.link_lookup_task.take(),
             self.releases_task.take(),
             self.hierarchy_task.take(),
         ]
@@ -14142,6 +14146,160 @@ mod tests {
         demo.press("shift-f10");
         demo.press("up enter");
         assert_eq!(link_form_issue(&mut demo), Some(IssueKey::new("ARCH-124")));
+    }
+
+    /// Linking from a Hierarchy node shows the link on both issues in the hierarchy, keeping
+    /// the node selected and the tree as it was.
+    #[gpui::test]
+    fn linking_from_hierarchy_keeps_the_tree_and_shows_the_link(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        let (from, to) = (IssueKey::new("ARCH-124"), IssueKey::new("ARCH-118"));
+        assert!(
+            demo.read(|view| view.hierarchy_state.issue(&to).is_some()),
+            "{to} is in the hierarchy"
+        );
+        demo.update(|view| view.hierarchy_state.selected_node_key = Some(from.clone()));
+        let tree = |demo: &mut DemoWorkspace| {
+            demo.read(|view| {
+                let h = &view.hierarchy_state;
+                (
+                    h.selected_node_key.clone(),
+                    h.selected_epic_key.clone(),
+                    h.expanded_epics.clone(),
+                    h.expanded_children.clone(),
+                )
+            })
+        };
+        let before = tree(&mut demo);
+        demo.press("shift-f10");
+        demo.press("up enter");
+        wait_for_link_form(&mut demo);
+        focus_input(&mut demo, |view| {
+            view.link_issue.as_ref().expect("form").target_input.clone()
+        });
+        demo.cx.simulate_input("ARCH-118");
+        wait_for_link_hit(&mut demo, "ARCH-118");
+        demo.press("enter");
+        demo.press("secondary-enter");
+        demo.run_until("both issues to show the link", |view| {
+            let shows = |on: &IssueKey, other: &IssueKey| {
+                view.hierarchy_state
+                    .issue(on)
+                    .is_some_and(|i| i.links.iter().any(|l| &l.target_key == other))
+            };
+            view.link_issue.is_none() && shows(&from, &to) && shows(&to, &from)
+        });
+        assert_eq!(tree(&mut demo), before);
+    }
+
+    /// `Up` and `Down` move through the lookup's hits, and `Enter` picks the one highlighted.
+    #[gpui::test]
+    fn arrows_choose_among_the_issues_found(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        demo.update_in(|view, window, cx| {
+            let issue = view.issues.first().cloned().expect("a listed issue");
+            view.open_link_issue(issue, window, cx);
+        });
+        wait_for_link_form(&mut demo);
+        focus_input(&mut demo, |view| {
+            view.link_issue.as_ref().expect("form").target_input.clone()
+        });
+        demo.cx.simulate_input("ARCH");
+        demo.run_until("several issues to be found", |view| {
+            view.link_issue.as_ref().is_some_and(|f| f.hits.len() >= 3)
+        });
+        let hits: Vec<IssueKey> = demo.read(|view| {
+            let form = view.link_issue.as_ref().expect("form");
+            form.hits.iter().map(|h| h.0.clone()).collect()
+        });
+        demo.press("down down up enter");
+        assert_eq!(link_target(&mut demo), Some(hits[1].clone()));
+    }
+
+    /// Once Jira has said the user cannot link issues in the project, neither menu's Link
+    /// issue item opens the form, and the form says why and offers no Link button.
+    #[gpui::test]
+    fn without_link_permission_the_menus_and_form_say_why(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let refuse = |demo: &mut DemoWorkspace| {
+            update_and_redraw(demo, |view| {
+                view.link_permission.insert(ProjectKey::new("ARCH"), false);
+            })
+        };
+        refuse(&mut demo);
+        right_click_row(&mut demo, "ARCH-131");
+        demo.press("up enter");
+        assert_eq!(link_form_issue(&mut demo), None, "row menu");
+        demo.press("escape");
+
+        open_hierarchy_from_the_sidebar(&mut demo);
+        refuse(&mut demo);
+        demo.update(|view| {
+            view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-124"));
+        });
+        demo.press("shift-f10");
+        demo.press("up enter");
+        assert_eq!(link_form_issue(&mut demo), None, "Hierarchy menu");
+        demo.press("escape");
+
+        // The demo site allows linking, so the refusal is put back once the form has asked.
+        demo.update_in(|view, window, cx| {
+            let issue = view
+                .hierarchy_state
+                .issue(&IssueKey::new("ARCH-124"))
+                .cloned()
+                .expect("issue");
+            view.open_link_issue(issue, window, cx);
+        });
+        wait_for_link_form(&mut demo);
+        refuse(&mut demo);
+        assert!(rendered(&mut demo, "link-no-permission"));
+        assert!(!rendered(&mut demo, "link-submit"));
+    }
+
+    /// A link is not sent while another change to the issue is still being sent; once sent,
+    /// the busy state it set clears.
+    #[gpui::test]
+    fn a_link_waits_for_other_changes_to_the_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let key = IssueKey::new("ARCH-131");
+        demo.update_in(|view, window, cx| {
+            let issue = view
+                .issues
+                .iter()
+                .find(|i| i.key.as_str() == "ARCH-131")
+                .cloned()
+                .expect("ARCH-131");
+            view.open_link_issue(issue, window, cx);
+        });
+        wait_for_link_form(&mut demo);
+        focus_input(&mut demo, |view| {
+            view.link_issue.as_ref().expect("form").target_input.clone()
+        });
+        demo.cx.simulate_input("ARCH-118");
+        wait_for_link_hit(&mut demo, "ARCH-118");
+        demo.press("enter");
+        demo.update(|view| {
+            view.writes_in_flight.insert(key.clone());
+        });
+        demo.press("secondary-enter");
+        assert!(
+            demo.read(|view| view.link_issue.as_ref().is_some_and(|f| !f.submitting)),
+            "not sent"
+        );
+        demo.update(|view| {
+            view.writes_in_flight.remove(&key);
+        });
+        demo.press("secondary-enter");
+        demo.run_until("the link to be made", |view| view.link_issue.is_none());
+        demo.read(|view| {
+            assert!(view.busy_label.is_none(), "{:?}", view.busy_label);
+            assert!(!view.writes_in_flight.contains(&key));
+        });
     }
 
     /// Offline, the Link issue form says why nothing can be linked, and offers no Link button.
