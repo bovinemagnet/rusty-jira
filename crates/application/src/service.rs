@@ -8637,10 +8637,11 @@ mod tests {
         );
     }
 
-    /// A link Jira confirms is read back on both issues, and reported as shown.
+    /// A link Jira confirms is read back on both issues, cached on this device, and reported
+    /// as shown.
     #[tokio::test]
     async fn a_link_is_read_back_on_both_issues() {
-        let (svc, _, _) = demo_service().await;
+        let (svc, storage, _) = demo_service().await;
         let types = svc.link_types().await.expect("types");
         let link = NewIssueLink {
             issue_key: IssueKey::new("ARCH-126"),
@@ -8670,6 +8671,17 @@ mod tests {
                 .iter()
                 .any(|l| l.target_key.as_str() == "ARCH-126")
         );
+        let tenant = svc.active_tenant().await;
+        for (on, to) in [("ARCH-126", "ARCH-112"), ("ARCH-112", "ARCH-126")] {
+            let cached = storage
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(on))
+                .expect("lookup")
+                .expect("cached");
+            assert!(
+                cached.links.iter().any(|l| l.target_key.as_str() == to),
+                "{on} is cached with its link to {to}"
+            );
+        }
     }
 
     /// When Jira does not confirm a link, it is not sent again: the issue's links are read,
