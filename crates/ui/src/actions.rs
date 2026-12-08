@@ -65,6 +65,7 @@ actions!(
         PrevLinkRelation,
         SubmitLink,
         FocusProjects,
+        OpenCommandPalette,
     ]
 );
 
@@ -277,6 +278,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(FocusProjects),
             "Workspace",
             "Focus the sidebar's projects: Up / Down move, Enter opens, Shift+F10 opens the menu",
+        ),
+        binding(
+            "secondary-shift-p",
+            Box::new(OpenCommandPalette),
+            "Workspace",
+            "Command palette: run any menu command by name",
         ),
         binding(
             "secondary-n",
