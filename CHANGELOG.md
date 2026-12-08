@@ -21,6 +21,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   right-click a tree row or graph card, or press `Shift+F10` or the Menu key on the selected
   node. Only the types one hierarchy level down are offered, the parent is sent with the issue,
   and the new issue is selected under its parent. Drafts are kept per parent.
+- **Command palette** (`Ctrl/Cmd+Shift+P`, View › Command palette…, ADR-014): lists every menu
+  command with its shortcut, narrowed by the words typed. `Up`/`Down` choose and `Enter` runs the
+  command from where focus was, so New issue and the rest are reachable by name
+  ([#107](https://github.com/bovinemagnet/rusty-jira/issues/107)).
 - **Link issue…** on an issue row's menu and a Hierarchy node's menu ([#107](https://github.com/bovinemagnet/rusty-jira/issues/107)):
   choose the relation from the site's link types ("blocks", "is blocked by", …) with
   `Ctrl/Cmd+Alt+Up`/`Down`, find the other issue by key or summary, and press `Ctrl/Cmd+Enter`.

@@ -78,6 +78,8 @@ const MENUS: &[(&str, &[Entry])] = &[
     (
         "View",
         &[
+            Item("Command palette…", || Box::new(OpenCommandPalette)),
+            Separator,
             Item("Toggle sidebar", || Box::new(ToggleSidebar)),
             Item("Widen sidebar", || Box::new(WidenSidebar)),
             Item("Narrow sidebar", || Box::new(NarrowSidebar)),
@@ -497,6 +499,8 @@ mod tests {
         assert_eq!(
             menu("View"),
             [
+                "Command palette…",
+                "-",
                 "Toggle sidebar",
                 "Widen sidebar",
                 "Narrow sidebar",

@@ -94,6 +94,7 @@ git push origin vX.Y.Z
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl/Cmd+Shift+P` | Command palette: type words from any menu command, such as "new issue", choose with `Up` / `Down` and run it with `Enter` (also View › Command palette…) |
 | `Ctrl/Cmd+K` | Global quick lookup |
 | `Ctrl/Cmd+Shift+F` | Content search (SQLite FTS5 & Live JQL) |
 | `Ctrl/Cmd+N` | New issue in the project on screen (also File › New issue…, or right-click a project in the sidebar). In the form, `Ctrl/Cmd+Alt+Up` / `Down` change the type, `Ctrl/Cmd+Alt+Left` / `Right` the priority, and `Ctrl/Cmd+Enter` creates it |
