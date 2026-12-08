@@ -10,7 +10,7 @@ pub use connection_check::{
 pub use demo::DemoJiraGateway;
 pub use rusty_jira_sync::SyncReport;
 pub use service::{
-    CheckReport, ConnectionSnapshot, CrossProjectRelatives, IssueDetailBundle, LinkResult,
-    MissingParent, NewActivity, NotificationCheck, ProjectHierarchy, ProjectIssueSnapshot,
-    RESTORE_TIME_LIMIT, RelativesLookup, StartupOutcome, WorkspaceService,
+    CheckReport, ConnectionSnapshot, CrossProjectRelatives, FavouriteIssues, FavouriteUnavailable,
+    IssueDetailBundle, LinkResult, MissingParent, NewActivity, NotificationCheck, ProjectHierarchy,
+    ProjectIssueSnapshot, RESTORE_TIME_LIMIT, RelativesLookup, StartupOutcome, WorkspaceService,
 };

@@ -107,6 +107,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+Shift+C` | Copy issue key & link |
 | `Ctrl/Cmd+B` | Show or hide the sidebar panel (the icon rail stays) |
 | `Ctrl/Cmd+Alt+=` / `Ctrl/Cmd+Alt+-` | Widen or narrow the issue panel, Release Detail or Hierarchy tree |
+| `Ctrl/Cmd+D` | Add the open issue to your favourites, or remove it (also Edit › Add or remove favourite) |
 | `Ctrl/Cmd+R` | Sync active project |
 | `Ctrl/Cmd+Shift+R` | Full resync of the active project: list projects again, re-read every issue and drop what Jira no longer has |
 | `Ctrl/Cmd+,` | Open Settings |
@@ -134,11 +135,24 @@ Settings › Layout changes how the panes behave:
 - **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
 - **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
 
-### Favourite projects
+### Favourites
+
+#### Favourite projects
 
 The sidebar lists favourite projects under **Favourites**, above **Projects**, where every project keeps its place by name and a favourite is marked with ★. Right-click a project, in either list, and choose **Add to favourites** or **Remove from favourites** (from the keyboard, press `Ctrl/Cmd+Shift+E`, move to the project and press `Shift+F10`). These favourites are kept on this device for each site and account, and signing out clears them. Under the `Disabled` cache policy no project is stored, so none can be kept as a favourite.
 
 Projects you starred in Jira are listed under Favourites too, marked **Jira**. Jira's REST API can read a star but not change one, so the menu says to change it in Jira. Stars are read again at start-up and on each sync: `Ctrl/Cmd+R` reads the project list without removing any project, and a full resync also removes projects Jira no longer lists. With no last view to reopen, start-up opens the first favourite.
+
+#### Favourite issues
+
+Mark an issue as a favourite from its row's menu (right-click, or `Shift+F10` on the selected row), with the issue panel's **Favourite** button, or with `Ctrl/Cmd+D` for the open issue. The same action removes it again. Jira has no issue favourites, so these are kept on this device only, for each site and account; they work offline and signing out clears them. The demo workspace starts with two.
+
+My Work › Favourites lists them, the latest marked first, and the sidebar counts them. Removing one there drops its row at once and selects the next; its tab stays open, so it can be marked again. Cached issues are listed from the cache and the rest are read from Jira; when Jira cannot be read, the cached copies are listed and marked as cached. A favourite that cannot be listed is named under **Not available**, with the reason:
+
+- **Jira did not return it:** it may have been deleted or moved, or you can no longer see it. Remove it with its **Remove** button, or remove all of these with Edit › Remove favourites Jira no longer has.
+- **Not cached, and it could not be read from Jira:** for example offline. It is kept, and listed again once Jira can be read.
+
+At most the first 100 favourites are listed. Jira refuses a search that names an issue it no longer has, so while one such favourite is not cached, the other favourites that are not cached are listed as not read too; removing it lets them be read.
 
 ### New issues
 

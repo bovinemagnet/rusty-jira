@@ -44,8 +44,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
-    CheckReport, ConnectionSnapshot, IssueDetailBundle, NewActivity, StartupOutcome,
-    WorkspaceService,
+    CheckReport, ConnectionSnapshot, FavouriteUnavailable, IssueDetailBundle, NewActivity,
+    StartupOutcome, WorkspaceService,
 };
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
@@ -58,6 +58,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
 mod command_palette_dialog;
+mod favourite_issues;
 mod hierarchy_menu;
 mod link_issue_dialog;
 mod new_issue_dialog;
@@ -398,6 +399,9 @@ pub struct WorkspaceView {
     saved_views: Vec<SavedView>,
     recent_issues: Vec<RecentIssue>,
     favourite_keys: Vec<IssueKey>,
+    /// The favourites My Work › Favourites could not list, and why (#3), shown below its
+    /// rows. Empty for other views.
+    unavailable_favourites: Vec<(IssueKey, FavouriteUnavailable)>,
     active_view: ActiveView,
     status_filter: String,
     type_filter: String,
@@ -862,6 +866,7 @@ impl WorkspaceView {
             saved_views: Vec::new(),
             recent_issues: Vec::new(),
             favourite_keys: Vec::new(),
+            unavailable_favourites: Vec::new(),
             // No project is listed until the start-up load delivers; it then opens the first.
             active_view: ActiveView::MyWork,
             status_filter: "All".into(),
@@ -1781,6 +1786,7 @@ impl WorkspaceView {
         self.saved_views.clear();
         self.recent_issues.clear();
         self.favourite_keys.clear();
+        self.unavailable_favourites.clear();
         self.coverage = None;
     }
 
@@ -2482,6 +2488,8 @@ impl WorkspaceView {
         };
 
         let handle = self.run_tokio(async move {
+            // The favourites Favourites cannot show, and why (#3); none for other views.
+            let mut unavailable = Vec::new();
             let page_res = match view {
                 ActiveView::Project { key, preset } => {
                     let st = if status_filter == "All" {
@@ -2518,10 +2526,10 @@ impl WorkspaceView {
                     }
                     Err(e) => Err(e),
                 },
-                ActiveView::Favourites => match svc.list_favourite_issues().await {
-                    Ok(keys) => svc.load_issues_by_keys(&keys).await,
-                    Err(e) => Err(e),
-                },
+                ActiveView::Favourites => svc.load_favourite_issues().await.map(|listed| {
+                    unavailable = listed.unavailable;
+                    listed.page
+                }),
                 // Not reached: both views return early above, before `view` is cloned. An empty
                 // page rather than a panic keeps a future change to that order recoverable.
                 ActiveView::Releases(_) | ActiveView::Hierarchy(_) => Ok(IssuePage {
@@ -2533,7 +2541,7 @@ impl WorkspaceView {
                 }),
             };
             let cov = svc.index_coverage().await.ok();
-            (page_res, cov)
+            (page_res, unavailable, cov)
         });
         Self::supersede_read(&mut self.list_task, handle.abort_handle());
 
@@ -2543,7 +2551,7 @@ impl WorkspaceView {
                 if this.list_generation != req_gen {
                     return;
                 }
-                let Some((res, cov)) = this.task_output(joined) else {
+                let Some((res, unavailable, cov)) = this.task_output(joined) else {
                     return;
                 };
                 this.busy_label = None;
@@ -2551,6 +2559,7 @@ impl WorkspaceView {
                 match res {
                     Ok(page) => {
                         this.list_error = None;
+                        this.unavailable_favourites = unavailable;
                         this.issues_source = page.source;
                         this.total_approx = page.total_approx;
                         this.next_page_token = if page.is_last {
@@ -2578,6 +2587,7 @@ impl WorkspaceView {
                         // do not match it on screen.
                         if !append && this.listed_request.as_ref() != Some(&request) {
                             this.set_issues(Vec::new());
+                            this.unavailable_favourites.clear();
                             this.listed_request = None;
                             this.next_page_token = None;
                             this.total_approx = None;
@@ -4284,6 +4294,8 @@ impl WorkspaceView {
         let view = cx.entity().downgrade();
         let workspace_focus = self.focus_handle.clone();
         let (link_label, link_enabled) = self.link_menu_item(&issue.project_key);
+        let favourite_label =
+            crate::favourites::issue_favourite_item(self.is_favourite_issue(&issue.key));
         let for_items = issue.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let item = |label: &'static str,
@@ -4319,6 +4331,11 @@ impl WorkspaceView {
                     })
                     .disabled(!link_enabled),
                 )
+                .separator()
+                .item(item(favourite_label, move |this, issue, window, cx| {
+                    let favourite = !this.is_favourite_issue(&issue.key);
+                    this.set_issue_favourite(issue.key, favourite, window, cx);
+                }))
         });
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.row_menu = None;
@@ -7072,6 +7089,7 @@ impl WorkspaceView {
             } else {
                 virtual_list.into_any_element()
             })
+            .children(self.render_unavailable_favourites(pal, &mono, cx))
             // Footer (40 px): loaded summary, ↑ ↓ move · Enter open, Load next page
             .child(
                 div()
@@ -8067,6 +8085,9 @@ impl WorkspaceView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.copy_active_issue_link(cx);
                                                     })),
+                                            )
+                                            .child(
+                                                self.render_favourite_button(&issue.key, pal, cx),
                                             )
                                             .child(
                                                 div()
@@ -11335,6 +11356,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_save_active_edit))
             .on_action(cx.listener(Self::on_submit_comment))
             .on_action(cx.listener(Self::on_copy_issue_link))
+            .on_action(cx.listener(Self::on_toggle_favourite_issue))
+            .on_action(cx.listener(Self::on_remove_unavailable_favourites))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
@@ -14818,6 +14841,232 @@ mod tests {
         });
     }
 
+    // ---------------------------------------------------------------------
+    // Favourite issues (#3)
+    // ---------------------------------------------------------------------
+
+    fn is_favourite_issue(view: &WorkspaceView, key: &str) -> bool {
+        view.favourite_keys.iter().any(|k| k.as_str() == key)
+    }
+
+    fn listed_keys(demo: &mut DemoWorkspace) -> Vec<String> {
+        demo.read(|view| {
+            (0..view.filtered_len())
+                .filter_map(|pos| view.filtered_issue(pos))
+                .map(|issue| issue.key.as_str().to_owned())
+                .collect()
+        })
+    }
+
+    /// Opens My Work › Favourites from the sidebar and waits for it to list.
+    fn open_favourites(demo: &mut DemoWorkspace) {
+        click(demo, "nav-favourites".to_owned());
+        demo.run_until("Favourites to list", |view| {
+            view.active_view == ActiveView::Favourites
+                && view.listed_request.is_some()
+                && view.busy_label.is_none()
+        });
+    }
+
+    /// Stores `key` as a favourite behind the workspace's back, as another window might.
+    fn store_favourite(demo: &mut DemoWorkspace, key: &str) {
+        let (service, session) = demo.read(|view| (view.service.clone(), view.session_generation));
+        demo.runtime
+            .block_on(service.set_issue_favourite(session, &IssueKey::new(key), true))
+            .expect("favourite stored");
+    }
+
+    /// The demo starts with two favourite issues, listed under Favourites, latest first, and
+    /// counted on the sidebar.
+    #[gpui::test]
+    fn the_demo_lists_its_favourite_issues(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_favourites(&mut demo);
+        assert_eq!(listed_keys(&mut demo), ["PLAT-77", "ARCH-119"]);
+    }
+
+    /// A row's menu adds its issue to the favourites and then removes it, and the sidebar's
+    /// count follows once stored (#3).
+    #[gpui::test]
+    fn an_issue_is_added_to_and_removed_from_favourites_from_its_row_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let key = listed_keys(&mut demo)[0].clone();
+        let count = demo.read(|view| view.favourite_keys.len());
+
+        right_click_row(&mut demo, &key);
+        // Open, Open in Hierarchy, Copy link, Link issue…, then the favourite item.
+        demo.press("down down down down down enter");
+        let k = key.clone();
+        demo.run_until("the issue to be a favourite", move |view| {
+            is_favourite_issue(view, &k)
+        });
+        assert_eq!(demo.read(|view| view.favourite_keys.len()), count + 1);
+        let (service, _) = demo.read(|view| (view.service.clone(), ()));
+        let stored = demo
+            .runtime
+            .block_on(service.list_favourite_issues())
+            .expect("favourites");
+        assert_eq!(stored.first().map(IssueKey::as_str), Some(key.as_str()));
+
+        right_click_row(&mut demo, &key);
+        demo.press("down down down down down enter");
+        let k = key.clone();
+        demo.run_until("the issue to be a favourite no longer", move |view| {
+            !is_favourite_issue(view, &k)
+        });
+        assert_eq!(demo.read(|view| view.favourite_keys.len()), count);
+    }
+
+    /// Ctrl/Cmd+D marks the open issue a favourite, and the issue panel's Favourite button
+    /// says so and unmarks it (#3).
+    #[gpui::test]
+    fn the_shortcut_and_the_issue_panel_mark_the_open_issue(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let key = demo
+            .read(|view| view.active_detail.as_ref().map(|d| d.issue.key.clone()))
+            .expect("an issue is open");
+        assert!(rendered(&mut demo, "insp-favourite-off"));
+
+        demo.press("secondary-d");
+        let k = key.clone();
+        demo.run_until("the open issue to be a favourite", move |view| {
+            is_favourite_issue(view, k.as_str())
+        });
+        assert!(rendered(&mut demo, "insp-favourite-on"));
+
+        click(&mut demo, "insp-favourite".to_owned());
+        let k = key.clone();
+        demo.run_until("the open issue to be a favourite no longer", move |view| {
+            !is_favourite_issue(view, k.as_str())
+        });
+        assert!(rendered(&mut demo, "insp-favourite-off"));
+    }
+
+    /// Removing a favourite under Favourites drops its row and selects the next, leaving its
+    /// tab open, from which it can be marked again (#3).
+    #[gpui::test]
+    fn removing_a_favourite_drops_its_row_and_selects_the_next(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_favourites(&mut demo);
+        demo.update_in(|view, window, cx| {
+            view.selected_index = Some(0);
+            view.open_issue_in_tab(IssueKey::new("PLAT-77"), None, window, cx);
+        });
+        demo.run_until("PLAT-77 to open", |view| {
+            view.active_detail
+                .as_ref()
+                .is_some_and(|d| d.issue.key.as_str() == "PLAT-77")
+        });
+
+        demo.press("secondary-d");
+        demo.run_until("PLAT-77 to be removed", |view| {
+            !is_favourite_issue(view, "PLAT-77") && view.busy_label.is_none()
+        });
+        assert_eq!(listed_keys(&mut demo), ["ARCH-119"]);
+        demo.read(|view| {
+            assert_eq!(view.selected_index, Some(0), "the next row is selected");
+            assert_eq!(
+                view.active_tab_key.as_ref().map(IssueKey::as_str),
+                Some("PLAT-77")
+            );
+        });
+
+        demo.press("secondary-d");
+        demo.run_until("PLAT-77 to be listed again", |view| {
+            is_favourite_issue(view, "PLAT-77") && view.busy_label.is_none()
+        });
+        demo.run_until("the list to follow", |view| view.filtered_len() == 2);
+    }
+
+    /// A Favourites list being read when a favourite is removed does not bring its row back.
+    #[gpui::test]
+    fn a_removal_is_not_undone_by_a_favourites_list_being_read(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_favourites(&mut demo);
+
+        demo.update_in(|view, window, cx| {
+            view.load_active_view(None, window, cx);
+            view.set_issue_favourite(IssueKey::new("PLAT-77"), false, window, cx);
+        });
+        demo.run_until("the removal and the list", |view| {
+            !is_favourite_issue(view, "PLAT-77") && view.busy_label.is_none()
+        });
+        drain_tokio(&demo);
+        assert_eq!(listed_keys(&mut demo), ["ARCH-119"]);
+    }
+
+    /// A favourite Jira no longer returns is named under Favourites rather than left out, and
+    /// can be removed from there (#3).
+    #[gpui::test]
+    fn favourites_name_an_issue_jira_no_longer_returns(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        store_favourite(&mut demo, "ARCH-999");
+        open_favourites(&mut demo);
+        assert_eq!(listed_keys(&mut demo), ["PLAT-77", "ARCH-119"]);
+        assert!(rendered(&mut demo, "fav-unavail-ARCH-999"));
+
+        click(&mut demo, "fav-unavail-remove-ARCH-999".to_owned());
+        demo.run_until("ARCH-999 to be removed", |view| {
+            view.unavailable_favourites.is_empty()
+        });
+        assert!(!rendered(&mut demo, "fav-unavail-ARCH-999"));
+        let service = demo.read(|view| view.service.clone());
+        let stored = demo
+            .runtime
+            .block_on(service.list_favourite_issues())
+            .expect("favourites");
+        assert!(!stored.iter().any(|k| k.as_str() == "ARCH-999"));
+    }
+
+    /// Edit › Remove favourites Jira no longer has does the same from the keyboard, through the
+    /// command palette or the menu (#3).
+    #[gpui::test]
+    fn favourites_jira_no_longer_has_are_removed_from_the_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        store_favourite(&mut demo, "ARCH-998");
+        store_favourite(&mut demo, "ARCH-999");
+        open_favourites(&mut demo);
+        assert_eq!(demo.read(|view| view.unavailable_favourites.len()), 2);
+
+        demo.cx.dispatch_action(RemoveUnavailableFavourites);
+        demo.run_until("both to be removed", |view| {
+            view.unavailable_favourites.is_empty()
+        });
+        assert_eq!(listed_keys(&mut demo), ["PLAT-77", "ARCH-119"]);
+    }
+
+    /// Offline, a favourite not cached is named as not read, and the menu's removal keeps it:
+    /// only Jira saying it no longer has an issue removes a favourite (#3).
+    #[gpui::test]
+    fn a_favourite_not_read_offline_is_named_and_kept(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        store_favourite(&mut demo, "ARCH-999");
+        go_offline(&mut demo);
+        open_favourites(&mut demo);
+        assert_eq!(
+            demo.read(|view| view.unavailable_favourites.clone()),
+            [(IssueKey::new("ARCH-999"), FavouriteUnavailable::NotRead)]
+        );
+
+        demo.cx.dispatch_action(RemoveUnavailableFavourites);
+        drain_tokio(&demo);
+        let service = demo.read(|view| view.service.clone());
+        let stored = demo
+            .runtime
+            .block_on(service.list_favourite_issues())
+            .expect("favourites");
+        assert!(stored.iter().any(|k| k.as_str() == "ARCH-999"));
+        assert!(rendered(&mut demo, "fav-unavail-ARCH-999"));
+    }
+
     /// The project the New issue form is open for, if it is open.
     fn new_issue_project(demo: &mut DemoWorkspace) -> Option<ProjectKey> {
         demo.read(|view| {
@@ -15738,7 +15987,8 @@ mod tests {
                 .is_some_and(|d| d.issue.key.as_str() == "ARCH-131")
         });
         right_click_row(&mut demo, "ARCH-131");
-        demo.press("up enter");
+        // Link issue… is the item above the last, the favourite item.
+        demo.press("up up enter");
         assert_eq!(link_form_issue(&mut demo), Some(IssueKey::new("ARCH-131")));
         wait_for_link_form(&mut demo);
         let relation = |demo: &mut DemoWorkspace| {
@@ -16060,8 +16310,13 @@ mod tests {
         };
         refuse(&mut demo);
         right_click_row(&mut demo, "ARCH-131");
-        demo.press("up enter");
+        demo.press("up up enter");
         assert_eq!(link_form_issue(&mut demo), None, "row menu");
+        drain_tokio(&demo);
+        assert!(
+            demo.read(|view| !view.is_favourite_issue(&IssueKey::new("ARCH-131"))),
+            "Enter was not on the favourite item"
+        );
         demo.press("escape");
 
         open_hierarchy_from_the_sidebar(&mut demo);

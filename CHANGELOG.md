@@ -16,6 +16,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   listed there too, marked **Jira**: Jira's REST API can read a star but not change one, so the
   menu says to change it in Jira. Under the `Disabled` cache policy, where no project is stored,
   the app says a favourite cannot be kept rather than showing one that is not saved.
+- **Favourite issues** ([#3](https://github.com/bovinemagnet/rusty-jira/issues/3)): add an issue
+  to the favourites, or remove it, from its row's menu, the issue panel's **Favourite** button or
+  `Ctrl/Cmd+D`. My Work › Favourites updates at once, selecting the next row when one is removed.
+  A favourite it cannot list is named under **Not available**, saying whether Jira did not
+  return it or it could not be read, and can be removed there or with Edit › Remove favourites
+  Jira no longer has. The demo workspace starts with two favourite issues.
 - **The last view reopens on start** ([#6](https://github.com/bovinemagnet/rusty-jira/issues/6)):
   a project's issue list with the same preset (All issues, In progress or Open bugs), its
   Releases or Hierarchy, My Work, or a saved view, with that project expanded in the sidebar.

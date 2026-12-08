@@ -76,8 +76,8 @@ impl WorkspaceView {
         let session = self.session_generation;
         let svc = self.service.clone();
         let key = project.clone();
-        let handle =
-            self.run_write(async move { svc.toggle_project_favourite(&key, favourite).await });
+        let handle = self
+            .run_write(async move { svc.toggle_project_favourite(session, &key, favourite).await });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
             let _ = this.update_in(cx, |this, _, cx| {

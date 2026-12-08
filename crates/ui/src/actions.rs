@@ -74,6 +74,8 @@ actions!(
         FocusHierarchyTree,
         GraphCursorLeft,
         GraphCursorRight,
+        ToggleFavouriteIssue,
+        RemoveUnavailableFavourites,
     ]
 );
 
@@ -322,6 +324,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(NewIssue),
             "Workspace",
             "New issue in the current project",
+        ),
+        binding(
+            "secondary-d",
+            Box::new(ToggleFavouriteIssue),
+            "Workspace",
+            "Add the open issue to your favourites, or remove it",
         ),
         binding(
             "secondary-enter",
