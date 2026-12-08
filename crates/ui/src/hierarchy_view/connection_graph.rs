@@ -62,8 +62,9 @@ pub const LINKS_SHOWN_IN_ALL: usize = 15;
 pub const CHILDREN_SHOWN: usize = 6;
 /// The most cards stacked under a child, its "N more" card included.
 pub const GRANDCHILDREN_SHOWN: usize = 3;
-/// How far up the parent chain is followed: past a sub-task, story, epic and two levels above
-/// an epic, which Jira's hierarchy does not exceed, and a bound on a chain that loops.
+/// How far up the parent chain is drawn: a sub-task, its story, their epic and two levels
+/// above that. A drawing bound, not a claim about Jira: a longer chain shows nothing above the
+/// fifth parent. A chain that loops ends where it comes back round.
 pub const PARENT_CHAIN_MAX: usize = 5;
 
 /// What the connection graph is drawn from: keys and relations only.

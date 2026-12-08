@@ -15284,7 +15284,16 @@ mod tests {
     fn escape_from_a_hierarchy_menu_returns_to_the_tree(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         open_hierarchy_from_the_sidebar(&mut demo);
-        right_click(&mut demo, "cg-parent-ARCH-125");
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+        right_click(&mut demo, "g-epic-ARCH-125");
         demo.read(|view| {
             assert!(
                 view.hierarchy_menu.is_some(),
@@ -24432,6 +24441,42 @@ mod tests {
         });
     }
 
+    /// Gives the epic ARCH-125 links: it blocks ARCH-116, relates to PLAT-5 (both in the
+    /// hierarchy) and is cloned by OPS-9 (not in it), and selects it.
+    fn give_arch_125_links(demo: &mut DemoWorkspace) {
+        demo.update(|view| {
+            let mut epic = view
+                .hierarchy_state
+                .issue(&IssueKey::new("ARCH-125"))
+                .expect("loaded")
+                .clone();
+            let link = |id: &str, relation: &str, key: &str| IssueLink {
+                id: id.into(),
+                relation: relation.into(),
+                target_key: IssueKey::new(key),
+                target_summary: format!("Linked {key}"),
+                target_status: None,
+                link_type_id: None,
+                direction: None,
+            };
+            epic.links = vec![
+                link("e-1", "blocks", "ARCH-116"),
+                link("e-2", "relates to", "PLAT-5"),
+                link("e-3", "is cloned by", "OPS-9"),
+            ];
+            view.hierarchy_state.replace_issue(epic);
+        });
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn revealing_a_story_without_an_epic_draws_its_connections_instead_of_a_note(
         cx: &mut TestAppContext,
@@ -24723,6 +24768,76 @@ mod tests {
             demo.read(|view| view.active_tab_key.clone()),
             Some(IssueKey::new("PLAT-5"))
         );
+    }
+
+    /// An epic's link rows open their issue on a click, and its node menu on the menu key, or
+    /// say why there is none.
+    #[gpui::test]
+    fn an_epics_link_rows_open_on_a_click_and_have_the_node_menu(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        give_arch_125_links(&mut demo);
+        tab_into_the_graph(&mut demo);
+
+        demo.press("down down");
+        demo.press("shift-f10");
+        assert!(demo.read(|view| view.hierarchy_menu.is_none()));
+        let toast = demo
+            .read(|view| view.toast_banner.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("OPS-9") && toast.contains("not in this hierarchy"),
+            "{toast}"
+        );
+
+        demo.press("up up");
+        demo.press("shift-f10");
+        assert!(demo.read(|view| view.hierarchy_menu.is_some()));
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_node_key.clone()),
+            Some(IssueKey::new("ARCH-116")),
+            "for the linked issue"
+        );
+        demo.press("escape");
+
+        demo.update_in(|view, window, cx| {
+            view.reveal_in_hierarchy(
+                &IssueKey::new("ARCH-125"),
+                &ProjectKey::new("ARCH"),
+                window,
+                cx,
+            )
+        });
+        demo.cx.run_until_parked();
+        click(&mut demo, "g-link-e-2".to_owned());
+        assert_eq!(
+            demo.read(|view| view.active_tab_key.clone()),
+            Some(IssueKey::new("PLAT-5"))
+        );
+    }
+
+    /// Opening an epic's node menu from its card in another issue's connection graph selects
+    /// the epic, and the epic graph is that epic's, not the one selected before.
+    #[gpui::test]
+    fn an_epic_selected_from_a_connection_card_gets_its_own_epic_graph(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        open_hierarchy_from_the_sidebar(&mut demo);
+        demo.update_in(|view, _, cx| {
+            view.hierarchy_state.selected_node_key = Some(IssueKey::new("ARCH-131"));
+            cx.notify();
+        });
+        demo.cx.run_until_parked();
+        assert_eq!(
+            demo.read(|view| view.hierarchy_state.selected_epic_key.clone()),
+            Some(IssueKey::new("ARCH-125")),
+            "the epic seeded on opening"
+        );
+
+        right_click(&mut demo, "cg-parent-ARCH-116");
+        demo.press("escape");
+
+        assert!(rendered(&mut demo, "g-epic-ARCH-116"));
+        assert!(!rendered(&mut demo, "g-epic-ARCH-125"));
     }
 
     #[gpui::test]

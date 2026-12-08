@@ -736,6 +736,15 @@ impl HierarchyState {
         }
     }
 
+    /// The epic the epic graph draws: the selected issue when it is an epic, as when its node
+    /// menu was opened from a card, otherwise the epic kept for the graph, otherwise the first.
+    pub fn epic_drawn(&self) -> Option<&Issue> {
+        let epic = |key: Option<&IssueKey>| key.and_then(|k| self.issue(k)).filter(|i| is_epic(i));
+        epic(self.selected_node_key.as_ref())
+            .or_else(|| epic(self.selected_epic_key.as_ref()))
+            .or_else(|| self.epics().first().copied())
+    }
+
     /// The epics, in load order.
     pub fn epics(&self) -> Vec<&Issue> {
         self.at(&self.index.epics)
@@ -1504,7 +1513,6 @@ pub fn render_hierarchy_panes<V: 'static>(
     + 'static,
 ) -> (AnyElement, AnyElement) {
     let mono = mono_font(cx);
-    let epics = state.epics();
     let links_focus = LinksFocus {
         handle: links_focus_handle,
         cursor: links_focused.then(|| state.graph_cursor_row()).flatten(),
@@ -1790,11 +1798,7 @@ pub fn render_hierarchy_panes<V: 'static>(
     // -------------------------------------------------------------------------
     // Right Epic Graph + Bottom Detail Panel
     // -------------------------------------------------------------------------
-    let active_epic = state
-        .selected_epic_key
-        .as_ref()
-        .and_then(|k| epics.iter().copied().find(|e| &e.key == k))
-        .or_else(|| epics.first().copied());
+    let active_epic = state.epic_drawn();
 
     let graph_pane = match (state.connection_layout(), active_epic) {
         (Some((focus, layout)), _) => connection_graph_pane(
@@ -4091,6 +4095,28 @@ mod tests {
 
         state.selected_node_key = None;
         assert_eq!(subject(&state), None, "nothing selected");
+    }
+
+    #[test]
+    fn the_epic_graph_draws_the_selected_epic_before_the_one_kept_for_the_graph() {
+        let mut state = loaded_state();
+        let drawn = |state: &HierarchyState| state.epic_drawn().map(|e| e.key.as_str().to_owned());
+        assert_eq!(drawn(&state).as_deref(), Some("ARCH-1"), "seeded");
+
+        // As when an epic's menu is opened from its card, which selects only the node.
+        state.selected_node_key = Some(IssueKey::new("ARCH-10"));
+        assert_eq!(drawn(&state).as_deref(), Some("ARCH-10"));
+
+        state.selected_node_key = Some(IssueKey::new("ARCH-20"));
+        assert_eq!(
+            drawn(&state).as_deref(),
+            Some("ARCH-1"),
+            "kept for the graph"
+        );
+
+        state.selected_epic_key = None;
+        state.selected_node_key = None;
+        assert_eq!(drawn(&state).as_deref(), Some("ARCH-1"), "the first epic");
     }
 
     #[test]

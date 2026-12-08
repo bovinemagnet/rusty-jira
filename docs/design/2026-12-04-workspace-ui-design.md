@@ -258,7 +258,7 @@ The graph's geometry, in logical pixels, is:
 
 Block arrows are 2 px, dashed 5/4, `#F0954A`, with a filled head. Tree lines are 1.5 px `#4A5059`.
 
-Clicking a card selects it; the selected card gets a 2 px `accent` ring. Under the epic graph, the bottom detail panel shows:
+Clicking the epic card selects it and gives it a 2 px `accent` ring. Clicking a child or sub-task card selects that issue, so the pane then draws its connection graph. While an epic is selected, the epic graph draws that epic, even when it was selected from another issue's card. Under the epic graph, the bottom detail panel shows:
 
 - key, type, status and assignee;
 - the summary;
@@ -272,7 +272,7 @@ Links to issues in another project are marked `(other project)`. Each link is a 
 When the selected issue is not an epic, whatever its type, the graph pane shows how it is connected instead of the epic graph. Its header gives the issue's type, key and summary, `· how it is connected`, and a key: a solid line for `parent · child`, a thin line for `link`, a dashed `warning` line for `blocks`. Below the graph, the bottom panel shows the issue's key, type, status, assignee, summary and `Open in tab`; its links are the graph's cards, so they are not listed again.
 
 - **The issue** is the focus card, in the middle.
-- **Its parent chain** is above it, nearest first, in a centred column: its parent, then that parent's parent, as far up as is loaded. The first parent that was not loaded ends the chain, and the chain stops at 5 or where it loops.
+- **Its parent chain** is above it, nearest first, in a centred column: its parent, then that parent's parent, as far up as is loaded. The first parent that was not loaded ends the chain. At most 5 parents are drawn, a drawing bound, and a chain that loops ends where it comes back round.
 - **Its children** are in a row below it, each with its own children stacked under it on a rail, as sub-tasks are on the epic graph.
 - **Its links**, of every type, are beside it in two columns, grouped by relation (case ignored) and in the order the issue lists them. Each group has a heading naming the relation in Jira's words from the issue's side, the same wording as the inspector's Linked issues. `is blocked by` goes on the left and `blocks` on the right; every other relation goes on whichever side has fewer cards, the left on a tie. Each link's line leaves the focus card's side, runs along a trunk in the gap and into the card.
 - **Bounds:** a relation's group takes at most 5 places and all link groups at most 15 link cards, about eight a side, which is about the graph pane's height on a 1080p screen. Children take at most 6 places and a child's children 3. Where there are more, the last place is an `N more` card (dashed border) saying how many and of what, such as `7 more relates to links`; a relation with no room left is still drawn, as one such card.
