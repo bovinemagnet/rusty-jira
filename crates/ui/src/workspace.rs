@@ -26141,6 +26141,19 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_view_menu_does_not_sort_the_list_behind_a_dialog(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "hdr-settings".to_owned());
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+        let before = demo.read(|view| (view.sort, view.list_generation));
+
+        demo.cx.dispatch_action(SortByStatus);
+
+        assert_eq!(demo.read(|view| (view.sort, view.list_generation)), before);
+    }
+
+    #[gpui::test]
     fn the_view_menu_says_why_a_list_cannot_be_sorted(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);

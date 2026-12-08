@@ -81,7 +81,7 @@ impl SortColumn {
     }
 
     /// The direction a column sorts in when it is first chosen: newest and highest priority
-    /// first, and the rest from A to Z.
+    /// first, and the rest ascending.
     pub fn first_direction(self) -> SortDirection {
         match self {
             Self::Updated | Self::Priority => SortDirection::Desc,
@@ -155,9 +155,9 @@ pub fn heading_state(
 }
 
 /// The heading's text, with ▲ or ▼ after the sorted column's, so the sort is shown by more
-/// than colour.
-pub fn heading_text(current: ListSort, column: SortColumn) -> String {
-    if current.0 != column.field() {
+/// than colour. An unavailable heading has none: its list is not in the list's sort.
+pub fn heading_text(current: ListSort, column: SortColumn, state: HeadingState) -> String {
+    if current.0 != column.field() || state != HeadingState::Sortable {
         return column.heading().to_owned();
     }
     let arrow = match current.1 {
@@ -294,16 +294,47 @@ mod tests {
     #[test]
     fn only_the_sorted_heading_shows_its_direction() {
         let sort = (SortField::Status, Asc);
-        assert_eq!(heading_text(sort, SortColumn::Status), "STATUS ▲");
         assert_eq!(
-            heading_text((SortField::Status, Desc), SortColumn::Status),
+            heading_text(sort, SortColumn::Status, HeadingState::Sortable),
+            "STATUS ▲"
+        );
+        assert_eq!(
+            heading_text(
+                (SortField::Status, Desc),
+                SortColumn::Status,
+                HeadingState::Sortable
+            ),
             "STATUS ▼"
         );
-        assert_eq!(heading_text(sort, SortColumn::Key), "KEY");
-        assert_eq!(heading_text(sort, SortColumn::Updated), "UPD.");
         assert_eq!(
-            heading_text((SortField::Priority, Desc), SortColumn::Priority),
+            heading_text(sort, SortColumn::Key, HeadingState::Sortable),
+            "KEY"
+        );
+        assert_eq!(
+            heading_text(sort, SortColumn::Updated, HeadingState::Sortable),
+            "UPD."
+        );
+        assert_eq!(
+            heading_text(
+                (SortField::Priority, Desc),
+                SortColumn::Priority,
+                HeadingState::Sortable
+            ),
             "P ▼"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_heading_shows_no_direction() {
+        // A list in its own order is not sorted by the list's sort, so no heading claims it.
+        let unavailable = HeadingState::Unavailable("Own order.");
+        assert_eq!(
+            heading_text(DEFAULT_SORT, SortColumn::Updated, unavailable),
+            "UPD."
+        );
+        assert_eq!(
+            heading_text(DEFAULT_SORT, SortColumn::Updated, HeadingState::Sortable),
+            "UPD. ▼"
         );
     }
 

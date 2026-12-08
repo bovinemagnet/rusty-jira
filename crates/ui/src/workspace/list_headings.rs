@@ -39,6 +39,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog_open() {
+            return;
+        }
         match self.sort_heading_state(column) {
             HeadingState::Sortable => {
                 self.set_list_sort(choose_heading(self.sort, column), window, cx);
@@ -226,7 +229,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .debug_selector(move || format!("sort-heading-{name}-{marker}"))
-                    .child(heading_text(self.sort, column)),
+                    .child(heading_text(self.sort, column, state)),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.choose_sort_heading(column, window, cx);

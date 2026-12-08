@@ -706,10 +706,11 @@ pub enum SortField {
     Priority,
     Key,
     Status,
-    /// In the order Jira's administrators gave the issue types.
+    /// In the order Jira gives the issue types, which the cache does not know.
     IssueType,
     Summary,
-    /// By the assignee's name; unassigned issues come last in ascending order.
+    /// By the assignee. The cache sorts by display name, with unassigned issues last in
+    /// ascending order, which is taken to match Jira.
     Assignee,
 }
 
