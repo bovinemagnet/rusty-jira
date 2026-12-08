@@ -1965,62 +1965,26 @@ impl SqliteStorage {
     /// search entries. Projects, issue metadata (key, summary, status, assignee and so
     /// on), their key and summary index entries, drafts and sync checkpoints remain.
     ///
-    /// When it removes anything, the purged content is then scrubbed from the database
-    /// files (see [`Self::scrub_purged_content`]). It runs at every start-up for each
-    /// `MetadataOnly` tenant, and then usually removes nothing and rewrites nothing.
+    /// It takes its turn in the write queue, so it runs after every write queued before it
+    /// (ADR-011). When it removes anything, the purged content is then scrubbed from the
+    /// database files (see [`Self::scrub_purged_content`]) in the same writer job, so the
+    /// scrub runs even if the caller has gone by then (see [`Self::write_and_scrub`]). It
+    /// runs at every start-up for each `MetadataOnly` tenant, and then usually removes
+    /// nothing and rewrites nothing.
+    pub async fn purge_issue_content(&self, tenant: TenantKey) -> Result<(), JiraError> {
+        self.write_and_scrub("purging issue content", move |tx| {
+            let removed = purge_issue_content_tx(tx, &tenant)?;
+            Ok(((), removed > 0))
+        })
+        .await
+    }
+
+    /// [`Self::purge_issue_content`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_purge_issue_content(&self, tenant: &TenantKey) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        let content_kinds = params![
-            tenant.account_id.as_str(),
-            tenant.site_id.as_str(),
-            SearchFieldKind::Description.as_str(),
-            SearchFieldKind::Comment.as_str(),
-        ];
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT doc_id, extracted_text FROM search_documents
-                     WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let docs: Vec<(i64, String)> = stmt
-                .query_map(content_kinds, |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| JiraError::Storage(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            for (doc_id, text) in docs {
-                tx.execute(
-                    "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-                    params![doc_id, text],
-                )
-                .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
-            }
-        }
-        let mut removed = tx
-            .execute(
-                "DELETE FROM search_documents
-                 WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
-                content_kinds,
-            )
-            .map_err(|e| JiraError::Storage(format!("purge search_documents: {e}")))?;
-        removed += tx
-            .execute(
-                "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-            )
-            .map_err(|e| JiraError::Storage(format!("purge comments: {e}")))?;
-        // Only issues that still hold content count as removed.
-        removed += tx
-            .execute(
-                "UPDATE issues SET description_adf_json = NULL, custom_fields_json = '{}'
-                 WHERE account_id = ?1 AND site_id = ?2
-                   AND (description_adf_json IS NOT NULL OR custom_fields_json != '{}')",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-            )
-            .map_err(|e| JiraError::Storage(format!("purge issue content: {e}")))?;
-
+        let removed = purge_issue_content_tx(&tx, tenant)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         if removed > 0 {
             self.scrub_purged_content(&conn)?;
@@ -2029,9 +1993,27 @@ impl SqliteStorage {
     }
 
     /// Purges all cached issues, comments, FTS5 entries, drafts, sync checkpoints,
-    /// and optionally the account/site record itself for the given tenant. When it removes
-    /// anything, the purged content is then scrubbed from the database files (see
-    /// [`Self::scrub_purged_content`]).
+    /// and optionally the account/site record itself for the given tenant.
+    ///
+    /// It takes its turn in the write queue, so it runs after every write queued before it,
+    /// and a write queued after it that needs the removed site record is refused by its
+    /// foreign key (ADR-011). When it removes anything, the purged content is then scrubbed
+    /// from the database files (see [`Self::scrub_purged_content`]) in the same writer job,
+    /// so the scrub runs even if the caller has gone by then (see [`Self::write_and_scrub`]).
+    pub async fn purge_tenant(
+        &self,
+        tenant: TenantKey,
+        remove_account_record: bool,
+    ) -> Result<(), JiraError> {
+        self.write_and_scrub("purging a site", move |tx| {
+            let removed = purge_tenant_tx(tx, &tenant, remove_account_record)?;
+            Ok(((), removed > 0))
+        })
+        .await
+    }
+
+    /// [`Self::purge_tenant`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_purge_tenant(
         &self,
         tenant: &TenantKey,
@@ -2039,69 +2021,7 @@ impl SqliteStorage {
     ) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        // Delete FTS5 entries matching tenant's search_documents first
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT doc_id, extracted_text FROM search_documents WHERE account_id = ?1 AND site_id = ?2",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let docs: Vec<(i64, String)> = stmt
-                .query_map(
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            for (doc_id, text) in docs {
-                tx.execute(
-                    "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-                    params![doc_id, text],
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            }
-        }
-
-        let mut removed = 0;
-        for table in [
-            "search_documents",
-            "comments",
-            "issues",
-            "projects",
-            "sync_state",
-            "drafts",
-            "favourite_issues",
-            "recent_issues",
-            "notifications",
-            "notification_checkpoints",
-        ] {
-            removed += tx
-                .execute(
-                    &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                )
-                .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
-        }
-
-        if remove_account_record {
-            // Signing out of a site withdraws its opt-in to MCP (ADR-009).
-            for table in [
-                "saved_views",
-                "preferences",
-                "mcp_settings",
-                "accounts_sites",
-            ] {
-                removed += tx
-                    .execute(
-                        &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
-                        params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    )
-                    .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
-            }
-        }
-
+        let removed = purge_tenant_tx(&tx, tenant, remove_account_record)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         if removed > 0 {
             self.scrub_purged_content(&conn)?;
@@ -2138,6 +2058,134 @@ impl SqliteStorage {
         }
         Ok(())
     }
+}
+
+/// Removes the tenant's issue content that `MetadataOnly` does not allow (see
+/// [`SqliteStorage::purge_issue_content`]), and returns how many rows held content.
+fn purge_issue_content_tx(tx: &Connection, tenant: &TenantKey) -> Result<usize, JiraError> {
+    let content_kinds = params![
+        tenant.account_id.as_str(),
+        tenant.site_id.as_str(),
+        SearchFieldKind::Description.as_str(),
+        SearchFieldKind::Comment.as_str(),
+    ];
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT doc_id, extracted_text FROM search_documents
+                 WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let docs: Vec<(i64, String)> = stmt
+            .query_map(content_kinds, |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        for (doc_id, text) in docs {
+            tx.execute(
+                "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+                params![doc_id, text],
+            )
+            .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
+        }
+    }
+    let mut removed = tx
+        .execute(
+            "DELETE FROM search_documents
+             WHERE account_id = ?1 AND site_id = ?2 AND source_type IN (?3, ?4)",
+            content_kinds,
+        )
+        .map_err(|e| JiraError::Storage(format!("purge search_documents: {e}")))?;
+    removed += tx
+        .execute(
+            "DELETE FROM comments WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        )
+        .map_err(|e| JiraError::Storage(format!("purge comments: {e}")))?;
+    // Only issues that still hold content count as removed.
+    removed += tx
+        .execute(
+            "UPDATE issues SET description_adf_json = NULL, custom_fields_json = '{}'
+             WHERE account_id = ?1 AND site_id = ?2
+               AND (description_adf_json IS NOT NULL OR custom_fields_json != '{}')",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        )
+        .map_err(|e| JiraError::Storage(format!("purge issue content: {e}")))?;
+
+    Ok(removed)
+}
+
+/// Removes the tenant's cached data, and its site record and settings when
+/// `remove_account_record` is set (see [`SqliteStorage::purge_tenant`]), and returns how many
+/// rows it removed.
+fn purge_tenant_tx(
+    tx: &Connection,
+    tenant: &TenantKey,
+    remove_account_record: bool,
+) -> Result<usize, JiraError> {
+    // Delete FTS5 entries matching tenant's search_documents first
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT doc_id, extracted_text FROM search_documents WHERE account_id = ?1 AND site_id = ?2",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        let docs: Vec<(i64, String)> = stmt
+            .query_map(
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        for (doc_id, text) in docs {
+            tx.execute(
+                "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+                params![doc_id, text],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        }
+    }
+
+    let mut removed = 0;
+    for table in [
+        "search_documents",
+        "comments",
+        "issues",
+        "projects",
+        "sync_state",
+        "drafts",
+        "favourite_issues",
+        "recent_issues",
+        "notifications",
+        "notification_checkpoints",
+    ] {
+        removed += tx
+            .execute(
+                &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            )
+            .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
+    }
+
+    if remove_account_record {
+        // Signing out of a site withdraws its opt-in to MCP (ADR-009).
+        for table in [
+            "saved_views",
+            "preferences",
+            "mcp_settings",
+            "accounts_sites",
+        ] {
+            removed += tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE account_id = ?1 AND site_id = ?2"),
+                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+                )
+                .map_err(|e| JiraError::Storage(format!("purge {table}: {e}")))?;
+        }
+    }
+
+    Ok(removed)
 }
 
 /// Runs `read` in one read transaction, so a read of several statements sees the database as

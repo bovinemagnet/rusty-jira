@@ -3751,6 +3751,188 @@ async fn async_evictions_leave_no_trace_in_the_database_files() {
     drop(storage);
 }
 
+/// Which async purge a test runs.
+#[derive(Clone, Copy, Debug)]
+enum AsyncPurge {
+    /// `purge_tenant`, removing the site's record too, as a sign-out does.
+    Tenant,
+    /// `purge_issue_content`, as lowering the policy to `MetadataOnly` does.
+    IssueContent,
+}
+
+impl AsyncPurge {
+    const ALL: [Self; 2] = [Self::Tenant, Self::IssueContent];
+
+    fn run(
+        self,
+        storage: &SqliteStorage,
+        t: &TenantKey,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), JiraError>>>> {
+        let storage = storage.clone();
+        let t = t.clone();
+        match self {
+            Self::Tenant => Box::pin(async move { storage.purge_tenant(t, true).await }),
+            Self::IssueContent => Box::pin(async move { storage.purge_issue_content(t).await }),
+        }
+    }
+
+    /// A count, read outside the pool, that is 1 once the purge has committed.
+    fn committed(self) -> &'static str {
+        match self {
+            Self::Tenant => "SELECT COUNT(*) = 0 FROM issues",
+            Self::IssueContent => "SELECT COUNT(*) = 0 FROM comments",
+        }
+    }
+
+    /// Asserts that nothing of `t`'s cached content is left in the tables or the index.
+    fn assert_no_content_left(self, storage: &SqliteStorage, t: &TenantKey) {
+        let comments = count(
+            storage,
+            "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2",
+            t,
+        );
+        assert_eq!(comments, 0, "{self:?} left comments");
+        let content_docs = count(
+            storage,
+            "SELECT COUNT(*) FROM search_documents WHERE account_id = ?1 AND site_id = ?2
+             AND source_type IN ('description', 'comment')",
+            t,
+        );
+        assert_eq!(content_docs, 0, "{self:?} left content in the index");
+        let descriptions = count(
+            storage,
+            "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2
+             AND description_adf_json IS NOT NULL",
+            t,
+        );
+        assert_eq!(descriptions, 0, "{self:?} left descriptions");
+        if let Self::Tenant = self {
+            assert_eq!(doc_count(storage, t), 0, "{self:?} left index entries");
+            let issues = count(
+                storage,
+                "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+                t,
+            );
+            assert_eq!(issues, 0, "{self:?} left issues");
+        }
+        assert_fts_consistent(storage);
+    }
+}
+
+/// The async purges purge and scrub as the blocking ones do.
+#[tokio::test]
+async fn async_purges_leave_no_trace_in_the_database_files() {
+    for purge in AsyncPurge::ALL {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, t, files) = file_db_with_sentinel(dir.path());
+        purge.run(&storage, &t).await.expect("purge");
+        for f in &files {
+            assert!(
+                !file_contains_sentinel(f),
+                "{purge:?}: {} still holds it",
+                f.display()
+            );
+        }
+        purge.assert_no_content_left(&storage, &t);
+        drop(storage);
+    }
+}
+
+/// Once its write has committed, an async purge scrubs even if its caller has gone without
+/// being polled again, as when a sign-out or a cache settings change is dropped (#16).
+#[tokio::test]
+async fn an_async_purge_whose_caller_goes_after_it_commits_still_scrubs() {
+    for purge in AsyncPurge::ALL {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (storage, t, files) = file_db_with_sentinel(dir.path());
+        let purging = purge.run(&storage, &t);
+        assert_an_eviction_scrubs_after_its_caller_goes(
+            dir.path(),
+            storage,
+            files,
+            purge.committed(),
+            async move { purging.await.map(|()| 1) },
+        )
+        .await;
+    }
+}
+
+/// An async purge queued behind writes that cache content for its tenant runs after them,
+/// so that content is purged with the rest and scrubbed from the database files: no write
+/// queued before the purge can commit after it (ADR-011).
+#[test]
+fn an_async_purge_runs_after_the_writes_queued_before_it() {
+    for purge in AsyncPurge::ALL {
+        current_thread_runtime(READERS + 1).block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("cache.db");
+            let storage = SqliteStorage::open_file(&path).expect("open");
+            let t = tenant(&storage, "acc", "site");
+            let gate = Gate::new();
+            let held_gate = Arc::clone(&gate);
+            let mut held = Box::pin(storage.write(move |_| {
+                held_gate.pass();
+                Ok(())
+            }));
+            assert!(poll_once(&mut held).await.is_pending());
+            gate.arrivals(1).await;
+
+            let i = issue(
+                "1",
+                "ARCH-1",
+                "ARCH",
+                "Harmless summary",
+                Some(&format!("Confidential {SENTINEL} rollout")),
+            );
+            let mut caching = Box::pin(storage.upsert_issues(t.clone(), FULL, vec![i.clone()]));
+            assert!(
+                poll_once(&mut caching).await.is_pending(),
+                "the issue queues"
+            );
+            let mut commenting = Box::pin(storage.replace_issue_comments(
+                t.clone(),
+                FULL,
+                i.id.clone(),
+                i.key.clone(),
+                i.project_key.clone(),
+                vec![comment(
+                    "c-1",
+                    "1",
+                    &format!("Private {SENTINEL} remark"),
+                    "Alice",
+                    "2026-02-02T00:00:00Z",
+                )],
+            ));
+            assert!(
+                poll_once(&mut commenting).await.is_pending(),
+                "the comments queue"
+            );
+            let mut purging = purge.run(&storage, &t);
+            assert!(
+                poll_once(&mut purging).await.is_pending(),
+                "the purge queues behind them"
+            );
+
+            gate.open();
+            held.await.expect("held write");
+            caching.await.expect("the issue is cached");
+            commenting.await.expect("the comments are cached");
+            purging.await.expect("purge");
+
+            purge.assert_no_content_left(&storage, &t);
+            for f in [path.clone(), dir.path().join("cache.db-wal")] {
+                assert!(
+                    !file_contains_sentinel(&f),
+                    "{purge:?}: {} still holds it",
+                    f.display()
+                );
+            }
+            assert!(!gate.gave_up());
+            drop(storage);
+        });
+    }
+}
+
 #[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");
