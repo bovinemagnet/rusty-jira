@@ -3558,6 +3558,154 @@ async fn an_async_upsert_whose_caller_goes_after_it_commits_still_scrubs() {
     drop(storage);
 }
 
+/// Polls `evict` until it has queued its write, while a running read holds a snapshot from
+/// before it, so a scrub has to wait for that read. Once the eviction has committed, as a
+/// count read from outside the pool (`committed`) shows, `evict` is dropped without being
+/// polled again, so nothing it would do next can run. The read is then let end, and the
+/// evicted sentinel must be gone from the files all the same.
+async fn assert_an_eviction_scrubs_after_its_caller_goes<F>(
+    dir: &Path,
+    storage: SqliteStorage,
+    files: [std::path::PathBuf; 2],
+    committed: &str,
+    evict: F,
+) where
+    F: std::future::Future<Output = Result<usize, JiraError>>,
+{
+    let gate = Gate::new();
+    let read = tokio::spawn({
+        let storage = storage.clone();
+        let gate = Arc::clone(&gate);
+        async move {
+            storage
+                .read(move |conn| {
+                    count_sites(conn)?;
+                    gate.pass();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    gate.arrivals(1).await;
+
+    let mut evict = Box::pin(evict);
+    assert!(
+        poll_once(&mut evict).await.is_pending(),
+        "the eviction waits for its write"
+    );
+    let outside = Connection::open(dir.join("cache.db")).expect("outside connection");
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let count: i64 = outside
+                .query_row(committed, [], |r| r.get(0))
+                .expect("count");
+            if count == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the eviction commits");
+    drop(outside);
+    // The caller goes before the scrub has run, as the read still holds it up.
+    drop(evict);
+
+    gate.open();
+    read.await.expect("read task").expect("held read");
+    // Writes run in order, so this one runs after anything the eviction left on the writer.
+    storage.write(|_| Ok(())).await.expect("a later write");
+
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    assert!(!gate.gave_up());
+    drop(storage);
+}
+
+/// Once its write has committed, an async reconcile that evicted an issue scrubs even if its
+/// caller has gone, as when a sync is dropped (#16).
+#[tokio::test]
+async fn an_async_reconcile_whose_caller_goes_after_it_commits_still_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+
+    let evict = {
+        let storage = storage.clone();
+        async move {
+            storage
+                .reconcile_project_membership(t, ProjectKey::new("ARCH"), HashSet::new())
+                .await
+        }
+    };
+    assert_an_eviction_scrubs_after_its_caller_goes(
+        dir.path(),
+        storage,
+        files,
+        "SELECT COUNT(*) = 0 FROM issues WHERE issue_id = '1'",
+        evict,
+    )
+    .await;
+}
+
+/// Once its write has committed, an async project eviction scrubs even if its caller has
+/// gone, as when a project listing is dropped (#16).
+#[tokio::test]
+async fn an_async_project_eviction_whose_caller_goes_after_it_commits_still_scrubs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    storage
+        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .expect("project");
+
+    let evict = {
+        let storage = storage.clone();
+        async move { storage.evict_projects_missing_from(t, Vec::new()).await }
+    };
+    assert_an_eviction_scrubs_after_its_caller_goes(
+        dir.path(),
+        storage,
+        files,
+        "SELECT COUNT(*) = 0 FROM projects",
+        evict,
+    )
+    .await;
+}
+
+/// The async reconcile and project eviction evict and scrub as the blocking ones do.
+#[tokio::test]
+async fn async_evictions_leave_no_trace_in_the_database_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    let evicted = storage
+        .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), HashSet::new())
+        .await
+        .expect("reconcile");
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (storage, t, files) = file_db_with_sentinel(dir.path());
+    storage
+        .blocking_upsert_projects(&t, FULL, &[project_record("ARCH")])
+        .expect("project");
+    let evicted = storage
+        .evict_projects_missing_from(t, Vec::new())
+        .await
+        .expect("evict");
+    assert_eq!(evicted, 1);
+    for f in &files {
+        assert!(!file_contains_sentinel(f), "{} still holds it", f.display());
+    }
+    assert_fts_consistent(&storage);
+    drop(storage);
+}
+
 #[test]
 fn evicting_a_project_leaves_no_trace_in_the_database_files() {
     let dir = tempfile::tempdir().expect("tempdir");

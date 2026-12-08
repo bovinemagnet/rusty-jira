@@ -582,7 +582,8 @@ impl WorkspaceService {
             && previous != site.cache_config.policy
         {
             self.purge_content_disallowed_by(&tenant, site.cache_config.policy)?;
-            self.reset_checkpoints_if_raised(&tenant, previous, site.cache_config.policy)?;
+            self.reset_checkpoints_if_raised(&tenant, previous, site.cache_config.policy)
+                .await?;
         }
 
         let gateway: Arc<dyn JiraGateway> = Arc::new(client);
@@ -706,19 +707,20 @@ impl WorkspaceService {
         };
         self.purge_content_disallowed_by(&tenant, config.policy)?;
         self.reset_checkpoints_if_raised(&tenant, previous_policy, config.policy)
+            .await
     }
 
     /// After a raise of the cache policy, makes the next sync of every project a full scan,
     /// so issues unchanged since the last (lower-policy) sync are fetched with what the new
     /// policy keeps rather than skipped by an incremental scan.
-    fn reset_checkpoints_if_raised(
+    async fn reset_checkpoints_if_raised(
         &self,
         tenant: &TenantKey,
         from: CachePolicy,
         to: CachePolicy,
     ) -> Result<(), JiraError> {
         if raises_policy(from, to) {
-            self.storage.blocking_reset_sync_checkpoints(tenant)?;
+            self.storage.reset_sync_checkpoints(tenant.clone()).await?;
         }
         Ok(())
     }
@@ -1669,7 +1671,8 @@ impl WorkspaceService {
         for key in keys {
             if self
                 .storage
-                .blocking_get_issue_by_key(&tenant, key)?
+                .get_issue_by_key(tenant.clone(), key.clone())
+                .await?
                 .is_none()
             {
                 missing.push(key.clone());
@@ -1852,14 +1855,14 @@ impl WorkspaceService {
         let json = serde_json::to_string(&config)
             .map_err(|e| JiraError::Storage(format!("MCP settings: {e}")))?;
         let tenant = self.active_tenant().await;
-        self.storage.blocking_save_mcp_settings(&tenant, &json)
+        self.storage.save_mcp_settings(tenant, json).await
     }
 
     /// The active tenant's MCP settings: the defaults, with MCP disabled, until it stores its
     /// own. Settings that cannot be read are an error, never treated as enabled.
     pub async fn mcp_config(&self) -> Result<McpConfig, JiraError> {
         let tenant = self.active_tenant().await;
-        match self.storage.blocking_load_mcp_settings(&tenant)? {
+        match self.storage.load_mcp_settings(tenant).await? {
             Some(json) => serde_json::from_str(&json)
                 .map_err(|e| JiraError::Storage(format!("MCP settings: {e}"))),
             None => Ok(McpConfig::default()),
@@ -4387,6 +4390,221 @@ mod tests {
             .await
             .expect("index coverage");
         assert!(coverage.indexed_issues > 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // Sync, notification and MCP settings calls wait for storage without holding a thread
+    // (ADR-011)
+    //
+    // The sync crate holds each storage call of a project sync in turn; these hold the calls
+    // the service makes around it.
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn listing_the_projects_waits_for_each_held_storage_call_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let mut listing = Box::pin(svc.list_projects_with_source());
+
+        // Caching the listed projects, then evicting those no longer listed.
+        for _ in 0..2 {
+            passes_held_storage(HeldStorage::writer(&storage).await, &mut listing).await;
+        }
+        queued_writes_done(&storage).await;
+        // Reading the stored projects, with the user's favourites.
+        let (projects, source) =
+            waits_for_held_storage(HeldStorage::readers(&storage).await, listing)
+                .await
+                .expect("projects");
+
+        assert!(projects.iter().any(|p| p.key == arch()));
+        assert_eq!(source, DataSource::DemoSeed, "the demo's live list");
+    }
+
+    #[tokio::test]
+    async fn syncing_a_project_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let held = HeldStorage::readers(&storage).await;
+
+        let report = waits_for_held_storage(held, Box::pin(svc.sync_project_now(&arch(), false)))
+            .await
+            .expect("sync");
+        assert_eq!(report.scope, "project:ARCH");
+    }
+
+    #[tokio::test]
+    async fn switching_to_the_demo_seeds_its_projects_waiting_for_each_held_storage_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let mut switching = Box::pin(svc.switch_to_demo());
+
+        // Reading the stored sites. The writer is held before that read ends, so the call
+        // cannot reach its write before it is held.
+        passes_held_storage(HeldStorage::readers(&storage).await, &mut switching).await;
+        let writer = HeldStorage::writer(&storage).await;
+        read_ended(&storage, &mut switching).await.release().await;
+        // Storing the demo site.
+        passes_held_storage(writer, &mut switching).await;
+        // Caching the demo projects, then evicting those no longer listed.
+        for _ in 0..2 {
+            passes_held_storage(HeldStorage::writer(&storage).await, &mut switching).await;
+        }
+        queued_writes_done(&storage).await;
+        // Reading the first project's checkpoint.
+        let snap = waits_for_held_storage(HeldStorage::readers(&storage).await, switching)
+            .await
+            .expect("switch to the demo");
+
+        assert!(snap.is_demo);
+        assert!(
+            !storage
+                .blocking_list_projects(&snap.site.tenant_key())
+                .expect("projects")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn raising_the_cache_policy_resets_the_checkpoints_waiting_for_each_held_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let site = svc.connection_snapshot().await.site;
+        assert_eq!(site.cache_config.policy, CachePolicy::MetadataOnly);
+        let scope = "project:ARCH";
+        assert!(
+            storage
+                .blocking_get_sync_state(&site.tenant_key(), scope)
+                .expect("checkpoint")
+                .and_then(|s| s.watermark)
+                .is_some(),
+            "the demo seed leaves a checkpoint"
+        );
+        let config = CacheConfig {
+            policy: CachePolicy::FullSelectedProjects,
+            ..site.cache_config
+        };
+        let mut raising = Box::pin(svc.update_cache_config(config));
+
+        // Storing the site's settings. Nothing is purged under the higher policy.
+        passes_held_storage(HeldStorage::writer(&storage).await, &mut raising).await;
+        // Resetting the checkpoints.
+        waits_for_held_storage(HeldStorage::writer(&storage).await, raising)
+            .await
+            .expect("raise the cache policy");
+
+        let state = storage
+            .blocking_get_sync_state(&site.tenant_key(), scope)
+            .expect("checkpoint")
+            .expect("the record is kept");
+        assert_eq!(state.watermark, None, "the next sync is a full scan");
+    }
+
+    #[tokio::test]
+    async fn issues_missing_from_the_cache_wait_for_each_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let gone = IssueKey::new("ARCH-9999");
+        let keys = [IssueKey::new("ARCH-124"), gone.clone()];
+        let mut checking = Box::pin(svc.issues_missing_from_cache(&keys));
+
+        // Reading each key in turn.
+        let held = HeldStorage::readers(&storage).await;
+        passes_held_storage(held, &mut checking).await;
+        let held = read_ended(&storage, &mut checking).await;
+        let missing = waits_for_held_storage(held, checking)
+            .await
+            .expect("missing issues");
+
+        assert_eq!(missing, vec![gone]);
+    }
+
+    #[tokio::test]
+    async fn notifications_wait_for_each_held_storage_call_without_holding_the_thread() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        connect_to(&svc, &server).await;
+        let tenant = svc.connection_snapshot().await.site.tenant_key();
+
+        // The first check reads the checkpoint, then keeps what it found and where checking
+        // starts. The writer is held before the read ends, so the call cannot reach its
+        // write before it is held.
+        let mut checking = Box::pin(svc.check_notifications());
+        passes_held_storage(HeldStorage::readers(&storage).await, &mut checking).await;
+        let writer = HeldStorage::writer(&storage).await;
+        read_ended(&storage, &mut checking).await.release().await;
+        passes_held_storage(writer, &mut checking).await;
+        let report = waits_for_held_storage(HeldStorage::writer(&storage).await, checking).await;
+        assert_eq!(
+            report.result.expect("first check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert!(
+            storage
+                .blocking_notification_checkpoint(&tenant)
+                .expect("checkpoint")
+                .is_some()
+        );
+        storage
+            .blocking_upsert_notifications(
+                &tenant,
+                &[IssueNotification {
+                    read_at: None,
+                    ..crate::demo::demo_notifications(Utc::now()).remove(0)
+                }],
+            )
+            .expect("a notification");
+
+        let listed = waits_for_held_storage(
+            HeldStorage::readers(&storage).await,
+            Box::pin(svc.notifications()),
+        )
+        .await
+        .expect("notifications");
+        let key = listed[0].issue_key.clone();
+        waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.mark_notification_read(&key, true)),
+        )
+        .await
+        .expect("mark read");
+        assert!(!svc.notifications().await.expect("listed")[0].is_unread());
+        svc.mark_notification_read(&key, false)
+            .await
+            .expect("mark unread");
+        waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.mark_all_notifications_read()),
+        )
+        .await
+        .expect("mark all read");
+        assert!(!svc.notifications().await.expect("listed")[0].is_unread());
+    }
+
+    #[tokio::test]
+    async fn mcp_settings_wait_for_held_storage_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let config = McpConfig {
+            enabled: true,
+            ..McpConfig::default()
+        };
+
+        waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.configure_mcp(config)),
+        )
+        .await
+        .expect("configure MCP");
+        let loaded = waits_for_held_storage(
+            HeldStorage::readers(&storage).await,
+            Box::pin(svc.mcp_config()),
+        )
+        .await
+        .expect("MCP settings");
+        assert!(loaded.enabled, "the stored settings are read back");
     }
 
     // ---------------------------------------------------------------------

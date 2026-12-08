@@ -112,7 +112,8 @@ impl SyncCoordinator {
         }
 
         self.storage
-            .blocking_upsert_projects(tenant, policy, &all)?;
+            .upsert_projects(tenant.clone(), policy, all.clone())
+            .await?;
 
         // Absence is proof of removal only when the server marked the last page and the
         // listing holds as many projects as any total it reported. Anything less, such as
@@ -123,7 +124,8 @@ impl SyncCoordinator {
         if complete {
             let evicted = self
                 .storage
-                .blocking_evict_projects_missing_from(tenant, &all)?;
+                .evict_projects_missing_from(tenant.clone(), all.clone())
+                .await?;
             if evicted > 0 {
                 info!(evicted, "evicted projects no longer listed by Jira");
             }
@@ -152,7 +154,9 @@ impl SyncCoordinator {
         // and no watermark is left to make a later scan under a caching policy skip issues.
         let keeps_checkpoint = policy != CachePolicy::Disabled;
         let prev_state = if keeps_checkpoint {
-            self.storage.blocking_get_sync_state(tenant, &scope)?
+            self.storage
+                .get_sync_state(tenant.clone(), scope.clone())
+                .await?
         } else {
             None
         };
@@ -208,7 +212,8 @@ impl SyncCoordinator {
                 }
 
                 self.storage
-                    .blocking_upsert_issues(tenant, policy, &batch)?;
+                    .upsert_issues(tenant.clone(), policy, batch.clone())
+                    .await?;
                 synced_issues.extend(batch);
 
                 if page.is_last || page.next_page_token.is_none() {
@@ -245,7 +250,8 @@ impl SyncCoordinator {
             if keeps_checkpoint {
                 let _ = self
                     .storage
-                    .blocking_upsert_sync_state(tenant, &failed_state);
+                    .upsert_sync_state(tenant.clone(), failed_state)
+                    .await;
             }
             return Err(err);
         }
@@ -258,22 +264,22 @@ impl SyncCoordinator {
             && !truncated
             && self
                 .storage
-                .blocking_last_reconciled_at(tenant, &scope)?
+                .last_reconciled_at(tenant.clone(), scope.clone())
+                .await?
                 .is_none_or(|at| sync_started_at - at >= Duration::days(RECONCILE_INTERVAL_DAYS));
         let mut reconciled = false;
         let issues_evicted = if !use_incremental && !truncated {
             reconciled = true;
             self.storage
-                .blocking_reconcile_project_membership(tenant, project_key, &seen_ids)?
+                .reconcile_project_membership(tenant.clone(), project_key.clone(), seen_ids)
+                .await?
         } else if reconcile_due {
             match self.scan_membership(project_key, gateway, cancel).await {
                 Ok(Some(live_ids)) => {
                     reconciled = true;
-                    self.storage.blocking_reconcile_project_membership(
-                        tenant,
-                        project_key,
-                        &live_ids,
-                    )?
+                    self.storage
+                        .reconcile_project_membership(tenant.clone(), project_key.clone(), live_ids)
+                        .await?
                 }
                 Ok(None) => {
                     warn!(scope = %scope, "membership scan stopped at the page cap; nothing evicted");
@@ -304,7 +310,7 @@ impl SyncCoordinator {
             fetch_comments && use_incremental && !prev_comments_complete && !truncated;
         let cached_issues;
         let comment_targets: &[Issue] = if backfill_all_cached {
-            cached_issues = self.cached_project_issues(tenant, project_key)?;
+            cached_issues = self.cached_project_issues(tenant, project_key).await?;
             &cached_issues
         } else {
             &synced_issues
@@ -342,7 +348,8 @@ impl SyncCoordinator {
 
         let (indexed_issues, indexed_comments) = self
             .storage
-            .blocking_project_index_counts(tenant, project_key)?;
+            .project_index_counts(tenant.clone(), project_key.clone())
+            .await?;
         let completed_at = Utc::now();
         let new_state = if truncated {
             // The traversal ran oldest first, so every issue updated before the newest one it
@@ -387,10 +394,12 @@ impl SyncCoordinator {
         };
         if keeps_checkpoint {
             self.storage
-                .blocking_upsert_sync_state(tenant, &new_state)?;
+                .upsert_sync_state(tenant.clone(), new_state)
+                .await?;
             if reconciled {
                 self.storage
-                    .blocking_record_reconciled_at(tenant, &scope, sync_started_at)?;
+                    .record_reconciled_at(tenant.clone(), scope.clone(), sync_started_at)
+                    .await?;
             }
         }
 
@@ -448,7 +457,7 @@ impl SyncCoordinator {
     }
 
     /// Reads every cached issue of a project, page by page, for a full comment backfill.
-    fn cached_project_issues(
+    async fn cached_project_issues(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
@@ -456,13 +465,16 @@ impl SyncCoordinator {
         const PAGE: usize = 500;
         let mut all = Vec::new();
         loop {
-            let page = self.storage.blocking_list_issues(
-                tenant,
-                Some(project_key),
-                None,
-                PAGE,
-                all.len(),
-            )?;
+            let page = self
+                .storage
+                .list_issues(
+                    tenant.clone(),
+                    Some(project_key.clone()),
+                    None,
+                    PAGE,
+                    all.len(),
+                )
+                .await?;
             let count = page.len();
             all.extend(page);
             if count < PAGE {
@@ -512,14 +524,16 @@ impl SyncCoordinator {
         }
 
         let total = all_comments.len();
-        self.storage.blocking_replace_issue_comments(
-            tenant,
-            policy,
-            &issue.id,
-            &issue.key,
-            &issue.project_key,
-            &all_comments,
-        )?;
+        self.storage
+            .replace_issue_comments(
+                tenant.clone(),
+                policy,
+                issue.id.clone(),
+                issue.key.clone(),
+                issue.project_key.clone(),
+                all_comments,
+            )
+            .await?;
         Ok(total)
     }
 }

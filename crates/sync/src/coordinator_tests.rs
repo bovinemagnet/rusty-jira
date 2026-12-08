@@ -371,7 +371,15 @@ struct Harness {
 }
 
 fn harness() -> Harness {
-    let storage = SqliteStorage::open_in_memory().expect("open");
+    harness_on(SqliteStorage::open_in_memory().expect("open"))
+}
+
+/// A harness on a temporary-file database, whose reads and writes can overlap (ADR-011).
+fn file_harness(dir: &tempfile::TempDir) -> Harness {
+    harness_on(SqliteStorage::open_file(dir.path().join("cache.db")).expect("open"))
+}
+
+fn harness_on(storage: SqliteStorage) -> Harness {
     let site = AccountSite {
         account_id: AccountId::new("acc"),
         site_id: SiteId::new("site"),
@@ -1839,4 +1847,484 @@ async fn a_backfill_cancelled_between_issues_leaves_the_watermark_where_it_was()
 async fn a_backfill_cancelled_within_an_issue_leaves_the_watermark_where_it_was() {
     // ARCH-1 has a second page, so its own fetch stops with `Cancelled`.
     assert_cancelled_backfill_keeps_the_checkpoint(2).await;
+}
+
+// -----------------------------------------------------------------------------
+// Sync waits for storage without holding a thread (ADR-011)
+//
+// `#[tokio::test]` runs each test on a runtime with one thread, so a storage call that
+// blocked it would stop every other task, the test's included, until the held storage gave
+// up waiting. The scripted Jira answers at once, and the sync is driven only by the test's
+// polls, so it goes straight from one storage call to the next, and each is held in turn.
+// -----------------------------------------------------------------------------
+
+/// How long held storage waits for the test to release it before giving up, so a call that
+/// blocks the runtime's only thread fails the test rather than hanging it.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many read connections a storage has (ADR-011).
+const READERS: usize = 4;
+
+/// The kind of storage call a sync makes next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Read,
+    Write,
+}
+
+use Call::{Read, Write};
+
+/// A point that held storage calls wait at until the test opens it.
+struct StorageGate {
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+    arrived: tokio::sync::watch::Sender<usize>,
+    gave_up: std::sync::atomic::AtomicBool,
+}
+
+impl StorageGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+            opened: std::sync::Condvar::new(),
+            arrived: tokio::sync::watch::Sender::new(0),
+            gave_up: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Arrives, then waits until the gate opens or the hang guard runs out.
+    fn pass(&self) {
+        self.arrived.send_modify(|n| *n += 1);
+        let open = self.open.lock().expect("gate");
+        let (_open, waited) = self
+            .opened
+            .wait_timeout_while(open, HANG_GUARD, |open| !*open)
+            .expect("gate");
+        if waited.timed_out() {
+            self.gave_up
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().expect("gate") = true;
+        self.opened.notify_all();
+    }
+}
+
+/// Storage work held at a gate, through the storage's public async entry points.
+struct HeldStorage {
+    kind: Call,
+    gate: Arc<StorageGate>,
+    held: Vec<tokio::task::JoinHandle<Result<(), JiraError>>>,
+}
+
+impl HeldStorage {
+    async fn hold(storage: &SqliteStorage, kind: Call) -> Self {
+        match kind {
+            Read => Self::readers(storage).await,
+            Write => Self::writer(storage).await,
+        }
+    }
+
+    /// Holds every read connection of `storage`.
+    async fn readers(storage: &SqliteStorage) -> Self {
+        Self::readers_but_one(storage).await.all_held().await
+    }
+
+    /// Starts holding every read connection of `storage`, and returns once all but one are
+    /// held. The last waits in line for a reader, so it takes the next one given back, ahead
+    /// of any read that asks later.
+    async fn readers_but_one(storage: &SqliteStorage) -> Self {
+        let gate = StorageGate::new();
+        let held = (0..READERS)
+            .map(|_| {
+                let storage = storage.clone();
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move {
+                    storage
+                        .read(move |_| {
+                            gate.pass();
+                            Ok(())
+                        })
+                        .await
+                })
+            })
+            .collect();
+        let held = Self {
+            kind: Read,
+            gate,
+            held,
+        };
+        held.arrived(READERS - 1).await;
+        held
+    }
+
+    /// Waits until all the work `self` started is held.
+    async fn all_held(self) -> Self {
+        self.arrived(self.held.len()).await;
+        self
+    }
+
+    /// Holds the writer of `storage`.
+    async fn writer(storage: &SqliteStorage) -> Self {
+        let gate = StorageGate::new();
+        let held = tokio::spawn({
+            let storage = storage.clone();
+            let gate = Arc::clone(&gate);
+            async move {
+                storage
+                    .write(move |_| {
+                        gate.pass();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        let held = Self {
+            kind: Write,
+            gate,
+            held: vec![held],
+        };
+        held.arrived(1).await;
+        held
+    }
+
+    /// Waits until `count` of the pieces of work have reached the gate.
+    async fn arrived(&self, count: usize) {
+        let mut arrived = self.gate.arrived.subscribe();
+        tokio::time::timeout(HANG_GUARD, arrived.wait_for(|n| *n >= count))
+            .await
+            .expect("the storage is held")
+            .expect("gate");
+    }
+
+    /// Opens the gate and waits for the held work to end. Fails if it gave up waiting, which
+    /// means something held the runtime's only thread until then.
+    async fn release(self) {
+        self.gate.open();
+        for held in self.held {
+            held.await.expect("held task").expect("held storage call");
+        }
+        assert!(
+            !self.gate.gave_up.load(std::sync::atomic::Ordering::SeqCst),
+            "a storage call held the runtime's only thread until the held storage gave up"
+        );
+    }
+}
+
+/// Polls `future` once.
+async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx)))
+        .await
+}
+
+/// Asserts that another task runs to its end within the hang guard.
+async fn assert_other_tasks_run() {
+    let other = tokio::time::timeout(HANG_GUARD, tokio::spawn(async { 8 }))
+        .await
+        .expect("another task runs while the call waits for storage");
+    assert_eq!(other.expect("other task"), 8);
+}
+
+/// Waits until every write queued so far has run, as writes run in the order queued.
+async fn queued_writes_done(storage: &SqliteStorage) {
+    tokio::time::timeout(HANG_GUARD, storage.write(|_| Ok(())))
+        .await
+        .expect("the queued writes run")
+        .expect("barrier write");
+}
+
+/// Asserts that `call` waits for the storage `held` holds without holding the runtime's only
+/// thread, then holds what its `next` storage call needs before letting it go on, so that
+/// it waits in turn. A write has run once a write queued after it is held, or a later write
+/// has run. A read is let run only once all but one reader is held again, and the writer
+/// too if a write comes next, so the call cannot reach its next storage call unheld.
+async fn hand_on<F: std::future::Future + Unpin>(
+    storage: &SqliteStorage,
+    call: &mut F,
+    held: HeldStorage,
+    next: Call,
+) -> HeldStorage {
+    assert!(
+        poll_once(call).await.is_pending(),
+        "the call waits for the held storage ({:?})",
+        held.kind
+    );
+    assert_other_tasks_run().await;
+    let kind = held.kind;
+    held.release().await;
+    match (kind, next) {
+        (Write, Write) => HeldStorage::writer(storage).await,
+        (Write, Read) => {
+            queued_writes_done(storage).await;
+            HeldStorage::readers(storage).await
+        }
+        (Read, _) => {
+            let writer = match next {
+                Write => Some(HeldStorage::writer(storage).await),
+                Read => None,
+            };
+            let readers = HeldStorage::readers_but_one(storage).await;
+            assert!(
+                poll_once(call).await.is_pending(),
+                "the call's read runs off the runtime's thread"
+            );
+            let readers = readers.all_held().await;
+            match writer {
+                Some(writer) => {
+                    readers.release().await;
+                    writer
+                }
+                None => readers,
+            }
+        }
+    }
+}
+
+/// Holds the storage calls `call` makes, in the order `calls` lists them, asserting at each
+/// that it waits without holding the runtime's only thread, and returns what it holds for the
+/// last of them, which `call` is then waiting for.
+async fn held_through<F: std::future::Future + Unpin>(
+    storage: &SqliteStorage,
+    call: &mut F,
+    calls: &[Call],
+) -> HeldStorage {
+    let (first, rest) = calls.split_first().expect("at least one storage call");
+    let mut held = HeldStorage::hold(storage, *first).await;
+    for next in rest {
+        held = hand_on(storage, call, held, *next).await;
+    }
+    assert!(
+        poll_once(call).await.is_pending(),
+        "the call waits for the held storage ({:?})",
+        held.kind
+    );
+    held
+}
+
+/// Holds each of `calls` in turn, in the order `call` makes them, asserting at each that it
+/// waits without holding the runtime's only thread, then lets `call` finish.
+async fn steps_through_held_storage<F: std::future::Future + Unpin>(
+    storage: &SqliteStorage,
+    mut call: F,
+    calls: &[Call],
+) -> F::Output {
+    let held = held_through(storage, &mut call, calls).await;
+    assert_other_tasks_run().await;
+    held.release().await;
+    tokio::time::timeout(HANG_GUARD, call)
+        .await
+        .expect("the call finishes once the storage is released")
+}
+
+/// Holds the storage calls `call` makes up to the last of `calls`, and drops `call` while it
+/// waits for that one. Returns once the held storage is released and every write queued so
+/// far has run.
+async fn dropped_at_held_storage<F: std::future::Future + Unpin>(
+    storage: &SqliteStorage,
+    mut call: F,
+    calls: &[Call],
+) {
+    let held = held_through(storage, &mut call, calls).await;
+    drop(call);
+    held.release().await;
+    queued_writes_done(storage).await;
+}
+
+#[tokio::test]
+async fn a_full_sync_waits_for_each_held_storage_call_without_holding_the_thread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let h = file_harness(&dir);
+    let mut comments = HashMap::new();
+    comments.insert("ARCH-1".to_owned(), vec![comment("c-1", "1", "first")]);
+    comments.insert("ARCH-2".to_owned(), vec![comment("c-2", "2", "second")]);
+    let fake = Arc::new(FakeJira {
+        comments,
+        ..FakeJira::with_pages(vec![vec![
+            issue("1", "ARCH-1", "one"),
+            issue("2", "ARCH-2", "two"),
+        ]])
+    });
+    let cancel = CancellationToken::new();
+
+    let report = steps_through_held_storage(
+        &h.storage,
+        Box::pin(h.sync(&fake, COMPLETE, &cancel)),
+        &[
+            Read,  // The previous checkpoint.
+            Write, // The page of issues.
+            Write, // Reconciling the project's membership.
+            Write, // ARCH-1's comments.
+            Write, // ARCH-2's comments.
+            Read,  // The project's counts.
+            Write, // The checkpoint.
+            Write, // The reconcile time.
+        ],
+    )
+    .await
+    .expect("sync");
+
+    assert_eq!(report.issues_synced, 2);
+    assert_eq!(report.comments_synced, 2);
+    let state = h.state().expect("checkpoint");
+    assert!(state.watermark.is_some());
+    assert!(state.comments_complete);
+    assert_eq!(state.indexed_comments, 2);
+    assert!(h.reconciled_at().is_some());
+}
+
+#[tokio::test]
+async fn an_incremental_sync_waits_for_each_held_storage_call_without_holding_the_thread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let h = file_harness(&dir);
+    // Never reconciled, and comment coverage left partial, so the run scans the membership
+    // and backfills the comments of every cached issue.
+    let fake = deleted_on_server(&h, None);
+    let cancel = CancellationToken::new();
+
+    let report = steps_through_held_storage(
+        &h.storage,
+        Box::pin(h.sync(&fake, COMPLETE, &cancel)),
+        &[
+            Read,  // The previous checkpoint.
+            Write, // The page of issues.
+            Read,  // The last reconcile time.
+            Write, // Reconciling the project's membership, which evicts ARCH-2.
+            Read,  // The cached issues to backfill.
+            Write, // ARCH-1's comments.
+            Read,  // The project's counts.
+            Write, // The checkpoint.
+            Write, // The reconcile time.
+        ],
+    )
+    .await
+    .expect("sync");
+
+    assert_eq!(report.issues_evicted, 1);
+    assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
+    assert!(h.state().expect("checkpoint").comments_complete);
+    assert!(h.reconciled_at().is_some());
+}
+
+#[tokio::test]
+async fn a_failed_sync_records_its_error_waiting_for_a_held_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let h = file_harness(&dir);
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let fake = Arc::new(FakeJira {
+        fail_issue_page: Some(0),
+        ..FakeJira::with_pages(vec![vec![issue("1", "ARCH-1", "one")]])
+    });
+    let cancel = CancellationToken::new();
+
+    let result = steps_through_held_storage(
+        &h.storage,
+        Box::pin(h.sync(&fake, COMPLETE, &cancel)),
+        &[
+            Read,  // The previous checkpoint.
+            Write, // The checkpoint, with the error.
+        ],
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(JiraError::Transient { .. })),
+        "{result:?}"
+    );
+    let state = h.state().expect("checkpoint");
+    assert_eq!(state.watermark, prior.watermark, "the watermark stays");
+    assert!(state.last_error.is_some(), "the error is recorded");
+}
+
+#[tokio::test]
+async fn syncing_projects_waits_for_each_held_write_without_holding_the_thread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let h = file_harness(&dir);
+    seed_three_projects(&h);
+    let fake = Arc::new(FakeJira {
+        projects: vec![project(1), project(2)],
+        ..FakeJira::with_pages(Vec::new())
+    });
+
+    let projects = steps_through_held_storage(
+        &h.storage,
+        Box::pin(h.sync_projects(&fake)),
+        &[
+            Write, // The listed projects.
+            Write, // Evicting the project no longer listed.
+        ],
+    )
+    .await
+    .expect("sync projects");
+
+    assert_eq!(projects.len(), 2);
+    assert_eq!(h.cached_project_keys(), vec!["P1", "P2"]);
+}
+
+/// A sync whose caller goes while a page of its traversal waits to be cached leaves the
+/// checkpoint where it was. The page already queued is still cached, as every queued write
+/// is, and caching it again next time does no harm.
+#[tokio::test]
+async fn a_sync_dropped_mid_traversal_keeps_its_checkpoint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let h = file_harness(&dir);
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let fake = Arc::new(FakeJira::with_pages(vec![
+        vec![issue("1", "ARCH-1", "one")],
+        vec![issue("2", "ARCH-2", "two")],
+        vec![issue("3", "ARCH-3", "three")],
+    ]));
+    let cancel = CancellationToken::new();
+
+    dropped_at_held_storage(
+        &h.storage,
+        Box::pin(h.sync(&fake, INCREMENTAL, &cancel)),
+        &[
+            Read,  // The previous checkpoint.
+            Write, // The first page.
+            Write, // The second page, where the sync is dropped.
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        h.state(),
+        Some(prior),
+        "the checkpoint is left where it was"
+    );
+    assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
+    assert_eq!(fake.tokens().len(), 2, "the third page is never fetched");
+}
+
+/// A sync whose caller goes once its traversal is cached, but before its checkpoint is
+/// written, leaves the checkpoint where it was.
+#[tokio::test]
+async fn a_sync_dropped_before_its_checkpoint_is_written_keeps_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let h = file_harness(&dir);
+    let prior = h.seed_checkpoint(ts("2026-03-10T12:00:00Z"));
+    let fake = Arc::new(FakeJira::with_pages(vec![vec![issue(
+        "1", "ARCH-1", "one",
+    )]]));
+    let cancel = CancellationToken::new();
+
+    dropped_at_held_storage(
+        &h.storage,
+        Box::pin(h.sync(&fake, INCREMENTAL, &cancel)),
+        &[
+            Read,  // The previous checkpoint.
+            Write, // The page of issues.
+            Read,  // The last reconcile time; none is due.
+            Read,  // The project's counts, where the sync is dropped.
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        h.state(),
+        Some(prior),
+        "the checkpoint is left where it was"
+    );
+    assert_eq!(h.cached_keys(), vec!["ARCH-1"]);
 }

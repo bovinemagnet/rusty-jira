@@ -91,7 +91,7 @@ impl WorkspaceService {
             return Ok(NotificationCheck::Skipped);
         }
         let now = Utc::now();
-        let Some(checkpoint) = self.stored_checkpoint(&parts)? else {
+        let Some(checkpoint) = self.stored_checkpoint(&parts).await? else {
             let start = NotificationCheckpoint {
                 checked_at: now,
                 seen_through: now,
@@ -100,7 +100,8 @@ impl WorkspaceService {
             return Ok(NotificationCheck::Checked { complete: true });
         };
         let existing: HashMap<IssueKey, IssueNotification> = self
-            .listed_notifications(&parts)?
+            .listed_notifications(&parts)
+            .await?
             .into_iter()
             .map(|n| (n.issue_key.clone(), n))
             .collect();
@@ -184,7 +185,7 @@ impl WorkspaceService {
     /// The signed-in user's notifications, newest change first.
     pub async fn notifications(&self) -> Result<Vec<IssueNotification>, JiraError> {
         let parts = self.notification_parts().await;
-        let mut listed = self.listed_notifications(&parts)?;
+        let mut listed = self.listed_notifications(&parts).await?;
         listed.sort_by_key(|n| std::cmp::Reverse(n.changed_at));
         Ok(listed)
     }
@@ -209,7 +210,8 @@ impl WorkspaceService {
             });
         }
         self.storage
-            .blocking_set_notification_read(&parts.tenant, key, read_at)
+            .set_notification_read(parts.tenant, key.clone(), read_at)
+            .await
     }
 
     /// Marks every notification read.
@@ -224,7 +226,8 @@ impl WorkspaceService {
             });
         }
         self.storage
-            .blocking_mark_all_notifications_read(&parts.tenant, now)
+            .mark_all_notifications_read(parts.tenant, now)
+            .await
     }
 
     async fn notification_parts(&self) -> Parts {
@@ -240,22 +243,27 @@ impl WorkspaceService {
         }
     }
 
-    fn listed_notifications(&self, parts: &Parts) -> Result<Vec<IssueNotification>, JiraError> {
+    async fn listed_notifications(
+        &self,
+        parts: &Parts,
+    ) -> Result<Vec<IssueNotification>, JiraError> {
         if parts.in_memory {
             self.with_memory(parts, |memory| memory.notifications.clone())
         } else {
-            self.storage.blocking_notifications(&parts.tenant)
+            self.storage.notifications(parts.tenant.clone()).await
         }
     }
 
-    fn stored_checkpoint(
+    async fn stored_checkpoint(
         &self,
         parts: &Parts,
     ) -> Result<Option<NotificationCheckpoint>, JiraError> {
         if parts.in_memory {
             self.with_memory(parts, |memory| memory.checkpoint)
         } else {
-            self.storage.blocking_notification_checkpoint(&parts.tenant)
+            self.storage
+                .notification_checkpoint(parts.tenant.clone())
+                .await
         }
     }
 
@@ -288,10 +296,12 @@ impl WorkspaceService {
             return Ok(true);
         }
         self.storage
-            .blocking_upsert_notifications(&parts.tenant, found)?;
+            .upsert_notifications(parts.tenant.clone(), found.to_vec())
+            .await?;
         if let Some(checkpoint) = checkpoint {
             self.storage
-                .blocking_save_notification_checkpoint(&parts.tenant, &checkpoint)?;
+                .save_notification_checkpoint(parts.tenant.clone(), checkpoint)
+                .await?;
         }
         Ok(true)
     }

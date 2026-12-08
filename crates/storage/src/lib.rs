@@ -697,6 +697,38 @@ impl SqliteStorage {
         answer.await.map_err(|_| writer_stopped())?
     }
 
+    /// Runs `write` as [`Self::write`] does, and when it reports that it removed content,
+    /// scrubs that content from the database files (see [`Self::scrub_purged_content`]) in the
+    /// same writer job, straight after the commit (ADR-008, ADR-011).
+    ///
+    /// The scrub therefore runs even if the caller has gone by then, as when the UI aborts a
+    /// superseded load or a sync is dropped: like any queued write, the job is never
+    /// cancelled. A failure whose caller has gone is logged, with the error only. The scrub
+    /// waits for running reads, which never wait for the writer, so it cannot deadlock.
+    async fn write_and_scrub<T, F>(&self, what: &'static str, write: F) -> Result<T, JiraError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<(T, bool), JiraError> + Send + 'static,
+    {
+        let (reply, answer) = oneshot::channel();
+        let storage = self.clone();
+        self.inner
+            .writer
+            .queue(Box::new(move |conn: &mut Connection| {
+                let done = write_in_transaction(conn, write).and_then(|(out, removed)| {
+                    if removed {
+                        storage.scrub_purged_content(conn)?;
+                    }
+                    Ok(out)
+                });
+                if let Err(Err(e)) = reply.send(done) {
+                    warn!(error = %e, "{what} failed after its caller had gone");
+                }
+            }))
+            .await?;
+        answer.await.map_err(|_| writer_stopped())?
+    }
+
     // -------------------------------------------------------------------------
     // Accounts & Sites
     // -------------------------------------------------------------------------
@@ -745,6 +777,23 @@ impl SqliteStorage {
     // Projects
     // -------------------------------------------------------------------------
 
+    /// Caches the listed `projects`, keeping each one's favourite mark, in one transaction.
+    /// Under `Disabled` nothing is stored.
+    pub async fn upsert_projects(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        projects: Vec<Project>,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled {
+            return Ok(());
+        }
+        self.write(move |tx| write_projects(tx, &tenant, &projects))
+            .await
+    }
+
+    /// [`Self::upsert_projects`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_upsert_projects(
         &self,
         tenant: &TenantKey,
@@ -756,34 +805,7 @@ impl SqliteStorage {
         }
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let now = Utc::now().to_rfc3339();
-        for p in projects {
-            tx.execute(
-                "INSERT INTO projects
-                 (account_id, site_id, project_id, project_key, name, project_type_key, style, avatar_url, is_favourite, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(account_id, site_id, project_id) DO UPDATE SET
-                   project_key = excluded.project_key,
-                   name = excluded.name,
-                   project_type_key = excluded.project_type_key,
-                   style = excluded.style,
-                   avatar_url = excluded.avatar_url,
-                   updated_at = excluded.updated_at",
-                params![
-                    tenant.account_id.as_str(),
-                    tenant.site_id.as_str(),
-                    p.id.as_str(),
-                    p.key.as_str(),
-                    &p.name,
-                    &p.project_type_key,
-                    &p.style,
-                    &p.avatar_url,
-                    i32::from(p.is_favourite),
-                    &now,
-                ],
-            )
-            .map_err(|e| JiraError::Storage(format!("upsert project: {e}")))?;
-        }
+        write_projects(&tx, tenant, projects)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -831,8 +853,8 @@ impl SqliteStorage {
     /// files, as after any eviction (ADR-008).
     ///
     /// The scrub runs in the same writer job, straight after the commit, so it happens even
-    /// if the caller has gone by then, as when the UI aborts a superseded list load. Like any
-    /// queued write, the job is never cancelled. A failure whose caller has gone is logged.
+    /// if the caller has gone by then, as when the UI aborts a superseded list load (see
+    /// [`Self::write_and_scrub`]).
     pub async fn upsert_issues(
         &self,
         tenant: TenantKey,
@@ -842,28 +864,11 @@ impl SqliteStorage {
         if policy == CachePolicy::Disabled || issues.is_empty() {
             return Ok(());
         }
-        let (reply, answer) = oneshot::channel();
-        let storage = self.clone();
-        self.inner
-            .writer
-            .queue(Box::new(move |conn: &mut Connection| {
-                let cached =
-                    write_in_transaction(conn, |tx| write_issues(tx, &tenant, policy, &issues))
-                        .and_then(|dropped_stale| {
-                            // The scrub waits for running reads, which never wait for the
-                            // writer, so it cannot deadlock (ADR-011).
-                            if dropped_stale {
-                                storage.scrub_purged_content(conn)
-                            } else {
-                                Ok(())
-                            }
-                        });
-                if let Err(Err(e)) = reply.send(cached) {
-                    warn!(error = %e, "caching issues failed after its caller had gone");
-                }
-            }))
-            .await?;
-        answer.await.map_err(|_| writer_stopped())?
+        self.write_and_scrub("caching issues", move |tx| {
+            let dropped_stale = write_issues(tx, &tenant, policy, &issues)?;
+            Ok(((), dropped_stale))
+        })
+        .await
     }
 
     /// [`Self::upsert_issues`], blocking the calling thread, for callers that have not moved
@@ -1040,7 +1045,23 @@ impl SqliteStorage {
     /// that keeps `search_documents` and `search_fts` in step. Drafts are kept: they hold the
     /// user's unsent text, and reappear if the issue returns. When anything was evicted, the
     /// removed content is then scrubbed from the database files (see
-    /// [`Self::scrub_purged_content`]).
+    /// [`Self::scrub_purged_content`]), in the same writer job, so the scrub runs even if the
+    /// caller has gone by then (see [`Self::write_and_scrub`]).
+    pub async fn reconcile_project_membership(
+        &self,
+        tenant: TenantKey,
+        project_key: ProjectKey,
+        live_issue_ids: HashSet<IssueId>,
+    ) -> Result<usize, JiraError> {
+        self.write_and_scrub("evicting issues", move |tx| {
+            let evicted = evict_issues_missing_from(tx, &tenant, &project_key, &live_issue_ids)?;
+            Ok((evicted, evicted > 0))
+        })
+        .await
+    }
+
+    /// [`Self::reconcile_project_membership`], blocking the calling thread, for callers that
+    /// have not moved to the async entry points yet (ADR-011).
     pub fn blocking_reconcile_project_membership(
         &self,
         tenant: &TenantKey,
@@ -1049,15 +1070,7 @@ impl SqliteStorage {
     ) -> Result<usize, JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        let mut evicted = 0usize;
-        for (id, key) in project_issues_tx(&tx, tenant, project_key.as_str())? {
-            if !live_issue_ids.contains(&IssueId::new(id.clone())) {
-                evict_issue_tx(&tx, tenant, &id, &key)?;
-                evicted += 1;
-            }
-        }
-
+        let evicted = evict_issues_missing_from(&tx, tenant, project_key, live_issue_ids)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         if evicted > 0 {
             self.scrub_purged_content(&conn)?;
@@ -1073,80 +1086,30 @@ impl SqliteStorage {
     /// to that project and stay. Drafts are kept (see
     /// [`Self::blocking_reconcile_project_membership`]). Returns the number of projects evicted; when
     /// any were, the removed content is then scrubbed from the database files.
+    /// The eviction and its scrub run in one writer job, so the scrub runs even if the caller
+    /// has gone by then (see [`Self::write_and_scrub`]).
+    pub async fn evict_projects_missing_from(
+        &self,
+        tenant: TenantKey,
+        listed: Vec<Project>,
+    ) -> Result<usize, JiraError> {
+        self.write_and_scrub("evicting projects", move |tx| {
+            let evicted = evict_projects_missing_from(tx, &tenant, &listed)?;
+            Ok((evicted, evicted > 0))
+        })
+        .await
+    }
+
+    /// [`Self::evict_projects_missing_from`], blocking the calling thread, for callers that
+    /// have not moved to the async entry points yet (ADR-011).
     pub fn blocking_evict_projects_missing_from(
         &self,
         tenant: &TenantKey,
         listed: &[Project],
     ) -> Result<usize, JiraError> {
-        let listed_ids: HashSet<&str> = listed.iter().map(|p| p.id.as_str()).collect();
-        let listed_keys: HashSet<&str> = listed.iter().map(|p| p.key.as_str()).collect();
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-
-        let cached: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT project_id, project_key FROM projects
-                     WHERE account_id = ?1 AND site_id = ?2",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            stmt.query_map(
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| JiraError::Storage(e.to_string()))?
-        };
-
-        let mut evicted = 0usize;
-        for (project_id, project_key) in cached {
-            if listed_ids.contains(project_id.as_str()) {
-                continue;
-            }
-            tx.execute(
-                "DELETE FROM projects WHERE account_id = ?1 AND site_id = ?2 AND project_id = ?3",
-                params![
-                    tenant.account_id.as_str(),
-                    tenant.site_id.as_str(),
-                    &project_id
-                ],
-            )
-            .map_err(|e| JiraError::Storage(format!("evict project: {e}")))?;
-            evicted += 1;
-            if listed_keys.contains(project_key.as_str()) {
-                continue;
-            }
-            for (id, key) in project_issues_tx(&tx, tenant, &project_key)? {
-                evict_issue_tx(&tx, tenant, &id, &key)?;
-            }
-            let tenant_project = params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                &project_key
-            ];
-            tx.execute(
-                "DELETE FROM sync_state
-                 WHERE account_id = ?1 AND site_id = ?2 AND scope = 'project:' || ?3",
-                tenant_project,
-            )
-            .map_err(|e| JiraError::Storage(format!("evict sync record: {e}")))?;
-            tx.execute(
-                "DELETE FROM recent_issues
-                 WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
-                tenant_project,
-            )
-            .map_err(|e| JiraError::Storage(format!("evict recents: {e}")))?;
-            // Favourites hold only a key; those of issues never cached share its prefix.
-            tx.execute(
-                "DELETE FROM favourite_issues
-                 WHERE account_id = ?1 AND site_id = ?2
-                   AND substr(issue_key, 1, length(?3) + 1) = ?3 || '-'",
-                tenant_project,
-            )
-            .map_err(|e| JiraError::Storage(format!("evict favourites: {e}")))?;
-        }
-
+        let evicted = evict_projects_missing_from(&tx, tenant, listed)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         if evicted > 0 {
             self.scrub_purged_content(&conn)?;
@@ -1156,45 +1119,45 @@ impl SqliteStorage {
 
     /// Records when a complete membership scan of `scope` last reconciled the cache. Only
     /// an existing sync record is updated: this never creates one.
+    pub async fn record_reconciled_at(
+        &self,
+        tenant: TenantKey,
+        scope: String,
+        at: DateTime<Utc>,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_reconciled_at(tx, &tenant, &scope, at))
+            .await
+    }
+
+    /// [`Self::record_reconciled_at`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_record_reconciled_at(
         &self,
         tenant: &TenantKey,
         scope: &str,
         at: DateTime<Utc>,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE sync_state SET last_reconciled_at = ?4
-             WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                scope,
-                at.to_rfc3339()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(format!("record reconcile time: {e}")))?;
-        Ok(())
+        write_reconciled_at(&*self.lock_conn()?, tenant, scope, at)
     }
 
     /// When a complete membership scan of `scope` last reconciled the cache, if ever.
+    pub async fn last_reconciled_at(
+        &self,
+        tenant: TenantKey,
+        scope: String,
+    ) -> Result<Option<DateTime<Utc>>, JiraError> {
+        self.read(move |conn| read_reconciled_at(conn, &tenant, &scope))
+            .await
+    }
+
+    /// [`Self::last_reconciled_at`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_last_reconciled_at(
         &self,
         tenant: &TenantKey,
         scope: &str,
     ) -> Result<Option<DateTime<Utc>>, JiraError> {
-        self.with_reader(|conn| {
-            let raw: Option<Option<String>> = conn
-                .query_row(
-                    "SELECT last_reconciled_at FROM sync_state
-                     WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str(), scope],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| JiraError::Storage(format!("read reconcile time: {e}")))?;
-            raw.flatten().map(|s| parse_rfc3339(&s)).transpose()
-        })
+        self.with_reader(|conn| read_reconciled_at(conn, tenant, scope))
     }
 
     // -------------------------------------------------------------------------
@@ -1482,116 +1445,80 @@ impl SqliteStorage {
     // Sync State & Index Coverage
     // -------------------------------------------------------------------------
 
+    /// Stores the checkpoint `state` of its scope, replacing the one stored before. The time
+    /// of the last reconcile is kept.
+    pub async fn upsert_sync_state(
+        &self,
+        tenant: TenantKey,
+        state: SyncState,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_sync_state(tx, &tenant, &state))
+            .await
+    }
+
+    /// [`Self::upsert_sync_state`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_upsert_sync_state(
         &self,
         tenant: &TenantKey,
         state: &SyncState,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO sync_state
-             (account_id, site_id, scope, watermark, last_completed_at, indexed_issues, indexed_comments, comments_complete, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(account_id, site_id, scope) DO UPDATE SET
-               watermark = excluded.watermark,
-               last_completed_at = excluded.last_completed_at,
-               indexed_issues = excluded.indexed_issues,
-               indexed_comments = excluded.indexed_comments,
-               comments_complete = excluded.comments_complete,
-               last_error = excluded.last_error",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                &state.scope,
-                state.watermark.map(|d| d.to_rfc3339()),
-                state.last_completed_at.map(|d| d.to_rfc3339()),
-                state.indexed_issues as i64,
-                state.indexed_comments as i64,
-                i32::from(state.comments_complete),
-                &state.last_error,
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_sync_state(&*self.lock_conn()?, tenant, state)
     }
 
+    /// The checkpoint of `scope`, if one is stored.
+    pub async fn get_sync_state(
+        &self,
+        tenant: TenantKey,
+        scope: String,
+    ) -> Result<Option<SyncState>, JiraError> {
+        self.read(move |conn| read_sync_state(conn, &tenant, &scope))
+            .await
+    }
+
+    /// [`Self::get_sync_state`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_get_sync_state(
         &self,
         tenant: &TenantKey,
         scope: &str,
     ) -> Result<Option<SyncState>, JiraError> {
-        self.with_reader(|conn| {
-            conn.query_row(
-                "SELECT scope, watermark, last_completed_at, indexed_issues, indexed_comments, comments_complete, last_error
-                 FROM sync_state WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str(), scope],
-                |row| {
-                    Ok(SyncState {
-                        scope: row.get(0)?,
-                        watermark: opt_time_at(row, 1)?,
-                        last_completed_at: opt_time_at(row, 2)?,
-                        indexed_issues: row.get::<_, i64>(3)?.max(0) as u64,
-                        indexed_comments: row.get::<_, i64>(4)?.max(0) as u64,
-                        comments_complete: row.get::<_, i32>(5)? != 0,
-                        last_error: row.get(6)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_sync_state(conn, tenant, scope))
     }
 
     /// Clears every sync checkpoint and comment-coverage claim of `tenant`, so the next sync
     /// of each project is a full scan. Used when the cache policy is raised: a scan under a
     /// lower policy did not store what the higher one keeps, and an incremental scan from its
     /// watermark would never fetch it for issues that have not changed since.
+    pub async fn reset_sync_checkpoints(&self, tenant: TenantKey) -> Result<(), JiraError> {
+        self.write(move |tx| reset_sync_checkpoints(tx, &tenant))
+            .await
+    }
+
+    /// [`Self::reset_sync_checkpoints`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_reset_sync_checkpoints(&self, tenant: &TenantKey) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE sync_state
-             SET watermark = NULL, last_completed_at = NULL,
-                 comments_complete = 0, indexed_comments = 0
-             WHERE account_id = ?1 AND site_id = ?2",
-            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-        )
-        .map_err(|e| JiraError::Storage(format!("reset sync checkpoints: {e}")))?;
-        Ok(())
+        reset_sync_checkpoints(&*self.lock_conn()?, tenant)
     }
 
     /// Counts the cached issues and comments of one project, as `(issues, comments)`.
+    pub async fn project_index_counts(
+        &self,
+        tenant: TenantKey,
+        project_key: ProjectKey,
+    ) -> Result<(u64, u64), JiraError> {
+        self.read(move |conn| read_project_index_counts(conn, &tenant, &project_key))
+            .await
+    }
+
+    /// [`Self::project_index_counts`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_project_index_counts(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
     ) -> Result<(u64, u64), JiraError> {
-        self.with_reader(|conn| {
-            let tenant_project = params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                project_key.as_str()
-            ];
-            let issues: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM issues
-                     WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
-                    tenant_project,
-                    |r| r.get(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            // Comments carry no project key; it is the key of the issue they belong to.
-            let comments: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM comments c
-                     JOIN issues i ON i.account_id = c.account_id AND i.site_id = c.site_id
-                                    AND i.issue_id = c.issue_id
-                     WHERE c.account_id = ?1 AND c.site_id = ?2 AND i.project_key = ?3",
-                    tenant_project,
-                    |r| r.get(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            Ok((issues.max(0) as u64, comments.max(0) as u64))
-        })
+        self.with_reader(|conn| read_project_index_counts(conn, tenant, project_key))
     }
 
     /// What the tenant's cache and search index hold under `policy`: how many issues and
@@ -1761,7 +1688,18 @@ impl SqliteStorage {
     }
 
     /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
-    /// [`NOTIFICATIONS_KEPT`].
+    /// [`NOTIFICATIONS_KEPT`], in one transaction.
+    pub async fn upsert_notifications(
+        &self,
+        tenant: TenantKey,
+        notifications: Vec<IssueNotification>,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_notifications(tx, &tenant, &notifications))
+            .await
+    }
+
+    /// [`Self::upsert_notifications`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_upsert_notifications(
         &self,
         tenant: &TenantKey,
@@ -1769,24 +1707,21 @@ impl SqliteStorage {
     ) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        for n in notifications {
-            write_notification(&tx, tenant, n)?;
-        }
-        tx.execute(
-            "DELETE FROM notifications WHERE account_id = ?1 AND site_id = ?2 AND issue_key NOT IN (
-                 SELECT issue_key FROM notifications WHERE account_id = ?1 AND site_id = ?2
-                 ORDER BY changed_at DESC LIMIT ?3)",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                NOTIFICATIONS_KEPT as i64
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        write_notifications(&tx, tenant, notifications)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
     }
 
     /// The tenant's notifications, newest change first.
+    pub async fn notifications(
+        &self,
+        tenant: TenantKey,
+    ) -> Result<Vec<IssueNotification>, JiraError> {
+        self.read(move |conn| read_notifications(conn, &tenant))
+            .await
+    }
+
+    /// [`Self::notifications`], blocking the calling thread, for callers that have not moved to
+    /// the async entry points yet (ADR-011).
     pub fn blocking_notifications(
         &self,
         tenant: &TenantKey,
@@ -1795,6 +1730,18 @@ impl SqliteStorage {
     }
 
     /// Marks the notification for `key` read at `read_at`, or unread when `None`.
+    pub async fn set_notification_read(
+        &self,
+        tenant: TenantKey,
+        key: IssueKey,
+        read_at: Option<DateTime<Utc>>,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_notification_read(tx, &tenant, &key, read_at))
+            .await
+    }
+
+    /// [`Self::set_notification_read`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_set_notification_read(
         &self,
         tenant: &TenantKey,
@@ -1803,16 +1750,22 @@ impl SqliteStorage {
     ) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        for mut n in read_notifications(&tx, tenant)? {
-            if &n.issue_key == key {
-                n.read_at = read_at;
-                write_notification(&tx, tenant, &n)?;
-            }
-        }
+        write_notification_read(&tx, tenant, key, read_at)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
     }
 
     /// Marks every unread notification read at `read_at`.
+    pub async fn mark_all_notifications_read(
+        &self,
+        tenant: TenantKey,
+        read_at: DateTime<Utc>,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_all_notifications_read(tx, &tenant, read_at))
+            .await
+    }
+
+    /// [`Self::mark_all_notifications_read`], blocking the calling thread, for callers that
+    /// have not moved to the async entry points yet (ADR-011).
     pub fn blocking_mark_all_notifications_read(
         &self,
         tenant: &TenantKey,
@@ -1820,61 +1773,46 @@ impl SqliteStorage {
     ) -> Result<(), JiraError> {
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        for mut n in read_notifications(&tx, tenant)? {
-            if n.is_unread() {
-                n.read_at = Some(read_at);
-                write_notification(&tx, tenant, &n)?;
-            }
-        }
+        write_all_notifications_read(&tx, tenant, read_at)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))
     }
 
     /// How far the tenant's notification checks have got; `None` before the first.
+    pub async fn notification_checkpoint(
+        &self,
+        tenant: TenantKey,
+    ) -> Result<Option<NotificationCheckpoint>, JiraError> {
+        self.read(move |conn| read_notification_checkpoint(conn, &tenant))
+            .await
+    }
+
+    /// [`Self::notification_checkpoint`], blocking the calling thread, for callers that have
+    /// not moved to the async entry points yet (ADR-011).
     pub fn blocking_notification_checkpoint(
         &self,
         tenant: &TenantKey,
     ) -> Result<Option<NotificationCheckpoint>, JiraError> {
-        let row: Option<(String, String)> = self.with_reader(|conn| {
-            conn.query_row(
-                "SELECT checked_at, seen_through FROM notification_checkpoints
-                 WHERE account_id = ?1 AND site_id = ?2",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))
-        })?;
-        row.map(|(checked_at, seen_through)| {
-            Ok(NotificationCheckpoint {
-                checked_at: parse_rfc3339(&checked_at)?,
-                seen_through: parse_rfc3339(&seen_through)?,
-            })
-        })
-        .transpose()
+        self.with_reader(|conn| read_notification_checkpoint(conn, tenant))
     }
 
     /// Stores how far the tenant's notification checks have got.
+    pub async fn save_notification_checkpoint(
+        &self,
+        tenant: TenantKey,
+        checkpoint: NotificationCheckpoint,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_notification_checkpoint(tx, &tenant, &checkpoint))
+            .await
+    }
+
+    /// [`Self::save_notification_checkpoint`], blocking the calling thread, for callers that
+    /// have not moved to the async entry points yet (ADR-011).
     pub fn blocking_save_notification_checkpoint(
         &self,
         tenant: &TenantKey,
         checkpoint: &NotificationCheckpoint,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO notification_checkpoints (account_id, site_id, checked_at, seen_through)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, site_id) DO UPDATE SET
-               checked_at = excluded.checked_at,
-               seen_through = excluded.seen_through",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                checkpoint.checked_at.to_rfc3339(),
-                checkpoint.seen_through.to_rfc3339()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_notification_checkpoint(&*self.lock_conn()?, tenant, checkpoint)
     }
 
     /// The tenant's workspace preferences, or the defaults if none are stored.
@@ -1896,43 +1834,38 @@ impl SqliteStorage {
 
     /// Stores the optional MCP settings of one tenant (account and site), as JSON that this
     /// crate does not interpret, replacing any stored before.
+    pub async fn save_mcp_settings(
+        &self,
+        tenant: TenantKey,
+        settings_json: String,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_mcp_settings(tx, &tenant, &settings_json))
+            .await
+    }
+
+    /// [`Self::save_mcp_settings`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_save_mcp_settings(
         &self,
         tenant: &TenantKey,
         settings_json: &str,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO mcp_settings (account_id, site_id, settings_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_id, site_id) DO UPDATE SET
-               settings_json = excluded.settings_json,
-               updated_at = excluded.updated_at",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                settings_json,
-                Utc::now().to_rfc3339()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_mcp_settings(&*self.lock_conn()?, tenant, settings_json)
     }
 
     /// The MCP settings stored for one tenant, or `None` if it has none.
+    pub async fn load_mcp_settings(&self, tenant: TenantKey) -> Result<Option<String>, JiraError> {
+        self.read(move |conn| read_mcp_settings(conn, &tenant))
+            .await
+    }
+
+    /// [`Self::load_mcp_settings`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_load_mcp_settings(
         &self,
         tenant: &TenantKey,
     ) -> Result<Option<String>, JiraError> {
-        self.with_reader(|conn| {
-            conn.query_row(
-                "SELECT settings_json FROM mcp_settings WHERE account_id = ?1 AND site_id = ?2",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_mcp_settings(conn, tenant))
     }
 
     /// Records that the tenant opened `issue` now, so it heads the recent issues
@@ -2240,6 +2173,405 @@ fn write_in_transaction<T>(
     tx.commit()
         .map_err(|e| JiraError::Storage(format!("commit write: {e}")))?;
     Ok(out)
+}
+
+/// Caches the listed `projects`, keeping each one's favourite mark.
+fn write_projects(
+    conn: &Connection,
+    tenant: &TenantKey,
+    projects: &[Project],
+) -> Result<(), JiraError> {
+    let now = Utc::now().to_rfc3339();
+    for p in projects {
+        conn.execute(
+            "INSERT INTO projects
+             (account_id, site_id, project_id, project_key, name, project_type_key, style, avatar_url, is_favourite, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(account_id, site_id, project_id) DO UPDATE SET
+               project_key = excluded.project_key,
+               name = excluded.name,
+               project_type_key = excluded.project_type_key,
+               style = excluded.style,
+               avatar_url = excluded.avatar_url,
+               updated_at = excluded.updated_at",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                p.id.as_str(),
+                p.key.as_str(),
+                &p.name,
+                &p.project_type_key,
+                &p.style,
+                &p.avatar_url,
+                i32::from(p.is_favourite),
+                &now,
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("upsert project: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Evicts the cached issues of `project_key` absent from `live_issue_ids`, which must come
+/// from a COMPLETE membership scan, with everything that goes with them (see
+/// [`SqliteStorage::reconcile_project_membership`]). Returns how many were evicted.
+fn evict_issues_missing_from(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    project_key: &ProjectKey,
+    live_issue_ids: &HashSet<IssueId>,
+) -> Result<usize, JiraError> {
+    let mut evicted = 0usize;
+    for (id, key) in project_issues_tx(tx, tenant, project_key.as_str())? {
+        if !live_issue_ids.contains(&IssueId::new(id.clone())) {
+            evict_issue_tx(tx, tenant, &id, &key)?;
+            evicted += 1;
+        }
+    }
+    Ok(evicted)
+}
+
+/// Evicts the cached projects of `tenant` absent from `listed`, which must be a COMPLETE
+/// project listing, with everything that goes with them (see
+/// [`SqliteStorage::evict_projects_missing_from`]). Returns how many were evicted.
+fn evict_projects_missing_from(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    listed: &[Project],
+) -> Result<usize, JiraError> {
+    let listed_ids: HashSet<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+    let listed_keys: HashSet<&str> = listed.iter().map(|p| p.key.as_str()).collect();
+    let cached: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT project_id, project_key FROM projects
+                 WHERE account_id = ?1 AND site_id = ?2",
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+        stmt.query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))?
+    };
+
+    let mut evicted = 0usize;
+    for (project_id, project_key) in cached {
+        if listed_ids.contains(project_id.as_str()) {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM projects WHERE account_id = ?1 AND site_id = ?2 AND project_id = ?3",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                &project_id
+            ],
+        )
+        .map_err(|e| JiraError::Storage(format!("evict project: {e}")))?;
+        evicted += 1;
+        if listed_keys.contains(project_key.as_str()) {
+            continue;
+        }
+        for (id, key) in project_issues_tx(tx, tenant, &project_key)? {
+            evict_issue_tx(tx, tenant, &id, &key)?;
+        }
+        let tenant_project = params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            &project_key
+        ];
+        tx.execute(
+            "DELETE FROM sync_state
+             WHERE account_id = ?1 AND site_id = ?2 AND scope = 'project:' || ?3",
+            tenant_project,
+        )
+        .map_err(|e| JiraError::Storage(format!("evict sync record: {e}")))?;
+        tx.execute(
+            "DELETE FROM recent_issues
+             WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
+            tenant_project,
+        )
+        .map_err(|e| JiraError::Storage(format!("evict recents: {e}")))?;
+        // Favourites hold only a key; those of issues never cached share its prefix.
+        tx.execute(
+            "DELETE FROM favourite_issues
+             WHERE account_id = ?1 AND site_id = ?2
+               AND substr(issue_key, 1, length(?3) + 1) = ?3 || '-'",
+            tenant_project,
+        )
+        .map_err(|e| JiraError::Storage(format!("evict favourites: {e}")))?;
+    }
+    Ok(evicted)
+}
+
+fn write_reconciled_at(
+    conn: &Connection,
+    tenant: &TenantKey,
+    scope: &str,
+    at: DateTime<Utc>,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "UPDATE sync_state SET last_reconciled_at = ?4
+         WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            scope,
+            at.to_rfc3339()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(format!("record reconcile time: {e}")))?;
+    Ok(())
+}
+
+fn read_reconciled_at(
+    conn: &Connection,
+    tenant: &TenantKey,
+    scope: &str,
+) -> Result<Option<DateTime<Utc>>, JiraError> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT last_reconciled_at FROM sync_state
+             WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str(), scope],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("read reconcile time: {e}")))?;
+    raw.flatten().map(|s| parse_rfc3339(&s)).transpose()
+}
+
+fn write_sync_state(
+    conn: &Connection,
+    tenant: &TenantKey,
+    state: &SyncState,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "INSERT INTO sync_state
+         (account_id, site_id, scope, watermark, last_completed_at, indexed_issues, indexed_comments, comments_complete, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(account_id, site_id, scope) DO UPDATE SET
+           watermark = excluded.watermark,
+           last_completed_at = excluded.last_completed_at,
+           indexed_issues = excluded.indexed_issues,
+           indexed_comments = excluded.indexed_comments,
+           comments_complete = excluded.comments_complete,
+           last_error = excluded.last_error",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            &state.scope,
+            state.watermark.map(|d| d.to_rfc3339()),
+            state.last_completed_at.map(|d| d.to_rfc3339()),
+            state.indexed_issues as i64,
+            state.indexed_comments as i64,
+            i32::from(state.comments_complete),
+            &state.last_error,
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn read_sync_state(
+    conn: &Connection,
+    tenant: &TenantKey,
+    scope: &str,
+) -> Result<Option<SyncState>, JiraError> {
+    conn.query_row(
+        "SELECT scope, watermark, last_completed_at, indexed_issues, indexed_comments, comments_complete, last_error
+         FROM sync_state WHERE account_id = ?1 AND site_id = ?2 AND scope = ?3",
+        params![tenant.account_id.as_str(), tenant.site_id.as_str(), scope],
+        |row| {
+            Ok(SyncState {
+                scope: row.get(0)?,
+                watermark: opt_time_at(row, 1)?,
+                last_completed_at: opt_time_at(row, 2)?,
+                indexed_issues: row.get::<_, i64>(3)?.max(0) as u64,
+                indexed_comments: row.get::<_, i64>(4)?.max(0) as u64,
+                comments_complete: row.get::<_, i32>(5)? != 0,
+                last_error: row.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+fn reset_sync_checkpoints(conn: &Connection, tenant: &TenantKey) -> Result<(), JiraError> {
+    conn.execute(
+        "UPDATE sync_state
+         SET watermark = NULL, last_completed_at = NULL,
+             comments_complete = 0, indexed_comments = 0
+         WHERE account_id = ?1 AND site_id = ?2",
+        params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+    )
+    .map_err(|e| JiraError::Storage(format!("reset sync checkpoints: {e}")))?;
+    Ok(())
+}
+
+fn read_project_index_counts(
+    conn: &Connection,
+    tenant: &TenantKey,
+    project_key: &ProjectKey,
+) -> Result<(u64, u64), JiraError> {
+    let tenant_project = params![
+        tenant.account_id.as_str(),
+        tenant.site_id.as_str(),
+        project_key.as_str()
+    ];
+    let issues: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM issues
+             WHERE account_id = ?1 AND site_id = ?2 AND project_key = ?3",
+            tenant_project,
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    // Comments carry no project key; it is the key of the issue they belong to.
+    let comments: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM comments c
+             JOIN issues i ON i.account_id = c.account_id AND i.site_id = c.site_id
+                            AND i.issue_id = c.issue_id
+             WHERE c.account_id = ?1 AND c.site_id = ?2 AND i.project_key = ?3",
+            tenant_project,
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok((issues.max(0) as u64, comments.max(0) as u64))
+}
+
+/// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
+/// [`NOTIFICATIONS_KEPT`].
+fn write_notifications(
+    conn: &Connection,
+    tenant: &TenantKey,
+    notifications: &[IssueNotification],
+) -> Result<(), JiraError> {
+    for n in notifications {
+        write_notification(conn, tenant, n)?;
+    }
+    conn.execute(
+        "DELETE FROM notifications WHERE account_id = ?1 AND site_id = ?2 AND issue_key NOT IN (
+             SELECT issue_key FROM notifications WHERE account_id = ?1 AND site_id = ?2
+             ORDER BY changed_at DESC LIMIT ?3)",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            NOTIFICATIONS_KEPT as i64
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn write_notification_read(
+    conn: &Connection,
+    tenant: &TenantKey,
+    key: &IssueKey,
+    read_at: Option<DateTime<Utc>>,
+) -> Result<(), JiraError> {
+    for mut n in read_notifications(conn, tenant)? {
+        if &n.issue_key == key {
+            n.read_at = read_at;
+            write_notification(conn, tenant, &n)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_all_notifications_read(
+    conn: &Connection,
+    tenant: &TenantKey,
+    read_at: DateTime<Utc>,
+) -> Result<(), JiraError> {
+    for mut n in read_notifications(conn, tenant)? {
+        if n.is_unread() {
+            n.read_at = Some(read_at);
+            write_notification(conn, tenant, &n)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_notification_checkpoint(
+    conn: &Connection,
+    tenant: &TenantKey,
+) -> Result<Option<NotificationCheckpoint>, JiraError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT checked_at, seen_through FROM notification_checkpoints
+             WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    row.map(|(checked_at, seen_through)| {
+        Ok(NotificationCheckpoint {
+            checked_at: parse_rfc3339(&checked_at)?,
+            seen_through: parse_rfc3339(&seen_through)?,
+        })
+    })
+    .transpose()
+}
+
+fn write_notification_checkpoint(
+    conn: &Connection,
+    tenant: &TenantKey,
+    checkpoint: &NotificationCheckpoint,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "INSERT INTO notification_checkpoints (account_id, site_id, checked_at, seen_through)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(account_id, site_id) DO UPDATE SET
+           checked_at = excluded.checked_at,
+           seen_through = excluded.seen_through",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            checkpoint.checked_at.to_rfc3339(),
+            checkpoint.seen_through.to_rfc3339()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn write_mcp_settings(
+    conn: &Connection,
+    tenant: &TenantKey,
+    settings_json: &str,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "INSERT INTO mcp_settings (account_id, site_id, settings_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(account_id, site_id) DO UPDATE SET
+           settings_json = excluded.settings_json,
+           updated_at = excluded.updated_at",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            settings_json,
+            Utc::now().to_rfc3339()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn read_mcp_settings(conn: &Connection, tenant: &TenantKey) -> Result<Option<String>, JiraError> {
+    conn.query_row(
+        "SELECT settings_json FROM mcp_settings WHERE account_id = ?1 AND site_id = ?2",
+        params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| JiraError::Storage(e.to_string()))
 }
 
 /// How many notifications a tenant keeps; older ones are dropped.
