@@ -1171,10 +1171,17 @@ impl WorkspaceService {
             }
             let issue = self
                 .storage
-                .get_issue_by_key(&tenant, key)?
+                .get_issue_by_key(tenant.clone(), key.clone())
+                .await?
                 .ok_or_else(|| JiraError::NotFound(key.as_str().to_owned()))?;
-            let comments = self.storage.list_comments(&tenant, &issue.id)?;
-            let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
+            let comments = self
+                .storage
+                .list_comments(tenant.clone(), issue.id.clone())
+                .await?;
+            let drafts = self
+                .storage
+                .list_drafts_for_issue(tenant, issue.id.clone())
+                .await?;
             return Ok(IssueDetailBundle {
                 issue,
                 comments,
@@ -1191,9 +1198,11 @@ impl WorkspaceService {
 
         let issue = gateway.issue(key.as_str()).await?;
         self.storage
-            .blocking_upsert_issues(&tenant, policy, std::slice::from_ref(&issue))?;
+            .upsert_issues(tenant.clone(), policy, vec![issue.clone()])
+            .await?;
         self.storage
-            .blocking_record_recent_issue(&tenant, policy, &issue)?;
+            .record_recent_issue(tenant.clone(), policy, issue.clone())
+            .await?;
 
         // Fetch comments, transitions and history concurrently. Assignees are not read here:
         // the assignee picker searches for them with what is typed
@@ -1215,14 +1224,17 @@ impl WorkspaceService {
                 }
                 // Only a complete list may replace the cached one.
                 if complete {
-                    let _ = self.storage.replace_issue_comments(
-                        &tenant,
-                        policy,
-                        &issue.id,
-                        &issue.key,
-                        &issue.project_key,
-                        &fetched,
-                    );
+                    let _ = self
+                        .storage
+                        .replace_issue_comments(
+                            tenant.clone(),
+                            policy,
+                            issue.id.clone(),
+                            issue.key.clone(),
+                            issue.project_key.clone(),
+                            fetched.clone(),
+                        )
+                        .await;
                 }
                 (fetched, source)
             }
@@ -1232,7 +1244,9 @@ impl WorkspaceService {
             {
                 warn!(error = %e, "comments unavailable; showing cached comments");
                 (
-                    self.storage.list_comments(&tenant, &issue.id)?,
+                    self.storage
+                        .list_comments(tenant.clone(), issue.id.clone())
+                        .await?,
                     DataSource::LocalCache,
                 )
             }
@@ -1251,7 +1265,10 @@ impl WorkspaceService {
             Ok(history) => (history.entries, history.complete),
             Err(_) => (Vec::new(), false),
         };
-        let drafts = self.storage.list_drafts_for_issue(&tenant, &issue.id)?;
+        let drafts = self
+            .storage
+            .list_drafts_for_issue(tenant, issue.id.clone())
+            .await?;
 
         Ok(IssueDetailBundle {
             issue,
@@ -1321,7 +1338,8 @@ impl WorkspaceService {
             .write_session(session, &baseline.site_id, &baseline.key)
             .await?;
         if offline {
-            self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
+            self.persist_edit_draft(&tenant, policy, baseline, &patch)
+                .await?;
             return Err(JiraError::Offline {
                 operation: format!("save edits to {} (draft retained locally)", baseline.key),
             });
@@ -1343,7 +1361,8 @@ impl WorkspaceService {
                 Err(err) => Err(err),
             };
             if let Err(err) = checked {
-                self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
+                self.persist_edit_draft(&tenant, policy, baseline, &patch)
+                    .await?;
                 return Err(err);
             }
         }
@@ -1380,7 +1399,8 @@ impl WorkspaceService {
                 }
             }
             if !conflicts.is_empty() {
-                self.persist_edit_draft(&tenant, policy, baseline, &patch)?;
+                self.persist_edit_draft(&tenant, policy, baseline, &patch)
+                    .await?;
                 return Err(JiraError::Conflict {
                     message: "Another user updated these fields on Jira".into(),
                     fields: conflicts,
@@ -1390,16 +1410,19 @@ impl WorkspaceService {
 
         // Apply patch; retain draft if server rejects or times out
         if let Err(err) = gateway.update(baseline.key.as_str(), patch.clone()).await {
-            let _ = self.persist_edit_draft(&tenant, policy, baseline, &patch);
+            let _ = self
+                .persist_edit_draft(&tenant, policy, baseline, &patch)
+                .await;
             return Err(err);
         }
 
         // Jira confirmed the edit, so nothing below may turn it into an error.
         let draft_id = DraftId::new(format!("edit:{}", baseline.id.as_str()));
-        let _ = self.storage.delete_draft(&tenant, &draft_id);
+        let _ = self.storage.delete_draft(tenant.clone(), draft_id).await;
         match gateway.issue(baseline.key.as_str()).await {
             Ok(refreshed) => {
-                self.cache_confirmed_issue(&tenant, policy, &refreshed);
+                self.cache_confirmed_issue(&tenant, policy, &refreshed)
+                    .await;
                 Ok(refreshed)
             }
             Err(_) => {
@@ -1414,10 +1437,11 @@ impl WorkspaceService {
 
     /// Caches an issue re-read after a confirmed write. A cache failure is only
     /// logged: the write already succeeded and the next refresh repairs the cache.
-    fn cache_confirmed_issue(&self, tenant: &TenantKey, policy: CachePolicy, issue: &Issue) {
+    async fn cache_confirmed_issue(&self, tenant: &TenantKey, policy: CachePolicy, issue: &Issue) {
         if self
             .storage
-            .blocking_upsert_issues(tenant, policy, std::slice::from_ref(issue))
+            .upsert_issues(tenant.clone(), policy, vec![issue.clone()])
+            .await
             .is_err()
         {
             warn!(issue_key = %issue.key, "could not cache issue after a confirmed write");
@@ -1455,7 +1479,11 @@ impl WorkspaceService {
         let to_status = chosen.to_status.clone();
         // Keep a copy to report if the issue cannot be re-read after the transition.
         // Without a cached one, read it now, while a failure still sends nothing.
-        let mut fallback = match self.storage.get_issue_by_key(&tenant, issue_key) {
+        let cached = self
+            .storage
+            .get_issue_by_key(tenant.clone(), issue_key.clone())
+            .await;
+        let mut fallback = match cached {
             Ok(Some(cached)) => cached,
             _ => gateway.issue(issue_key.as_str()).await?,
         };
@@ -1464,7 +1492,8 @@ impl WorkspaceService {
         // Jira confirmed the transition, so nothing below may turn it into an error.
         match gateway.issue(issue_key.as_str()).await {
             Ok(refreshed) => {
-                self.cache_confirmed_issue(&tenant, policy, &refreshed);
+                self.cache_confirmed_issue(&tenant, policy, &refreshed)
+                    .await;
                 Ok(refreshed)
             }
             Err(_) => {
@@ -1507,14 +1536,14 @@ impl WorkspaceService {
         };
 
         if offline {
-            self.storage.save_draft(&tenant, policy, &draft)?;
+            self.storage.save_draft(tenant, policy, draft).await?;
             return Err(JiraError::Offline {
                 operation: format!("add comment to {} (draft saved locally)", issue.key),
             });
         }
 
         // Persist draft before submit so any failure preserves the user's writing
-        let _ = self.storage.save_draft(&tenant, policy, &draft);
+        let _ = self.storage.save_draft(tenant.clone(), policy, draft).await;
 
         let body_adf = AdfDocument::from_plain_text(trimmed).into_value();
         let mut created = gateway.add_comment(issue.key.as_str(), body_adf).await?;
@@ -1522,10 +1551,17 @@ impl WorkspaceService {
 
         // Jira confirmed the comment: keeping the draft or reporting an error now
         // would invite a duplicate, so a cache failure is only logged.
-        let _ = self.storage.delete_draft(&tenant, &draft_id);
+        let _ = self.storage.delete_draft(tenant.clone(), draft_id).await;
         if self
             .storage
-            .upsert_comment(&tenant, policy, &issue.key, &issue.project_key, &created)
+            .upsert_comment(
+                tenant,
+                policy,
+                issue.key.clone(),
+                issue.project_key.clone(),
+                created.clone(),
+            )
+            .await
             .is_err()
         {
             warn!(issue_key = %issue.key, "could not cache comment after Jira accepted it");
@@ -1589,6 +1625,7 @@ impl WorkspaceService {
         }
         self.search
             .local_content_search(&tenant, query, filter, &cache_config)
+            .await
     }
 
     pub async fn sync_project_now(
@@ -1630,7 +1667,11 @@ impl WorkspaceService {
         }
         let mut missing = Vec::new();
         for key in keys {
-            if self.storage.get_issue_by_key(&tenant, key)?.is_none() {
+            if self
+                .storage
+                .blocking_get_issue_by_key(&tenant, key)?
+                .is_none()
+            {
                 missing.push(key.clone());
             }
         }
@@ -1639,7 +1680,7 @@ impl WorkspaceService {
 
     pub async fn index_coverage(&self) -> Result<IndexCoverage, JiraError> {
         let (tenant, policy, _, _, _) = self.session_parts().await;
-        self.storage.index_coverage(&tenant, policy)
+        self.storage.index_coverage(tenant, policy).await
     }
 
     // -------------------------------------------------------------------------
@@ -1838,7 +1879,7 @@ impl WorkspaceService {
     // Helpers
     // -------------------------------------------------------------------------
 
-    fn persist_edit_draft(
+    async fn persist_edit_draft(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
@@ -1854,7 +1895,7 @@ impl WorkspaceService {
                 .map_err(|e| JiraError::Storage(e.to_string()))?,
             updated_at: Utc::now(),
         };
-        self.storage.save_draft(tenant, policy, &draft)
+        self.storage.save_draft(tenant.clone(), policy, draft).await
     }
 
     /// The source of data just read from the active gateway.
@@ -2328,7 +2369,7 @@ mod tests {
         let tenant = svc.active_tenant().await;
         assert!(
             svc.storage
-                .list_drafts_for_issue(&tenant, &transitioned.id)
+                .blocking_list_drafts_for_issue(&tenant, &transitioned.id)
                 .expect("drafts")
                 .is_empty()
         );
@@ -3468,18 +3509,38 @@ mod tests {
     impl HeldStorage {
         /// Holds every read connection of `storage`.
         async fn readers(storage: &SqliteStorage) -> Self {
-            Self::hold(READERS, |gate| {
-                let storage = storage.clone();
-                tokio::spawn(async move {
-                    storage
-                        .read(move |_| {
-                            gate.pass();
-                            Ok(())
-                        })
-                        .await
-                })
+            Self::hold(READERS, |gate| Self::read_at(storage, gate)).await
+        }
+
+        /// Starts holding every read connection of `storage`, and returns once all but one
+        /// are held. The last waits in line for a reader, so it takes the next one given
+        /// back, ahead of any read that asks later.
+        async fn readers_but_one(storage: &SqliteStorage) -> Self {
+            let held = Self::start(READERS, |gate| Self::read_at(storage, gate));
+            held.arrived(READERS - 1).await;
+            held
+        }
+
+        /// Waits until all the work `self` started is held.
+        async fn all_held(self) -> Self {
+            self.arrived(self.held.len()).await;
+            self
+        }
+
+        /// A read of `storage` that waits at `gate`.
+        fn read_at(
+            storage: &SqliteStorage,
+            gate: Arc<StorageGate>,
+        ) -> tokio::task::JoinHandle<Result<(), JiraError>> {
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                storage
+                    .read(move |_| {
+                        gate.pass();
+                        Ok(())
+                    })
+                    .await
             })
-            .await
         }
 
         /// Holds the writer of `storage`.
@@ -3502,14 +3563,28 @@ mod tests {
             count: usize,
             start: impl Fn(Arc<StorageGate>) -> tokio::task::JoinHandle<Result<(), JiraError>>,
         ) -> Self {
+            let held = Self::start(count, start);
+            held.arrived(count).await;
+            held
+        }
+
+        /// Starts `count` pieces of storage work that wait at one gate.
+        fn start(
+            count: usize,
+            start: impl Fn(Arc<StorageGate>) -> tokio::task::JoinHandle<Result<(), JiraError>>,
+        ) -> Self {
             let gate = StorageGate::new();
             let held = (0..count).map(|_| start(Arc::clone(&gate))).collect();
-            let mut arrived = gate.arrived.subscribe();
+            Self { gate, held }
+        }
+
+        /// Waits until `count` of the pieces of work have reached the gate.
+        async fn arrived(&self, count: usize) {
+            let mut arrived = self.gate.arrived.subscribe();
             tokio::time::timeout(HANG_GUARD, arrived.wait_for(|n| *n >= count))
                 .await
                 .expect("the storage is held")
                 .expect("gate");
-            Self { gate, held }
         }
 
         /// Opens the gate and waits for the held work to end. Fails if it gave up waiting,
@@ -3887,6 +3962,434 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
+    // Issue detail, comment and draft calls wait for storage without holding a thread
+    // (ADR-011)
+    //
+    // An operation that makes several storage calls is held at each in turn. The demo
+    // gateway answers at once, so the call goes straight from one storage call to the next.
+    // ---------------------------------------------------------------------
+
+    /// Asserts that `call`, which needs the storage `held` holds, waits for it without
+    /// holding the runtime's only thread, then releases it and leaves `call` to go on.
+    async fn passes_held_storage<F: std::future::Future + Unpin>(held: HeldStorage, call: &mut F) {
+        assert!(
+            poll_once(call).await.is_pending(),
+            "the call waits for the held storage"
+        );
+        assert_other_tasks_run().await;
+        held.release().await;
+    }
+
+    /// Waits until every write queued so far has run, as writes run in the order queued.
+    async fn queued_writes_done(storage: &SqliteStorage) {
+        tokio::time::timeout(HANG_GUARD, storage.write(|_| Ok(())))
+            .await
+            .expect("the queued writes run")
+            .expect("barrier write");
+    }
+
+    /// Lets the read `call` was waiting for run to its end, and returns once every reader is
+    /// held again, which can only happen after that read has given its reader back. The
+    /// last reader is taken in line before the call's read runs, so a read the call makes
+    /// next waits behind it.
+    async fn read_ended<F: std::future::Future + Unpin>(
+        storage: &SqliteStorage,
+        call: &mut F,
+    ) -> HeldStorage {
+        let held = HeldStorage::readers_but_one(storage).await;
+        assert!(
+            poll_once(call).await.is_pending(),
+            "the call's read runs off the runtime's thread"
+        );
+        held.all_held().await
+    }
+
+    #[tokio::test]
+    async fn opening_an_issue_waits_for_each_held_storage_call_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+        let mut opening = Box::pin(svc.load_issue_detail(&key));
+
+        // Caching the issue, recording it as recent, and replacing its cached comments.
+        for _ in 0..3 {
+            passes_held_storage(HeldStorage::writer(&storage).await, &mut opening).await;
+        }
+        queued_writes_done(&storage).await;
+        // Reading its drafts.
+        let detail = waits_for_held_storage(HeldStorage::readers(&storage).await, opening)
+            .await
+            .expect("issue detail");
+
+        assert_eq!(detail.issue.key, key);
+        assert!(detail.comments_complete);
+        let recents = svc.list_recent_issues(15).await.expect("recent issues");
+        assert!(recents.iter().any(|r| r.issue_key == key));
+    }
+
+    #[tokio::test]
+    async fn opening_an_issue_offline_waits_for_each_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+        svc.set_offline(true).await;
+        let mut opening = Box::pin(svc.load_issue_detail(&key));
+
+        // Reading the cached issue, then its comments, then its drafts.
+        let mut held = HeldStorage::readers(&storage).await;
+        for _ in 0..2 {
+            passes_held_storage(held, &mut opening).await;
+            held = read_ended(&storage, &mut opening).await;
+        }
+        let detail = waits_for_held_storage(held, opening)
+            .await
+            .expect("cached issue detail");
+
+        assert_eq!(detail.issue.key, key);
+        assert_eq!(detail.source, DataSource::LocalCache);
+    }
+
+    #[tokio::test]
+    async fn saving_an_edit_waits_for_each_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let baseline = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("issue detail")
+            .issue;
+        let patch = IssuePatch {
+            summary: Some("Saved while the writer was busy".into()),
+            ..Default::default()
+        };
+        let session = session(&svc).await;
+        let mut saving = Box::pin(svc.save_issue_patch(session, &baseline, patch, false));
+
+        // Removing the edit's draft once Jira confirms it.
+        passes_held_storage(HeldStorage::writer(&storage).await, &mut saving).await;
+        // Caching the issue as Jira now has it.
+        let saved = waits_for_held_storage(HeldStorage::writer(&storage).await, saving)
+            .await
+            .expect("saved");
+
+        assert_eq!(saved.summary, "Saved while the writer was busy");
+    }
+
+    #[tokio::test]
+    async fn a_transition_waits_for_each_held_storage_call_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+        let detail = svc.load_issue_detail(&key).await.expect("issue detail");
+        let transition = detail
+            .transitions
+            .iter()
+            .find(|t| t.required_fields().is_empty())
+            .expect("a transition without required fields")
+            .clone();
+        let session = session(&svc).await;
+        let site = detail.issue.site_id.clone();
+        let mut transitioning = Box::pin(svc.execute_transition(
+            session,
+            &site,
+            &key,
+            TransitionRequest {
+                transition_id: transition.id.clone(),
+                fields: Default::default(),
+                comment_adf: None,
+            },
+        ));
+
+        // Reading the cached issue to fall back on. The writer is held before that read ends,
+        // so the call cannot reach its write before it is held.
+        passes_held_storage(HeldStorage::readers(&storage).await, &mut transitioning).await;
+        let writer = HeldStorage::writer(&storage).await;
+        read_ended(&storage, &mut transitioning)
+            .await
+            .release()
+            .await;
+        // Caching the issue as Jira now has it.
+        let moved = waits_for_held_storage(writer, transitioning)
+            .await
+            .expect("transitioned");
+
+        assert_eq!(moved.status.name, transition.to_status.name);
+    }
+
+    #[tokio::test]
+    async fn adding_a_comment_waits_for_each_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let issue = svc
+            .load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("issue detail")
+            .issue;
+        let session = session(&svc).await;
+        let mut commenting = Box::pin(svc.add_comment(session, &issue, "Sent while busy"));
+
+        // Keeping the draft before it is sent, then removing it once Jira confirms it.
+        for _ in 0..2 {
+            passes_held_storage(HeldStorage::writer(&storage).await, &mut commenting).await;
+        }
+        // Caching the new comment.
+        let comment = waits_for_held_storage(HeldStorage::writer(&storage).await, commenting)
+            .await
+            .expect("comment added");
+
+        assert!(!comment.id.as_str().is_empty());
+    }
+
+    #[tokio::test]
+    async fn creating_an_issue_waits_for_each_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let (session, site) = (session(&svc).await, site_id(&svc).await);
+        let request = new_issue("ARCH", "story", "Created while busy");
+        let mut creating = Box::pin(svc.create_issue(session, &site, request));
+
+        // Keeping the draft before it is sent, then removing it once Jira confirms it.
+        for _ in 0..2 {
+            passes_held_storage(HeldStorage::writer(&storage).await, &mut creating).await;
+        }
+        // Caching the new issue.
+        let created = waits_for_held_storage(HeldStorage::writer(&storage).await, creating)
+            .await
+            .expect("created");
+
+        assert_eq!(created.summary, "Created while busy");
+        assert_eq!(
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_writes_keep_their_drafts_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+        let issue = svc
+            .load_issue_detail(&key)
+            .await
+            .expect("issue detail")
+            .issue;
+        let (session, site) = (session(&svc).await, site_id(&svc).await);
+        svc.set_offline(true).await;
+        let patch = IssuePatch {
+            summary: Some("Edited offline".into()),
+            ..Default::default()
+        };
+
+        let edit = waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.save_issue_patch(session, &issue, patch, false)),
+        )
+        .await;
+        assert!(matches!(edit, Err(JiraError::Offline { .. })), "{edit:?}");
+        let comment = waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.add_comment(session, &issue, "Written offline")),
+        )
+        .await;
+        assert!(
+            matches!(comment, Err(JiraError::Offline { .. })),
+            "{comment:?}"
+        );
+        let request = new_issue("ARCH", "story", "Created offline");
+        let created = waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.create_issue(session, &site, request.clone())),
+        )
+        .await;
+        assert!(
+            matches!(created, Err(JiraError::Offline { .. })),
+            "{created:?}"
+        );
+
+        let kinds: Vec<DraftKind> = svc
+            .load_issue_detail(&key)
+            .await
+            .expect("cached issue detail")
+            .drafts
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        assert!(kinds.contains(&DraftKind::IssueEdit), "{kinds:?}");
+        assert!(kinds.contains(&DraftKind::Comment), "{kinds:?}");
+        assert_eq!(
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
+            Some(request)
+        );
+    }
+
+    #[tokio::test]
+    async fn new_issue_drafts_wait_for_held_storage_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let (session, site) = (session(&svc).await, site_id(&svc).await);
+        let request = new_issue("ARCH", "task", "Half typed");
+
+        waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.save_new_issue_draft(session, &site, &request)),
+        )
+        .await
+        .expect("keep the draft");
+        let kept = waits_for_held_storage(
+            HeldStorage::readers(&storage).await,
+            Box::pin(svc.new_issue_draft(&arch(), None)),
+        )
+        .await
+        .expect("read the draft");
+        assert_eq!(kept, Some(request));
+        waits_for_held_storage(
+            HeldStorage::writer(&storage).await,
+            Box::pin(svc.discard_new_issue_draft(&arch(), None)),
+        )
+        .await
+        .expect("discard the draft");
+        assert_eq!(
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
+            None
+        );
+    }
+
+    /// A draft is saved by a queued write, which runs even when the call that queued it is
+    /// dropped while the writer is busy, so what was typed is not lost.
+    #[tokio::test]
+    async fn a_draft_queued_behind_a_busy_writer_is_kept_when_its_caller_goes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+        let issue = svc
+            .load_issue_detail(&key)
+            .await
+            .expect("issue detail")
+            .issue;
+        let (session, site) = (session(&svc).await, site_id(&svc).await);
+        let request = new_issue("ARCH", "task", "Typed, then the form closed");
+        let held = HeldStorage::writer(&storage).await;
+
+        let mut keeping = Box::pin(svc.save_new_issue_draft(session, &site, &request));
+        assert!(
+            poll_once(&mut keeping).await.is_pending(),
+            "the new issue draft is queued behind the held write"
+        );
+        drop(keeping);
+        svc.set_offline(true).await;
+        let mut commenting = Box::pin(svc.add_comment(session, &issue, "Typed on the train"));
+        assert!(
+            poll_once(&mut commenting).await.is_pending(),
+            "the comment draft is queued behind the held write"
+        );
+        drop(commenting);
+        held.release().await;
+        queued_writes_done(&storage).await;
+
+        assert_eq!(
+            svc.new_issue_draft(&arch(), None)
+                .await
+                .expect("read the draft"),
+            Some(request)
+        );
+        let drafts = svc
+            .load_issue_detail(&key)
+            .await
+            .expect("cached issue detail")
+            .drafts;
+        assert!(
+            drafts
+                .iter()
+                .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("on the train")),
+            "{drafts:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Search calls wait for storage without holding a thread (ADR-011)
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn quick_lookup_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+
+        // A blank query lists the cached issues; any other matches their keys and summaries.
+        for query in ["", "ARCH"] {
+            let held = HeldStorage::readers(&storage).await;
+            let (issues, source) =
+                waits_for_held_storage(held, Box::pin(svc.quick_lookup(query, 8)))
+                    .await
+                    .expect("quick lookup");
+            assert!(!issues.is_empty(), "{query:?} finds cached issues");
+            assert_eq!(source, DataSource::LocalCache);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_content_search_waits_for_each_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let filter = SearchFilter::default();
+        let mut searching = Box::pin(svc.local_content_search("ARCH-124", &filter));
+
+        // Reading the index coverage, then the page of matches.
+        let held = HeldStorage::readers(&storage).await;
+        passes_held_storage(held, &mut searching).await;
+        let held = read_ended(&storage, &mut searching).await;
+        let found = waits_for_held_storage(held, searching)
+            .await
+            .expect("content search");
+
+        assert_eq!(
+            found.hits.first().map(|hit| hit.issue_key.as_str()),
+            Some("ARCH-124")
+        );
+        assert!(found.coverage.indexed_issues > 0);
+    }
+
+    #[tokio::test]
+    async fn a_content_search_falling_back_to_a_literal_match_waits_for_each_held_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let filter = SearchFilter::default();
+        // A dotted identifier the index does not hold is looked for again as a substring.
+        let mut searching = Box::pin(svc.local_content_search("no.such.Symbol", &filter));
+
+        // Reading the index coverage, the page of index matches, then the literal page.
+        let mut held = HeldStorage::readers(&storage).await;
+        for _ in 0..2 {
+            passes_held_storage(held, &mut searching).await;
+            held = read_ended(&storage, &mut searching).await;
+        }
+        let found = waits_for_held_storage(held, searching)
+            .await
+            .expect("content search");
+
+        assert!(found.hits.is_empty());
+        assert_eq!(found.total_matched, 0);
+    }
+
+    #[tokio::test]
+    async fn the_index_coverage_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let held = HeldStorage::readers(&storage).await;
+
+        let coverage = waits_for_held_storage(held, Box::pin(svc.index_coverage()))
+            .await
+            .expect("index coverage");
+        assert!(coverage.indexed_issues > 0);
+    }
+
+    // ---------------------------------------------------------------------
     // Connect and sign-out
     // ---------------------------------------------------------------------
 
@@ -4019,7 +4522,7 @@ mod tests {
         live_baseline(&svc).await;
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("lookup")
                 .is_some()
         );
@@ -4034,7 +4537,7 @@ mod tests {
         );
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("lookup")
                 .is_none()
         );
@@ -4098,7 +4601,7 @@ mod tests {
         let tenant = svc.connection_snapshot().await.site.tenant_key();
         let issue = live_baseline(&svc).await;
         storage
-            .save_draft(
+            .blocking_save_draft(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 &Draft {
@@ -4121,7 +4624,7 @@ mod tests {
         assert!(message.contains("may remain"), "{message}");
         assert!(
             storage
-                .get_issue_by_key(&tenant, &issue.key)
+                .blocking_get_issue_by_key(&tenant, &issue.key)
                 .expect("lookup")
                 .is_none(),
             "the cached issue is purged"
@@ -4134,7 +4637,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &issue.id)
+                .blocking_list_drafts_for_issue(&tenant, &issue.id)
                 .expect("drafts")
                 .is_empty()
         );
@@ -4178,7 +4681,7 @@ mod tests {
 
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("lookup")
                 .is_none(),
             "the late read cached the purged site's issue"
@@ -4197,7 +4700,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+                .blocking_index_coverage(&tenant, CachePolicy::FullSelectedProjects)
                 .expect("coverage")
                 .indexed_issues,
             0,
@@ -4346,7 +4849,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_drafts_for_issue(&live_tenant, &demo_issue.id)
+                .blocking_list_drafts_for_issue(&live_tenant, &demo_issue.id)
                 .expect("drafts")
                 .is_empty(),
             "no draft is stored under the live site"
@@ -4599,7 +5102,7 @@ mod tests {
         );
 
         let drafts = storage
-            .list_drafts_for_issue(&tenant, &baseline.id)
+            .blocking_list_drafts_for_issue(&tenant, &baseline.id)
             .expect("drafts");
         assert!(
             drafts.iter().any(
@@ -4957,7 +5460,7 @@ mod tests {
         assert_eq!(page.source, DataSource::Mixed);
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new("ARCH-9"))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new("ARCH-9"))
                 .expect("read")
                 .is_some(),
             "the fetched issue is cached"
@@ -5136,7 +5639,7 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 tenant,
                 CachePolicy::FullSelectedProjects,
                 &issue.id,
@@ -5285,7 +5788,7 @@ mod tests {
         assert!(detail.comments_complete);
         assert_eq!(detail.comments.last().map(|c| c.id.as_str()), Some("150"));
         let cached = storage
-            .list_comments(&tenant, &detail.issue.id)
+            .blocking_list_comments(&tenant, &detail.issue.id)
             .expect("cached comments");
         assert_eq!(cached.len(), 150, "a complete traversal replaces the cache");
     }
@@ -5427,7 +5930,7 @@ mod tests {
             fetched_at: Utc::now(),
         };
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 &tenant,
                 CachePolicy::FullSelectedProjects,
                 &issue.id,
@@ -5462,7 +5965,7 @@ mod tests {
         assert_eq!(comment_reads, MAX_COMMENT_PAGES);
         assert_eq!(
             storage
-                .list_comments(&tenant, &issue.id)
+                .blocking_list_comments(&tenant, &issue.id)
                 .expect("cached comments"),
             vec![cached],
             "a partial list never replaces the cache"
@@ -5821,7 +6324,7 @@ mod tests {
             .iter()
             .map(|i| {
                 storage
-                    .list_comments(tenant, &i.id)
+                    .blocking_list_comments(tenant, &i.id)
                     .expect("comments")
                     .len()
             })
@@ -5862,7 +6365,7 @@ mod tests {
     ) -> TenantKey {
         let demo = svc.active_tenant().await;
         let mut issue = storage
-            .get_issue_by_key(&demo, &IssueKey::new("ARCH-124"))
+            .blocking_get_issue_by_key(&demo, &IssueKey::new("ARCH-124"))
             .expect("read")
             .expect("seeded issue");
         assert!(
@@ -5872,7 +6375,9 @@ mod tests {
         issue
             .custom_fields
             .insert("customfield_10050".into(), json!({ "value": "Platform" }));
-        let comments = storage.list_comments(&demo, &issue.id).expect("comments");
+        let comments = storage
+            .blocking_list_comments(&demo, &issue.id)
+            .expect("comments");
         assert!(!comments.is_empty(), "demo issue has comments");
         let full = CachePolicy::FullSelectedProjects;
         storage
@@ -5888,7 +6393,7 @@ mod tests {
             .blocking_upsert_issues(&other, full, std::slice::from_ref(&issue))
             .expect("other issue");
         storage
-            .replace_issue_comments(
+            .blocking_replace_issue_comments(
                 &other,
                 full,
                 &issue.id,
@@ -5997,7 +6502,7 @@ mod tests {
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let issue = storage
-            .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
             .expect("read")
             .expect("cached live issue");
         let mut with_content = issue.clone();
@@ -6027,7 +6532,7 @@ mod tests {
         assert_eq!(cached_content(&storage, &tenant), (0, 0, 0, 0));
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("read")
                 .is_some(),
             "issue metadata remains"
@@ -6042,7 +6547,7 @@ mod tests {
         let _ = live_baseline(&svc).await;
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("read")
                 .is_some()
         );
@@ -6060,7 +6565,7 @@ mod tests {
         reconnect().await.expect("reconnect disabled");
         assert!(
             storage
-                .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+                .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
                 .expect("read")
                 .is_none(),
             "lowering the policy to Disabled must purge cached issues"
@@ -6145,7 +6650,7 @@ mod tests {
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
         let _ = live_baseline(&svc).await;
         let mut with_content = storage
-            .get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
+            .blocking_get_issue_by_key(&tenant, &IssueKey::new(LIVE_KEY))
             .expect("read")
             .expect("cached live issue");
         with_content.description_adf = Some(AdfDocument::from_plain_text("live body").into_value());
@@ -6249,7 +6754,7 @@ mod tests {
         assert_eq!(cached_content(&storage, &other), (0, 0, 0, 0));
         assert!(
             storage
-                .get_issue_by_key(&other, &IssueKey::new("ARCH-124"))
+                .blocking_get_issue_by_key(&other, &IssueKey::new("ARCH-124"))
                 .expect("read")
                 .is_some(),
             "issue metadata remains"
@@ -6359,7 +6864,7 @@ mod tests {
         assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH", "OPS"]);
         assert!(
             storage
-                .get_issue_by_key(&tenant, &ops_issue)
+                .blocking_get_issue_by_key(&tenant, &ops_issue)
                 .expect("read")
                 .is_some()
         );
@@ -6372,7 +6877,7 @@ mod tests {
         assert_eq!(cached_project_keys(&storage, &tenant), vec!["ARCH"]);
         assert!(
             storage
-                .get_issue_by_key(&tenant, &ops_issue)
+                .blocking_get_issue_by_key(&tenant, &ops_issue)
                 .expect("read")
                 .is_none()
         );
@@ -6755,7 +7260,7 @@ mod tests {
             other => panic!("expected conflict, got {other:?}"),
         }
         let drafts = storage
-            .list_drafts_for_issue(&tenant, &stale.id)
+            .blocking_list_drafts_for_issue(&tenant, &stale.id)
             .expect("drafts");
         assert!(
             drafts
@@ -6772,7 +7277,7 @@ mod tests {
         assert_eq!(saved.priority.map(|p| p.name).as_deref(), Some("Highest"));
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &stale.id)
+                .blocking_list_drafts_for_issue(&tenant, &stale.id)
                 .expect("drafts")
                 .iter()
                 .all(|d| d.kind != DraftKind::IssueEdit)
@@ -6875,7 +7380,7 @@ mod tests {
         }
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Mine")),
@@ -6948,7 +7453,7 @@ mod tests {
         }
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .is_empty(),
             "a patch that can never be sent is not kept as a draft"
@@ -7045,7 +7550,7 @@ mod tests {
         }
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Green")),
@@ -7188,7 +7693,7 @@ mod tests {
         assert!(matches!(err, JiraError::Forbidden(_)), "{err:?}");
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Unverified"))
@@ -7279,7 +7784,7 @@ mod tests {
         assert!(matches!(err, JiraError::AmbiguousMutation(_)), "{err:?}");
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Keep me"))
@@ -7329,7 +7834,7 @@ mod tests {
         assert!(matches!(err, JiraError::AmbiguousMutation(_)));
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::IssueEdit && d.payload_json.contains("Maybe applied"))
@@ -7440,7 +7945,7 @@ mod tests {
         assert_eq!(comment.issue_id, issue.id);
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &issue.id)
+                .blocking_list_drafts_for_issue(&tenant, &issue.id)
                 .expect("drafts")
                 .iter()
                 .all(|d| d.kind != DraftKind::Comment)
@@ -7467,7 +7972,7 @@ mod tests {
         );
         assert!(
             storage
-                .list_drafts_for_issue(&tenant, &baseline.id)
+                .blocking_list_drafts_for_issue(&tenant, &baseline.id)
                 .expect("drafts")
                 .iter()
                 .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("Unsent reply"))
@@ -7525,7 +8030,7 @@ mod tests {
         kind: DraftKind,
     ) -> bool {
         storage
-            .list_drafts_for_issue(tenant, &issue.id)
+            .blocking_list_drafts_for_issue(tenant, &issue.id)
             .expect("drafts")
             .iter()
             .any(|d| d.kind == kind)
@@ -7653,6 +8158,7 @@ mod tests {
             &baseline,
             &patch,
         )
+        .await
         .expect("draft");
         override_issue_read(&server, ResponseTemplate::new(404)).await;
 
@@ -8285,7 +8791,10 @@ mod tests {
         issue_rows.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         let mut comments = Vec::new();
         for issue in &issue_rows {
-            for c in storage.list_comments(&tenant, &issue.id).expect("comments") {
+            for c in storage
+                .blocking_list_comments(&tenant, &issue.id)
+                .expect("comments")
+            {
                 comments.push((
                     issue.key.as_str().to_owned(),
                     c.id.as_str().to_owned(),
@@ -8306,7 +8815,7 @@ mod tests {
             .collect();
         saved_views.sort();
         let cov = storage
-            .index_coverage(&tenant, CachePolicy::FullSelectedProjects)
+            .blocking_index_coverage(&tenant, CachePolicy::FullSelectedProjects)
             .expect("coverage");
         DemoContent {
             projects,
@@ -8350,11 +8859,11 @@ mod tests {
             .map(|p| p.key.as_str().to_owned())
             .collect();
         let arch_124 = storage
-            .get_issue_by_key(&tenant, &IssueKey::new("ARCH-124"))
+            .blocking_get_issue_by_key(&tenant, &IssueKey::new("ARCH-124"))
             .expect("lookup")
             .expect("ARCH-124 cached");
         let drafts = storage
-            .list_drafts_for_issue(&tenant, &arch_124.id)
+            .blocking_list_drafts_for_issue(&tenant, &arch_124.id)
             .expect("drafts")
             .into_iter()
             .map(|d| (d.kind, d.payload_json))
@@ -8600,13 +9109,13 @@ mod tests {
         // The cache is checked first: loading the detail rewrites it from the gateway.
         let tenant = demo_tenant();
         let cached = storage
-            .get_issue_by_key(&tenant, &key)
+            .blocking_get_issue_by_key(&tenant, &key)
             .expect("lookup")
             .expect("cached");
         assert_eq!(cached.status.name, "Done", "cached status");
         assert!(
             storage
-                .list_comments(&tenant, &cached.id)
+                .blocking_list_comments(&tenant, &cached.id)
                 .expect("comments")
                 .iter()
                 .any(|c| c.body_adf.to_string().contains("must survive switching")),

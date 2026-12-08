@@ -111,10 +111,22 @@ fn mark_synced(fx: &Fixture, at: DateTime<Utc>) {
         .expect("sync state");
 }
 
+/// Runs `future` to its end on a runtime of its own, for the synchronous tests. Storage reads
+/// run on the runtime's blocking pool (ADR-011).
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(future)
+}
+
 fn search(fx: &Fixture, query: &str, filter: &SearchFilter) -> SearchResponse {
-    fx.service
-        .local_content_search(&fx.tenant, query, filter, &full_content())
-        .expect("search")
+    block_on(
+        fx.service
+            .local_content_search(&fx.tenant, query, filter, &full_content()),
+    )
+    .expect("search")
 }
 
 fn keys(resp: &SearchResponse) -> Vec<&str> {
@@ -310,12 +322,12 @@ fn unicode_edge_tokens_produce_executable_fts_queries() {
                 .search_fts(&fx.tenant, &expr, &SearchFilter::default(), 10);
             assert!(result.is_ok(), "{raw:?} -> {expr:?}: {:?}", result.err());
         }
-        let resp = fx.service.local_content_search(
+        let resp = block_on(fx.service.local_content_search(
             &fx.tenant,
             raw,
             &SearchFilter::default(),
             &CacheConfig::default(),
-        );
+        ));
         assert!(resp.is_ok(), "{raw:?}: {:?}", resp.err());
     }
 }
@@ -328,12 +340,12 @@ proptest! {
             let result = fx.storage.search_fts(&fx.tenant, &expr, &SearchFilter::default(), 10);
             prop_assert!(result.is_ok(), "expr {:?} failed: {:?}", expr, result.err());
         }
-        let resp = fx.service.local_content_search(
+        let resp = block_on(fx.service.local_content_search(
             &fx.tenant,
             &raw,
             &SearchFilter::default(),
             &CacheConfig::default(),
-        );
+        ));
         prop_assert!(resp.is_ok(), "query {:?} failed: {:?}", raw, resp.err());
     }
 
@@ -461,10 +473,13 @@ fn disabled_policy_never_returns_cached_hits() {
         policy: CachePolicy::Disabled,
         ..CacheConfig::default()
     };
-    let resp = fx
-        .service
-        .local_content_search(&fx.tenant, "Searchable", &SearchFilter::default(), &cfg)
-        .expect("search");
+    let resp = block_on(fx.service.local_content_search(
+        &fx.tenant,
+        "Searchable",
+        &SearchFilter::default(),
+        &cfg,
+    ))
+    .expect("search");
     assert!(resp.hits.is_empty());
     assert_eq!(resp.coverage.policy, CachePolicy::Disabled);
 }
@@ -481,7 +496,7 @@ fn metadata_only_policy_never_returns_description_or_comment_hits() {
     )]);
     let i = issue("1", "ARCH-1", "", None);
     fx.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &fx.tenant,
             CachePolicy::FullSelectedProjects,
             &i.id,
@@ -512,9 +527,11 @@ fn metadata_only_policy_never_returns_description_or_comment_hits() {
             literal_substring: literal,
             ..SearchFilter::default()
         };
-        fx.service
-            .local_content_search(&fx.tenant, query, &filter, &cfg)
-            .expect("search")
+        block_on(
+            fx.service
+                .local_content_search(&fx.tenant, query, &filter, &cfg),
+        )
+        .expect("search")
     };
 
     for literal in [false, true] {
@@ -605,7 +622,7 @@ fn hits_group_excerpts_per_issue_with_comment_provenance() {
     )]);
     let i = issue("1", "ARCH-1", "", None);
     fx.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &fx.tenant,
             CachePolicy::FullSelectedProjects,
             &i.id,
@@ -745,15 +762,13 @@ fn punctuation_only_query_uses_literal_search_without_error() {
 fn search_is_scoped_to_the_requesting_tenant() {
     let fx = fixture(&[issue("1", "ARCH-1", "Tenant scoped", None)]);
     let other = TenantKey::new("acc", "other-site");
-    let resp = fx
-        .service
-        .local_content_search(
-            &other,
-            "Tenant",
-            &SearchFilter::default(),
-            &CacheConfig::default(),
-        )
-        .expect("search");
+    let resp = block_on(fx.service.local_content_search(
+        &other,
+        "Tenant",
+        &SearchFilter::default(),
+        &CacheConfig::default(),
+    ))
+    .expect("search");
     assert!(resp.hits.is_empty());
     assert_eq!(resp.coverage.indexed_issues, 0);
 }
@@ -920,7 +935,7 @@ fn comment(id: &str, issue_id: &IssueId, text: &str) -> Comment {
 fn add_comments(fx: &Fixture, issue_id: &str, key: &str, comments: &[Comment]) {
     let i = issue(issue_id, key, "", None);
     fx.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &fx.tenant,
             CachePolicy::FullSelectedProjects,
             &i.id,

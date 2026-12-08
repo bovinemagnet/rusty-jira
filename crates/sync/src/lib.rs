@@ -502,7 +502,7 @@ impl SyncCoordinator {
         }
 
         let total = all_comments.len();
-        self.storage.replace_issue_comments(
+        self.storage.blocking_replace_issue_comments(
             tenant,
             policy,
             &issue.id,

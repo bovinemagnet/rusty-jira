@@ -217,14 +217,19 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
         .expect("bulk upsert");
 
     let search = rusty_jira_search::SearchService::new(storage);
+    // Built before the clock starts, so only the search is timed.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
     let started = Instant::now();
-    let resp = search
-        .local_content_search(
+    let resp = runtime
+        .block_on(search.local_content_search(
             &tenant,
             "com.example.DeadlockDetector",
             &SearchFilter::default(),
             &CacheConfig::default(),
-        )
+        ))
         .expect("search ok");
     let elapsed = started.elapsed();
 

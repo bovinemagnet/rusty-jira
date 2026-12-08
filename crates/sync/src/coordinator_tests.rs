@@ -625,7 +625,7 @@ async fn incremental_sync_queries_overlapping_window_and_never_evicts() {
     assert_eq!(h.cached_keys(), vec!["ARCH-1", "ARCH-2"]);
     let edited = h
         .storage
-        .get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-2"))
+        .blocking_get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-2"))
         .expect("read")
         .expect("present");
     assert_eq!(edited.summary, "edited again");
@@ -727,7 +727,10 @@ async fn failed_traversal_keeps_checkpoint_and_evicts_nothing() {
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(state.last_error.is_some());
     assert!(fake.comment_requests.lock().expect("lock").is_empty());
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert_eq!(
         coverage.project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::SyncFailed)]
@@ -788,7 +791,10 @@ async fn cancellation_keeps_prior_checkpoint_and_is_not_reported_as_failure() {
     assert_eq!(state.watermark, prior.watermark);
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(state.last_error.is_none(), "{:?}", state.last_error);
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert_eq!(
         coverage.project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::Complete)]
@@ -833,7 +839,10 @@ async fn truncated_traversal_keeps_checkpoint_and_reports_incomplete_coverage() 
     assert_eq!(state.last_completed_at, prior.last_completed_at);
     assert!(!state.comments_complete);
     assert!(state.last_error.is_some());
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert!(!coverage.comments_complete);
     assert_eq!(
         coverage.project_states,
@@ -1054,7 +1063,7 @@ async fn comments_are_backfilled_across_pages() {
     );
     assert_eq!(
         h.storage
-            .list_comments(&h.tenant, &IssueId::new("1"))
+            .blocking_list_comments(&h.tenant, &IssueId::new("1"))
             .expect("comments")
             .len(),
         5
@@ -1093,7 +1102,10 @@ async fn comment_failure_marks_coverage_partial_without_failing_issue_sync() {
     let state = h.state().expect("state");
     assert!(!state.comments_complete);
     assert!(state.watermark.is_some());
-    let coverage = h.storage.index_coverage(&h.tenant, FULL).expect("coverage");
+    let coverage = h
+        .storage
+        .blocking_index_coverage(&h.tenant, FULL)
+        .expect("coverage");
     assert!(!coverage.comments_complete);
     assert_eq!(
         coverage.project_states,
@@ -1149,7 +1161,7 @@ async fn partial_comment_coverage_is_not_reset_by_an_incremental_run() {
     );
     assert_eq!(
         h.storage
-            .index_coverage(&h.tenant, FULL)
+            .blocking_index_coverage(&h.tenant, FULL)
             .expect("coverage")
             .project_states,
         vec![(ProjectKey::new("ARCH"), ProjectIndexState::CommentsPartial)]
@@ -1187,7 +1199,7 @@ async fn incremental_run_backfills_comments_for_every_cached_issue_after_partial
     assert_eq!(report.comments_synced, 2);
     assert_eq!(
         h.storage
-            .list_comments(&h.tenant, &IssueId::new("2"))
+            .blocking_list_comments(&h.tenant, &IssueId::new("2"))
             .expect("comments")
             .len(),
         1
@@ -1221,7 +1233,7 @@ async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
     let target = issue("1", "ARCH-1", "a");
     h.seed(std::slice::from_ref(&target));
     h.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &h.tenant,
             FULL,
             &target.id,
@@ -1252,7 +1264,7 @@ async fn interrupted_comment_scan_leaves_cached_comments_untouched() {
     assert!(result.is_err());
     let cached: Vec<String> = h
         .storage
-        .list_comments(&h.tenant, &target.id)
+        .blocking_list_comments(&h.tenant, &target.id)
         .expect("comments")
         .into_iter()
         .map(|c| c.id.as_str().to_owned())
@@ -1266,7 +1278,7 @@ async fn independent_comment_refresh_replaces_deleted_comments_and_pins_issue_id
     let target = issue("1", "ARCH-1", "a");
     h.seed(std::slice::from_ref(&target));
     h.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &h.tenant,
             FULL,
             &target.id,
@@ -1295,7 +1307,7 @@ async fn independent_comment_refresh_replaces_deleted_comments_and_pins_issue_id
     assert_eq!(count, 1);
     let cached = h
         .storage
-        .list_comments(&h.tenant, &target.id)
+        .blocking_list_comments(&h.tenant, &target.id)
         .expect("comments");
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].id.as_str(), "c-new");
@@ -1399,7 +1411,7 @@ async fn checkpoint_counts_only_the_synced_project() {
     other.project_id = ProjectId::new("p-OPS");
     h.seed(std::slice::from_ref(&other));
     h.storage
-        .replace_issue_comments(
+        .blocking_replace_issue_comments(
             &h.tenant,
             FULL,
             &other.id,
@@ -1638,7 +1650,7 @@ async fn due_reconcile_evicts_an_issue_deleted_on_the_server() {
         );
         let kept = h
             .storage
-            .get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-1"))
+            .blocking_get_issue_by_key(&h.tenant, &IssueKey::new("ARCH-1"))
             .expect("read")
             .expect("present");
         assert_eq!(kept.summary, "edited", "id-only results are never stored");
