@@ -240,7 +240,7 @@ The hierarchy also loads, from other projects, the parents its issues name, the 
 
 When the lookups in other projects fail, are cut off at their limit, or run offline, a `warning` note under the header says what was not loaded and why, or how old the cached issues are. The tree is still shown; no error banner replaces it.
 
-The graph pane has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. An epic from another project has `(other project)` after its summary and `· other project` after its status, and a child card from another project has `· other project` after its status. When an issue in the `No epic` or `Parent in another project` group is revealed (Open in Hierarchy), no epic is drawn: the pane says the issue has no epic, or names its parent in another project or in this project that was not loaded and why, above the issue's details and `Open in tab`, until an epic is selected. Revealing an issue under an epic in another project draws that epic, and the status bar says the epic is in another project. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
+The epic graph has a header showing the epic key, summary, `{done} of {total} done` and a key: a solid line for child, a dashed `warning` line for blocks. An epic from another project has `(other project)` after its summary and `· other project` after its status, and a child card from another project has `· other project` after its status. The epic graph is drawn while an epic is selected; any other selected issue gets its connection graph (below). Revealing an issue under an epic in another project still names that epic in the status bar, and selecting the epic draws it. Hiding or showing the sidebar panel keeps the graph's scroll position: a wider pane scrolls the graph only as far as it still overflows, and the position comes back when the pane narrows again, unless the user has scrolled or changed epic in between.
 
 The graph's geometry, in logical pixels, is:
 
@@ -258,14 +258,41 @@ The graph's geometry, in logical pixels, is:
 
 Block arrows are 2 px, dashed 5/4, `#F0954A`, with a filled head. Tree lines are 1.5 px `#4A5059`.
 
-Clicking a card selects it; the selected card gets a 2 px `accent` ring. The bottom detail panel shows:
+Clicking a card selects it; the selected card gets a 2 px `accent` ring. Under the epic graph, the bottom detail panel shows:
 
 - key, type, status and assignee;
 - the summary;
 - `Blocked by` and `Blocks` lists, which include links outside the epic, marked `outside this epic`, and an `Other links` list of the remaining links, each labelled with its relation in Jira's words, as in the inspector's Linked issues;
 - an `Open in tab` button.
 
-Links to issues in another project are marked `(other project)`. Each link is a button, announced as `{relation} {key}: {summary}. Opens in a tab.`, that opens its issue in a tab; right-clicking one opens the linked issue's node menu when it is in the hierarchy. From the tree, `Tab` moves focus to the links, on the first; `Up` and `Down` step through them in the order shown, `Enter` opens one, `Shift+F10` or the Menu key opens the linked issue's node menu (or the status bar says it is not in the hierarchy), and `Shift+Tab` returns to the tree. The link the keyboard is on is outlined in `accent` and its key is preceded by `›`.
+Links to issues in another project are marked `(other project)`. Each link is a button, announced as `{relation} {key}: {summary}. Opens in a tab.`, that opens its issue in a tab; right-clicking one opens the linked issue's node menu when it is in the hierarchy. From the tree, `Tab` moves focus to the links, on the first; `Up` and `Down`, or `Left` and `Right`, step through them in the order shown, `Enter` opens one, `Shift+F10` or the Menu key opens the linked issue's node menu (or the status bar says it is not in the hierarchy), and `Shift+Tab` returns to the tree. The link the keyboard is on is outlined in `accent` and its key is preceded by `›`.
+
+#### Connection graph
+
+When the selected issue is not an epic, whatever its type, the graph pane shows how it is connected instead of the epic graph. Its header gives the issue's type, key and summary, `· how it is connected`, and a key: a solid line for `parent · child`, a thin line for `link`, a dashed `warning` line for `blocks`. Below the graph, the bottom panel shows the issue's key, type, status, assignee, summary and `Open in tab`; its links are the graph's cards, so they are not listed again.
+
+- **The issue** is the focus card, in the middle.
+- **Its parent chain** is above it, nearest first, in a centred column: its parent, then that parent's parent, as far up as is loaded. The first parent that was not loaded ends the chain, and the chain stops at 5 or where it loops.
+- **Its children** are in a row below it, each with its own children stacked under it on a rail, as sub-tasks are on the epic graph.
+- **Its links**, of every type, are beside it in two columns, grouped by relation (case ignored) and in the order the issue lists them. Each group has a heading naming the relation in Jira's words from the issue's side, the same wording as the inspector's Linked issues. `is blocked by` goes on the left and `blocks` on the right; every other relation goes on whichever side has fewer cards, the left on a tie. Each link's line leaves the focus card's side, runs along a trunk in the gap and into the card.
+- **Bounds:** a relation's group takes at most 5 places and all link groups at most 15 link cards, about eight a side, which is about the graph pane's height on a 1080p screen. Children take at most 6 places and a child's children 3. Where there are more, the last place is an `N more` card (dashed border) saying how many and of what, such as `7 more relates to links`; a relation with no room left is still drawn, as one such card.
+- **Cards** show the issue's type icon, key, summary, status and, in words, `not loaded`, why a parent in another project was not loaded (as on its tree row), and `other project`. A card for an issue the hierarchy has not loaded is drawn from what the selected issue carries: a link's key, summary and status, or a parent's key. Each card is a button announced as `{relation} {key}: {summary} ({marks}). Opens in a tab.`, with `parent`, `child` or `Selected issue` as the relation for the chain, the children and the focus. An `N more` card is announced as `{what}, not drawn. Opens {key} in a tab, which lists them all.`
+- **Opening:** a click opens the card's issue in a tab; an `N more` card opens the issue whose tab lists what it stands for. A right-click opens the issue's node menu, as on the tree, when it is in the hierarchy; otherwise the status bar says why there is none and that `Enter` opens it.
+- **Keyboard:** from the tree, `Tab` puts the keyboard on the focus card. `Up`, `Down`, `Left` and `Right` move to the nearest card that way, counting distance across the way twice, and stay put when there is none. `Enter` opens the card's issue, `Shift+F10` or the Menu key opens its node menu as a right-click does, and `Shift+Tab` returns to the tree. The card the keyboard is on is outlined in `accent`, its key is preceded by `›`, and the graph scrolls to bring it into view.
+
+The connection graph's geometry, in logical pixels, is:
+
+| Element | Rule |
+|---|---|
+| Margin | 28 around the graph |
+| Focus card | 240 × 76, centred horizontally, top = 28 + parents·(64 + 40) |
+| Parent cards | 180 × 64, centred, 40 apart, the furthest at top 28 |
+| Link columns | 180 wide, 80 from the focus card's sides, from the focus card's top; a 22 px heading per group, cards 64 tall and 10 apart, groups 18 apart |
+| Link lines | from the focus card's side at its middle, along a trunk 40 from it, into the card's inner edge at its middle |
+| Children | 180 × 64, 20 apart, row centred, top = the lower of the focus card's and the link columns' bottoms + 48; a bus 20 above them, joined to the focus card's bottom centre |
+| Children's children | 160 × 32, left = child left + 20, top = child bottom + 14 + 42·j, on a rail at child left + 10 |
+| Graph width | `max(top row, children row) + 56`, at least 640; the top row is 760 with links (240 + 2·(80 + 180)) and 240 without; the children row is `places·180 + (places−1)·20` |
+| Graph height | the lowest card's bottom + 28 |
 
 ## 3. Copy derived from data
 
@@ -291,7 +318,7 @@ Links to issues in another project are marked `(other project)`. Each link is a 
 - **Real controls:** every clickable element is a real control with keyboard focus, and icon-only buttons carry accessible labels.
 - **Colour:** status, version state and priority always carry text or an accessible label as well as colour.
 - **Overlays:** they trap focus and close with `Esc`.
-- **Keyboard:** the tree supports arrow-key expand and collapse; in the graph, `Enter` opens the selected card in a tab.
+- **Keyboard:** the tree supports arrow-key expand and collapse; `Tab` moves to the graph, where the arrow keys move between the connection graph's cards (or an epic's links) and `Enter` opens one in a tab.
 - **Narrow windows:** panes stack in wrapping order; the graph scrolls horizontally.
 
 ## 5. Deviations from the canvas mock-ups
