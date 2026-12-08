@@ -92,7 +92,7 @@ impl WorkspaceService {
         };
         let other = reread(link.other_key.clone()).await;
         for read in issue.iter().chain(other.iter()) {
-            self.cache_confirmed_issue(&tenant, policy, read);
+            self.cache_confirmed_issue(&tenant, policy, read).await;
         }
         let shown = issue
             .as_ref()
