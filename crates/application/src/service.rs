@@ -297,7 +297,12 @@ impl WorkspaceService {
                 )
                 .await;
         }
-        if self.storage.blocking_list_saved_views(&tenant)?.is_empty() {
+        if self
+            .storage
+            .list_saved_views(tenant.clone())
+            .await?
+            .is_empty()
+        {
             let defaults = [
                 (
                     "view-open-arch",
@@ -319,25 +324,28 @@ impl WorkspaceService {
                 ),
             ];
             for (id, name, jql, pk) in defaults {
-                let _ = self.storage.blocking_save_view(
-                    &tenant,
-                    &SavedView {
-                        id: SavedViewId::new(id),
-                        name: name.into(),
-                        jql: jql.into(),
-                        project_key: pk,
-                        columns: vec![
-                            "key".into(),
-                            "summary".into(),
-                            "status".into(),
-                            "priority".into(),
-                            "assignee".into(),
-                            "updated".into(),
-                        ],
-                        group_by: None,
-                        created_at: Utc::now(),
-                    },
-                );
+                let _ = self
+                    .storage
+                    .save_view(
+                        tenant.clone(),
+                        SavedView {
+                            id: SavedViewId::new(id),
+                            name: name.into(),
+                            jql: jql.into(),
+                            project_key: pk,
+                            columns: vec![
+                                "key".into(),
+                                "summary".into(),
+                                "status".into(),
+                                "priority".into(),
+                                "assignee".into(),
+                                "updated".into(),
+                            ],
+                            group_by: None,
+                            created_at: Utc::now(),
+                        },
+                    )
+                    .await;
             }
         }
         Ok(())
@@ -787,7 +795,7 @@ impl WorkspaceService {
                 });
             }
             return Ok((
-                self.storage.blocking_list_projects(&tenant)?,
+                self.storage.list_projects(tenant).await?,
                 DataSource::LocalCache,
             ));
         }
@@ -802,13 +810,13 @@ impl WorkspaceService {
             Ok(live) if policy == CachePolicy::Disabled => Ok((live, self.live_source().await)),
             // Stored projects carry the user's favourites and their order.
             Ok(_) => Ok((
-                self.storage.blocking_list_projects(&tenant)?,
+                self.storage.list_projects(tenant).await?,
                 self.live_source().await,
             )),
             Err(e) if is_rejected_access(&e) => Err(e),
             Err(e) => {
                 if cached_reads_allowed(policy, allow_offline, true) {
-                    let cached = self.storage.blocking_list_projects(&tenant)?;
+                    let cached = self.storage.list_projects(tenant).await?;
                     if !cached.is_empty() {
                         warn!(error = %e, "project list unavailable; showing the cached list");
                         return Ok((cached, DataSource::LocalCache));
@@ -826,7 +834,8 @@ impl WorkspaceService {
     ) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
         self.storage
-            .blocking_set_project_favourite(&tenant, project_key, favourite)
+            .set_project_favourite(tenant, project_key.clone(), favourite)
+            .await
     }
 
     pub async fn load_project_issues(
@@ -900,8 +909,9 @@ impl WorkspaceService {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
             let operation = format!("load versions for {project_key}");
-            let snapshot =
-                self.cached_project_issues(&tenant, project_key, policy, allow_offline, operation)?;
+            let snapshot = self
+                .cached_project_issues(&tenant, project_key, policy, allow_offline, operation)
+                .await?;
             return Ok((Vec::new(), snapshot));
         }
 
@@ -934,13 +944,9 @@ impl WorkspaceService {
         let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
         if offline {
             let operation = format!("load hierarchy for {project_key}");
-            return self.cached_project_issues(
-                &tenant,
-                project_key,
-                policy,
-                allow_offline,
-                operation,
-            );
+            return self
+                .cached_project_issues(&tenant, project_key, policy, allow_offline, operation)
+                .await;
         }
         let jql = JqlBuilder::new()
             .project(project_key)
@@ -969,7 +975,8 @@ impl WorkspaceService {
             let page = gateway.search(query).await?;
             let _ = self
                 .storage
-                .blocking_upsert_issues(tenant, policy, &page.issues);
+                .upsert_issues(tenant.clone(), policy, page.issues.clone())
+                .await;
             issues.extend(page.issues);
             if page.is_last || page.next_page_token.is_none() {
                 return Ok(ProjectIssueSnapshot {
@@ -991,7 +998,7 @@ impl WorkspaceService {
     /// cached) with the oldest time they were fetched.
     /// Refused as `operation` when the policy disallows cached reads or nothing is cached,
     /// as there is then no stored time to report.
-    fn cached_project_issues(
+    async fn cached_project_issues(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
@@ -1004,9 +1011,16 @@ impl WorkspaceService {
         }
         // One row past the bound tells whether the cache holds more than is shown.
         let limit = MAX_PROJECT_SNAPSHOT_PAGES * PROJECT_SNAPSHOT_PAGE_SIZE as usize;
-        let mut cached =
-            self.storage
-                .blocking_list_issues(tenant, Some(project_key), None, limit + 1, 0)?;
+        let mut cached = self
+            .storage
+            .list_issues(
+                tenant.clone(),
+                Some(project_key.clone()),
+                None,
+                limit + 1,
+                0,
+            )
+            .await?;
         let complete = cached.len() <= limit;
         cached.truncate(limit);
         match cached_as_of(&cached) {
@@ -1095,12 +1109,10 @@ impl WorkspaceService {
             };
             let query = cached_query(&me)?;
             // One row past the page tells whether more cached issues match.
-            let mut cached = self.storage.blocking_query_cached_issues(
-                &tenant,
-                &query,
-                CACHE_PAGE_SIZE + 1,
-                offset,
-            )?;
+            let mut cached = self
+                .storage
+                .query_cached_issues(tenant, query, CACHE_PAGE_SIZE + 1, offset)
+                .await?;
             let is_last = cached.len() <= CACHE_PAGE_SIZE;
             cached.truncate(CACHE_PAGE_SIZE);
             let next_offset = offset + cached.len();
@@ -1128,7 +1140,8 @@ impl WorkspaceService {
         query.next_page_token = next_page_token;
         let page = gateway.search(query).await?;
         self.storage
-            .blocking_upsert_issues(&tenant, policy, &page.issues)?;
+            .upsert_issues(tenant, policy, page.issues.clone())
+            .await?;
         Ok(page)
     }
 
@@ -1646,7 +1659,7 @@ impl WorkspaceService {
 
     pub async fn list_saved_views(&self) -> Result<Vec<SavedView>, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.blocking_list_saved_views(&tenant)
+        self.storage.list_saved_views(tenant).await
     }
 
     pub async fn save_view(
@@ -1672,13 +1685,13 @@ impl WorkspaceService {
             group_by: None,
             created_at: Utc::now(),
         };
-        self.storage.blocking_save_view(&tenant, &view)?;
+        self.storage.save_view(tenant, view.clone()).await?;
         Ok(view)
     }
 
     pub async fn delete_saved_view(&self, id: &SavedViewId) -> Result<(), JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.blocking_delete_saved_view(&tenant, id)
+        self.storage.delete_saved_view(tenant, id.clone()).await
     }
 
     pub async fn list_recent_issues(&self, limit: usize) -> Result<Vec<RecentIssue>, JiraError> {
@@ -1689,17 +1702,19 @@ impl WorkspaceService {
                 operation: "list recent issues (offline reads disabled by policy)".into(),
             });
         }
-        self.storage.blocking_list_recent_issues(&tenant, limit)
+        self.storage.list_recent_issues(tenant, limit).await
     }
 
     pub async fn toggle_favourite_issue(&self, key: &IssueKey) -> Result<bool, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.blocking_toggle_favourite_issue(&tenant, key)
+        self.storage
+            .toggle_favourite_issue(tenant, key.clone())
+            .await
     }
 
     pub async fn list_favourite_issues(&self) -> Result<Vec<IssueKey>, JiraError> {
         let tenant = self.active_tenant().await;
-        self.storage.blocking_list_favourite_issues(&tenant)
+        self.storage.list_favourite_issues(tenant).await
     }
 
     /// The issues with `keys`, in that order, for the Recent and Favourites lists: at most the
@@ -1728,7 +1743,8 @@ impl WorkspaceService {
             HashMap::new()
         } else {
             self.storage
-                .blocking_get_issues_by_keys(&tenant, keys)?
+                .get_issues_by_keys(tenant.clone(), keys.to_vec())
+                .await?
                 .into_iter()
                 .map(|issue| (wanted(&issue.key), issue))
                 .collect()
@@ -1757,7 +1773,8 @@ impl WorkspaceService {
                         .filter(|issue| asked.contains(&wanted(&issue.key)))
                         .collect();
                     self.storage
-                        .blocking_upsert_issues(&tenant, policy, &issues)?;
+                        .upsert_issues(tenant.clone(), policy, issues.clone())
+                        .await?;
                     fetched = issues.len();
                     found.extend(issues.into_iter().map(|issue| (wanted(&issue.key), issue)));
                 }
@@ -3668,6 +3685,216 @@ mod tests {
             .await
             .expect("load the preferences");
         assert_eq!(loaded, prefs);
+    }
+
+    // ---------------------------------------------------------------------
+    // Project and list calls wait for storage without holding a thread (ADR-011)
+    // ---------------------------------------------------------------------
+
+    /// The demo workspace on a temporary-file database, whose reads and writes can overlap.
+    async fn file_demo_service(dir: &tempfile::TempDir) -> (WorkspaceService, SqliteStorage) {
+        let (storage, _) = file_storage(dir);
+        let svc =
+            WorkspaceService::bootstrap(storage.clone(), Arc::new(InMemoryCredentialStore::new()))
+                .await
+                .expect("bootstrap");
+        (svc, storage)
+    }
+
+    fn arch() -> ProjectKey {
+        ProjectKey::new("ARCH")
+    }
+
+    #[tokio::test]
+    async fn the_cached_project_list_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        svc.set_offline(true).await;
+        let held = HeldStorage::readers(&storage).await;
+
+        let (projects, source) =
+            waits_for_held_storage(held, Box::pin(svc.list_projects_with_source()))
+                .await
+                .expect("projects");
+        assert!(projects.iter().any(|p| p.key == arch()));
+        assert_eq!(source, DataSource::LocalCache);
+    }
+
+    #[tokio::test]
+    async fn marking_a_project_favourite_waits_for_a_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let held = HeldStorage::writer(&storage).await;
+
+        waits_for_held_storage(held, Box::pin(svc.toggle_project_favourite(&arch(), true)))
+            .await
+            .expect("mark the project favourite");
+        svc.set_offline(true).await;
+        let projects = svc.list_projects().await.expect("projects");
+        assert!(projects.iter().any(|p| p.key == arch() && p.is_favourite));
+    }
+
+    #[tokio::test]
+    async fn a_cached_issue_list_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        svc.set_offline(true).await;
+        let held = HeldStorage::readers(&storage).await;
+
+        let page = waits_for_held_storage(
+            held,
+            Box::pin(svc.load_project_issues(
+                &arch(),
+                None,
+                false,
+                (SortField::Updated, SortDirection::Desc),
+                None,
+            )),
+        )
+        .await
+        .expect("cached issues");
+        assert!(!page.issues.is_empty());
+        assert_eq!(page.source, DataSource::LocalCache);
+    }
+
+    #[tokio::test]
+    async fn caching_a_loaded_issue_list_waits_for_a_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let held = HeldStorage::writer(&storage).await;
+
+        let page = waits_for_held_storage(
+            held,
+            Box::pin(svc.load_project_issues(
+                &arch(),
+                None,
+                false,
+                (SortField::Updated, SortDirection::Desc),
+                None,
+            )),
+        )
+        .await
+        .expect("issues");
+        assert!(!page.issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cached_releases_and_hierarchy_wait_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        svc.set_offline(true).await;
+
+        let held = HeldStorage::readers(&storage).await;
+        let (versions, releases) =
+            waits_for_held_storage(held, Box::pin(svc.load_project_releases(&arch())))
+                .await
+                .expect("cached releases");
+        assert!(versions.is_empty());
+        assert!(!releases.issues.is_empty());
+
+        let held = HeldStorage::readers(&storage).await;
+        let hierarchy = waits_for_held_storage(held, Box::pin(svc.load_project_hierarchy(&arch())))
+            .await
+            .expect("cached hierarchy");
+        assert!(!hierarchy.issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn caching_a_project_snapshot_waits_for_a_held_write_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let held = HeldStorage::writer(&storage).await;
+
+        let hierarchy = waits_for_held_storage(held, Box::pin(svc.load_project_hierarchy(&arch())))
+            .await
+            .expect("hierarchy");
+        assert!(hierarchy.complete);
+        assert!(!hierarchy.issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saved_views_wait_for_held_storage_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+
+        let held = HeldStorage::writer(&storage).await;
+        let view = waits_for_held_storage(
+            held,
+            Box::pin(svc.save_view("Mine", "assignee = currentUser()", None)),
+        )
+        .await
+        .expect("save a view");
+
+        let held = HeldStorage::readers(&storage).await;
+        let views = waits_for_held_storage(held, Box::pin(svc.list_saved_views()))
+            .await
+            .expect("list the views");
+        assert!(views.iter().any(|v| v.id == view.id));
+
+        let held = HeldStorage::writer(&storage).await;
+        waits_for_held_storage(held, Box::pin(svc.delete_saved_view(&view.id)))
+            .await
+            .expect("delete the view");
+        let views = svc.list_saved_views().await.expect("list the views");
+        assert!(!views.iter().any(|v| v.id == view.id));
+    }
+
+    #[tokio::test]
+    async fn recent_issues_wait_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        svc.load_issue_detail(&IssueKey::new("ARCH-124"))
+            .await
+            .expect("open an issue");
+        let held = HeldStorage::readers(&storage).await;
+
+        let recents = waits_for_held_storage(held, Box::pin(svc.list_recent_issues(15)))
+            .await
+            .expect("recent issues");
+        assert!(
+            recents
+                .iter()
+                .any(|r| r.issue_key == IssueKey::new("ARCH-124"))
+        );
+    }
+
+    #[tokio::test]
+    async fn favourites_wait_for_held_storage_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+
+        let held = HeldStorage::writer(&storage).await;
+        let favourite = waits_for_held_storage(held, Box::pin(svc.toggle_favourite_issue(&key)))
+            .await
+            .expect("mark the issue favourite");
+        assert!(favourite);
+
+        let held = HeldStorage::readers(&storage).await;
+        let favourites = waits_for_held_storage(held, Box::pin(svc.list_favourite_issues()))
+            .await
+            .expect("favourite issues");
+        assert_eq!(favourites, vec![key]);
+    }
+
+    #[tokio::test]
+    async fn issues_listed_by_key_wait_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let key = IssueKey::new("ARCH-124");
+        let held = HeldStorage::readers(&storage).await;
+
+        let page = waits_for_held_storage(
+            held,
+            Box::pin(svc.load_issues_by_keys(std::slice::from_ref(&key))),
+        )
+        .await
+        .expect("issues by key");
+        assert_eq!(
+            page.issues.iter().map(|i| &i.key).collect::<Vec<_>>(),
+            vec![&key]
+        );
+        assert_eq!(page.source, DataSource::LocalCache);
     }
 
     // ---------------------------------------------------------------------

@@ -788,62 +788,67 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// Marks the tenant's project `project_key` favourite, or not.
+    pub async fn set_project_favourite(
+        &self,
+        tenant: TenantKey,
+        project_key: ProjectKey,
+        favourite: bool,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| write_project_favourite(tx, &tenant, &project_key, favourite))
+            .await
+    }
+
+    /// [`Self::set_project_favourite`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_set_project_favourite(
         &self,
         tenant: &TenantKey,
         project_key: &ProjectKey,
         favourite: bool,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE projects SET is_favourite = ?1 WHERE account_id = ?2 AND site_id = ?3 AND project_key = ?4",
-            params![
-                i32::from(favourite),
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                project_key.as_str()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_project_favourite(&*self.lock_conn()?, tenant, project_key, favourite)
     }
 
-    pub fn blocking_list_projects(&self, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT project_id, project_key, name, project_type_key, style, avatar_url, is_favourite
-                     FROM projects
-                     WHERE account_id = ?1 AND site_id = ?2
-                     ORDER BY is_favourite DESC, name ASC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |row| {
-                        Ok(Project {
-                            id: ProjectId::new(row.get::<_, String>(0)?),
-                            key: ProjectKey::new(row.get::<_, String>(1)?),
-                            name: row.get(2)?,
-                            project_type_key: row.get(3)?,
-                            style: row.get(4)?,
-                            avatar_url: row.get(5)?,
-                            is_favourite: row.get::<_, i32>(6)? != 0,
-                        })
-                    },
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
+    /// The tenant's cached projects, favourites first, then by name.
+    pub async fn list_projects(&self, tenant: TenantKey) -> Result<Vec<Project>, JiraError> {
+        self.read(move |conn| read_projects(conn, &tenant)).await
+    }
 
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+    /// [`Self::list_projects`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
+    pub fn blocking_list_projects(&self, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
+        self.with_reader(|conn| read_projects(conn, tenant))
     }
 
     // -------------------------------------------------------------------------
     // Issues + Transactional FTS5 Indexing
     // -------------------------------------------------------------------------
 
+    /// Caches `issues` with their search entries, in one transaction (ADR-004). Under
+    /// `Disabled` nothing is stored. When a cached issue held a key Jira has since given to
+    /// another, it is dropped, and the removed content is then scrubbed from the database
+    /// files, as after any eviction (ADR-008).
+    pub async fn upsert_issues(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        issues: Vec<Issue>,
+    ) -> Result<(), JiraError> {
+        if policy == CachePolicy::Disabled || issues.is_empty() {
+            return Ok(());
+        }
+        let dropped_stale = self
+            .write(move |tx| write_issues(tx, &tenant, policy, &issues))
+            .await?;
+        if dropped_stale {
+            self.scrub().await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::upsert_issues`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_upsert_issues(
         &self,
         tenant: &TenantKey,
@@ -855,10 +860,7 @@ impl SqliteStorage {
         }
         let mut conn = self.lock_conn()?;
         let tx = begin_write(&mut conn).map_err(|e| JiraError::Storage(e.to_string()))?;
-        let mut dropped_stale = false;
-        for issue in issues {
-            dropped_stale |= upsert_issue_tx(&tx, tenant, policy, issue)?;
-        }
+        let dropped_stale = write_issues(&tx, tenant, policy, issues)?;
         tx.commit().map_err(|e| JiraError::Storage(e.to_string()))?;
         // A dropped stale key holder is an eviction, so its content is scrubbed (ADR-008).
         if dropped_stale {
@@ -901,43 +903,23 @@ impl SqliteStorage {
     /// The cached issues among `keys`, matched without regard to case as
     /// [`Self::get_issue_by_key`] does, read in one query. Keys not in the cache are left out;
     /// the issues are in no particular order.
+    pub async fn get_issues_by_keys(
+        &self,
+        tenant: TenantKey,
+        keys: Vec<IssueKey>,
+    ) -> Result<Vec<Issue>, JiraError> {
+        self.read(move |conn| read_issues_by_keys(conn, &tenant, &keys))
+            .await
+    }
+
+    /// [`Self::get_issues_by_keys`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_get_issues_by_keys(
         &self,
         tenant: &TenantKey,
         keys: &[IssueKey],
     ) -> Result<Vec<Issue>, JiraError> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = (0..keys.len())
-            .map(|n| format!("UPPER(?{})", n + 3))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
-                    description_adf_json, status_id, status_name, status_category,
-                    issue_type_json, priority_json, assignee_json, reporter_json,
-                    labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                    custom_fields_json, links_json, comment_count, capabilities_json,
-                    fix_versions_json
-             FROM issues
-             WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) IN ({placeholders})"
-        );
-        let mut values: Vec<rusqlite::types::Value> = vec![
-            tenant.account_id.as_str().to_owned().into(),
-            tenant.site_id.as_str().to_owned().into(),
-        ];
-        values.extend(keys.iter().map(|k| k.as_str().to_owned().into()));
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_issues_by_keys(conn, tenant, keys))
     }
 
     pub fn get_issue_by_id(
@@ -971,6 +953,31 @@ impl SqliteStorage {
         })
     }
 
+    /// The tenant's cached issues, optionally only one project's or one assignee's, most
+    /// recently updated first.
+    pub async fn list_issues(
+        &self,
+        tenant: TenantKey,
+        project_key: Option<ProjectKey>,
+        assignee_account_id: Option<UserAccountId>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        self.read(move |conn| {
+            read_issues(
+                conn,
+                &tenant,
+                project_key.as_ref(),
+                assignee_account_id.as_ref(),
+                limit,
+                offset,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::list_issues`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_list_issues(
         &self,
         tenant: &TenantKey,
@@ -980,46 +987,14 @@ impl SqliteStorage {
         offset: usize,
     ) -> Result<Vec<Issue>, JiraError> {
         self.with_reader(|conn| {
-            let mut sql = String::from(
-                "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
-                        description_adf_json, status_id, status_name, status_category,
-                        issue_type_json, priority_json, assignee_json, reporter_json,
-                        labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                        custom_fields_json, links_json, comment_count, capabilities_json,
-                        fix_versions_json
-                 FROM issues
-                 WHERE account_id = ?1 AND site_id = ?2",
-            );
-            let mut values: Vec<rusqlite::types::Value> = vec![
-                tenant.account_id.as_str().to_owned().into(),
-                tenant.site_id.as_str().to_owned().into(),
-            ];
-
-            if let Some(pk) = project_key {
-                values.push(pk.as_str().to_owned().into());
-                sql.push_str(&format!(" AND project_key = ?{}", values.len()));
-            }
-            if let Some(acc) = assignee_account_id {
-                values.push(acc.as_str().to_owned().into());
-                sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
-            }
-
-            values.push((limit as i64).into());
-            let limit_idx = values.len();
-            values.push((offset as i64).into());
-            let offset_idx = values.len();
-            sql.push_str(&format!(
-                " ORDER BY updated_at DESC, issue_key ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-            ));
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
+            read_issues(
+                conn,
+                tenant,
+                project_key,
+                assignee_account_id,
+                limit,
+                offset,
+            )
         })
     }
 
@@ -1029,6 +1004,19 @@ impl SqliteStorage {
     /// (`ARCH-99` before `ARCH-100`), and date sorts break ties by key ascending, as the online
     /// `ORDER BY …, key ASC` does. The cache holds no Jira rank for priority or status, so those
     /// sorts are refused with [`JiraError::Offline`] rather than replaced by another order.
+    pub async fn query_cached_issues(
+        &self,
+        tenant: TenantKey,
+        query: CachedIssueQuery,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        self.read(move |conn| read_cached_issues(conn, &tenant, &query, limit, offset))
+            .await
+    }
+
+    /// [`Self::query_cached_issues`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_query_cached_issues(
         &self,
         tenant: &TenantKey,
@@ -1036,96 +1024,7 @@ impl SqliteStorage {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Issue>, JiraError> {
-        const KEY_NUMBER: &str = "CAST(substr(issue_key, instr(issue_key, '-') + 1) AS INTEGER)";
-        let (field, direction) = query.sort;
-        let dir = match direction {
-            SortDirection::Asc => "ASC",
-            SortDirection::Desc => "DESC",
-        };
-        let order_by = match field {
-            SortField::Updated => {
-                format!("updated_at {dir}, project_key ASC, {KEY_NUMBER} ASC")
-            }
-            SortField::Created => {
-                format!("created_at {dir}, project_key ASC, {KEY_NUMBER} ASC")
-            }
-            SortField::Key => format!("project_key {dir}, {KEY_NUMBER} {dir}"),
-            SortField::Priority => {
-                return Err(JiraError::Offline {
-                    operation: "sort by priority".into(),
-                });
-            }
-            SortField::Status => {
-                return Err(JiraError::Offline {
-                    operation: "sort by status".into(),
-                });
-            }
-        };
-
-        self.with_reader(|conn| {
-            let mut sql = String::from(
-                "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
-                        description_adf_json, status_id, status_name, status_category,
-                        issue_type_json, priority_json, assignee_json, reporter_json,
-                        labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                        custom_fields_json, links_json, comment_count, capabilities_json,
-                        fix_versions_json
-                 FROM issues
-                 WHERE account_id = ?1 AND site_id = ?2",
-            );
-            let mut values: Vec<rusqlite::types::Value> = vec![
-                tenant.account_id.as_str().to_owned().into(),
-                tenant.site_id.as_str().to_owned().into(),
-            ];
-
-            if let Some(pk) = &query.project_key {
-                values.push(pk.as_str().to_owned().into());
-                sql.push_str(&format!(" AND project_key = ?{}", values.len()));
-            }
-            if let Some(acc) = &query.assignee {
-                values.push(acc.as_str().to_owned().into());
-                sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
-            }
-            if let Some(status) = &query.status_name {
-                values.push(status.clone().into());
-                sql.push_str(&format!(
-                    " AND status_name = ?{} COLLATE NOCASE",
-                    values.len()
-                ));
-            }
-            if query.exclude_done {
-                values.push(
-                    status_category_to_str(StatusCategory::Done)
-                        .to_owned()
-                        .into(),
-                );
-                sql.push_str(&format!(" AND status_category <> ?{}", values.len()));
-            }
-            if let Some(issue_type) = &query.issue_type_name {
-                values.push(issue_type.clone().into());
-                sql.push_str(&format!(
-                    " AND json_extract(issue_type_json, '$.name') = ?{} COLLATE NOCASE",
-                    values.len()
-                ));
-            }
-
-            values.push((limit as i64).into());
-            let limit_idx = values.len();
-            values.push((offset as i64).into());
-            let offset_idx = values.len();
-            sql.push_str(&format!(
-                " ORDER BY {order_by} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
-            ));
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_cached_issues(conn, tenant, query, limit, offset))
     }
 
     /// Evicts issues in a project that are no longer present in a COMPLETE server membership
@@ -1966,113 +1865,54 @@ impl SqliteStorage {
     // Saved Views, Drafts, Favourites, Recents, Preferences
     // -------------------------------------------------------------------------
 
+    /// Stores the tenant's saved `view`, replacing the one with its ID, if any.
+    pub async fn save_view(&self, tenant: TenantKey, view: SavedView) -> Result<(), JiraError> {
+        self.write(move |tx| write_saved_view(tx, &tenant, &view))
+            .await
+    }
+
+    /// [`Self::save_view`], blocking the calling thread, for callers that have not moved to
+    /// the async entry points yet (ADR-011).
     pub fn blocking_save_view(
         &self,
         tenant: &TenantKey,
         view: &SavedView,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        let cols =
-            serde_json::to_string(&view.columns).map_err(|e| JiraError::Storage(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO saved_views
-             (account_id, site_id, view_id, name, jql, project_key, columns_json, group_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(account_id, site_id, view_id) DO UPDATE SET
-               name = excluded.name,
-               jql = excluded.jql,
-               project_key = excluded.project_key,
-               columns_json = excluded.columns_json,
-               group_by = excluded.group_by",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                view.id.as_str(),
-                &view.name,
-                &view.jql,
-                view.project_key.as_ref().map(|k| k.as_str()),
-                cols,
-                &view.group_by,
-                view.created_at.to_rfc3339(),
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        write_saved_view(&*self.lock_conn()?, tenant, view)
     }
 
+    /// The tenant's saved views, by name.
+    pub async fn list_saved_views(&self, tenant: TenantKey) -> Result<Vec<SavedView>, JiraError> {
+        self.read(move |conn| read_saved_views(conn, &tenant)).await
+    }
+
+    /// [`Self::list_saved_views`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_list_saved_views(
         &self,
         tenant: &TenantKey,
     ) -> Result<Vec<SavedView>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT view_id, name, jql, project_key, columns_json, group_by, created_at
-                     FROM saved_views WHERE account_id = ?1 AND site_id = ?2 ORDER BY name ASC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, String>(6)?,
-                        ))
-                    },
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let mut out = Vec::new();
-            let mut damaged = 0usize;
-            for r in rows {
-                let (id, name, jql, pk, cols_json, group_by, created) =
-                    r.map_err(|e| JiraError::Storage(e.to_string()))?;
-                // A view is the user's own query, so an unreadable creation time keeps it listed
-                // with [`UNKNOWN_TIME`] rather than failing every view, or start-up.
-                let created_at = parse_rfc3339(&created).unwrap_or_else(|_| {
-                    damaged += 1;
-                    UNKNOWN_TIME
-                });
-                let columns: Vec<String> = serde_json::from_str(&cols_json).unwrap_or_default();
-                out.push(SavedView {
-                    id: SavedViewId::new(id),
-                    name,
-                    jql,
-                    project_key: pk.map(ProjectKey::new),
-                    columns,
-                    group_by,
-                    created_at,
-                });
-            }
-            if damaged > 0 {
-                warn!(damaged, "saved views with an unreadable creation time");
-            }
-            Ok(out)
-        })
+        self.with_reader(|conn| read_saved_views(conn, tenant))
     }
 
+    /// Deletes the tenant's saved view `id`, if stored.
+    pub async fn delete_saved_view(
+        &self,
+        tenant: TenantKey,
+        id: SavedViewId,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| remove_saved_view(tx, &tenant, &id))
+            .await
+    }
+
+    /// [`Self::delete_saved_view`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_delete_saved_view(
         &self,
         tenant: &TenantKey,
         id: &SavedViewId,
     ) -> Result<(), JiraError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM saved_views WHERE account_id = ?1 AND site_id = ?2 AND view_id = ?3",
-            params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                id.as_str()
-            ],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-        Ok(())
+        remove_saved_view(&*self.lock_conn()?, tenant, id)
     }
 
     pub fn save_draft(
@@ -2388,98 +2228,63 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// The tenant's most recently opened issues, the latest first, at most `limit`.
+    pub async fn list_recent_issues(
+        &self,
+        tenant: TenantKey,
+        limit: usize,
+    ) -> Result<Vec<RecentIssue>, JiraError> {
+        self.read(move |conn| read_recent_issues(conn, &tenant, limit))
+            .await
+    }
+
+    /// [`Self::list_recent_issues`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_list_recent_issues(
         &self,
         tenant: &TenantKey,
         limit: usize,
     ) -> Result<Vec<RecentIssue>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT issue_id, issue_key, summary, project_key, viewed_at
-                     FROM recent_issues WHERE account_id = ?1 AND site_id = ?2
-                     ORDER BY viewed_at DESC LIMIT ?3",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        tenant.account_id.as_str(),
-                        tenant.site_id.as_str(),
-                        limit as i64
-                    ],
-                    |row| {
-                        Ok(RecentIssue {
-                            issue_id: IssueId::new(row.get::<_, String>(0)?),
-                            issue_key: IssueKey::new(row.get::<_, String>(1)?),
-                            summary: row.get(2)?,
-                            project_key: ProjectKey::new(row.get::<_, String>(3)?),
-                            viewed_at: time_at(row, 4)?,
-                        })
-                    },
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_recent_issues(conn, tenant, limit))
     }
 
+    /// Marks the tenant's issue `key` favourite, or unmarks it if it was. Returns whether it
+    /// is a favourite now.
+    pub async fn toggle_favourite_issue(
+        &self,
+        tenant: TenantKey,
+        key: IssueKey,
+    ) -> Result<bool, JiraError> {
+        self.write(move |tx| write_favourite_toggled(tx, &tenant, &key))
+            .await
+    }
+
+    /// [`Self::toggle_favourite_issue`], blocking the calling thread, for callers that have
+    /// not moved to the async entry points yet (ADR-011).
     pub fn blocking_toggle_favourite_issue(
         &self,
         tenant: &TenantKey,
         key: &IssueKey,
     ) -> Result<bool, JiraError> {
-        let conn = self.lock_conn()?;
-        let exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str(), key.as_str()],
-                |_| Ok(true),
-            )
-            .optional()
-            .map_err(|e| JiraError::Storage(e.to_string()))?
-            .unwrap_or(false);
-        if exists {
-            conn.execute(
-                "DELETE FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
-                params![tenant.account_id.as_str(), tenant.site_id.as_str(), key.as_str()],
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-            Ok(false)
-        } else {
-            conn.execute(
-                "INSERT INTO favourite_issues (account_id, site_id, issue_key, added_at) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    tenant.account_id.as_str(),
-                    tenant.site_id.as_str(),
-                    key.as_str(),
-                    Utc::now().to_rfc3339()
-                ],
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-            Ok(true)
-        }
+        write_favourite_toggled(&*self.lock_conn()?, tenant, key)
     }
 
+    /// The tenant's favourite issue keys, the latest marked first.
+    pub async fn list_favourite_issues(
+        &self,
+        tenant: TenantKey,
+    ) -> Result<Vec<IssueKey>, JiraError> {
+        self.read(move |conn| read_favourite_issues(conn, &tenant))
+            .await
+    }
+
+    /// [`Self::list_favourite_issues`], blocking the calling thread, for callers that have
+    /// not moved to the async entry points yet (ADR-011).
     pub fn blocking_list_favourite_issues(
         &self,
         tenant: &TenantKey,
     ) -> Result<Vec<IssueKey>, JiraError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT issue_key FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 ORDER BY added_at DESC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| Ok(IssueKey::new(r.get::<_, String>(0)?)),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_favourite_issues(conn, tenant))
     }
 
     // -------------------------------------------------------------------------
@@ -2635,6 +2440,26 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// Runs [`Self::scrub_purged_content`] on the writer thread, after the write that removed
+    /// the content has committed (ADR-011). It first takes every read permit, so reads that
+    /// start meanwhile wait without a thread; the scrub itself still waits for running reads.
+    async fn scrub(&self) -> Result<(), JiraError> {
+        let _no_reads = Arc::clone(&self.inner.readers.permits)
+            .acquire_many_owned(READERS as u32)
+            .await
+            .map_err(|_| JiraError::Storage("the read pool is closed".to_owned()))?;
+        let (reply, answer) = oneshot::channel();
+        let storage = self.clone();
+        self.inner
+            .writer
+            .queue(Box::new(move |conn: &mut Connection| {
+                // A caller that has gone no longer wants the result.
+                let _ = reply.send(storage.scrub_purged_content(conn));
+            }))
+            .await?;
+        answer.await.map_err(|_| writer_stopped())?
+    }
+
     /// Removes committed, purged content from the database files. The FTS5 index is merged
     /// first, because its `delete` command only records tombstones and the purged terms stay
     /// in older index segments until a merge. A file database then has its WAL checkpointed
@@ -2749,6 +2574,458 @@ fn read_notifications(
     rows.iter()
         .map(|json| serde_json::from_str(json).map_err(|e| JiraError::Storage(e.to_string())))
         .collect()
+}
+
+/// Marks the tenant's project `project_key` favourite, or not.
+fn write_project_favourite(
+    conn: &Connection,
+    tenant: &TenantKey,
+    project_key: &ProjectKey,
+    favourite: bool,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "UPDATE projects SET is_favourite = ?1 WHERE account_id = ?2 AND site_id = ?3 AND project_key = ?4",
+        params![
+            i32::from(favourite),
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            project_key.as_str()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+/// The tenant's cached projects, favourites first, then by name.
+fn read_projects(conn: &Connection, tenant: &TenantKey) -> Result<Vec<Project>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, project_key, name, project_type_key, style, avatar_url, is_favourite
+             FROM projects
+             WHERE account_id = ?1 AND site_id = ?2
+             ORDER BY is_favourite DESC, name ASC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |row| {
+                Ok(Project {
+                    id: ProjectId::new(row.get::<_, String>(0)?),
+                    key: ProjectKey::new(row.get::<_, String>(1)?),
+                    name: row.get(2)?,
+                    project_type_key: row.get(3)?,
+                    style: row.get(4)?,
+                    avatar_url: row.get(5)?,
+                    is_favourite: row.get::<_, i32>(6)? != 0,
+                })
+            },
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Caches `issues` with their search entries, in the caller's transaction. Returns whether a
+/// cached issue holding one of their keys was dropped, which the caller scrubs once the
+/// transaction commits (ADR-008).
+fn write_issues(
+    tx: &Transaction<'_>,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+    issues: &[Issue],
+) -> Result<bool, JiraError> {
+    let mut dropped_stale = false;
+    for issue in issues {
+        dropped_stale |= upsert_issue_tx(tx, tenant, policy, issue)?;
+    }
+    Ok(dropped_stale)
+}
+
+/// The cached issues among `keys`; see [`SqliteStorage::get_issues_by_keys`].
+fn read_issues_by_keys(
+    conn: &Connection,
+    tenant: &TenantKey,
+    keys: &[IssueKey],
+) -> Result<Vec<Issue>, JiraError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..keys.len())
+        .map(|n| format!("UPPER(?{})", n + 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                description_adf_json, status_id, status_name, status_category,
+                issue_type_json, priority_json, assignee_json, reporter_json,
+                labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                custom_fields_json, links_json, comment_count, capabilities_json,
+                fix_versions_json
+         FROM issues
+         WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) IN ({placeholders})"
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        tenant.account_id.as_str().to_owned().into(),
+        tenant.site_id.as_str().to_owned().into(),
+    ];
+    values.extend(keys.iter().map(|k| k.as_str().to_owned().into()));
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// The tenant's cached issues; see [`SqliteStorage::list_issues`].
+fn read_issues(
+    conn: &Connection,
+    tenant: &TenantKey,
+    project_key: Option<&ProjectKey>,
+    assignee_account_id: Option<&UserAccountId>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<Issue>, JiraError> {
+    let mut sql = String::from(
+        "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                description_adf_json, status_id, status_name, status_category,
+                issue_type_json, priority_json, assignee_json, reporter_json,
+                labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                custom_fields_json, links_json, comment_count, capabilities_json,
+                fix_versions_json
+         FROM issues
+         WHERE account_id = ?1 AND site_id = ?2",
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        tenant.account_id.as_str().to_owned().into(),
+        tenant.site_id.as_str().to_owned().into(),
+    ];
+
+    if let Some(pk) = project_key {
+        values.push(pk.as_str().to_owned().into());
+        sql.push_str(&format!(" AND project_key = ?{}", values.len()));
+    }
+    if let Some(acc) = assignee_account_id {
+        values.push(acc.as_str().to_owned().into());
+        sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
+    }
+
+    values.push((limit as i64).into());
+    let limit_idx = values.len();
+    values.push((offset as i64).into());
+    let offset_idx = values.len();
+    sql.push_str(&format!(
+        " ORDER BY updated_at DESC, issue_key ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    ));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// The cached issues matching `query`; see [`SqliteStorage::query_cached_issues`].
+fn read_cached_issues(
+    conn: &Connection,
+    tenant: &TenantKey,
+    query: &CachedIssueQuery,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<Issue>, JiraError> {
+    const KEY_NUMBER: &str = "CAST(substr(issue_key, instr(issue_key, '-') + 1) AS INTEGER)";
+    let (field, direction) = query.sort;
+    let dir = match direction {
+        SortDirection::Asc => "ASC",
+        SortDirection::Desc => "DESC",
+    };
+    let order_by = match field {
+        SortField::Updated => {
+            format!("updated_at {dir}, project_key ASC, {KEY_NUMBER} ASC")
+        }
+        SortField::Created => {
+            format!("created_at {dir}, project_key ASC, {KEY_NUMBER} ASC")
+        }
+        SortField::Key => format!("project_key {dir}, {KEY_NUMBER} {dir}"),
+        SortField::Priority => {
+            return Err(JiraError::Offline {
+                operation: "sort by priority".into(),
+            });
+        }
+        SortField::Status => {
+            return Err(JiraError::Offline {
+                operation: "sort by status".into(),
+            });
+        }
+    };
+
+    let mut sql = String::from(
+        "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                description_adf_json, status_id, status_name, status_category,
+                issue_type_json, priority_json, assignee_json, reporter_json,
+                labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                custom_fields_json, links_json, comment_count, capabilities_json,
+                fix_versions_json
+         FROM issues
+         WHERE account_id = ?1 AND site_id = ?2",
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        tenant.account_id.as_str().to_owned().into(),
+        tenant.site_id.as_str().to_owned().into(),
+    ];
+
+    if let Some(pk) = &query.project_key {
+        values.push(pk.as_str().to_owned().into());
+        sql.push_str(&format!(" AND project_key = ?{}", values.len()));
+    }
+    if let Some(acc) = &query.assignee {
+        values.push(acc.as_str().to_owned().into());
+        sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
+    }
+    if let Some(status) = &query.status_name {
+        values.push(status.clone().into());
+        sql.push_str(&format!(
+            " AND status_name = ?{} COLLATE NOCASE",
+            values.len()
+        ));
+    }
+    if query.exclude_done {
+        values.push(
+            status_category_to_str(StatusCategory::Done)
+                .to_owned()
+                .into(),
+        );
+        sql.push_str(&format!(" AND status_category <> ?{}", values.len()));
+    }
+    if let Some(issue_type) = &query.issue_type_name {
+        values.push(issue_type.clone().into());
+        sql.push_str(&format!(
+            " AND json_extract(issue_type_json, '$.name') = ?{} COLLATE NOCASE",
+            values.len()
+        ));
+    }
+
+    values.push((limit as i64).into());
+    let limit_idx = values.len();
+    values.push((offset as i64).into());
+    let offset_idx = values.len();
+    sql.push_str(&format!(
+        " ORDER BY {order_by} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    ));
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values.iter()), row_to_issue)
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Stores the tenant's saved `view`, replacing the one with its ID, if any.
+fn write_saved_view(
+    conn: &Connection,
+    tenant: &TenantKey,
+    view: &SavedView,
+) -> Result<(), JiraError> {
+    let cols =
+        serde_json::to_string(&view.columns).map_err(|e| JiraError::Storage(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO saved_views
+         (account_id, site_id, view_id, name, jql, project_key, columns_json, group_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(account_id, site_id, view_id) DO UPDATE SET
+           name = excluded.name,
+           jql = excluded.jql,
+           project_key = excluded.project_key,
+           columns_json = excluded.columns_json,
+           group_by = excluded.group_by",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            view.id.as_str(),
+            &view.name,
+            &view.jql,
+            view.project_key.as_ref().map(|k| k.as_str()),
+            cols,
+            &view.group_by,
+            view.created_at.to_rfc3339(),
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+/// The tenant's saved views, by name.
+fn read_saved_views(conn: &Connection, tenant: &TenantKey) -> Result<Vec<SavedView>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT view_id, name, jql, project_key, columns_json, group_by, created_at
+             FROM saved_views WHERE account_id = ?1 AND site_id = ?2 ORDER BY name ASC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let mut out = Vec::new();
+    let mut damaged = 0usize;
+    for r in rows {
+        let (id, name, jql, pk, cols_json, group_by, created) =
+            r.map_err(|e| JiraError::Storage(e.to_string()))?;
+        // A view is the user's own query, so an unreadable creation time keeps it listed
+        // with [`UNKNOWN_TIME`] rather than failing every view, or start-up.
+        let created_at = parse_rfc3339(&created).unwrap_or_else(|_| {
+            damaged += 1;
+            UNKNOWN_TIME
+        });
+        let columns: Vec<String> = serde_json::from_str(&cols_json).unwrap_or_default();
+        out.push(SavedView {
+            id: SavedViewId::new(id),
+            name,
+            jql,
+            project_key: pk.map(ProjectKey::new),
+            columns,
+            group_by,
+            created_at,
+        });
+    }
+    if damaged > 0 {
+        warn!(damaged, "saved views with an unreadable creation time");
+    }
+    Ok(out)
+}
+
+/// Deletes the tenant's saved view `id`, if stored.
+fn remove_saved_view(
+    conn: &Connection,
+    tenant: &TenantKey,
+    id: &SavedViewId,
+) -> Result<(), JiraError> {
+    conn.execute(
+        "DELETE FROM saved_views WHERE account_id = ?1 AND site_id = ?2 AND view_id = ?3",
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            id.as_str()
+        ],
+    )
+    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+/// The tenant's most recently opened issues, the latest first, at most `limit`.
+fn read_recent_issues(
+    conn: &Connection,
+    tenant: &TenantKey,
+    limit: usize,
+) -> Result<Vec<RecentIssue>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT issue_id, issue_key, summary, project_key, viewed_at
+             FROM recent_issues WHERE account_id = ?1 AND site_id = ?2
+             ORDER BY viewed_at DESC LIMIT ?3",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                limit as i64
+            ],
+            |row| {
+                Ok(RecentIssue {
+                    issue_id: IssueId::new(row.get::<_, String>(0)?),
+                    issue_key: IssueKey::new(row.get::<_, String>(1)?),
+                    summary: row.get(2)?,
+                    project_key: ProjectKey::new(row.get::<_, String>(3)?),
+                    viewed_at: time_at(row, 4)?,
+                })
+            },
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// Marks the tenant's issue `key` favourite, or unmarks it if it was. Returns whether it is a
+/// favourite now.
+fn write_favourite_toggled(
+    conn: &Connection,
+    tenant: &TenantKey,
+    key: &IssueKey,
+) -> Result<bool, JiraError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str(), key.as_str()],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(e.to_string()))?
+        .unwrap_or(false);
+    if exists {
+        conn.execute(
+            "DELETE FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_key = ?3",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str(), key.as_str()],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(false)
+    } else {
+        conn.execute(
+            "INSERT INTO favourite_issues (account_id, site_id, issue_key, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                key.as_str(),
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+}
+
+/// The tenant's favourite issue keys, the latest marked first.
+fn read_favourite_issues(
+    conn: &Connection,
+    tenant: &TenantKey,
+) -> Result<Vec<IssueKey>, JiraError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT issue_key FROM favourite_issues WHERE account_id = ?1 AND site_id = ?2 ORDER BY added_at DESC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| Ok(IssueKey::new(r.get::<_, String>(0)?)),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
 }
 
 /// Stores `site`, or updates the stored one's details and cache settings, keeping when it was
