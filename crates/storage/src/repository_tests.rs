@@ -2829,6 +2829,45 @@ async fn async_issue_detail_calls_agree_with_the_blocking_ones() {
     assert_eq!(recent_keys(&storage, &t), vec!["ARCH-1".to_owned()]);
 }
 
+/// The async quick lookup and index coverage read what their blocking twins do, through the
+/// same query functions (ADR-011).
+#[tokio::test]
+async fn async_search_reads_agree_with_the_blocking_ones() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site");
+    upsert(
+        &storage,
+        &t,
+        &[
+            issue("1", "ARCH-1", "ARCH", "Event bus", Some("Body")),
+            issue("2", "ARCH-12", "ARCH", "Other", None),
+        ],
+    );
+
+    let quick = storage
+        .quick_lookup_issues(t.clone(), "arch-1".to_owned(), 10)
+        .await
+        .expect("quick lookup");
+    assert_eq!(quick.len(), 2);
+    assert_eq!(quick[0].key.as_str(), "ARCH-1", "the exact key comes first");
+    assert_eq!(
+        quick,
+        storage
+            .blocking_quick_lookup_issues(&t, "arch-1", 10)
+            .expect("quick lookup")
+    );
+
+    let coverage = storage
+        .index_coverage(t.clone(), FULL)
+        .await
+        .expect("coverage");
+    assert_eq!(coverage.indexed_issues, 2);
+    assert_eq!(
+        coverage,
+        storage.blocking_index_coverage(&t, FULL).expect("coverage")
+    );
+}
+
 /// A new issue's draft keeps its kind when read back (#107).
 #[test]
 fn a_new_issue_draft_keeps_its_kind() {

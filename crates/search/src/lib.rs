@@ -246,13 +246,15 @@ impl SearchService {
         if q.is_empty() {
             let recent = self
                 .storage
-                .blocking_list_issues(tenant, None, None, limit, 0)?;
+                .list_issues(tenant.clone(), None, None, limit, 0)
+                .await?;
             return Ok(cached(recent));
         }
 
         let local = self
             .storage
-            .blocking_quick_lookup_issues(tenant, q, limit)?;
+            .quick_lookup_issues(tenant.clone(), q.to_owned(), limit)
+            .await?;
         let exact_local = local.iter().any(|i| i.key.as_str().eq_ignore_ascii_case(q));
         let mut hits = cached(local);
 
@@ -283,7 +285,10 @@ impl SearchService {
     /// Local SQLite FTS5 content search (Ctrl/Cmd+Shift+F) with BM25 ranking,
     /// exact-key & summary boosts, grouped excerpts with comment provenance,
     /// and explicit index coverage + staleness metadata.
-    pub fn local_content_search(
+    ///
+    /// Each storage read is awaited in turn, so dropping the search, as a newer one does,
+    /// stops it at the read it is waiting for (ADR-011).
+    pub async fn local_content_search(
         &self,
         tenant: &TenantKey,
         query: &str,
@@ -292,7 +297,8 @@ impl SearchService {
     ) -> Result<SearchResponse, JiraError> {
         let coverage = self
             .storage
-            .blocking_index_coverage(tenant, cache_config.policy)?;
+            .index_coverage(tenant.clone(), cache_config.policy)
+            .await?;
         // A search within one project is as fresh as that project's last sync; any other
         // search is as fresh as the stalest synced project.
         let synced_at = match &filter.project_key {
@@ -324,24 +330,31 @@ impl SearchService {
         // ADR-004: MetadataOnly keeps no descriptions or comments, so never serve them,
         // even if an index entry from a fuller policy has not been purged yet.
         let include_content = cache_config.policy != CachePolicy::MetadataOnly;
-        let page = |text: TextMatch<'_>| {
-            self.storage
-                .blocking_search_page(tenant, text, trimmed, filter, include_content, limit)
+        let page = |text: TextMatch| {
+            self.storage.search_page(
+                tenant.clone(),
+                text,
+                trimmed.to_owned(),
+                filter.clone(),
+                include_content,
+                limit,
+            )
         };
+        let literal = || TextMatch::Literal(trimmed.to_owned());
 
         let page = if filter.literal_substring {
-            page(TextMatch::Literal(trimmed))?
+            page(literal()).await?
         } else if let Some(fts) = build_fts_query(trimmed) {
             shortened |= fts.shortened;
-            let fts_page = page(TextMatch::Fts(&fts.expr))?;
+            let fts_page = page(TextMatch::Fts(fts.expr)).await?;
             // Fall back to a literal identifier match if FTS finds nothing for punctuated symbols.
             if fts_page.total_issues == 0 && trimmed.chars().any(|c| matches!(c, '.' | ':' | '/')) {
-                page(TextMatch::Literal(trimmed))?
+                page(literal()).await?
             } else {
                 fts_page
             }
         } else {
-            page(TextMatch::Literal(trimmed))?
+            page(literal()).await?
         };
 
         Ok(SearchResponse {
@@ -438,8 +451,8 @@ mod tests {
         assert_eq!(sanitize_fts_query("   \"\"\"   "), None);
     }
 
-    #[test]
-    fn exact_key_ranks_above_description_mention() {
+    #[tokio::test]
+    async fn exact_key_ranks_above_description_mention() {
         let storage = SqliteStorage::open_in_memory().expect("mem");
         let site = AccountSite {
             account_id: AccountId::new("a1"),
@@ -517,6 +530,7 @@ mod tests {
                     ..CacheConfig::default()
                 },
             )
+            .await
             .expect("search");
         assert_eq!(resp.hits.len(), 2);
         assert_eq!(resp.hits[0].issue_key.as_str(), "ARCH-124");
@@ -528,7 +542,11 @@ mod tests {
             let storage = SqliteStorage::open_in_memory().expect("mem");
             let svc = SearchService::new(storage);
             let tenant = TenantKey::new("a", "s");
-            let _ = svc.local_content_search(&tenant, &raw, &SearchFilter::default(), &CacheConfig::default());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let _ = runtime.block_on(svc.local_content_search(&tenant, &raw, &SearchFilter::default(), &CacheConfig::default()));
         }
     }
 }

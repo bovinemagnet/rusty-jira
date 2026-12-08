@@ -1625,6 +1625,7 @@ impl WorkspaceService {
         }
         self.search
             .local_content_search(&tenant, query, filter, &cache_config)
+            .await
     }
 
     pub async fn sync_project_now(
@@ -1679,7 +1680,7 @@ impl WorkspaceService {
 
     pub async fn index_coverage(&self) -> Result<IndexCoverage, JiraError> {
         let (tenant, policy, _, _, _) = self.session_parts().await;
-        self.storage.blocking_index_coverage(&tenant, policy)
+        self.storage.index_coverage(tenant, policy).await
     }
 
     // -------------------------------------------------------------------------
@@ -4301,6 +4302,83 @@ mod tests {
                 .any(|d| d.kind == DraftKind::Comment && d.payload_json.contains("on the train")),
             "{drafts:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Search calls wait for storage without holding a thread (ADR-011)
+    // ---------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn quick_lookup_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+
+        // A blank query lists the cached issues; any other matches their keys and summaries.
+        for query in ["", "ARCH"] {
+            let held = HeldStorage::readers(&storage).await;
+            let (issues, source) =
+                waits_for_held_storage(held, Box::pin(svc.quick_lookup(query, 8)))
+                    .await
+                    .expect("quick lookup");
+            assert!(!issues.is_empty(), "{query:?} finds cached issues");
+            assert_eq!(source, DataSource::LocalCache);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_content_search_waits_for_each_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let filter = SearchFilter::default();
+        let mut searching = Box::pin(svc.local_content_search("ARCH-124", &filter));
+
+        // Reading the index coverage, then the page of matches.
+        let held = HeldStorage::readers(&storage).await;
+        passes_held_storage(held, &mut searching).await;
+        let held = read_ended(&storage, &mut searching).await;
+        let found = waits_for_held_storage(held, searching)
+            .await
+            .expect("content search");
+
+        assert_eq!(
+            found.hits.first().map(|hit| hit.issue_key.as_str()),
+            Some("ARCH-124")
+        );
+        assert!(found.coverage.indexed_issues > 0);
+    }
+
+    #[tokio::test]
+    async fn a_content_search_falling_back_to_a_literal_match_waits_for_each_held_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let filter = SearchFilter::default();
+        // A dotted identifier the index does not hold is looked for again as a substring.
+        let mut searching = Box::pin(svc.local_content_search("no.such.Symbol", &filter));
+
+        // Reading the index coverage, the page of index matches, then the literal page.
+        let mut held = HeldStorage::readers(&storage).await;
+        for _ in 0..2 {
+            passes_held_storage(held, &mut searching).await;
+            held = read_ended(&storage, &mut searching).await;
+        }
+        let found = waits_for_held_storage(held, searching)
+            .await
+            .expect("content search");
+
+        assert!(found.hits.is_empty());
+        assert_eq!(found.total_matched, 0);
+    }
+
+    #[tokio::test]
+    async fn the_index_coverage_waits_for_a_held_read_without_holding_the_thread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (svc, storage) = file_demo_service(&dir).await;
+        let held = HeldStorage::readers(&storage).await;
+
+        let coverage = waits_for_held_storage(held, Box::pin(svc.index_coverage()))
+            .await
+            .expect("index coverage");
+        assert!(coverage.indexed_issues > 0);
     }
 
     // ---------------------------------------------------------------------

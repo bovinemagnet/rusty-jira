@@ -42,18 +42,18 @@ pub struct RawSearchMatch {
     pub doc_updated_at: DateTime<Utc>,
     pub snippet: String,
     pub raw_rank: f64,
-    /// Relevance after the field boost, higher first. Only [`SqliteStorage::blocking_search_page`]
+    /// Relevance after the field boost, higher first. Only [`SqliteStorage::search_page`]
     /// ranks documents; the unranked `search_fts` and `search_literal` leave it at `0.0`.
     pub score: f64,
 }
 
 /// How a local search selects documents.
-#[derive(Debug, Clone, Copy)]
-pub enum TextMatch<'a> {
+#[derive(Debug, Clone)]
+pub enum TextMatch {
     /// An FTS5 `MATCH` expression, ranked by BM25.
-    Fts(&'a str),
+    Fts(String),
     /// A substring of the document text, matched ignoring case (see [`fold_case`]).
-    Literal(&'a str),
+    Literal(String),
 }
 
 /// A page of local search documents and the number of issues that matched in all.
@@ -70,7 +70,7 @@ pub fn fold_case(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// Most matching documents [`SqliteStorage::blocking_search_page`] returns for one issue, best
+/// Most matching documents [`SqliteStorage::search_page`] returns for one issue, best
 /// first. Ten excerpts show why an issue matched; more would let one issue with hundreds
 /// of matching comments flood the page and the excerpt work done under the lock.
 pub const MAX_EXCERPTS_PER_ISSUE: usize = 10;
@@ -110,7 +110,7 @@ struct MatchSql {
 
 impl MatchSql {
     fn new(
-        text: TextMatch<'_>,
+        text: &TextMatch,
         tenant: &TenantKey,
         filter: &SearchFilter,
         include_content: bool,
@@ -124,7 +124,7 @@ impl MatchSql {
                      {join_issues}
                      WHERE search_fts MATCH ?1"
                 ),
-                expr.to_owned(),
+                expr.clone(),
                 "snippet(search_fts, 0, '«', '»', '…', 20)",
                 "search_fts.rank",
                 // BM25 is negative, more negative being better.
@@ -1431,177 +1431,51 @@ impl SqliteStorage {
     /// The page holds up to `limit` issues from `filter.offset`. Its documents come back
     /// grouped by issue in rank order, best first within each issue, with
     /// [`RawSearchMatch::score`] set.
-    pub fn blocking_search_page(
+    pub async fn search_page(
         &self,
-        tenant: &TenantKey,
-        text: TextMatch<'_>,
-        query_key: &str,
-        filter: &SearchFilter,
+        tenant: TenantKey,
+        text: TextMatch,
+        query_key: String,
+        filter: SearchFilter,
         include_content: bool,
         limit: usize,
     ) -> Result<SearchPage, JiraError> {
-        let offset = filter.offset;
-        self.with_reader(|conn| {
-            let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("search page: {e}"));
-            let base = MatchSql::new(text, tenant, filter, include_content);
-
-            let total: i64 = conn
-                .query_row(
-                    &format!("SELECT COUNT(DISTINCT d.issue_id) {}", base.from_where),
-                    rusqlite::params_from_iter(base.values.iter()),
-                    |row| row.get(0),
-                )
-                .map_err(storage_err)?;
-            let total_issues = usize::try_from(total).unwrap_or(0);
-            if limit == 0 || offset >= total_issues {
-                return Ok(SearchPage {
-                    matches: Vec::new(),
-                    total_issues,
-                });
-            }
-
-            // Rank issues by exact key first, then by their best boosted document.
-            let mut values = base.values.clone();
-            values.push(query_key.to_owned().into());
-            let key_param = values.len();
-            values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
-            values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
-            let ranked_sql = format!(
-                "SELECT d.issue_id,
-                        MAX(d.source_type = 'key' AND upper(d.issue_key) = upper(?{key_param})) AS exact,
-                        MAX({score}) AS best,
-                        MAX(i.updated_at) AS upd
-                 {from_where}
-                 GROUP BY d.issue_id
-                 ORDER BY exact DESC, best DESC, upd DESC, d.issue_id ASC
-                 LIMIT ?{limit_param} OFFSET ?{offset_param}",
-                score = score_sql(base.relevance, key_param),
-                from_where = base.from_where,
-                limit_param = key_param + 1,
-                offset_param = key_param + 2,
-            );
-            let page_ids: Vec<String> = {
-                let mut stmt = conn.prepare(&ranked_sql).map_err(storage_err)?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
-                    .map_err(storage_err)?;
-                rows.collect::<Result<_, _>>().map_err(storage_err)?
-            };
-
-            // Fetch the best documents, with excerpts, of this page's issues only. Excerpts are
-            // built only for the documents kept, so a busy issue cannot hold the lock for long.
-            let mut values = base.values.clone();
-            values.push(query_key.to_owned().into());
-            let key_param = values.len();
-            values.push(
-                i64::try_from(MAX_EXCERPTS_PER_ISSUE)
-                    .unwrap_or(i64::MAX)
-                    .into(),
-            );
-            let cap_param = values.len();
-            let mut placeholders = Vec::with_capacity(page_ids.len());
-            for id in &page_ids {
-                values.push(id.clone().into());
-                placeholders.push(format!("?{}", values.len()));
-            }
-            let score = score_sql(base.relevance, key_param);
-            let docs_sql = format!(
-                "SELECT {MATCH_COLUMNS}, {excerpt}, {rank}, {score}
-                 {from_where} AND d.doc_id IN (
-                    SELECT doc_id FROM (
-                        SELECT d.doc_id AS doc_id,
-                               ROW_NUMBER() OVER (PARTITION BY d.issue_id ORDER BY {score} DESC, d.doc_id ASC) AS n
-                        {from_where} AND d.issue_id IN ({ids})
-                    ) WHERE n <= ?{cap_param}
-                 )",
-                excerpt = base.excerpt,
-                rank = base.rank,
-                from_where = base.from_where,
-                ids = placeholders.join(", "),
-            );
-            let mut matches: Vec<RawSearchMatch> = {
-                let mut stmt = conn.prepare(&docs_sql).map_err(storage_err)?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                        let mut m = row_to_raw_match(row)?;
-                        m.score = row.get(13)?;
-                        if let TextMatch::Literal(needle) = text {
-                            m.snippet = build_literal_excerpt(&m.snippet, needle, 140);
-                        }
-                        Ok(m)
-                    })
-                    .map_err(storage_err)?;
-                rows.collect::<Result<_, _>>().map_err(storage_err)?
-            };
-            let position = |m: &RawSearchMatch| {
-                page_ids
-                    .iter()
-                    .position(|id| id == m.issue_id.as_str())
-                    .unwrap_or(usize::MAX)
-            };
-            matches.sort_by(|a, b| {
-                position(a)
-                    .cmp(&position(b))
-                    .then_with(|| b.score.total_cmp(&a.score))
-            });
-            Ok(SearchPage {
-                matches,
-                total_issues,
-            })
+        self.read(move |conn| {
+            read_search_page(
+                conn,
+                &tenant,
+                &text,
+                &query_key,
+                &filter,
+                include_content,
+                limit,
+            )
         })
+        .await
     }
 
+    /// Up to `limit` of the tenant's cached issues whose key or summary contains `query`,
+    /// ignoring case: the exact key first, then keys starting with `query`, then the rest,
+    /// each most recently updated first.
+    pub async fn quick_lookup_issues(
+        &self,
+        tenant: TenantKey,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<Issue>, JiraError> {
+        self.read(move |conn| read_quick_lookup_issues(conn, &tenant, &query, limit))
+            .await
+    }
+
+    /// [`Self::quick_lookup_issues`], blocking the calling thread, for callers that have not
+    /// moved to the async entry points yet (ADR-011).
     pub fn blocking_quick_lookup_issues(
         &self,
         tenant: &TenantKey,
         query: &str,
         limit: usize,
     ) -> Result<Vec<Issue>, JiraError> {
-        self.with_reader(|conn| {
-            let q = query.trim();
-            let escaped = escape_like(q);
-            let like_pattern = format!("%{escaped}%");
-            let prefix_pattern = format!("{escaped}%");
-
-            let mut stmt = conn
-                .prepare(
-                    "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
-                            description_adf_json, status_id, status_name, status_category,
-                            issue_type_json, priority_json, assignee_json, reporter_json,
-                            labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                            custom_fields_json, links_json, comment_count, capabilities_json,
-                            fix_versions_json
-                     FROM issues
-                     WHERE account_id = ?1 AND site_id = ?2
-                       AND (UPPER(issue_key) LIKE UPPER(?3) ESCAPE '\\'
-                            OR LOWER(summary) LIKE LOWER(?3) ESCAPE '\\')
-                     ORDER BY
-                       CASE
-                         WHEN UPPER(issue_key) = UPPER(?4) THEN 0
-                         WHEN UPPER(issue_key) LIKE UPPER(?5) ESCAPE '\\' THEN 1
-                         ELSE 2
-                       END,
-                       updated_at DESC
-                     LIMIT ?6",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let rows = stmt
-                .query_map(
-                    params![
-                        tenant.account_id.as_str(),
-                        tenant.site_id.as_str(),
-                        like_pattern,
-                        q,
-                        prefix_pattern,
-                        limit as i64,
-                    ],
-                    row_to_issue,
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))
-        })
+        self.with_reader(|conn| read_quick_lookup_issues(conn, tenant, query, limit))
     }
 
     // -------------------------------------------------------------------------
@@ -1720,120 +1594,25 @@ impl SqliteStorage {
         })
     }
 
+    /// What the tenant's cache and search index hold under `policy`: how many issues and
+    /// comments, which projects, each project's comment coverage and when it last synced.
+    pub async fn index_coverage(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+    ) -> Result<IndexCoverage, JiraError> {
+        self.read(move |conn| read_index_coverage(conn, &tenant, policy))
+            .await
+    }
+
+    /// [`Self::index_coverage`], blocking the calling thread, for callers that have not moved
+    /// to the async entry points yet (ADR-011).
     pub fn blocking_index_coverage(
         &self,
         tenant: &TenantKey,
         policy: CachePolicy,
     ) -> Result<IndexCoverage, JiraError> {
-        self.with_reader(|conn| {
-            let indexed_issues: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let indexed_comments: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2",
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let mut proj_stmt = conn
-                .prepare(
-                    "SELECT DISTINCT project_key FROM issues WHERE account_id = ?1 AND site_id = ?2 ORDER BY project_key ASC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let projects_indexed: Vec<String> = proj_stmt
-                .query_map(
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            // Cached projects without an error-free sync that fetched every comment. Issues cached
-            // by browsing, or by a scan that failed, leave their project's comments uncovered.
-            let uncovered_projects: i64 = conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT i.project_key) FROM issues i
-                     WHERE i.account_id = ?1 AND i.site_id = ?2
-                       AND NOT EXISTS (
-                         SELECT 1 FROM sync_state s
-                         WHERE s.account_id = i.account_id AND s.site_id = i.site_id
-                           AND s.scope = 'project:' || i.project_key
-                           AND s.comments_complete = 1 AND s.last_error IS NULL)",
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-
-            let mut state_stmt = conn
-                .prepare(
-                    "SELECT scope, comments_complete, last_error, last_completed_at FROM sync_state
-                     WHERE account_id = ?1 AND site_id = ?2 AND scope LIKE 'project:%'
-                     ORDER BY scope ASC",
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let rows: Vec<(ProjectKey, ProjectIndexState, Option<DateTime<Utc>>)> = state_stmt
-                .query_map(
-                    params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                    |r| {
-                        let scope: String = r.get(0)?;
-                        let comments_complete: i32 = r.get(1)?;
-                        let last_error: Option<String> = r.get(2)?;
-                        let completed_at = opt_time_at(r, 3)?;
-                        let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
-                        // A row from a sync under `FullSelectedProjects` stays complete after a
-                        // move to a lower policy purges the comments, so only that policy counts it.
-                        let st = if last_error.is_some() {
-                            ProjectIndexState::SyncFailed
-                        } else if comments_complete == 0 || policy != CachePolicy::FullSelectedProjects
-                        {
-                            ProjectIndexState::CommentsPartial
-                        } else {
-                            ProjectIndexState::Complete
-                        };
-                        Ok((ProjectKey::new(key), st, completed_at))
-                    },
-                )
-                .map_err(|e| JiraError::Storage(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| JiraError::Storage(e.to_string()))?;
-            let project_states = rows
-                .iter()
-                .map(|(key, state, _)| (key.clone(), *state))
-                .collect();
-            let project_sync_times: Vec<(ProjectKey, Option<DateTime<Utc>>)> = rows
-                .into_iter()
-                .map(|(key, _, completed_at)| (key, completed_at))
-                .collect();
-            // The cache is as fresh as its stalest synced project, and has no freshness at all
-            // while one of them has never completed a sync.
-            let last_sync_at = project_sync_times
-                .iter()
-                .map(|(_, at)| *at)
-                .collect::<Option<Vec<_>>>()
-                .and_then(|times| times.into_iter().min());
-
-            Ok(IndexCoverage {
-                indexed_issues: indexed_issues.max(0) as u64,
-                indexed_comments: indexed_comments.max(0) as u64,
-                projects_indexed,
-                project_states,
-                project_sync_times,
-                last_sync_at,
-                // Only `FullSelectedProjects` stores comments, so no other policy covers them.
-                comments_complete: policy == CachePolicy::FullSelectedProjects
-                    && indexed_issues > 0
-                    && uncovered_projects == 0,
-                policy,
-            })
-        })
+        self.with_reader(|conn| read_index_coverage(conn, tenant, policy))
     }
 
     // -------------------------------------------------------------------------
@@ -2661,6 +2440,292 @@ fn read_issues(
         .map_err(|e| JiraError::Storage(e.to_string()))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// One page of a local search; see [`SqliteStorage::search_page`].
+fn read_search_page(
+    conn: &Connection,
+    tenant: &TenantKey,
+    text: &TextMatch,
+    query_key: &str,
+    filter: &SearchFilter,
+    include_content: bool,
+    limit: usize,
+) -> Result<SearchPage, JiraError> {
+    let offset = filter.offset;
+    let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("search page: {e}"));
+    let base = MatchSql::new(text, tenant, filter, include_content);
+
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(DISTINCT d.issue_id) {}", base.from_where),
+            rusqlite::params_from_iter(base.values.iter()),
+            |row| row.get(0),
+        )
+        .map_err(storage_err)?;
+    let total_issues = usize::try_from(total).unwrap_or(0);
+    if limit == 0 || offset >= total_issues {
+        return Ok(SearchPage {
+            matches: Vec::new(),
+            total_issues,
+        });
+    }
+
+    // Rank issues by exact key first, then by their best boosted document.
+    let mut values = base.values.clone();
+    values.push(query_key.to_owned().into());
+    let key_param = values.len();
+    values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+    values.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
+    let ranked_sql = format!(
+        "SELECT d.issue_id,
+                MAX(d.source_type = 'key' AND upper(d.issue_key) = upper(?{key_param})) AS exact,
+                MAX({score}) AS best,
+                MAX(i.updated_at) AS upd
+         {from_where}
+         GROUP BY d.issue_id
+         ORDER BY exact DESC, best DESC, upd DESC, d.issue_id ASC
+         LIMIT ?{limit_param} OFFSET ?{offset_param}",
+        score = score_sql(base.relevance, key_param),
+        from_where = base.from_where,
+        limit_param = key_param + 1,
+        offset_param = key_param + 2,
+    );
+    let page_ids: Vec<String> = {
+        let mut stmt = conn.prepare(&ranked_sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+            .map_err(storage_err)?;
+        rows.collect::<Result<_, _>>().map_err(storage_err)?
+    };
+
+    // Fetch the best documents, with excerpts, of this page's issues only. Excerpts are
+    // built only for the documents kept, so a busy issue cannot hold the lock for long.
+    let mut values = base.values.clone();
+    values.push(query_key.to_owned().into());
+    let key_param = values.len();
+    values.push(
+        i64::try_from(MAX_EXCERPTS_PER_ISSUE)
+            .unwrap_or(i64::MAX)
+            .into(),
+    );
+    let cap_param = values.len();
+    let mut placeholders = Vec::with_capacity(page_ids.len());
+    for id in &page_ids {
+        values.push(id.clone().into());
+        placeholders.push(format!("?{}", values.len()));
+    }
+    let score = score_sql(base.relevance, key_param);
+    let docs_sql = format!(
+        "SELECT {MATCH_COLUMNS}, {excerpt}, {rank}, {score}
+         {from_where} AND d.doc_id IN (
+            SELECT doc_id FROM (
+                SELECT d.doc_id AS doc_id,
+                       ROW_NUMBER() OVER (PARTITION BY d.issue_id ORDER BY {score} DESC, d.doc_id ASC) AS n
+                {from_where} AND d.issue_id IN ({ids})
+            ) WHERE n <= ?{cap_param}
+         )",
+        excerpt = base.excerpt,
+        rank = base.rank,
+        from_where = base.from_where,
+        ids = placeholders.join(", "),
+    );
+    let mut matches: Vec<RawSearchMatch> = {
+        let mut stmt = conn.prepare(&docs_sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                let mut m = row_to_raw_match(row)?;
+                m.score = row.get(13)?;
+                if let TextMatch::Literal(needle) = text {
+                    m.snippet = build_literal_excerpt(&m.snippet, needle, 140);
+                }
+                Ok(m)
+            })
+            .map_err(storage_err)?;
+        rows.collect::<Result<_, _>>().map_err(storage_err)?
+    };
+    let position = |m: &RawSearchMatch| {
+        page_ids
+            .iter()
+            .position(|id| id == m.issue_id.as_str())
+            .unwrap_or(usize::MAX)
+    };
+    matches.sort_by(|a, b| {
+        position(a)
+            .cmp(&position(b))
+            .then_with(|| b.score.total_cmp(&a.score))
+    });
+    Ok(SearchPage {
+        matches,
+        total_issues,
+    })
+}
+
+/// The tenant's cached issues whose key or summary contains `query`; see
+/// [`SqliteStorage::quick_lookup_issues`].
+fn read_quick_lookup_issues(
+    conn: &Connection,
+    tenant: &TenantKey,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Issue>, JiraError> {
+    let q = query.trim();
+    let escaped = escape_like(q);
+    let like_pattern = format!("%{escaped}%");
+    let prefix_pattern = format!("{escaped}%");
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT site_id, issue_id, issue_key, project_id, project_key, summary,
+                    description_adf_json, status_id, status_name, status_category,
+                    issue_type_json, priority_json, assignee_json, reporter_json,
+                    labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
+                    custom_fields_json, links_json, comment_count, capabilities_json,
+                    fix_versions_json
+             FROM issues
+             WHERE account_id = ?1 AND site_id = ?2
+               AND (UPPER(issue_key) LIKE UPPER(?3) ESCAPE '\\'
+                    OR LOWER(summary) LIKE LOWER(?3) ESCAPE '\\')
+             ORDER BY
+               CASE
+                 WHEN UPPER(issue_key) = UPPER(?4) THEN 0
+                 WHEN UPPER(issue_key) LIKE UPPER(?5) ESCAPE '\\' THEN 1
+                 ELSE 2
+               END,
+               updated_at DESC
+             LIMIT ?6",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let rows = stmt
+        .query_map(
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                like_pattern,
+                q,
+                prefix_pattern,
+                limit as i64,
+            ],
+            row_to_issue,
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))
+}
+
+/// What the tenant's cache and search index hold; see [`SqliteStorage::index_coverage`].
+fn read_index_coverage(
+    conn: &Connection,
+    tenant: &TenantKey,
+    policy: CachePolicy,
+) -> Result<IndexCoverage, JiraError> {
+    let indexed_issues: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let indexed_comments: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let mut proj_stmt = conn
+        .prepare(
+            "SELECT DISTINCT project_key FROM issues WHERE account_id = ?1 AND site_id = ?2 ORDER BY project_key ASC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let projects_indexed: Vec<String> = proj_stmt
+        .query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    // Cached projects without an error-free sync that fetched every comment. Issues cached
+    // by browsing, or by a scan that failed, leave their project's comments uncovered.
+    let uncovered_projects: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT i.project_key) FROM issues i
+             WHERE i.account_id = ?1 AND i.site_id = ?2
+               AND NOT EXISTS (
+                 SELECT 1 FROM sync_state s
+                 WHERE s.account_id = i.account_id AND s.site_id = i.site_id
+                   AND s.scope = 'project:' || i.project_key
+                   AND s.comments_complete = 1 AND s.last_error IS NULL)",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+
+    let mut state_stmt = conn
+        .prepare(
+            "SELECT scope, comments_complete, last_error, last_completed_at FROM sync_state
+             WHERE account_id = ?1 AND site_id = ?2 AND scope LIKE 'project:%'
+             ORDER BY scope ASC",
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let rows: Vec<(ProjectKey, ProjectIndexState, Option<DateTime<Utc>>)> = state_stmt
+        .query_map(
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| {
+                let scope: String = r.get(0)?;
+                let comments_complete: i32 = r.get(1)?;
+                let last_error: Option<String> = r.get(2)?;
+                let completed_at = opt_time_at(r, 3)?;
+                let key = scope.strip_prefix("project:").unwrap_or(&scope).to_owned();
+                // A row from a sync under `FullSelectedProjects` stays complete after a
+                // move to a lower policy purges the comments, so only that policy counts it.
+                let st = if last_error.is_some() {
+                    ProjectIndexState::SyncFailed
+                } else if comments_complete == 0 || policy != CachePolicy::FullSelectedProjects {
+                    ProjectIndexState::CommentsPartial
+                } else {
+                    ProjectIndexState::Complete
+                };
+                Ok((ProjectKey::new(key), st, completed_at))
+            },
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    let project_states = rows
+        .iter()
+        .map(|(key, state, _)| (key.clone(), *state))
+        .collect();
+    let project_sync_times: Vec<(ProjectKey, Option<DateTime<Utc>>)> = rows
+        .into_iter()
+        .map(|(key, _, completed_at)| (key, completed_at))
+        .collect();
+    // The cache is as fresh as its stalest synced project, and has no freshness at all
+    // while one of them has never completed a sync.
+    let last_sync_at = project_sync_times
+        .iter()
+        .map(|(_, at)| *at)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().min());
+
+    Ok(IndexCoverage {
+        indexed_issues: indexed_issues.max(0) as u64,
+        indexed_comments: indexed_comments.max(0) as u64,
+        projects_indexed,
+        project_states,
+        project_sync_times,
+        last_sync_at,
+        // Only `FullSelectedProjects` stores comments, so no other policy covers them.
+        comments_complete: policy == CachePolicy::FullSelectedProjects
+            && indexed_issues > 0
+            && uncovered_projects == 0,
+        policy,
+    })
 }
 
 /// The cached issues matching `query`; see [`SqliteStorage::query_cached_issues`].

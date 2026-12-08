@@ -12154,6 +12154,118 @@ mod tests {
         });
     }
 
+    /// Runs `search` for `superseded` while every storage reader is held, checks that it waits
+    /// for storage without holding the runtime's only worker, then runs `search` for `latest`
+    /// and waits for the superseded search's task to end before the readers are released.
+    fn supersede_a_search_waiting_for_storage(
+        demo: &mut DemoWorkspace,
+        search: fn(&mut WorkspaceView, String, &mut Window, &mut Context<WorkspaceView>),
+        superseded: &str,
+        latest: &str,
+    ) {
+        let held = hold_storage_readers(demo);
+
+        let superseded = demo.update_in(|view, window, cx| {
+            search(view, superseded.to_owned(), window, cx);
+            view.search_task.clone()
+        });
+        let superseded = superseded.expect("search recorded");
+        // Queued after the search, so it runs once the search waits for the held readers,
+        // unless the search holds the runtime's only worker while it waits.
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        demo.runtime.spawn(async move {
+            let _ = ran_tx.send(());
+        });
+        ran_rx
+            .recv_timeout(DemoWorkspace::WAIT_LIMIT)
+            .expect("another task runs while the search waits for storage");
+        assert!(!superseded.is_finished(), "the search waits for storage");
+
+        demo.update_in(|view, window, cx| search(view, latest.to_owned(), window, cx));
+        demo.run_until("the superseded search to end", |_| superseded.is_finished());
+        drop(held);
+    }
+
+    /// A content search superseded while it waits for storage is cancelled at once, and ends
+    /// without an error: the latest search's results are the ones shown (ADR-011).
+    #[gpui::test]
+    fn a_content_search_superseded_while_it_waits_for_storage_is_cancelled_without_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let keys: Vec<String> = demo.read(|view| {
+            view.issues
+                .iter()
+                .map(|i| i.key.as_str().to_owned())
+                .collect()
+        });
+        let [superseded, latest, ..] = keys.as_slice() else {
+            panic!("need two listed issues");
+        };
+        let errors_before = demo.read(|view| view.error_count);
+
+        supersede_a_search_waiting_for_storage(
+            &mut demo,
+            |view, query, window, cx| view.run_content_search(query, window, cx),
+            superseded,
+            latest,
+        );
+
+        demo.run_until("the latest search's results", |view| {
+            view.content_search_response
+                .as_ref()
+                .is_some_and(|response| &response.query == latest)
+        });
+        demo.read(|view| {
+            assert_eq!(view.error_count, errors_before, "{:?}", view.error_banner);
+            assert_eq!(view.error_banner, None);
+            let response = view.content_search_response.as_ref().expect("results");
+            assert_eq!(
+                response.hits.first().map(|hit| hit.issue_key.as_str()),
+                Some(latest.as_str())
+            );
+        });
+    }
+
+    /// A quick lookup superseded while it waits for storage is cancelled at once, and ends
+    /// without an error: the latest lookup's hits are the ones shown (ADR-011).
+    #[gpui::test]
+    fn a_quick_lookup_superseded_while_it_waits_for_storage_is_cancelled_without_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let keys: Vec<String> = demo.read(|view| {
+            view.issues
+                .iter()
+                .map(|i| i.key.as_str().to_owned())
+                .collect()
+        });
+        let [superseded, latest, ..] = keys.as_slice() else {
+            panic!("need two listed issues");
+        };
+        let errors_before = demo.read(|view| view.error_count);
+
+        supersede_a_search_waiting_for_storage(
+            &mut demo,
+            |view, query, window, cx| view.run_quick_lookup(query, window, cx),
+            superseded,
+            latest,
+        );
+
+        demo.run_until("the latest lookup's hits", |view| {
+            view.quick_lookup_hits
+                .first()
+                .is_some_and(|issue| issue.key.as_str() == latest)
+        });
+        demo.read(|view| {
+            assert_eq!(view.error_count, errors_before, "{:?}", view.error_banner);
+            assert_eq!(view.error_banner, None);
+            assert_eq!(view.quick_lookup_error, None);
+        });
+    }
+
     #[gpui::test]
     fn list_and_search_reads_record_their_in_flight_task(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
