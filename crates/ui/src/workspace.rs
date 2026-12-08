@@ -5714,13 +5714,14 @@ impl WorkspaceView {
         );
 
         // PROJECTS (§2.1: coloured initial tile, name, mono key; expanded shows All, In progress, Open bugs, Releases, Hierarchy)
-        let mut proj_col = div()
-            .track_focus(&self.projects_focus)
-            .key_context("ProjectSidebar")
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .child(caption_label("PROJECTS", pal));
+        // The projects' keyboard focus sits on their heading, not around them, so clicking a
+        // project or one of its screens leaves focus where it was.
+        let mut proj_col = div().flex().flex_col().gap(px(1.0)).child(
+            div()
+                .track_focus(&self.projects_focus)
+                .key_context("ProjectSidebar")
+                .child(caption_label("PROJECTS", pal)),
+        );
         if let Some(error) = &self.projects_error {
             proj_col = proj_col.child(sidebar_note(
                 "sidebar-projects-error",
