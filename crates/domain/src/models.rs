@@ -480,6 +480,10 @@ pub struct CreateIssueRequest {
     /// name.
     #[serde(default)]
     pub issue_type_id: Option<String>,
+    /// The issue the new one is created under: an epic, for a standard issue, or a standard
+    /// issue, for a sub-task.
+    #[serde(default)]
+    pub parent_key: Option<IssueKey>,
     pub summary: String,
     pub description_adf: Option<serde_json::Value>,
     pub priority_name: Option<String>,
@@ -491,9 +495,10 @@ pub struct CreateIssueRequest {
 impl CreateIssueRequest {
     /// The fields the request always sends, or carries in fields of its own, which `fields`
     /// may not set.
-    const OWN_FIELDS: [&'static str; 6] = [
+    const OWN_FIELDS: [&'static str; 7] = [
         "project",
         "issuetype",
+        "parent",
         "summary",
         "description",
         "priority",
@@ -516,6 +521,7 @@ impl CreateIssueRequest {
         for field in screen.iter().filter(|f| f.required) {
             let filled = match field.key.as_str() {
                 "project" | "issuetype" => true,
+                "parent" => self.parent_key.is_some(),
                 "summary" => !self.summary.trim().is_empty(),
                 "description" => self.description_adf.is_some(),
                 "priority" => self.priority_name.is_some(),
@@ -1906,6 +1912,7 @@ mod tests {
             project_key: ProjectKey::new("ARCH"),
             issue_type_name: "Bug".into(),
             issue_type_id: Some("10004".into()),
+            parent_key: None,
             summary: "Login fails".into(),
             description_adf: None,
             priority_name: None,
@@ -1992,6 +1999,33 @@ mod tests {
             request.check_fields(&screen).is_err(),
             "an empty value is missing"
         );
+    }
+
+    /// A sub-task's screen requires its parent, which the request carries itself, so
+    /// `fields` may not set it. Drafts kept before parents existed still load.
+    #[test]
+    fn a_child_issue_carries_its_parent_itself() {
+        let screen = [create_field("parent", true)];
+        let mut request = create_request();
+        let Err(JiraError::Validation { field_errors, .. }) = request.check_fields(&screen) else {
+            panic!("a missing parent is refused");
+        };
+        assert_eq!(field_errors["parent"], "PARENT is required");
+
+        request.parent_key = Some(IssueKey::new("ARCH-1"));
+        assert!(request.check_fields(&screen).is_ok());
+
+        request
+            .fields
+            .insert("parent".into(), serde_json::json!({"key": "ARCH-2"}));
+        assert!(request.check_own_field_keys().is_err());
+
+        let old = serde_json::json!({
+            "project_key": "ARCH", "issue_type_name": "Task", "summary": "s",
+            "description_adf": null, "priority_name": null, "labels": [], "fields": {}
+        });
+        let old: CreateIssueRequest = serde_json::from_value(old).expect("an earlier draft");
+        assert_eq!(old.parent_key, None);
     }
 
     /// Desktop alerts start unasked, so off; every kind is on, and alerts show the key and
