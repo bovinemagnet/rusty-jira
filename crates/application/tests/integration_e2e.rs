@@ -155,6 +155,11 @@ async fn wiremock_e2e_connect_sync_search_and_purge() {
 
 #[test]
 fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
+    // Built before the clock starts, so only the search is timed.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
     let storage = SqliteStorage::open_in_memory().expect("mem");
     let site = AccountSite {
         account_id: AccountId::new("bench-acc"),
@@ -170,8 +175,10 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
         },
         created_at: Utc::now(),
     };
-    storage.blocking_upsert_account_site(&site).expect("site");
     let tenant = site.tenant_key();
+    runtime
+        .block_on(storage.upsert_account_site(site.clone()))
+        .expect("site");
 
     let now = Utc::now();
     let mut batch = Vec::with_capacity(2_000);
@@ -216,16 +223,11 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
             capabilities: IssueCapabilities::default(),
         });
     }
-    storage
-        .blocking_upsert_issues(&tenant, CachePolicy::FullSelectedProjects, &batch)
+    runtime
+        .block_on(storage.upsert_issues(tenant.clone(), CachePolicy::FullSelectedProjects, batch))
         .expect("bulk upsert");
 
     let search = rusty_jira_search::SearchService::new(storage);
-    // Built before the clock starts, so only the search is timed.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
     let started = Instant::now();
     let resp = runtime
         .block_on(search.local_content_search(

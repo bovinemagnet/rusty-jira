@@ -18237,15 +18237,18 @@ mod tests {
             ""
         );
         assert!(
-            demo.storage
-                .blocking_get_issue_by_key(&live_tenant, &IssueKey::new(LIVE_ISSUE))
+            demo.runtime
+                .block_on(
+                    demo.storage
+                        .get_issue_by_key(live_tenant.clone(), IssueKey::new(LIVE_ISSUE))
+                )
                 .expect("lookup")
                 .is_none(),
             "the site's cached issues are purged"
         );
         assert!(
-            demo.storage
-                .blocking_list_projects(&live_tenant)
+            demo.runtime
+                .block_on(demo.storage.list_projects(live_tenant))
                 .expect("projects")
                 .is_empty()
         );
@@ -18310,8 +18313,8 @@ mod tests {
         assert!(token_kept(&credentials), "connecting stores the token");
         assert!(
             !demo
-                .storage
-                .blocking_list_projects(&live_tenant)
+                .runtime
+                .block_on(demo.storage.list_projects(live_tenant.clone()))
                 .expect("projects")
                 .is_empty(),
             "connecting caches the site's projects"
@@ -18326,8 +18329,8 @@ mod tests {
         assert!(token_kept(&credentials), "Cancel keeps the token");
         assert!(
             !demo
-                .storage
-                .blocking_list_projects(&live_tenant)
+                .runtime
+                .block_on(demo.storage.list_projects(live_tenant.clone()))
                 .expect("projects")
                 .is_empty(),
             "Cancel keeps the cache"
@@ -18344,8 +18347,8 @@ mod tests {
 
         assert!(!token_kept(&credentials), "confirming deletes the token");
         assert!(
-            demo.storage
-                .blocking_list_projects(&live_tenant)
+            demo.runtime
+                .block_on(demo.storage.list_projects(live_tenant.clone()))
                 .expect("projects")
                 .is_empty(),
             "confirming purges the cache"
@@ -18729,8 +18732,8 @@ mod tests {
 
     /// The cache policy stored for `tenant`, if the site is stored.
     fn stored_policy(demo: &DemoWorkspace, tenant: &TenantKey) -> Option<CachePolicy> {
-        demo.storage
-            .blocking_list_account_sites()
+        demo.runtime
+            .block_on(demo.storage.list_account_sites())
             .expect("stored sites")
             .into_iter()
             .find(|s| s.tenant_key() == *tenant)
@@ -19051,8 +19054,8 @@ mod tests {
             cache_config: CacheConfig::default(),
             created_at: Utc::now(),
         };
-        storage
-            .blocking_upsert_account_site(&site)
+        runtime
+            .block_on(storage.upsert_account_site(site.clone()))
             .expect("saved site");
         // A failing store refuses this too; restoring then reports it.
         let _ = credentials.store(
@@ -19139,8 +19142,8 @@ mod tests {
             cache_config: CacheConfig::default(),
             created_at: Utc::now(),
         };
-        storage
-            .blocking_upsert_account_site(&site)
+        runtime
+            .block_on(storage.upsert_account_site(site.clone()))
             .expect("saved site");
         let service = Arc::new(
             runtime

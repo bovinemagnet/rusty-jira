@@ -134,7 +134,8 @@ async fn a_transport_error_is_logged_without_the_site_url() {
         created_at: Utc::now(),
     };
     storage
-        .blocking_upsert_account_site(&site)
+        .upsert_account_site(site.clone())
+        .await
         .expect("seed site");
     let creds = Arc::new(InMemoryCredentialStore::new());
     creds
