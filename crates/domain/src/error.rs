@@ -49,6 +49,13 @@ pub enum JiraError {
     #[error("Jira's response was larger than the {limit_bytes}-byte limit")]
     ResponseTooLarge { limit_bytes: u64 },
 
+    /// Something answered a read, but not with what Jira sends: not JSON, or not in the shape
+    /// asked for, as from a proxy, a network sign-in page or the wrong address. Something did
+    /// answer, so this is not a network failure, and repeating the request would get the same
+    /// answer, so it is never retried. The message says what was wrong, never what was sent.
+    #[error("Jira's response could not be read: {0}")]
+    UnreadableResponse(String),
+
     #[error(
         "Jira may have applied the change, but the outcome is unknown; refresh before retrying: {0}"
     )]
@@ -140,6 +147,9 @@ impl JiraError {
                 "Jira sent more data than this app will read (over {} MiB), so it was not loaded. Repeating the request will not help; try a narrower query.",
                 limit_bytes / (1024 * 1024)
             ),
+            Self::UnreadableResponse(msg) => format!(
+                "Jira's answer could not be read ({msg}). Something answered, but not as Jira does, so repeating the request will not help. Check the site address; a proxy or a sign-in page on this network may be answering in Jira's place."
+            ),
             Self::AmbiguousMutation(msg) => format!(
                 "Jira may have applied the change, but the outcome is unknown ({msg}). Refresh the ticket to check whether it was applied before retrying."
             ),
@@ -201,6 +211,7 @@ mod tests {
             },
             JiraError::Tls("x".into()),
             JiraError::ResponseTooLarge { limit_bytes: 1024 },
+            JiraError::UnreadableResponse("x".into()),
             JiraError::Conflict {
                 message: "x".into(),
                 fields: Vec::new(),
@@ -210,6 +221,16 @@ mod tests {
         ] {
             assert!(!err.is_retryable_read(), "{err:?} must not be retried");
         }
+    }
+
+    /// Start-up shows this when the saved site answered with something other than Jira (#145).
+    #[test]
+    fn an_unreadable_answer_says_something_other_than_jira_answered() {
+        let message =
+            JiraError::UnreadableResponse("it is not valid JSON".into()).actionable_message();
+        assert!(message.contains("not as Jira does"), "{message}");
+        assert!(message.contains("Check the site address"), "{message}");
+        assert!(message.contains("it is not valid JSON"), "{message}");
     }
 
     #[test]

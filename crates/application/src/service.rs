@@ -146,7 +146,9 @@ enum StartupDecision {
 /// The startup rule (#23): Jira rejecting the sign-in is always shown, never hidden behind the
 /// cache. When Jira could not answer (unreachable, timed out, rate limited or a server error),
 /// the saved site opens offline if its cache policy lets the cache stand in for Jira
-/// ([`cached_reads_allowed`]). Anything else leaves the demo workspace.
+/// ([`cached_reads_allowed`]). Anything else leaves the demo workspace, including an answer
+/// that is not Jira's (a TLS failure, a refused request or an unreadable answer): something
+/// did answer, so the cache would hide it.
 fn startup_decision(verified: Result<(), &JiraError>, cache: &CacheConfig) -> StartupDecision {
     match verified {
         Ok(()) => StartupDecision::Live,
@@ -3054,8 +3056,9 @@ mod tests {
             message: "conflict".into(),
         };
         let untrusted = JiraError::Tls("certificate".into());
+        let unreadable = JiraError::UnreadableResponse("it is not valid JSON".into());
 
-        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 15] = [
+        let cases: [(Result<(), &JiraError>, &CacheConfig, StartupDecision); 16] = [
             (Ok(()), &offline_ok, Live),
             (Ok(()), &disabled, Live),
             (Err(&refused), &offline_ok, OfflineOnCachedSite),
@@ -3071,6 +3074,7 @@ mod tests {
             (Err(&not_found), &offline_ok, Demo),
             (Err(&refused_request), &offline_ok, Demo),
             (Err(&untrusted), &offline_ok, Demo),
+            (Err(&unreadable), &offline_ok, Demo),
         ];
         for (verified, config, expected) in cases {
             assert_eq!(
@@ -3179,6 +3183,36 @@ mod tests {
             }
         });
         format!("https://{addr}")
+    }
+
+    /// A sign-in check answered with a page that is not Jira's, as from a captive portal or a
+    /// proxy, is not an outage: something answered, so the cache does not stand in for Jira
+    /// and the workspace stays in the demo, saying why (#145).
+    #[tokio::test]
+    async fn an_unreadable_sign_in_answer_is_reported_not_replaced_by_the_cache() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, creds, _) = connect_live(&server).await;
+        drop(svc);
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<html><body>Sign in to the network</body></html>"),
+            )
+            .mount(&server)
+            .await;
+
+        let restarted = WorkspaceService::bootstrap(storage, creds)
+            .await
+            .expect("restart");
+        let outcome = restarted.restore_saved_site().await;
+        let StartupOutcome::Unavailable { error, .. } = &outcome else {
+            panic!("an unreadable answer should be reported, not open the cache: {outcome:?}");
+        };
+        assert!(!error.is_retryable_read(), "{error:?}");
+        assert!(restarted.connection_snapshot().await.is_demo);
     }
 
     #[tokio::test]

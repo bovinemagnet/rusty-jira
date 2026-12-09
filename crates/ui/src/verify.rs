@@ -76,6 +76,14 @@ pub(crate) fn error_message(error: &JiraError) -> String {
         JiraError::NotFound(_) => {
             "Jira was not found at that address (404). Check the site address.".into()
         }
+        JiraError::ClientError { status, .. } => format!(
+            "Jira refused the request (HTTP {status}). Repeating it will not help; check the \
+             site address."
+        ),
+        JiraError::UnreadableResponse(_) => "Something answered at that address, but not as \
+             Jira does. Check the site address; a proxy or a network sign-in page may be \
+             answering in Jira's place."
+            .into(),
         JiraError::Tls(_) => "Could not set up a secure connection to Jira: the site's \
              certificate was not accepted or the TLS handshake failed. Check the site address; \
              a proxy, firewall or network sign-in page may be intercepting HTTPS."
@@ -336,6 +344,17 @@ mod tests {
             (
                 JiraError::Tls("secret-token-123".into()),
                 "secure connection",
+            ),
+            (
+                JiraError::ClientError {
+                    status: 405,
+                    message: "secret-token-123".into(),
+                },
+                "Jira refused the request (HTTP 405)",
+            ),
+            (
+                JiraError::UnreadableResponse("secret-token-123".into()),
+                "not as Jira does",
             ),
         ];
         for (error, expected) in cases {
