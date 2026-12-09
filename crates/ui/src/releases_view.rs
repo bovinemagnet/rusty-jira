@@ -1011,169 +1011,17 @@ pub fn render_releases_panes<V: 'static>(
     }
 
     // Build Version List rows
-    let mut rows_col = div()
-        .id("releases-list-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col();
-
-    for ver in &listed_versions {
-        let stats = compute_version_stats(ver, &state.project_issues, today);
-        let total = stats.total();
-        let is_sel = selected.is_some_and(|s| s.id == ver.id);
-        let sc = version_state_colors(stats.state, dark);
-        let timing = ver.timing_label(today);
-        let timing_color = match stats.state {
-            VersionState::Overdue => pal.warning_text,
-            VersionState::Released => pal.success_text,
-            _ => pal.text_muted,
-        };
-        let date_str = ver
-            .release_date
-            .map(|d| d.format("%-d %b %Y").to_string())
-            .unwrap_or_else(|| "—".to_owned());
-
-        let done_w = if total > 0 {
-            (stats.done.len() as f32 / total as f32) * 140.0
-        } else {
-            0.0
-        };
-        let prog_w = if total > 0 {
-            (stats.in_progress.len() as f32 / total as f32) * 140.0
-        } else {
-            0.0
-        };
-
-        let vid = ver.id.clone();
-        let select_cb = on_select_version.clone();
-        let menu_vid = ver.id.clone();
-        let menu_cb = on_timeline.clone();
-
-        rows_col = rows_col.child(
-            div()
-                .id(SharedString::from(format!("ver-row-{}", ver.id)))
-                .debug_selector({
-                    let id = ver.id.clone();
-                    move || format!("ver-row-{id}")
-                })
-                .w_full()
-                .px_4()
-                .py_3()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .bg(if is_sel { pal.bg_selected } else { pal.bg_list })
-                .border_b_1()
-                .border_color(pal.border_row)
-                .when(is_sel, |el| el.border_l_2().border_color(pal.accent))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    select_cb(vid.clone(), this, window, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        let command = TimelineCommand::OpenReleaseMenu {
-                            version_id: menu_vid.clone(),
-                            position: event.position,
-                        };
-                        menu_cb(command, this, window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_sel { pal.accent } else { pal.text_primary })
-                                .child(ver.name.clone()),
-                        )
-                        .when_some(ver.description.clone(), |el, desc| {
-                            el.child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_muted)
-                                    .truncate()
-                                    .child(desc),
-                            )
-                        }),
-                )
-                .child(
-                    div().w(px(94.0)).child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .h(px(22.0))
-                            .px(px(8.0))
-                            .rounded(px(11.0))
-                            .bg(sc.bg)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(sc.text)
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
-                            .child(stats.state.label()),
-                    ),
-                )
-                .child(
-                    div()
-                        .w(px(144.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(pal.border)
-                                .overflow_hidden()
-                                .flex()
-                                .flex_row()
-                                .child(div().h_full().w(px(done_w)).bg(pal.success))
-                                .child(div().h_full().w(px(prog_w)).bg(pal.info)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(pal.text_muted)
-                                .child(format!("{} of {total} done", stats.done.len())),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(92.0))
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(pal.text_primary)
-                                .child(date_str),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(timing_color)
-                                .child(timing),
-                        ),
-                ),
-        );
-    }
+    let rows_col = render_release_rows(
+        state,
+        &listed_versions,
+        selected,
+        today,
+        pal,
+        dark,
+        cx,
+        on_select_version.clone(),
+        on_timeline.clone(),
+    );
 
     let toggle_active_cb = on_toggle_archived.clone();
     let toggle_arch_cb = on_toggle_archived;
@@ -1377,7 +1225,58 @@ pub fn render_releases_panes<V: 'static>(
         .into_any_element();
 
     // Right Release Detail pane
-    let detail_pane = match selected {
+    let detail_pane = render_release_detail(
+        state,
+        selected,
+        site_base_url,
+        today,
+        now_offset,
+        pal,
+        dark,
+        cx,
+        on_toggle_done,
+        on_open_issue,
+        on_copy_md,
+        on_open_url,
+    );
+
+    // Focus timeline hides the detail pane, and the middle pane takes its width.
+    let detail_pane = if state.focus_timeline {
+        div().into_any_element()
+    } else {
+        div()
+            .debug_selector(|| "releases-detail-pane".to_owned())
+            .w_full()
+            .h_full()
+            .flex()
+            .child(detail_pane)
+            .into_any_element()
+    };
+
+    (middle_pane, detail_pane)
+}
+
+/// The Release Detail pane for the selected release, or a prompt when none is selected. Built
+/// apart from [`render_releases_panes`] so its debug-build frame stays small (#151).
+#[allow(clippy::too_many_arguments)]
+fn render_release_detail<V: 'static>(
+    state: &ReleasesState,
+    selected: Option<&ProjectVersion>,
+    site_base_url: &str,
+    today: NaiveDate,
+    now_offset: FixedOffset,
+    pal: &Palette,
+    dark: bool,
+    cx: &mut Context<V>,
+    on_toggle_done: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_open_issue: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_copy_md: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_open_url: impl Fn(Result<String, JiraError>, &mut V, &mut Window, &mut Context<V>)
+    + Clone
+    + 'static,
+) -> AnyElement {
+    let mono = mono_font(cx);
+    match selected {
         None => div()
             .w_full()
             .h_full()
@@ -1832,22 +1731,188 @@ pub fn render_releases_panes<V: 'static>(
                 )
                 .into_any_element()
         }
-    };
+    }
+}
 
-    // Focus timeline hides the detail pane, and the middle pane takes its width.
-    let detail_pane = if state.focus_timeline {
-        div().into_any_element()
-    } else {
-        div()
-            .debug_selector(|| "releases-detail-pane".to_owned())
-            .w_full()
-            .h_full()
-            .flex()
-            .child(detail_pane)
-            .into_any_element()
-    };
+/// The release list's rows, one per listed release. Built apart from
+/// [`render_releases_panes`] so its debug-build frame stays small (#151).
+#[allow(clippy::too_many_arguments)]
+fn render_release_rows<V: 'static>(
+    state: &ReleasesState,
+    listed_versions: &[&ProjectVersion],
+    selected: Option<&ProjectVersion>,
+    today: NaiveDate,
+    pal: &Palette,
+    dark: bool,
+    cx: &mut Context<V>,
+    on_select_version: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_timeline: impl Fn(TimelineCommand, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let mono = mono_font(cx);
+    let mut rows_col = div()
+        .id("releases-list-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
 
-    (middle_pane, detail_pane)
+    for ver in listed_versions {
+        let stats = compute_version_stats(ver, &state.project_issues, today);
+        let total = stats.total();
+        let is_sel = selected.is_some_and(|s| s.id == ver.id);
+        let sc = version_state_colors(stats.state, dark);
+        let timing = ver.timing_label(today);
+        let timing_color = match stats.state {
+            VersionState::Overdue => pal.warning_text,
+            VersionState::Released => pal.success_text,
+            _ => pal.text_muted,
+        };
+        let date_str = ver
+            .release_date
+            .map(|d| d.format("%-d %b %Y").to_string())
+            .unwrap_or_else(|| "—".to_owned());
+
+        let done_w = if total > 0 {
+            (stats.done.len() as f32 / total as f32) * 140.0
+        } else {
+            0.0
+        };
+        let prog_w = if total > 0 {
+            (stats.in_progress.len() as f32 / total as f32) * 140.0
+        } else {
+            0.0
+        };
+
+        let vid = ver.id.clone();
+        let select_cb = on_select_version.clone();
+        let menu_vid = ver.id.clone();
+        let menu_cb = on_timeline.clone();
+
+        rows_col = rows_col.child(
+            div()
+                .id(SharedString::from(format!("ver-row-{}", ver.id)))
+                .debug_selector({
+                    let id = ver.id.clone();
+                    move || format!("ver-row-{id}")
+                })
+                .w_full()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .bg(if is_sel { pal.bg_selected } else { pal.bg_list })
+                .border_b_1()
+                .border_color(pal.border_row)
+                .when(is_sel, |el| el.border_l_2().border_color(pal.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    select_cb(vid.clone(), this, window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        let command = TimelineCommand::OpenReleaseMenu {
+                            version_id: menu_vid.clone(),
+                            position: event.position,
+                        };
+                        menu_cb(command, this, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_sel { pal.accent } else { pal.text_primary })
+                                .child(ver.name.clone()),
+                        )
+                        .when_some(ver.description.clone(), |el, desc| {
+                            el.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                        }),
+                )
+                .child(
+                    div().w(px(94.0)).child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(11.0))
+                            .bg(sc.bg)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sc.text)
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot))
+                            .child(stats.state.label()),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(144.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(pal.border)
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .child(div().h_full().w(px(done_w)).bg(pal.success))
+                                .child(div().h_full().w(px(prog_w)).bg(pal.info)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_muted)
+                                .child(format!("{} of {total} done", stats.done.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(92.0))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text_primary)
+                                .child(date_str),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(timing_color)
+                                .child(timing),
+                        ),
+                ),
+        );
+    }
+    rows_col
 }
 
 fn date_card(label: &str, value: &str, value_color: gpui::Rgba, pal: &Palette) -> AnyElement {

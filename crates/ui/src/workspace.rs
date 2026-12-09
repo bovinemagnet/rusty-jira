@@ -7319,9 +7319,7 @@ impl WorkspaceView {
     // -------------------------------------------------------------------------
 
     /// The 38 px issue tab strip, without its tabs (§1.4 & §2.1). It scrolls sideways, and
-    /// [`Self::keep_active_tab_in_view`] keeps the active tab shown (#21). Built here rather
-    /// than in [`Self::render_inspector_pane`] so its builder temporaries do not stay on that
-    /// already large stack frame while the panel is drawn.
+    /// [`Self::keep_active_tab_in_view`] keeps the active tab shown (#21).
     fn tab_strip(&self, pal: &Palette) -> gpui::Stateful<gpui::Div> {
         div()
             .id("inspector-tab-bar")
@@ -7345,10 +7343,90 @@ impl WorkspaceView {
         tabs_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mono = mono_font(cx);
-        let dark = pal.dark;
+        // Each part is built by its own method so that, in a debug build, its builder
+        // temporaries are on the stack only while that part is built, not for the whole
+        // panel (#151).
         let now = Utc::now();
+        let tab_strip = self.render_issue_tabs(tabs_focused, pal, cx);
+        let active_unavailable = self
+            .open_tabs
+            .iter()
+            .any(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable);
+        let Some(bundle) = self.active_detail.as_ref() else {
+            return self.render_inspector_without_issue(tab_strip, active_unavailable, pal, cx);
+        };
 
+        let issue = &bundle.issue;
+        let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
+        let browse_url = issue.browser_url(&self.site_base_url());
+        let transition_prompt = self.render_transition_prompt(&browse_url, pal, cx);
+        let dropdown_tray = self.render_dropdown_tray(bundle, is_offline, pal, cx);
+        let labels_row = self.render_labels_row(issue, now, is_offline, pal, cx);
+        let links_section = self.render_links_section(issue, pal, cx);
+        let activity_body = self.render_activity_body(bundle, now, is_offline, pal, cx);
+
+        div()
+            .track_focus(&self.inspector_focus_handle)
+            .debug_selector(|| "inspector-pane".to_owned())
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(pal.bg_inspector)
+            .child(tab_strip)
+            .when(active_unavailable, |el| el.child(unavailable_banner(pal)))
+            // Unsaved tab close warning
+            .when_some(self.close_tab_warning.clone(), |el, warn_key| {
+                el.child(self.render_close_tab_warning(warn_key, pal, cx))
+            })
+            .children(self.render_close_tabs_prompt(pal, cx))
+            .child(
+                div()
+                    .id("inspector-body-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .py_5()
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    // Inspector Header: Type icon, {Type} · {Project} /, key, Copy link, Open in Jira ↗
+                    .child(self.render_inspector_header(issue, is_offline, browse_url, pal, cx))
+                    // Conflict banner if concurrent server change detected (ADR-008)
+                    .when_some(self.conflict_state.clone(), |el, conflict| {
+                        el.child(self.render_conflict_banner(conflict, is_offline, pal, cx))
+                    })
+                    .when(is_offline, |el| {
+                        el.child(self.render_offline_writes_note(pal))
+                    })
+                    // Three dropdown field cards: Status, Priority, Assignee (§2.1)
+                    .child(self.render_field_cards(issue, is_offline, pal, cx))
+                    .when_some(dropdown_tray, |el, tray| el.child(tray))
+                    // Required transition fields prompt (FR-06)
+                    .when_some(transition_prompt, |el, prompt| el.child(prompt))
+                    .child(labels_row)
+                    .when(self.editing_labels, |el| {
+                        el.child(self.render_labels_editor(is_offline, pal, cx))
+                    })
+                    // DESCRIPTION (lossless ADF)
+                    .child(self.render_description(issue, is_offline, pal, cx))
+                    // LINKED ISSUES
+                    .child(links_section)
+                    // Comments {n} / History tab pair beside freshness label (§2.1)
+                    .child(self.render_activity_section(bundle, now, activity_body, pal, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The issue tab strip with a tab per open issue and the `+` button (§1.4 & §2.1).
+    fn render_issue_tabs(
+        &self,
+        tabs_focused: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mono = mono_font(cx);
         let mut tab_strip = self.tab_strip(pal);
 
         for tab in &self.open_tabs {
@@ -7490,60 +7568,25 @@ impl WorkspaceView {
                     this.on_open_quick_lookup(&OpenQuickLookup, window, cx);
                 })),
         );
+        tab_strip
+    }
 
-        let active_unavailable = self
-            .open_tabs
-            .iter()
-            .any(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable);
+    /// The inspector with no issue loaded: the tab strip over either the kept text of an
+    /// unavailable issue or a prompt to choose one.
+    fn render_inspector_without_issue(
+        &self,
+        tab_strip: gpui::Stateful<gpui::Div>,
+        active_unavailable: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let kept_draft = self
             .open_tabs
             .iter()
             .find(|t| Some(&t.key) == self.active_tab_key.as_ref() && t.unavailable)
             .and_then(|t| t.draft.as_ref())
             .map(draft_text);
-        let Some(bundle) = self.active_detail.as_ref() else {
-            if active_unavailable {
-                return div()
-                    .debug_selector(|| "inspector-pane".to_owned())
-                    .w_full()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(pal.bg_inspector)
-                    .child(tab_strip)
-                    .child(unavailable_banner(pal))
-                    .child(
-                        div()
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .debug_selector(|| "unavailable-draft".to_owned())
-                                    .p_3()
-                                    .rounded(px(8.0))
-                                    .bg(pal.bg_raised)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .text_size(px(12.5))
-                                    .text_color(pal.text_primary)
-                                    .whitespace_normal()
-                                    .child(kept_draft.unwrap_or_else(|| {
-                                        "No unsaved text is kept for this tab.".to_owned()
-                                    })),
-                            )
-                            .child(
-                                Button::new("copy-unavailable-draft")
-                                    .label("Copy text")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_unavailable_draft(cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element();
-            }
+        if active_unavailable {
             return div()
                 .debug_selector(|| "inspector-pane".to_owned())
                 .w_full()
@@ -7552,57 +7595,74 @@ impl WorkspaceView {
                 .flex_col()
                 .bg(pal.bg_inspector)
                 .child(tab_strip)
+                .child(unavailable_banner(pal))
                 .child(
                     div()
-                        .flex_1()
+                        .p_4()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .text_color(pal.text_muted)
-                        .child(format!(
-                            "Select a ticket or press {} to jump by key.",
-                            shortcut_label("secondary-k")
-                        )),
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .debug_selector(|| "unavailable-draft".to_owned())
+                                .p_3()
+                                .rounded(px(8.0))
+                                .bg(pal.bg_raised)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(12.5))
+                                .text_color(pal.text_primary)
+                                .whitespace_normal()
+                                .child(kept_draft.unwrap_or_else(|| {
+                                    "No unsaved text is kept for this tab.".to_owned()
+                                })),
+                        )
+                        .child(
+                            Button::new("copy-unavailable-draft")
+                                .label("Copy text")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_unavailable_draft(cx);
+                                })),
+                        ),
                 )
                 .into_any_element();
-        };
+        }
+        div()
+            .debug_selector(|| "inspector-pane".to_owned())
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(pal.bg_inspector)
+            .child(tab_strip)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(pal.text_muted)
+                    .child(format!(
+                        "Select a ticket or press {} to jump by key.",
+                        shortcut_label("secondary-k")
+                    )),
+            )
+            .into_any_element()
+    }
 
+    /// The open dropdown's tray below the three field cards, if one is open.
+    fn render_dropdown_tray(
+        &self,
+        bundle: &IssueDetailBundle,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dark = pal.dark;
         let issue = &bundle.issue;
-        let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
-        let sc = status_pill_colors(issue.status.category, dark);
-        let prio_name = issue
-            .priority
-            .as_ref()
-            .map(|p| p.name.as_str())
-            .unwrap_or("Medium");
-        let assignee_name = issue
-            .assignee
-            .as_ref()
-            .map(|a| a.display_name.as_str())
-            .unwrap_or("Unassigned");
-        let assignee_initials = issue
-            .assignee
-            .as_ref()
-            .map(|a| user_initials(&a.display_name))
-            .unwrap_or_else(|| "–".to_owned());
-        let assignee_bg = issue
-            .assignee
-            .as_ref()
-            .map(|a| user_avatar_bg(&a.display_name, pal.dark))
-            .unwrap_or(pal.border);
-        let reporter_name = issue
-            .reporter
-            .as_ref()
-            .map(|r| r.display_name.as_str())
-            .unwrap_or("Unknown");
-        let proj_name = self.project_display_name(&issue.project_key);
-        let browse_url = issue.browser_url(&self.site_base_url());
-        let transition_prompt = self.render_transition_prompt(&browse_url, pal, cx);
-        let freshness = format_freshness(bundle.source, issue.fetched_at, now);
-
-        // Active dropdown tray below the 3 field cards
-        let dropdown_tray: Option<AnyElement> = match self.open_dropdown {
+        match self.open_dropdown {
             ActiveDropdown::None => None,
             ActiveDropdown::Status => {
                 let mut row = div()
@@ -7852,9 +7912,23 @@ impl WorkspaceView {
                 );
                 Some(row.into_any_element())
             }
-        };
+        }
+    }
 
-        // Labels row ending with Reporter · Updated (§2.1)
+    /// The labels row, ending with the reporter and when the issue was updated (§2.1).
+    fn render_labels_row(
+        &self,
+        issue: &Issue,
+        now: DateTime<Utc>,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let reporter_name = issue
+            .reporter
+            .as_ref()
+            .map(|r| r.display_name.as_str())
+            .unwrap_or("Unknown");
         let mut labels_row = div()
             .flex()
             .flex_row()
@@ -7903,8 +7977,17 @@ impl WorkspaceView {
                 "Reporter {reporter_name} · {}",
                 format_updated_ago(issue.updated_at, now)
             ));
+        labels_row
+    }
 
-        // LINKED ISSUES (§2.1)
+    /// The linked issues section (§2.1).
+    fn render_links_section(
+        &self,
+        issue: &Issue,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mono = mono_font(cx);
         let mut links_section = div()
             .flex()
             .flex_col()
@@ -7971,9 +8054,21 @@ impl WorkspaceView {
                 );
             }
         }
+        links_section
+    }
 
-        // Comments / History section + Freshness label (§2.1)
-        let activity_body: AnyElement = match self.activity_tab {
+    /// The body of the Comments or History tab (§2.1).
+    fn render_activity_body(
+        &self,
+        bundle: &IssueDetailBundle,
+        now: DateTime<Utc>,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = mono_font(cx);
+        let issue = &bundle.issue;
+        match self.activity_tab {
             ActivityTab::Comments => {
                 let sending = self.writes_in_flight.contains(&issue.key);
                 let mut col = div().flex().flex_col().gap_3();
@@ -8176,714 +8271,696 @@ impl WorkspaceView {
                 }
                 col.into_any_element()
             }
-        };
+        }
+    }
 
+    /// The warning shown when a tab with unsaved changes is being closed.
+    fn render_close_tab_warning(
+        &self,
+        warn_key: IssueKey,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .px_4()
+            .py_2()
+            .bg(pal.warning_bg)
+            .border_b_1()
+            .border_color(pal.warning_border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.warning_text)
+                    .child(format!("Tab {warn_key} has unsaved edits. Close anyway?")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        Button::new("discard-close")
+                            .danger()
+                            .small()
+                            .label("Discard")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_tab(warn_key.clone(), true, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("keep-tab")
+                            .ghost()
+                            .small()
+                            .label("Keep")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_tab_warning = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// The inspector header: type icon, type and project, key, Copy link and Open in Jira.
+    fn render_inspector_header(
+        &self,
+        issue: &Issue,
+        is_offline: bool,
+        browse_url: Result<String, JiraError>,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono = mono_font(cx);
+        let proj_name = self.project_display_name(&issue.project_key);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(issue_type_icon(
+                                &issue.issue_type.name,
+                                issue.issue_type.subtask,
+                                16.0,
+                                pal.dark,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{} · {} /", issue.issue_type.name, proj_name)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_primary)
+                                    .child(issue.key.as_str().to_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("insp-copy-link")
+                                    .debug_selector(|| "insp-copy-link".to_owned())
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(pal.border_control)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_secondary)
+                                    .child("Copy link")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_active_issue_link(cx);
+                                    })),
+                            )
+                            .child(self.render_favourite_button(&issue.key, pal, cx))
+                            .child(
+                                div()
+                                    .id("insp-open-jira")
+                                    .debug_selector(|| "insp-open-jira".to_owned())
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(pal.border_control)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_secondary)
+                                    .child("Open in Jira ↗")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_link(browse_url.clone(), cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Summary 21 px heading (click to edit inline)
+            .child(if self.editing_summary {
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.summary_input)))
+                    .child(
+                        div()
+                            .id("save-summary-inline")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(pal.accent)
+                            .text_color(pal.accent_on)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .child("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.writes_offline() {
+                                    this.save_active_edits(false, window, cx);
+                                }
+                            }))
+                            .when(is_offline, |el| {
+                                offline_disabled(el, "save-summary-inline-offline")
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("summary-heading")
+                    .debug_selector(|| "summary-heading".to_owned())
+                    .cursor_pointer()
+                    .text_size(px(21.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_strong)
+                    .child(issue.summary.clone())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.writes_offline() {
+                            this.start_summary_edit(window, cx);
+                        }
+                    }))
+                    .when(is_offline, |el| {
+                        offline_disabled(el, "summary-heading-offline")
+                    })
+                    .into_any_element()
+            })
+    }
+
+    /// The banner for a concurrent change on the server (ADR-008).
+    fn render_conflict_banner(
+        &self,
+        conflict: ConflictState,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let key_reload = conflict.baseline.key.clone();
+        div()
+            .debug_selector(|| "conflict-banner".to_owned())
+            .p_3()
+            .rounded(px(8.0))
+            .bg(pal.warning_bg)
+            .border_1()
+            .border_color(pal.warning_border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.warning_text)
+                    .child(format!(
+                        "Conflict on {:?}: {}",
+                        conflict.fields, conflict.message
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        Button::new("conflict-reload")
+                            .outline()
+                            .small()
+                            .label("Reload Server State")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reload_server_state(key_reload.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("conflict-overwrite")
+                            .danger()
+                            .small()
+                            .label("Overwrite Server")
+                            .disabled(is_offline)
+                            .when(is_offline, |b| b.tooltip(OFFLINE_WRITES_REASON))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_issue_patch(
+                                    conflict.baseline.clone(),
+                                    conflict.patch.clone(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+    }
+
+    /// The note that edits are off while offline.
+    fn render_offline_writes_note(&self, pal: &Palette) -> impl IntoElement {
+        div()
+            .id("offline-writes-note")
+            .debug_selector(|| "offline-writes-note".to_owned())
+            .role(gpui::Role::Note)
+            .aria_label("Offline")
+            .aria_description(OFFLINE_WRITES_REASON)
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(pal.warning_bg)
+            .border_1()
+            .border_color(pal.warning_border)
+            .text_size(px(12.0))
+            .text_color(pal.warning_text)
+            .child(OFFLINE_WRITES_REASON)
+    }
+
+    /// The three dropdown field cards: Status, Priority and Assignee (§2.1).
+    fn render_field_cards(
+        &self,
+        issue: &Issue,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dark = pal.dark;
+        let sc = status_pill_colors(issue.status.category, dark);
+        let prio_name = issue
+            .priority
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .unwrap_or("Medium");
+        let assignee_name = issue
+            .assignee
+            .as_ref()
+            .map(|a| a.display_name.as_str())
+            .unwrap_or("Unassigned");
+        let assignee_initials = issue
+            .assignee
+            .as_ref()
+            .map(|a| user_initials(&a.display_name))
+            .unwrap_or_else(|| "–".to_owned());
+        let assignee_bg = issue
+            .assignee
+            .as_ref()
+            .map(|a| user_avatar_bg(&a.display_name, pal.dark))
+            .unwrap_or(pal.border);
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("card-status")
+                    .flex_1()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_raised)
+                    .border_1()
+                    .border_color(if self.open_dropdown == ActiveDropdown::Status {
+                        pal.accent
+                    } else {
+                        pal.border
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_offline {
+                            this.open_dropdown = if this.open_dropdown == ActiveDropdown::Status {
+                                ActiveDropdown::None
+                            } else {
+                                ActiveDropdown::Status
+                            };
+                            cx.notify();
+                        }
+                    }))
+                    .when(is_offline, |el| offline_disabled(el, "card-status-offline"))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_caption)
+                            .child("Status"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(sc.text)
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(sc.dot))
+                            .child(format!("{} ▾", issue.status.name)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("card-priority")
+                    .debug_selector(|| "card-priority".to_owned())
+                    .flex_1()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_raised)
+                    .border_1()
+                    .border_color(if self.open_dropdown == ActiveDropdown::Priority {
+                        pal.accent
+                    } else {
+                        pal.border
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if is_offline {
+                            return;
+                        }
+                        if this.open_dropdown == ActiveDropdown::Priority {
+                            this.open_dropdown = ActiveDropdown::None;
+                            cx.notify();
+                        } else {
+                            this.open_priority_picker(window, cx);
+                        }
+                    }))
+                    .when(is_offline, |el| {
+                        offline_disabled(el, "card-priority-offline")
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_caption)
+                            .child("Priority"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_primary)
+                            .child(priority_icon(prio_name, 14.0, pal.dark))
+                            .child(format!("{prio_name} ▾")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("card-assignee")
+                    .flex_1()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.bg_raised)
+                    .border_1()
+                    .border_color(if self.open_dropdown == ActiveDropdown::Assignee {
+                        pal.accent
+                    } else {
+                        pal.border
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if is_offline {
+                            return;
+                        }
+                        if this.open_dropdown == ActiveDropdown::Assignee {
+                            this.open_dropdown = ActiveDropdown::None;
+                            this.cancel_assignee_search();
+                            cx.notify();
+                        } else {
+                            this.open_assignee_picker(window, cx);
+                        }
+                    }))
+                    .when(is_offline, |el| {
+                        offline_disabled(el, "card-assignee-offline")
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_caption)
+                            .child("Assignee"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_primary)
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(9.0))
+                                    .bg(assignee_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.0))
+                                    .child(assignee_initials),
+                            )
+                            .child(div().truncate().child(format!("{assignee_name} ▾"))),
+                    ),
+            )
+    }
+
+    /// The labels editor, shown while labels are being edited.
+    fn render_labels_editor(
+        &self,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(div().flex_1().child(Input::new(&self.labels_input).small()))
+            .child(
+                div()
+                    .id("save-labels-btn")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(pal.accent)
+                    .text_color(pal.accent_on)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .child("Save")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.writes_offline() {
+                            this.save_active_edits(false, window, cx);
+                        }
+                    }))
+                    .when(is_offline, |el| {
+                        offline_disabled(el, "save-labels-btn-offline")
+                    }),
+            )
+    }
+
+    /// The description, from the lossless ADF.
+    fn render_description(
+        &self,
+        issue: &Issue,
+        is_offline: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono = mono_font(cx);
         let is_plain_editable = issue
             .description_adf
             .as_ref()
             .and_then(|v| AdfDocument::from_value(v.clone()).ok())
             .is_none_or(|d| d.is_plain_editable());
-
         div()
-            .track_focus(&self.inspector_focus_handle)
-            .debug_selector(|| "inspector-pane".to_owned())
-            .w_full()
-            .h_full()
             .flex()
             .flex_col()
-            .bg(pal.bg_inspector)
-            .child(tab_strip)
-            .when(active_unavailable, |el| el.child(unavailable_banner(pal)))
-            // Unsaved tab close warning
-            .when_some(self.close_tab_warning.clone(), |el, warn_key| {
-                el.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .bg(pal.warning_bg)
-                        .border_b_1()
-                        .border_color(pal.warning_border)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(pal.warning_text)
-                                .child(format!("Tab {warn_key} has unsaved edits. Close anyway?")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(
-                                    Button::new("discard-close")
-                                        .danger()
-                                        .small()
-                                        .label("Discard")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.close_tab(warn_key.clone(), true, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("keep-tab")
-                                        .ghost()
-                                        .small()
-                                        .label("Keep")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_tab_warning = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .children(self.render_close_tabs_prompt(pal, cx))
+            .gap_2()
             .child(
                 div()
-                    .id("inspector-body-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .py_5()
                     .flex()
-                    .flex_col()
-                    .gap(px(18.0))
-                    // Inspector Header: Type icon, {Type} · {Project} /, key, Copy link, Open in Jira ↗
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(caption_label("DESCRIPTION", pal))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(issue_type_icon(
-                                                &issue.issue_type.name,
-                                                issue.issue_type.subtask,
-                                                16.0,
-                                                pal.dark,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(pal.text_muted)
-                                                    .child(format!(
-                                                        "{} · {} /",
-                                                        issue.issue_type.name, proj_name
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(mono.clone())
-                                                    .text_size(px(12.0))
-                                                    .text_color(pal.text_primary)
-                                                    .child(issue.key.as_str().to_owned()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .id("insp-copy-link")
-                                                    .debug_selector(|| "insp-copy-link".to_owned())
-                                                    .h(px(28.0))
-                                                    .px(px(10.0))
-                                                    .rounded(px(6.0))
-                                                    .border_1()
-                                                    .border_color(pal.border_control)
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(12.0))
-                                                    .text_color(pal.text_secondary)
-                                                    .child("Copy link")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.copy_active_issue_link(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                self.render_favourite_button(&issue.key, pal, cx),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("insp-open-jira")
-                                                    .debug_selector(|| "insp-open-jira".to_owned())
-                                                    .h(px(28.0))
-                                                    .px(px(10.0))
-                                                    .rounded(px(6.0))
-                                                    .border_1()
-                                                    .border_color(pal.border_control)
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(12.0))
-                                                    .text_color(pal.text_secondary)
-                                                    .child("Open in Jira ↗")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.open_link(browse_url.clone(), cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            // Summary 21 px heading (click to edit inline)
-                            .child(if self.editing_summary {
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .child(div().flex_1().child(Input::new(&self.summary_input)))
-                                    .child(
-                                        div()
-                                            .id("save-summary-inline")
-                                            .h(px(32.0))
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
-                                            .bg(pal.accent)
-                                            .text_color(pal.accent_on)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(12.0))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .child("Save")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if !this.writes_offline() {
-                                                    this.save_active_edits(false, window, cx);
-                                                }
-                                            }))
-                                            .when(is_offline, |el| {
-                                                offline_disabled(el, "save-summary-inline-offline")
-                                            }),
-                                    )
-                                    .into_any_element()
+                            .id("toggle-desc-edit")
+                            .debug_selector(|| "toggle-desc-edit".to_owned())
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .child(if self.editing_description {
+                                "Preview ADF"
+                            } else if is_plain_editable {
+                                "Edit"
                             } else {
-                                div()
-                                    .id("summary-heading")
-                                    .debug_selector(|| "summary-heading".to_owned())
-                                    .cursor_pointer()
-                                    .text_size(px(21.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text_strong)
-                                    .child(issue.summary.clone())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if !this.writes_offline() {
-                                            this.start_summary_edit(window, cx);
-                                        }
-                                    }))
-                                    .when(is_offline, |el| {
-                                        offline_disabled(el, "summary-heading-offline")
-                                    })
-                                    .into_any_element()
+                                "Append note"
+                            })
+                            // A note starts empty (see `description_editor_text`),
+                            // so previewing and returning keeps what was typed.
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.writes_offline() && !this.editing_description {
+                                    return;
+                                }
+                                this.toggle_description_editor(window, cx);
+                            }))
+                            .when(is_offline && !self.editing_description, |el| {
+                                offline_disabled(el, "toggle-desc-edit-offline")
+                            }),
+                    ),
+            )
+            .child(if self.editing_description {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Textarea::new(&self.description_input))
+                    .child(
+                        div()
+                            .id("save-desc-btn")
+                            .w(px(120.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(pal.accent)
+                            .text_color(pal.accent_on)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(format!("Save ({})", shortcut_label("secondary-s")))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.writes_offline() {
+                                    this.save_active_edits(false, window, cx);
+                                }
+                            }))
+                            .when(is_offline, |el| {
+                                offline_disabled(el, "save-desc-btn-offline")
                             }),
                     )
-                    // Conflict banner if concurrent server change detected (ADR-008)
-                    .when_some(self.conflict_state.clone(), |el, conflict| {
-                        let key_reload = conflict.baseline.key.clone();
-                        el.child(
-                            div()
-                                .debug_selector(|| "conflict-banner".to_owned())
-                                .p_3()
-                                .rounded(px(8.0))
-                                .bg(pal.warning_bg)
-                                .border_1()
-                                .border_color(pal.warning_border)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(pal.warning_text)
-                                        .child(format!(
-                                            "Conflict on {:?}: {}",
-                                            conflict.fields, conflict.message
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("conflict-reload")
-                                                .outline()
-                                                .small()
-                                                .label("Reload Server State")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.reload_server_state(
-                                                            key_reload.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("conflict-overwrite")
-                                                .danger()
-                                                .small()
-                                                .label("Overwrite Server")
-                                                .disabled(is_offline)
-                                                .when(is_offline, |b| {
-                                                    b.tooltip(OFFLINE_WRITES_REASON)
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.submit_issue_patch(
-                                                            conflict.baseline.clone(),
-                                                            conflict.patch.clone(),
-                                                            true,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(is_offline, |el| {
-                        el.child(
-                            div()
-                                .id("offline-writes-note")
-                                .debug_selector(|| "offline-writes-note".to_owned())
-                                .role(gpui::Role::Note)
-                                .aria_label("Offline")
-                                .aria_description(OFFLINE_WRITES_REASON)
-                                .px_3()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .bg(pal.warning_bg)
-                                .border_1()
-                                .border_color(pal.warning_border)
-                                .text_size(px(12.0))
-                                .text_color(pal.warning_text)
-                                .child(OFFLINE_WRITES_REASON),
-                        )
-                    })
-                    // Three dropdown field cards: Status, Priority, Assignee (§2.1)
+                    .into_any_element()
+            } else {
+                render_adf_value(issue.description_adf.as_ref(), pal, &mono)
+            })
+    }
+
+    /// The Comments and History tab pair beside the freshness label, over the tab's body (§2.1).
+    fn render_activity_section(
+        &self,
+        bundle: &IssueDetailBundle,
+        now: DateTime<Utc>,
+        activity_body: AnyElement,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let freshness = format_freshness(bundle.source, bundle.issue.fetched_at, now);
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_2()
+            .border_t_1()
+            .border_color(pal.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(8.0))
+                            .gap_1()
                             .child(
                                 div()
-                                    .id("card-status")
-                                    .flex_1()
+                                    .id("act-tab-comments")
                                     .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.bg_raised)
-                                    .border_1()
-                                    .border_color(if self.open_dropdown == ActiveDropdown::Status {
-                                        pal.accent
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(if self.activity_tab == ActivityTab::Comments {
+                                        pal.bg_selected
                                     } else {
-                                        pal.border
+                                        pal.bg_inspector
                                     })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_offline {
-                                            this.open_dropdown =
-                                                if this.open_dropdown == ActiveDropdown::Status {
-                                                    ActiveDropdown::None
-                                                } else {
-                                                    ActiveDropdown::Status
-                                                };
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .when(is_offline, |el| {
-                                        offline_disabled(el, "card-status-offline")
+                                    .text_color(if self.activity_tab == ActivityTab::Comments {
+                                        pal.text_strong
+                                    } else {
+                                        pal.text_muted
                                     })
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(pal.text_caption)
-                                            .child("Status"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(sc.text)
-                                            .child(
-                                                div()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(sc.dot),
-                                            )
-                                            .child(format!("{} ▾", issue.status.name)),
-                                    ),
+                                    .child(format!("Comments {}", bundle.comments.len()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.activity_tab = ActivityTab::Comments;
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 div()
-                                    .id("card-priority")
-                                    .debug_selector(|| "card-priority".to_owned())
-                                    .flex_1()
+                                    .id("act-tab-history")
                                     .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.bg_raised)
-                                    .border_1()
-                                    .border_color(
-                                        if self.open_dropdown == ActiveDropdown::Priority {
-                                            pal.accent
-                                        } else {
-                                            pal.border
-                                        },
-                                    )
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if is_offline {
-                                            return;
-                                        }
-                                        if this.open_dropdown == ActiveDropdown::Priority {
-                                            this.open_dropdown = ActiveDropdown::None;
-                                            cx.notify();
-                                        } else {
-                                            this.open_priority_picker(window, cx);
-                                        }
-                                    }))
-                                    .when(is_offline, |el| {
-                                        offline_disabled(el, "card-priority-offline")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(if self.activity_tab == ActivityTab::History {
+                                        pal.bg_selected
+                                    } else {
+                                        pal.bg_inspector
                                     })
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(pal.text_caption)
-                                            .child("Priority"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.text_primary)
-                                            .child(priority_icon(prio_name, 14.0, pal.dark))
-                                            .child(format!("{prio_name} ▾")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("card-assignee")
-                                    .flex_1()
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.bg_raised)
-                                    .border_1()
-                                    .border_color(
-                                        if self.open_dropdown == ActiveDropdown::Assignee {
-                                            pal.accent
-                                        } else {
-                                            pal.border
-                                        },
-                                    )
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if is_offline {
-                                            return;
-                                        }
-                                        if this.open_dropdown == ActiveDropdown::Assignee {
-                                            this.open_dropdown = ActiveDropdown::None;
-                                            this.cancel_assignee_search();
-                                            cx.notify();
-                                        } else {
-                                            this.open_assignee_picker(window, cx);
-                                        }
-                                    }))
-                                    .when(is_offline, |el| {
-                                        offline_disabled(el, "card-assignee-offline")
+                                    .text_color(if self.activity_tab == ActivityTab::History {
+                                        pal.text_strong
+                                    } else {
+                                        pal.text_muted
                                     })
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(pal.text_caption)
-                                            .child("Assignee"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.text_primary)
-                                            .child(
-                                                div()
-                                                    .w(px(18.0))
-                                                    .h(px(18.0))
-                                                    .rounded(px(9.0))
-                                                    .bg(assignee_bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(9.0))
-                                                    .child(assignee_initials),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .child(format!("{assignee_name} ▾")),
-                                            ),
-                                    ),
+                                    .child("History")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.activity_tab = ActivityTab::History;
+                                        cx.notify();
+                                    })),
                             ),
                     )
-                    .when_some(dropdown_tray, |el, tray| el.child(tray))
-                    // Required transition fields prompt (FR-06)
-                    .when_some(transition_prompt, |el, prompt| el.child(prompt))
-                    .child(labels_row)
-                    .when(self.editing_labels, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(div().flex_1().child(Input::new(&self.labels_input).small()))
-                                .child(
-                                    div()
-                                        .id("save-labels-btn")
-                                        .h(px(28.0))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(pal.accent)
-                                        .text_color(pal.accent_on)
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .child("Save")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if !this.writes_offline() {
-                                                this.save_active_edits(false, window, cx);
-                                            }
-                                        }))
-                                        .when(is_offline, |el| {
-                                            offline_disabled(el, "save-labels-btn-offline")
-                                        }),
-                                ),
-                        )
-                    })
-                    // DESCRIPTION (lossless ADF)
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(caption_label("DESCRIPTION", pal))
-                                    .child(
-                                        div()
-                                            .id("toggle-desc-edit")
-                                            .debug_selector(|| "toggle-desc-edit".to_owned())
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .text_color(pal.text_muted)
-                                            .child(if self.editing_description {
-                                                "Preview ADF"
-                                            } else if is_plain_editable {
-                                                "Edit"
-                                            } else {
-                                                "Append note"
-                                            })
-                                            // A note starts empty (see `description_editor_text`),
-                                            // so previewing and returning keeps what was typed.
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if this.writes_offline()
-                                                    && !this.editing_description
-                                                {
-                                                    return;
-                                                }
-                                                this.toggle_description_editor(window, cx);
-                                            }))
-                                            .when(is_offline && !self.editing_description, |el| {
-                                                offline_disabled(el, "toggle-desc-edit-offline")
-                                            }),
-                                    ),
-                            )
-                            .child(if self.editing_description {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(Textarea::new(&self.description_input))
-                                    .child(
-                                        div()
-                                            .id("save-desc-btn")
-                                            .w(px(120.0))
-                                            .h(px(28.0))
-                                            .rounded(px(6.0))
-                                            .bg(pal.accent)
-                                            .text_color(pal.accent_on)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(12.0))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(format!(
-                                                "Save ({})",
-                                                shortcut_label("secondary-s")
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if !this.writes_offline() {
-                                                    this.save_active_edits(false, window, cx);
-                                                }
-                                            }))
-                                            .when(is_offline, |el| {
-                                                offline_disabled(el, "save-desc-btn-offline")
-                                            }),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                render_adf_value(issue.description_adf.as_ref(), pal, &mono)
-                            }),
-                    )
-                    // LINKED ISSUES
-                    .child(links_section)
-                    // Comments {n} / History tab pair beside freshness label (§2.1)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(pal.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id("act-tab-comments")
-                                                    .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .bg(
-                                                        if self.activity_tab
-                                                            == ActivityTab::Comments
-                                                        {
-                                                            pal.bg_selected
-                                                        } else {
-                                                            pal.bg_inspector
-                                                        },
-                                                    )
-                                                    .text_color(
-                                                        if self.activity_tab
-                                                            == ActivityTab::Comments
-                                                        {
-                                                            pal.text_strong
-                                                        } else {
-                                                            pal.text_muted
-                                                        },
-                                                    )
-                                                    .child(format!(
-                                                        "Comments {}",
-                                                        bundle.comments.len()
-                                                    ))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.activity_tab = ActivityTab::Comments;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("act-tab-history")
-                                                    .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .bg(
-                                                        if self.activity_tab == ActivityTab::History
-                                                        {
-                                                            pal.bg_selected
-                                                        } else {
-                                                            pal.bg_inspector
-                                                        },
-                                                    )
-                                                    .text_color(
-                                                        if self.activity_tab == ActivityTab::History
-                                                        {
-                                                            pal.text_strong
-                                                        } else {
-                                                            pal.text_muted
-                                                        },
-                                                    )
-                                                    .child("History")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.activity_tab = ActivityTab::History;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(pal.text_muted)
-                                            .child(freshness),
-                                    ),
-                            )
-                            .child(activity_body),
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .child(freshness),
                     ),
             )
-            .into_any_element()
+            .child(activity_body)
     }
 
     /// The prompt for the chosen transition's required fields: a choice of allowed values or a
