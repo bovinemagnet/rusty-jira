@@ -397,6 +397,15 @@ pub fn format_relative_age_at(
     }
 }
 
+/// When an issue last changed, as the inspector says it: `Updated 3h ago`, or that the time is
+/// unknown.
+pub fn format_updated_ago(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    if ts == UNKNOWN_TIME {
+        return "Update time unknown".to_owned();
+    }
+    format!("Updated {} ago", format_relative_age(ts, now))
+}
+
 /// §3 Loaded-results summary copy.
 pub fn format_loaded_summary(loaded: usize, total_approx: Option<u32>, has_more: bool) -> String {
     if let Some(total) = total_approx {
@@ -505,6 +514,11 @@ pub(crate) mod tests {
         assert_eq!(format_relative_age(UNKNOWN_TIME, now), "–");
         let offset = FixedOffset::east_opt(0).expect("offset");
         assert_eq!(format_relative_age_at(UNKNOWN_TIME, now, offset), "–");
+        assert_eq!(format_updated_ago(UNKNOWN_TIME, now), "Update time unknown");
+        assert_eq!(
+            format_updated_ago(now - Duration::hours(3), now),
+            "Updated 3h ago"
+        );
     }
 
     fn at(rfc3339: &str) -> DateTime<Utc> {
