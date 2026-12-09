@@ -76,6 +76,40 @@ use new_issue_dialog::{NewIssueForm, ProjectMenu};
 /// before searching, so typing a word sends one search rather than one a letter (#120).
 const SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The wait between a keystroke and the search it starts: [`SEARCH_DELAY`]. A test can hold it
+/// instead, when it lasts until the test ends it, so tests of typing do not race the clock on
+/// a busy machine (#133).
+#[derive(Clone, Default)]
+struct TypingPause {
+    /// Set by a test holding the pause: it ends when the test sends a new value.
+    #[cfg(test)]
+    held: Option<tokio::sync::watch::Receiver<u64>>,
+}
+
+impl TypingPause {
+    /// The pause for a search starting now. A test's hold ended before now does not end it.
+    fn start(&self) -> Self {
+        #[allow(unused_mut)]
+        let mut pause = self.clone();
+        #[cfg(test)]
+        if let Some(held) = pause.held.as_mut() {
+            held.borrow_and_update();
+        }
+        pause
+    }
+
+    /// Waits out the pause.
+    async fn wait(self) {
+        #[cfg(test)]
+        if let Some(mut held) = self.held {
+            // A test dropping its hold ends the pause too.
+            let _ = held.changed().await;
+            return;
+        }
+        tokio::time::sleep(SEARCH_DELAY).await;
+    }
+}
+
 /// What a sync says when no project is on screen or listed to stand in for one.
 const NO_PROJECT_TO_SYNC: &str =
     "No project is selected, and none is listed, so no issues were synced.";
@@ -628,6 +662,8 @@ pub struct WorkspaceView {
     /// How many quick lookups and content searches have reached the service.
     #[cfg(test)]
     searches_run: Arc<std::sync::atomic::AtomicUsize>,
+    /// The wait before a search started by typing.
+    typing_pause: TypingPause,
     /// How many write results arrived after the site changed and were dropped.
     #[cfg(test)]
     stale_writes_dropped: usize,
@@ -1032,6 +1068,7 @@ impl WorkspaceView {
             syncs_started: 0,
             #[cfg(test)]
             searches_run: Arc::default(),
+            typing_pause: TypingPause::default(),
             #[cfg(test)]
             stale_writes_dropped: 0,
             #[cfg(test)]
@@ -3592,9 +3629,10 @@ impl WorkspaceView {
         };
         let generation = self.assignee_generation.bump();
         let svc = self.service.clone();
+        let pause = self.typing_pause.start();
         let handle = self.run_tokio(async move {
             if debounce {
-                tokio::time::sleep(SEARCH_DELAY).await;
+                pause.wait().await;
             }
             svc.search_assignable_users(&project, query.trim()).await
         });
@@ -3640,11 +3678,12 @@ impl WorkspaceView {
         let req_gen = self.search_generation.bump();
         self.search_pending = true;
         let svc = self.service.clone();
+        let pause = self.typing_pause.start();
         #[cfg(test)]
         let searches_run = self.searches_run.clone();
         let handle = self.run_tokio(async move {
             if debounce {
-                tokio::time::sleep(SEARCH_DELAY).await;
+                pause.wait().await;
             }
             #[cfg(test)]
             searches_run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3740,12 +3779,13 @@ impl WorkspaceView {
         let svc = self.service.clone();
         let started = Instant::now();
         self.search_pending = true;
+        let pause = self.typing_pause.start();
         #[cfg(test)]
         let searches_run = self.searches_run.clone();
 
         let handle = self.run_tokio(async move {
             if debounce {
-                tokio::time::sleep(SEARCH_DELAY).await;
+                pause.wait().await;
             }
             #[cfg(test)]
             searches_run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -13785,6 +13825,62 @@ mod tests {
         wait_for_start_on(&mut demo, first);
     }
 
+    /// Without a hold, the pause before a typed search lasts [`SEARCH_DELAY`].
+    #[test]
+    fn the_typing_pause_lasts_the_search_delay() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let started = Instant::now();
+        runtime.block_on(TypingPause::default().start().wait());
+        assert!(started.elapsed() >= SEARCH_DELAY);
+    }
+
+    /// A held pause lasts until the test ends it, and a hold ended before a search started
+    /// does not end that search's pause.
+    #[test]
+    fn a_held_typing_pause_lasts_until_it_is_ended() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let (end, held) = tokio::sync::watch::channel(0u64);
+        let typing = TypingPause { held: Some(held) };
+        end.send_replace(1);
+        runtime.block_on(async {
+            let pause = typing.start();
+            let waiting = tokio::spawn(pause.wait());
+            let early = tokio::time::timeout(SEARCH_DELAY * 2, async {
+                while !waiting.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(early.is_err(), "the held pause ended by itself");
+            end.send_replace(2);
+            tokio::time::timeout(DemoWorkspace::WAIT_LIMIT, waiting)
+                .await
+                .expect("the pause ends when the test ends it")
+                .expect("the wait runs");
+        });
+    }
+
+    /// Holds the pause before searches started by typing, so a test types without racing
+    /// [`SEARCH_DELAY`] (#133). Searches wait until [`end_typing_pause`].
+    fn hold_typing_pause(demo: &mut DemoWorkspace) -> tokio::sync::watch::Sender<u64> {
+        let (end, held) = tokio::sync::watch::channel(0);
+        demo.update(|view| view.typing_pause.held = Some(held));
+        end
+    }
+
+    /// Ends the pause of every search waiting for typing to stop, as if it had.
+    fn end_typing_pause(demo: &mut DemoWorkspace, end: &tokio::sync::watch::Sender<u64>) {
+        end.send_modify(|n| *n += 1);
+        drain_tokio(demo);
+        demo.cx.run_until_parked();
+    }
+
     /// How many quick lookups and content searches have reached the service so far.
     fn searches_run(demo: &mut DemoWorkspace) -> usize {
         demo.read(|view| view.searches_run.load(std::sync::atomic::Ordering::SeqCst))
@@ -13801,9 +13897,10 @@ mod tests {
             .expect("the tokio worker runs");
     }
 
-    /// Types `text` into the focused input a character at a time, faster than
-    /// [`SEARCH_DELAY`]: after each character the GPUI tasks run and the Tokio worker is
-    /// drained, so a search started at once would reach the service before the next one.
+    /// Types `text` into the focused input a character at a time: after each character the
+    /// GPUI tasks run and the Tokio worker is drained, so a search started at once would reach
+    /// the service before the next one. Hold the typing pause first ([`hold_typing_pause`]),
+    /// or a slow machine can take longer than [`SEARCH_DELAY`] between characters (#133).
     fn type_quickly(demo: &mut DemoWorkspace, text: &str) {
         for ch in text.chars() {
             demo.cx.simulate_input(&ch.to_string());
@@ -13828,8 +13925,11 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         open_content_search_in(&mut demo, ContentSearchMode::LiveJql);
         let before = searches_run(&mut demo);
+        let pause = hold_typing_pause(&mut demo);
 
         type_quickly(&mut demo, "event");
+        assert_eq!(searches_run(&mut demo), before, "typing waits");
+        end_typing_pause(&mut demo, &pause);
         demo.run_until("the live search for the word", |view| {
             view.live_search_jql.contains("text ~ \"event\"")
         });
@@ -13850,8 +13950,11 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         open_content_search_in(&mut demo, ContentSearchMode::LocalFts5);
         let before = searches_run(&mut demo);
+        let pause = hold_typing_pause(&mut demo);
 
         type_quickly(&mut demo, "event");
+        assert_eq!(searches_run(&mut demo), before, "typing waits");
+        end_typing_pause(&mut demo, &pause);
         demo.run_until("the local search for the word", |view| {
             view.content_search_response
                 .as_ref()
@@ -13873,6 +13976,7 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         open_content_search_in(&mut demo, ContentSearchMode::LiveJql);
         let before = searches_run(&mut demo);
+        let pause = hold_typing_pause(&mut demo);
         type_quickly(&mut demo, "event");
         assert_eq!(searches_run(&mut demo), before, "typing waits");
 
@@ -13888,6 +13992,8 @@ mod tests {
         demo.run_until("the live search for the word", |view| {
             view.live_search_jql.contains("text ~ \"event\"") && !view.search_pending
         });
+        // The search that was waiting for typing to stop does not run when the wait ends.
+        end_typing_pause(&mut demo, &pause);
         assert_eq!(searches_run(&mut demo) - before, 1, "and only once");
     }
 
@@ -13899,12 +14005,14 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         open_content_search_in(&mut demo, ContentSearchMode::LocalFts5);
         assert!(!rendered(&mut demo, "cs-searching"));
+        let pause = hold_typing_pause(&mut demo);
 
         type_quickly(&mut demo, "event");
         assert!(
             rendered(&mut demo, "cs-searching"),
             "searching while it waits"
         );
+        end_typing_pause(&mut demo, &pause);
 
         demo.run_until("the search for the word", |view| {
             view.content_search_response
@@ -13931,8 +14039,10 @@ mod tests {
         });
         assert_ne!(first_hit, wanted);
         let before = searches_run(&mut demo);
+        let _pause = hold_typing_pause(&mut demo);
 
         type_quickly(&mut demo, wanted.as_str());
+        assert_eq!(searches_run(&mut demo), before, "typing waits");
         assert!(
             rendered(&mut demo, "ql-searching"),
             "searching while it waits"
@@ -13959,8 +14069,11 @@ mod tests {
         drain_tokio(&demo);
         let wanted = demo.read(|view| view.issues.last().map(|i| i.key.clone()).expect("issues"));
         let before = searches_run(&mut demo);
+        let pause = hold_typing_pause(&mut demo);
 
         type_quickly(&mut demo, wanted.as_str());
+        assert_eq!(searches_run(&mut demo), before, "typing waits");
+        end_typing_pause(&mut demo, &pause);
         demo.run_until("the lookup for the key", |view| {
             view.quick_lookup_hits.first().map(|i| &i.key) == Some(&wanted) && !view.search_pending
         });
