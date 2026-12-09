@@ -1304,6 +1304,7 @@ fn lookup_failure(error: &JiraError) -> String {
         JiraError::Unauthorized(_) => "Jira did not accept the sign-in".to_owned(),
         JiraError::Forbidden(_) => "Jira refused access".to_owned(),
         JiraError::Transient { .. } => "Jira did not answer in time".to_owned(),
+        JiraError::UnreadableResponse(_) => "Jira's answer could not be read".to_owned(),
         JiraError::Offline { .. } => "offline".to_owned(),
         _ => "Jira refused the search".to_owned(),
     }
@@ -4395,6 +4396,11 @@ mod tests {
         });
         let note = relatives_note(&relatives, now).expect("a note");
         assert!(note.contains("parents") && note.contains("30 s"), "{note}");
+
+        // An answer that was not Jira's is not taken for a slow one (#145).
+        relatives.parents = RelativesLookup::Failed(JiraError::UnreadableResponse("x".into()));
+        let note = relatives_note(&relatives, now).expect("a note");
+        assert!(note.contains("could not be read"), "{note}");
 
         relatives.parents = RelativesLookup::Failed(JiraError::Forbidden("no".into()));
         relatives.children = RelativesLookup::Capped;

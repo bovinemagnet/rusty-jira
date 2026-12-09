@@ -271,12 +271,11 @@ impl JiraCloudClient {
                 .await;
             match result {
                 // Neither a body cut short nor one that will not decode is retried: the same
-                // request is likely to get the same answer.
+                // request is likely to get the same answer. A body that will not decode is not
+                // a network failure either: something answered, if not as Jira does (#145).
                 Ok(Ok(bytes)) => {
-                    return serde_json::from_slice::<R>(&bytes).map_err(|e| JiraError::Transient {
-                        status: None,
-                        message: format!("failed to decode Jira response: {}", decode_failure(&e)),
-                    });
+                    return serde_json::from_slice::<R>(&bytes)
+                        .map_err(|e| JiraError::UnreadableResponse(decode_failure(&e)));
                 }
                 Ok(Err(BodyError::TooLarge)) => return Err(response_too_large()),
                 Ok(Err(BodyError::Transport(message))) => {
@@ -464,7 +463,7 @@ impl JiraGateway for JiraCloudClient {
         let dto: MyselfDto = self
             .send_read::<(), _>(Method::GET, "myself", &[], None)
             .await?;
-        Ok(dto.into())
+        dto.into_identity()
     }
 
     async fn projects(&self, page: PageRequest) -> Result<ProjectPage, JiraError> {
@@ -2508,8 +2507,11 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         server.verify().await;
     }
 
+    /// A success whose body is not Jira's, such as a proxy's or a network sign-in page, is not
+    /// taken for a network failure (#145): something did answer. It is not retried, and none
+    /// of the body is repeated in the error.
     #[tokio::test]
-    async fn undecodable_success_body_is_transient_and_not_retried() {
+    async fn undecodable_success_body_is_unreadable_and_not_retried() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/myself"))
@@ -2522,8 +2524,119 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .myself()
             .await
             .expect_err("bad body");
-        assert!(matches!(err, JiraError::Transient { status: None, .. }));
+        assert!(matches!(err, JiraError::UnreadableResponse(_)), "{err:?}");
+        assert!(!err.is_retryable_read(), "{err:?}");
+        assert!(!err.to_string().contains("proxy"), "{err}");
         server.verify().await;
+    }
+
+    /// The signed-in account's name is read as leniently as any other user's (#145): a null,
+    /// missing or blank name falls back to the email, then to a neutral label, instead of
+    /// failing the sign-in. An avatar map of an unexpected shape is left out.
+    #[tokio::test]
+    async fn myself_without_a_usable_name_still_signs_in() {
+        let cases = [
+            (
+                json!({ "accountId": "acc-1", "displayName": null, "emailAddress": "ada@example.com" }),
+                "ada@example.com",
+            ),
+            (json!({ "accountId": "acc-2" }), UNNAMED_ACCOUNT),
+            (
+                json!({ "accountId": "acc-3", "displayName": "  ", "emailAddress": "" }),
+                UNNAMED_ACCOUNT,
+            ),
+            (
+                json!({ "accountId": "acc-4", "displayName": "Ada", "avatarUrls": { "48x48": null } }),
+                "Ada",
+            ),
+        ];
+        for (body, name) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/myself"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+
+            let me = test_client(&server.uri())
+                .myself()
+                .await
+                .unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            assert_eq!(me.display_name, name, "{body}");
+            assert_eq!(Some(me.account_id.as_str()), body["accountId"].as_str());
+        }
+    }
+
+    /// Project and comment pages stay strict (#145): a record without its id fails the page
+    /// instead of being skipped. A complete project listing or comment refresh evicts what it
+    /// does not name, so a skipped record would be taken for a deleted one; a failed page
+    /// leaves the pass incomplete and evicts nothing.
+    #[tokio::test]
+    async fn project_and_comment_pages_with_a_record_missing_its_id_fail_rather_than_skip() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [
+                    { "id": "10001", "key": "ARCH", "name": "Architecture" },
+                    { "name": "No key or id" }
+                ],
+                "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [
+                    { "id": "c1", "created": "2026-01-01T00:00:00.000+0000" },
+                    { "created": "2026-01-02T00:00:00.000+0000" }
+                ],
+                "startAt": 0, "maxResults": 50, "total": 2
+            })))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+
+        let projects = client.projects(PageRequest::default()).await;
+        assert!(
+            matches!(projects, Err(JiraError::UnreadableResponse(_))),
+            "{projects:?}"
+        );
+        let comments = client.comments("ARCH-1", PageRequest::default()).await;
+        assert!(
+            matches!(comments, Err(JiraError::UnreadableResponse(_))),
+            "{comments:?}"
+        );
+    }
+
+    /// An answer that does not say which account is signed in cannot open a session: it is
+    /// reported as such, not as a sign-in Jira rejected and not as a network failure (#145).
+    #[tokio::test]
+    async fn myself_without_an_account_id_is_a_clear_error() {
+        for body in [
+            json!({ "displayName": "Ada" }),
+            json!({ "accountId": null, "displayName": "Ada" }),
+            json!({ "accountId": " ", "displayName": "Ada" }),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/3/myself"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+
+            let err = test_client(&server.uri())
+                .myself()
+                .await
+                .expect_err("no account id");
+            assert!(!err.is_retryable_read(), "{body}: {err:?}");
+            assert!(
+                !matches!(err, JiraError::Unauthorized(_)),
+                "{body}: {err:?}"
+            );
+            assert!(err.to_string().contains("account id"), "{body}: {err}");
+        }
     }
 
     #[tokio::test]
@@ -3182,7 +3295,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .myself()
             .await
             .expect_err("wrong type");
-        assert!(matches!(err, JiraError::Transient { status: None, .. }));
+        assert!(matches!(err, JiraError::UnreadableResponse(_)), "{err:?}");
         let message = err.to_string();
         assert!(!message.contains("PRIVATE-TICKET-TEXT"), "{message}");
     }

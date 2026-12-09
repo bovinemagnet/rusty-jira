@@ -201,6 +201,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer has removes it, Recent leaves out only that issue, and a saved tab whose issue was
   deleted is dropped at start. When Jira says it could not return some issues, none is taken for
   deleted.
+- **Sign-in check** ([#145](https://github.com/bovinemagnet/rusty-jira/issues/145)):
+  - An answer that is not Jira's, such as a proxy's or a network sign-in page, is no longer
+    taken for a network failure. At start-up the saved site's cache is not opened offline in its
+    place; the app stays in the demo and says that something other than Jira answered. Elsewhere
+    the error says Jira's answer could not be read, not that Jira did not answer in time.
+  - A signed-in account without a name now signs in, shown by its email or as "Unnamed account".
+    One without an account id is reported as such instead of as an unreadable answer.
+  - Verify names the status when Jira refuses the request for another reason (for example
+    405), and says when something other than Jira answered, instead of a generic message.
 - A time Jira sent unreadable, or left out, on an issue, comment or history entry is no longer
   taken as "now". Such an issue showed as just updated, and a comment or change with an
   unreadable time could be reported as new activity on every notification check, while moving
