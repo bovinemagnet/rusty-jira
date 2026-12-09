@@ -193,6 +193,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The active issue tab is always in view** ([#21](https://github.com/bovinemagnet/rusty-jira/issues/21)):
+  when more tabs are open than the issue panel shows, the tab strip now scrolls by itself to show
+  the tab you choose or open, including once a new tab's summary has loaded. Before, a tab past
+  the edge stayed hidden until scrolled to with the mouse wheel or trackpad. Scrolling the strip
+  yourself is not undone.
 - **One deleted issue no longer hides the rest of Favourites, Recent and the reopened tabs**
   ([#141](https://github.com/bovinemagnet/rusty-jira/issues/141)): the issues not cached are
   read with Jira's bulk fetch instead of a `key in` search, which Jira refuses outright when one
