@@ -7115,9 +7115,8 @@ impl WorkspaceView {
                                         .items_center()
                                         .text_size(px(12.0))
                                         .text_color(pal.text_muted)
-                                        .child(
-                                            "Status, type, assignee and sort: project lists only",
-                                        ),
+                                        // Short enough for one line; the tooltip names the chips.
+                                        .child("Other filters: project lists only"),
                                 )
                             })
                             .child(div().debug_selector(|| "chip-jql".to_owned()).child(
@@ -14520,6 +14519,15 @@ mod tests {
         assert!(
             rendered(&mut demo, "local-filter"),
             "the filter still applies"
+        );
+        let row = demo
+            .cx
+            .debug_bounds("list-chip-row")
+            .expect("chip row drawn");
+        assert!(
+            row.size.height < px(40.0),
+            "without those chips the row fits on one line, not {:?}",
+            row.size.height
         );
     }
 

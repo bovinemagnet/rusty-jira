@@ -14,8 +14,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the unassigned ones, as do View › Assigned to me and View › Unassigned issues. It works
   with the view, the other chips and the sort, stays on in other projects until turned off or the
   app closes, and filters cached issues offline. An empty list says whose issues it looked for.
-  At the default window size the chip row now takes two lines, so the filter box stays wide
-  enough for its placeholder.
+  At the default window size a project list's chip row now takes two lines, so the filter box
+  stays wide enough for its placeholder; other lists keep one line.
 - **Resize the issue list's columns** ([#4](https://github.com/bovinemagnet/rusty-jira/issues/4)):
   drag the handle at the edge of the KEY, STATUS or UPD. heading to resize that column, or
   double-click it to restore the column's width; dragging never sorts. SUMMARY takes the width
@@ -521,7 +521,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Status, Type and Sort chips are shown only on project lists, the only lists they change
   ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). On My Work, saved views,
   custom JQL, Recent and Favourites they could be clicked but did nothing; there, the chip row
-  now says "Status, type and sort: project lists only", with the reason in its tooltip and
+  now says "Other filters: project lists only", with the reason in its tooltip and
   accessible description. The JQL chip and the local filter still work on every list.
 - Sync no longer falls back to a project called "ARCH" when no project is listed
   ([#27](https://github.com/bovinemagnet/rusty-jira/issues/27)). Away from a project, Sync and
