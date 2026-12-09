@@ -738,8 +738,8 @@ impl JiraGateway for JiraCloudClient {
                 let created_at = e
                     .created
                     .as_deref()
-                    .map(parse_jira_datetime)
-                    .unwrap_or_else(chrono::Utc::now);
+                    .and_then(parse_jira_datetime)
+                    .unwrap_or(UNKNOWN_TIME);
                 map_history_entry(e, created_at)
             })
             .collect();
@@ -769,12 +769,12 @@ impl JiraGateway for JiraCloudClient {
                 .send_read::<(), _>(Method::GET, &path, &query(last), None)
                 .await?;
         }
-        // An entry without a time cannot be placed among the changes since a check.
+        // An entry without a readable time cannot be placed among the changes since a check.
         Ok(page
             .values
             .into_iter()
             .filter_map(|e| {
-                let created_at = parse_jira_datetime(e.created.as_deref()?);
+                let created_at = parse_jira_datetime(e.created.as_deref()?)?;
                 Some(map_history_entry(e, created_at))
             })
             .collect())
@@ -4523,6 +4523,96 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert_eq!(issue.capabilities, IssueCapabilities::default());
     }
 
+    /// A missing or unreadable created time is unknown rather than "now", and an unreadable
+    /// updated time falls back to the created one, as a missing one does (#24).
+    #[test]
+    fn unreadable_times_are_unknown_not_now() {
+        let issue = |fields: Value| {
+            let dto: IssueDto =
+                serde_json::from_value(json!({ "id": "1", "key": "ARCH-1", "fields": fields }))
+                    .expect("dto");
+            map_issue_dto(&SiteId::new("s"), dto)
+        };
+        let created = parse_jira_datetime("2026-12-04T10:15:30.000+0000").expect("time");
+
+        let missing = issue(json!({}));
+        assert_eq!(
+            (missing.created_at, missing.updated_at),
+            (UNKNOWN_TIME, UNKNOWN_TIME)
+        );
+        let garbage = issue(json!({ "created": "garbage", "updated": "garbage" }));
+        assert_eq!(
+            (garbage.created_at, garbage.updated_at),
+            (UNKNOWN_TIME, UNKNOWN_TIME)
+        );
+        let bad_update = issue(json!({ "created": "2026-12-04T10:15:30.000+0000",
+                                       "updated": "garbage" }));
+        assert_eq!(
+            (bad_update.created_at, bad_update.updated_at),
+            (created, created)
+        );
+
+        let comment = |value: Value| {
+            let dto: CommentDto = serde_json::from_value(value).expect("dto");
+            map_comment_dto("10001", dto)
+        };
+        let missing = comment(json!({ "id": "c1" }));
+        assert_eq!(
+            (missing.created_at, missing.updated_at),
+            (UNKNOWN_TIME, UNKNOWN_TIME)
+        );
+        let garbage = comment(json!({ "id": "c2", "created": "garbage", "updated": "garbage" }));
+        assert_eq!(
+            (garbage.created_at, garbage.updated_at),
+            (UNKNOWN_TIME, UNKNOWN_TIME)
+        );
+        let bad_update = comment(
+            json!({ "id": "c3", "created": "2026-12-04T10:15:30.000+0000",
+                                         "updated": "garbage" }),
+        );
+        assert_eq!(
+            (bad_update.created_at, bad_update.updated_at),
+            (created, created)
+        );
+    }
+
+    /// The full history keeps an entry whose time is unreadable, with the time unknown; the
+    /// recent changes checked for notifications leave it out, as they do an entry with no
+    /// time, since it cannot be placed among the changes since a check (#24).
+    #[tokio::test]
+    async fn history_entries_with_unreadable_times_are_unknown_or_left_out() {
+        let server = MockServer::start().await;
+        let body = json!({
+            "isLast": true, "startAt": 0, "maxResults": 100, "total": 3,
+            "values": [
+                changelog_entry("dated"),
+                { "id": "garbled", "created": "garbage", "items": [] },
+                { "id": "undated", "items": [] }
+            ]
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-1/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let client = test_client(&server.uri());
+
+        let history = client.changelog("ARCH-1").await.expect("history");
+        let times: Vec<(&str, bool)> = history
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.created_at == UNKNOWN_TIME))
+            .collect();
+        assert_eq!(
+            times,
+            vec![("dated", false), ("garbled", true), ("undated", true)]
+        );
+
+        let recent = client.recent_changelog("ARCH-1").await.expect("recent");
+        let ids: Vec<&str> = recent.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["dated"]);
+    }
+
     #[test]
     fn comment_without_author_or_body_maps_to_safe_placeholders() {
         let dto: CommentDto = serde_json::from_value(json!({ "id": "c1" })).expect("dto");
@@ -4798,15 +4888,16 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     fn parses_jira_datetime_variants() {
         let expected = "2026-12-04T10:15:30+00:00";
         assert_eq!(
-            parse_jira_datetime("2026-12-04T10:15:30.000+0000").to_rfc3339(),
-            expected
+            parse_jira_datetime("2026-12-04T10:15:30.000+0000").map(|t| t.to_rfc3339()),
+            Some(expected.to_owned())
         );
         assert_eq!(
-            parse_jira_datetime("2026-12-04T10:15:30Z").to_rfc3339(),
-            expected
+            parse_jira_datetime("2026-12-04T10:15:30Z").map(|t| t.to_rfc3339()),
+            Some(expected.to_owned())
         );
-        // Garbage must not panic; it falls back to "now".
-        let _ = parse_jira_datetime("garbage");
+        // An unreadable time is unknown, never "now" (#24).
+        assert_eq!(parse_jira_datetime("garbage"), None);
+        assert_eq!(parse_jira_datetime(""), None);
     }
 
     // ---------------------------------------------------------------------

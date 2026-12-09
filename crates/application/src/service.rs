@@ -9518,11 +9518,13 @@ mod tests {
             .await;
     }
 
+    /// An issue the reconciling search finds, created just now.
     fn reconciled_issue_json(summary: &str, type_id: &str) -> Value {
         json!({
             "id": "50777",
             "key": "ARCH-777",
             "fields": {
+                "created": jira_time(Utc::now()),
                 "summary": summary,
                 "project": { "id": "10001", "key": "ARCH" },
                 "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
@@ -9645,6 +9647,31 @@ mod tests {
             .expect("the issue Jira created is found");
         assert_eq!(created.key.as_str(), "ARCH-777");
         server.verify().await;
+    }
+
+    /// A found issue whose creation time cannot be read is not taken for the one sent: it
+    /// cannot be shown to be no older than the request (#24). The outcome stays unknown.
+    #[tokio::test]
+    async fn an_ambiguous_create_does_not_take_an_issue_of_unknown_age() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let mut found = reconciled_issue_json("Created once", "10");
+        found["fields"]["created"] = json!("garbage");
+        mount_ambiguous_create(&server, found).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        mount_create_fields(&server).await;
+
+        let result = svc
+            .create_issue(
+                session(&svc).await,
+                &site_id(&svc).await,
+                new_issue("ARCH", "10", "Created once"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(JiraError::AmbiguousMutation(_))),
+            "{result:?}"
+        );
     }
 
     /// When the search finds no matching issue, the outcome stays unknown: nothing is sent
@@ -10863,6 +10890,89 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    /// Activity whose time Jira sent unreadable is not reported, and an issue whose update
+    /// time is unreadable does not move the check's position forward, which could skip
+    /// changes made since (#24). Before, such times were read as "now".
+    #[tokio::test]
+    async fn activity_with_unreadable_times_is_not_reported_or_counted_as_seen() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("first check");
+        let before = storage
+            .notification_checkpoint(tenant.clone())
+            .await
+            .expect("cp")
+            .expect("a checkpoint");
+
+        // ARCH-7's update time is unreadable; ARCH-8 changed now, but the comment and history
+        // entry on it have unreadable times.
+        let mut issue = watched_issue_json("ARCH-7", Utc::now());
+        issue["fields"]["updated"] = json!("garbage");
+        let changed_at = Utc::now();
+        let changed = watched_issue_json("ARCH-8", changed_at);
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_string_contains(
+                "watcher = currentUser()",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue, changed], "isLast": true
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_activity(&server, "ARCH-7", "bo", Utc::now()).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-8/changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{
+                    "id": "1",
+                    "author": { "accountId": "bo", "displayName": "Someone" },
+                    "created": "garbage",
+                    "items": [{ "field": "assignee", "from": null, "to": LIVE_ACCOUNT,
+                                "fromString": null, "toString": "Live Developer" }]
+                }],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/ARCH-8/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [{
+                    "id": "7",
+                    "author": { "accountId": "bo", "displayName": "Someone" },
+                    "body": { "version": 1, "type": "doc", "content": [{ "type": "paragraph",
+                        "content": [{ "type": "mention", "attrs": { "id": LIVE_ACCOUNT } }] }] },
+                    "created": "garbage",
+                    "updated": "garbage"
+                }],
+                "startAt": 0, "total": 1, "maxResults": 20
+            })))
+            .mount(&server)
+            .await;
+
+        let check = svc.check_notifications().await;
+        assert_eq!(
+            check.result.expect("second check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert!(check.activity.is_empty(), "reported: {:?}", check.activity);
+        let after = storage
+            .notification_checkpoint(tenant)
+            .await
+            .expect("cp")
+            .expect("a checkpoint");
+        // The position moves to ARCH-8's change, as Jira wrote it, and no further.
+        let changed_at = chrono::DateTime::parse_from_rfc3339(
+            &changed_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        )
+        .expect("time")
+        .with_timezone(&Utc);
+        assert_eq!(after.seen_through, changed_at.max(before.seen_through));
     }
 
     /// The first check only marks where checking starts. The next reports what someone else

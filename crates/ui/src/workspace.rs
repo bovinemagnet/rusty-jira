@@ -7844,8 +7844,8 @@ impl WorkspaceView {
             )
             .child(div().flex_1())
             .child(format!(
-                "Reporter {reporter_name} · Updated {} ago",
-                format_relative_age(issue.updated_at, now)
+                "Reporter {reporter_name} · {}",
+                format_updated_ago(issue.updated_at, now)
             ));
 
         // LINKED ISSUES (§2.1)

@@ -4,6 +4,12 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The time an issue, comment or history entry is given when Jira sent none, or one that could
+/// not be read (#24): the Unix epoch. It is never shown as a date, and as the earliest time it
+/// cannot look like new activity, move a sync or notification checkpoint forward, or sort as
+/// the most recently updated.
+pub const UNKNOWN_TIME: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+
 /// Authentication method configured for a Jira Cloud site.
 /// Note: secrets/tokens are NEVER stored inside this struct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,7 +308,9 @@ pub struct Issue {
     pub fix_versions: Vec<String>,
     pub parent_key: Option<IssueKey>,
     pub due_date: Option<String>,
+    /// When the issue was created, or [`UNKNOWN_TIME`].
     pub created_at: DateTime<Utc>,
+    /// When the issue last changed, or [`UNKNOWN_TIME`].
     pub updated_at: DateTime<Utc>,
     pub fetched_at: DateTime<Utc>,
     /// Preserved raw custom field values (`customfield_*`).
@@ -518,7 +526,9 @@ pub struct Comment {
     pub author: UserRef,
     /// Lossless raw ADF JSON for comment body.
     pub body_adf: serde_json::Value,
+    /// When the comment was written, or [`UNKNOWN_TIME`].
     pub created_at: DateTime<Utc>,
+    /// When the comment was last edited, or [`UNKNOWN_TIME`].
     pub updated_at: DateTime<Utc>,
     pub fetched_at: DateTime<Utc>,
 }
@@ -540,6 +550,7 @@ pub struct HistoryItem {
 pub struct HistoryEntry {
     pub id: String,
     pub author: Option<UserRef>,
+    /// When the change was made, or [`UNKNOWN_TIME`].
     pub created_at: DateTime<Utc>,
     pub items: Vec<HistoryItem>,
 }
