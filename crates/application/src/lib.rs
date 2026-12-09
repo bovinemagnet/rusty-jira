@@ -12,5 +12,6 @@ pub use rusty_jira_sync::SyncReport;
 pub use service::{
     CheckReport, ConnectionSnapshot, CrossProjectRelatives, FavouriteIssues, FavouriteUnavailable,
     IssueDetailBundle, LinkResult, MissingParent, NewActivity, NotificationCheck, ProjectHierarchy,
-    ProjectIssueSnapshot, RESTORE_TIME_LIMIT, RelativesLookup, StartupOutcome, WorkspaceService,
+    ProjectIssueSnapshot, QueryListPage, QueryOrder, RESTORE_TIME_LIMIT, RelativesLookup,
+    StartupOutcome, WorkspaceService,
 };

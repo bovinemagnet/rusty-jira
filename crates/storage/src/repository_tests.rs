@@ -3577,6 +3577,17 @@ async fn preferences_default_until_saved() {
             key: ProjectKey::new("ARCH"),
             screen: rusty_jira_domain::ProjectScreen::Releases,
         }),
+        list_sort: rusty_jira_domain::ListSortSettings {
+            remember: rusty_jira_domain::RememberListSort::DontRemember,
+            query_lists: rusty_jira_domain::QueryListSort::KeepOwnOrder,
+        },
+        list_sorts: rusty_jira_domain::RememberedListSorts {
+            all_lists: None,
+            by_view: std::collections::BTreeMap::from([(
+                "saved:sv-1".to_owned(),
+                (SortField::Status, SortDirection::Desc),
+            )]),
+        },
     };
     storage
         .save_preferences(t.clone(), prefs.clone())

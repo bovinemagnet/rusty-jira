@@ -83,6 +83,7 @@ actions!(
         SortByPriority,
         SortByAssignee,
         SortByUpdated,
+        SortInOwnOrder,
     ]
 );
 

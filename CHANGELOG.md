@@ -17,6 +17,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   priority and type cannot be sorted from the cache, so their headings are unavailable and a list
   sorted by one is listed by updated instead, with a message. The type, priority and assignee
   columns have headings (**T**, **P** and **A**) and are slightly wider.
+- **Sort saved views, typed JQL, Recent and Favourites, and remember each list's sort**
+  ([#4](https://github.com/bovinemagnet/rusty-jira/issues/4)): a heading sorts a saved view or
+  typed JQL query by replacing its trailing `ORDER BY`, leaving the view as saved unchanged; when
+  the `ORDER BY` cannot be found safely, or Jira does not accept the new order, the list keeps its
+  own order and says why. Recent and Favourites are sorted on this device by key, summary,
+  assignee or updated. View › Sort by own order puts these lists back in their own order. Each
+  view's sort is remembered, including after a restart; Settings › Issue list offers one sort for
+  all lists or none, and can keep saved views and typed queries in their own order.
 - **Favourite projects** ([#3](https://github.com/bovinemagnet/rusty-jira/issues/3)): right-click
   a project in the sidebar, or press `Shift+F10` on it, to add it to or remove it from the
   favourites, which are listed under a new **Favourites** section above **Projects** and marked
