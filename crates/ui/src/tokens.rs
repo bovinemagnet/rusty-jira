@@ -367,7 +367,7 @@ pub fn local_date(ts: DateTime<Utc>, offset: FixedOffset) -> NaiveDate {
 
 /// §3 Relative age copy:
 /// under 1m `now`; under 1h `{m}m`; under 1d `{h}h`; under 7d `{d}d`; under 8w `{w}w`; else `{d} {Mon}`.
-/// An older date is the one in the system's time zone.
+/// An older date is the one in the system's time zone. An unknown time is `–`.
 pub fn format_relative_age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     format_relative_age_at(ts, now, local_offset(ts))
 }
@@ -378,6 +378,9 @@ pub fn format_relative_age_at(
     now: DateTime<Utc>,
     offset: FixedOffset,
 ) -> String {
+    if ts == UNKNOWN_TIME {
+        return "–".to_owned();
+    }
     let secs = (now - ts).num_seconds().max(0);
     if secs < 60 {
         "now".to_owned()
@@ -492,6 +495,16 @@ pub(crate) mod tests {
         assert_eq!(format_relative_age(now - Duration::hours(3), now), "3h");
         assert_eq!(format_relative_age(now - Duration::days(4), now), "4d");
         assert_eq!(format_relative_age(now - Duration::days(21), now), "3w");
+    }
+
+    /// A time Jira did not give, or that could not be read, is shown as unknown rather than
+    /// as a date in 1970 (#24).
+    #[test]
+    fn an_unknown_time_has_no_age() {
+        let now = Utc::now();
+        assert_eq!(format_relative_age(UNKNOWN_TIME, now), "–");
+        let offset = FixedOffset::east_opt(0).expect("offset");
+        assert_eq!(format_relative_age_at(UNKNOWN_TIME, now, offset), "–");
     }
 
     fn at(rfc3339: &str) -> DateTime<Utc> {

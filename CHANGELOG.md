@@ -193,6 +193,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A time Jira sent unreadable, or left out, on an issue, comment or history entry is no longer
+  taken as "now". Such an issue showed as just updated, and a comment or change with an
+  unreadable time could be reported as new activity on every notification check, while moving
+  the check past changes made since. These times are now unknown: shown as "–", sorted as the
+  oldest, and never counted as new activity. An unreadable update time falls back to the
+  creation time, as a missing one does
+  ([#24](https://github.com/bovinemagnet/rusty-jira/issues/24)).
 - Changing two settings at once, such as the theme and the sidebar, could store only one of
   them: each save wrote back a whole copy of the preferences read before the other's save.
   Each now changes only its own field, read and written in one storage job

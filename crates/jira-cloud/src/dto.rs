@@ -659,12 +659,12 @@ pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {
     let created_at = f
         .get("created")
         .and_then(Value::as_str)
-        .map(parse_jira_datetime)
-        .unwrap_or(now);
+        .and_then(parse_jira_datetime)
+        .unwrap_or(UNKNOWN_TIME);
     let updated_at = f
         .get("updated")
         .and_then(Value::as_str)
-        .map(parse_jira_datetime)
+        .and_then(parse_jira_datetime)
         .unwrap_or(created_at);
 
     let comment_count = f
@@ -761,6 +761,11 @@ pub fn map_comment_dto(id_or_key: &str, dto: CommentDto) -> Comment {
         .map(IssueId::new)
         .unwrap_or_else(|| IssueId::new(""));
     let now = Utc::now();
+    let created_at = dto
+        .created
+        .as_deref()
+        .and_then(parse_jira_datetime)
+        .unwrap_or(UNKNOWN_TIME);
     Comment {
         id: CommentId::new(dto.id),
         issue_id,
@@ -776,16 +781,12 @@ pub fn map_comment_dto(id_or_key: &str, dto: CommentDto) -> Comment {
         body_adf: dto
             .body
             .unwrap_or_else(|| serde_json::json!({ "version": 1, "type": "doc", "content": [] })),
-        created_at: dto
-            .created
-            .as_deref()
-            .map(parse_jira_datetime)
-            .unwrap_or(now),
+        created_at,
         updated_at: dto
             .updated
             .as_deref()
-            .map(parse_jira_datetime)
-            .unwrap_or(now),
+            .and_then(parse_jira_datetime)
+            .unwrap_or(created_at),
         fetched_at: now,
     }
 }
@@ -886,13 +887,15 @@ fn parse_issue_links(val: Option<&Value>) -> Vec<IssueLink> {
     links
 }
 
-pub fn parse_jira_datetime(raw: &str) -> DateTime<Utc> {
+/// The time in `raw`, as Jira writes it, or `None` when it cannot be read. Callers keep an
+/// unreadable time as [`UNKNOWN_TIME`] rather than taking "now" (#24).
+pub fn parse_jira_datetime(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return dt.with_timezone(&Utc);
+        return Some(dt.with_timezone(&Utc));
     }
     // Jira Cloud often returns offsets without a colon, e.g. `2026-12-04T10:15:30.000+0000`
     if let Ok(dt) = DateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f%z") {
-        return dt.with_timezone(&Utc);
+        return Some(dt.with_timezone(&Utc));
     }
-    Utc::now()
+    None
 }
