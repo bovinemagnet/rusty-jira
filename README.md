@@ -136,11 +136,13 @@ Right-click a tab for **Close tab**, **Close other tabs**, **Close tabs to the l
 
 The projects sidebar and each screen's side pane (the issue panel, Release Detail and the Hierarchy tree) can be resized by dragging the divider at their edge; double-clicking a divider restores that pane's default width. View › Widen sidebar, Narrow sidebar, Widen side pane and Narrow side pane do the same from the keyboard, and View › Reset layout restores every default. The sidebar is the same width on every screen, and each side pane keeps its own. Widths are kept within each pane's limits, the pane between them gives way first when the window narrows, and they are saved for each site and account.
 
-Settings › Layout changes how the panes behave:
+The issue list's KEY, STATUS and UPD. columns can be resized too, by dragging the handle at the edge of their heading that faces SUMMARY; dragging a handle never sorts the list, and double-clicking it restores the column's default width. View › Widen and Narrow key column, status column and updated column do the same from the keyboard, and View › Reset layout restores the columns as well. SUMMARY takes the width left over, and the type, priority and assignee icons keep their width. Each column stays within its limits, and when the list is too narrow, STATUS gives way first, then KEY and then UPD., before SUMMARY goes below its minimum. Column widths are saved with the pane widths.
+
+Settings › Layout changes how the panes and columns behave:
 
 - **Sidebar width:** *Same on every screen* (the default) or *Per screen*, where Issues, Releases and Hierarchy each keep their own sidebar width. Switching back to one width keeps the width on screen.
-- **Remember pane widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
-- **Collapse panes dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. Turning the option off opens every collapsed pane.
+- **Remember pane and column widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
+- **Collapse panes and columns dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. A column is hidden the same way, leaving its handle, and comes back the same ways. Turning the option off opens every collapsed pane and column.
 
 ### Sorting the issue list
 

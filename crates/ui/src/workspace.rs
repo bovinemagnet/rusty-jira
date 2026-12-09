@@ -62,6 +62,7 @@ mod command_palette_dialog;
 mod favourite_issues;
 mod hierarchy_menu;
 mod link_issue_dialog;
+mod list_columns;
 mod list_headings;
 mod new_issue_dialog;
 mod sidebar_projects;
@@ -341,6 +342,8 @@ pub struct WorkspaceView {
     sidebar_collapsed: bool,
     /// The widths the user gave the resizable panes, as stored in the preferences (#21).
     pane_widths: PaneWidths,
+    /// The widths the user gave the issue list's resizable columns (#4).
+    column_widths: ColumnWidths,
     /// The Settings › Layout options for the resizable panes.
     layout: LayoutSettings,
     /// The signed-in user's notifications, newest first (#32).
@@ -860,6 +863,7 @@ impl WorkspaceView {
             coverage: None,
             sidebar_collapsed: false,
             pane_widths: PaneWidths::default(),
+            column_widths: ColumnWidths::default(),
             layout: LayoutSettings::default(),
             notifications: Vec::new(),
             notification_selected: 0,
@@ -1565,6 +1569,7 @@ impl WorkspaceView {
         self.layout.collapse_past_minimum = on;
         if !on {
             self.pane_widths = pane_layout::expanded(&self.pane_widths);
+            self.column_widths = crate::column_layout::expanded(&self.column_widths);
         }
         self.hierarchy_state.keep_graph_scroll();
         self.save_layout(window, cx);
@@ -1801,6 +1806,7 @@ impl WorkspaceView {
         }
         self.create_permission.clear();
         self.pane_widths = PaneWidths::default();
+        self.column_widths = ColumnWidths::default();
         self.layout = LayoutSettings::default();
         // The next site's sorts and options load with its preferences.
         self.list_sort_settings = ListSortSettings::default();
@@ -1971,10 +1977,10 @@ impl WorkspaceView {
                 this.notification_settings = prefs.notifications;
                 this.start_notification_checks(window, cx);
                 this.ask_about_desktop_alerts(window, cx);
-                this.pane_widths = if prefs.layout.remember_pane_widths {
-                    prefs.pane_widths
+                (this.pane_widths, this.column_widths) = if prefs.layout.remember_pane_widths {
+                    (prefs.pane_widths, prefs.column_widths)
                 } else {
-                    PaneWidths::default()
+                    (PaneWidths::default(), ColumnWidths::default())
                 };
                 this.theme_preference = prefs.theme;
                 apply_theme_preference(prefs.theme, Some(window), cx);
@@ -5129,6 +5135,7 @@ impl WorkspaceView {
     /// Gives every pane, on every screen, its default width, and stores them.
     fn on_reset_layout(&mut self, _: &ResetLayout, window: &mut Window, cx: &mut Context<Self>) {
         self.pane_widths = PaneWidths::default();
+        self.column_widths = ColumnWidths::default();
         self.hierarchy_state.keep_graph_scroll();
         self.save_layout(window, cx);
         cx.notify();
@@ -5158,14 +5165,17 @@ impl WorkspaceView {
     fn save_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = self.layout;
         let sidebar_collapsed = self.sidebar_collapsed;
-        let widths = layout.remember_pane_widths.then_some(self.pane_widths);
+        let widths = layout
+            .remember_pane_widths
+            .then_some((self.pane_widths, self.column_widths));
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
             svc.update_preferences(move |prefs| {
                 prefs.layout = layout;
                 prefs.sidebar_collapsed = sidebar_collapsed;
-                if let Some(widths) = widths {
-                    prefs.pane_widths = widths;
+                if let Some((panes, columns)) = widths {
+                    prefs.pane_widths = panes;
+                    prefs.column_widths = columns;
                 }
             })
             .await
@@ -6650,7 +6660,12 @@ impl WorkspaceView {
     // Screen 1 Centre: Virtualised Issue List (§2.1)
     // -------------------------------------------------------------------------
 
-    fn render_issue_list_pane(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_issue_list_pane(
+        &self,
+        pal: &Palette,
+        columns: crate::column_layout::Fitted,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono = mono_font(cx);
         let row_count = self.filtered_len();
         let density = self.density;
@@ -6727,6 +6742,13 @@ impl WorkspaceView {
                             .map(|a| user_avatar_bg(&a.display_name, pal_copy.dark))
                             .unwrap_or(pal_copy.border);
                         let age = format_relative_age(issue.updated_at, now);
+                        let hidden = |column| {
+                            crate::column_layout::is_collapsed(&this.column_widths, column)
+                        };
+                        let cell_selector = |column: SortColumn| {
+                            let selector = format!("row-cell-{}-{}", column.name(), issue.key);
+                            move || selector
+                        };
 
                         let row_h = match density {
                             ListDensity::Compact => px(32.0),
@@ -6781,8 +6803,10 @@ impl WorkspaceView {
                             // KEY (mono, accent when selected)
                             .child(
                                 div()
-                                    .w(px(width_of(SortColumn::Key)))
+                                    .debug_selector(cell_selector(SortColumn::Key))
+                                    .w(px(columns.width(SortColumn::Key).unwrap_or(0.0)))
                                     .flex_shrink_0()
+                                    .overflow_hidden()
                                     .font_family(row_mono.clone())
                                     .text_size(px(12.0))
                                     .text_color(if is_selected {
@@ -6790,12 +6814,14 @@ impl WorkspaceView {
                                     } else {
                                         pal_copy.text_muted
                                     })
-                                    .child(issue.key.as_str().to_owned()),
+                                    .when(!hidden(SortColumn::Key), |cell| {
+                                        cell.child(issue.key.as_str().to_owned())
+                                    }),
                             )
                             // Type icon
                             .child(
                                 div()
-                                    .w(px(width_of(SortColumn::Type)))
+                                    .w(px(columns.width(SortColumn::Type).unwrap_or(0.0)))
                                     .flex_shrink_0()
                                     .child(issue_type_icon(
                                         &issue.issue_type.name,
@@ -6821,42 +6847,46 @@ impl WorkspaceView {
                             // Status pill (dot + label + colour — §1.3)
                             .child(
                                 div()
-                                    .w(px(width_of(SortColumn::Status)))
+                                    .debug_selector(cell_selector(SortColumn::Status))
+                                    .w(px(columns.width(SortColumn::Status).unwrap_or(0.0)))
                                     .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded(px(11.0))
-                                            .bg(sc.bg)
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(sc.text)
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded(px(3.0))
-                                                    .bg(sc.dot),
-                                            )
-                                            .child(issue.status.name.clone()),
-                                    ),
+                                    .overflow_hidden()
+                                    .when(!hidden(SortColumn::Status), |cell| {
+                                        cell.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .h(px(22.0))
+                                                .px(px(8.0))
+                                                .rounded(px(11.0))
+                                                .bg(sc.bg)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(sc.text)
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(sc.dot),
+                                                )
+                                                .child(issue.status.name.clone()),
+                                        )
+                                    }),
                             )
                             // Priority stroke icon
                             .child(
                                 div()
-                                    .w(px(width_of(SortColumn::Priority)))
+                                    .w(px(columns.width(SortColumn::Priority).unwrap_or(0.0)))
                                     .flex_shrink_0()
                                     .child(priority_icon(prio_name, 14.0, pal_copy.dark)),
                             )
                             // Assignee initials circle
                             .child(
                                 div()
-                                    .w(px(width_of(SortColumn::Assignee)))
+                                    .w(px(columns.width(SortColumn::Assignee).unwrap_or(0.0)))
                                     .h(px(24.0))
                                     .flex_shrink_0()
                                     .rounded(px(12.0))
@@ -6872,12 +6902,14 @@ impl WorkspaceView {
                             // Updated relative age (§3)
                             .child(
                                 div()
-                                    .w(px(width_of(SortColumn::Updated)))
+                                    .debug_selector(cell_selector(SortColumn::Updated))
+                                    .w(px(columns.width(SortColumn::Updated).unwrap_or(0.0)))
                                     .flex_shrink_0()
+                                    .overflow_hidden()
                                     .text_right()
                                     .text_size(px(12.0))
                                     .text_color(pal_copy.text_muted)
-                                    .child(age),
+                                    .when(!hidden(SortColumn::Updated), |cell| cell.child(age)),
                             )
                     })
                     .collect()
@@ -7161,7 +7193,7 @@ impl WorkspaceView {
             )
             // Column heading row (§2.1: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.),
             // each heading sorting the list (#4)
-            .child(self.render_list_headings(pal, cx))
+            .child(self.render_list_headings(pal, &columns, cx))
             // Virtualised list body
             .child(if row_count == 0 {
                 let empty = div()
@@ -10801,9 +10833,9 @@ impl WorkspaceView {
                 filter_chip(
                     "set-remember-widths",
                     if layout.remember_pane_widths {
-                        "Remember pane widths between sessions: On"
+                        "Remember pane and column widths between sessions: On"
                     } else {
-                        "Remember pane widths between sessions: Off"
+                        "Remember pane and column widths between sessions: Off"
                     },
                     layout.remember_pane_widths,
                     pal,
@@ -10817,9 +10849,9 @@ impl WorkspaceView {
                 filter_chip(
                     "set-collapse-panes",
                     if layout.collapse_past_minimum {
-                        "Collapse panes dragged past their minimum: On"
+                        "Collapse panes and columns dragged past their minimum: On"
                     } else {
-                        "Collapse panes dragged past their minimum: Off"
+                        "Collapse panes and columns dragged past their minimum: Off"
                     },
                     layout.collapse_past_minimum,
                     pal,
@@ -11454,7 +11486,11 @@ impl Render for WorkspaceView {
                 )
             }
             _ => (
-                self.render_issue_list_pane(&pal, cx),
+                self.render_issue_list_pane(
+                    &pal,
+                    self.fitted_columns(f32::from(window.viewport_size().width)),
+                    cx,
+                ),
                 self.render_inspector_pane(&pal, self.tabs_focus.is_focused(window), cx),
             ),
         };
@@ -11564,6 +11600,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_narrow_side_pane))
             .on_action(cx.listener(Self::on_widen_sidebar))
             .on_action(cx.listener(Self::on_narrow_sidebar))
+            .on_action(cx.listener(Self::on_widen_key_column))
+            .on_action(cx.listener(Self::on_narrow_key_column))
+            .on_action(cx.listener(Self::on_widen_status_column))
+            .on_action(cx.listener(Self::on_narrow_status_column))
+            .on_action(cx.listener(Self::on_widen_updated_column))
+            .on_action(cx.listener(Self::on_narrow_updated_column))
             .on_action(cx.listener(Self::on_reset_layout))
             .on_action(cx.listener(Self::on_open_notifications))
             .on_action(cx.listener(Self::on_select_next_notification))
@@ -12175,12 +12217,6 @@ fn local_filter_placeholder() -> String {
     format!("Filter ({})", shortcut_label("secondary-f"))
 }
 
-/// The width of a fixed-width column of the issue list, in pixels, the same in the heading row
-/// and every row (#4). The summary takes the width left over, so it is never asked for.
-fn width_of(column: SortColumn) -> f32 {
-    crate::list_sort::column_width(column).unwrap_or(0.0)
-}
-
 /// Why the Status, Type and Sort chips do not apply to `view`, or `None` on a project list,
 /// the only list they narrow and order. My Work, saved views and custom JQL are read with
 /// their own JQL, whose clauses are not rewritten, and Recent and Favourites are kept on this
@@ -12297,6 +12333,7 @@ mod tests {
     use super::*;
 
     // The issue tabs kept between sessions, and closing several at once (#55).
+    mod columns_tests;
     mod tabs_tests;
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};

@@ -1076,6 +1076,8 @@ pub struct WorkspacePreferences {
     pub list_sort: ListSortSettings,
     /// The sorts chosen for the issue lists, kept as [`Self::list_sort`] says.
     pub list_sorts: RememberedListSorts,
+    /// The widths the user gave the issue list's resizable columns (#4).
+    pub column_widths: ColumnWidths,
 }
 
 /// The Settings › Issue list options (#4).
@@ -1419,6 +1421,27 @@ impl Default for PaneWidths {
     }
 }
 
+/// The widths of the issue list's resizable columns, in pixels, as the user last left them
+/// (#4). The summary takes whatever width is left; the type, priority and assignee icons keep
+/// fixed widths. A hidden column is stored as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnWidths {
+    pub key: u32,
+    pub status: u32,
+    pub updated: u32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            key: 74,
+            status: 104,
+            updated: 44,
+        }
+    }
+}
+
 impl Default for WorkspacePreferences {
     fn default() -> Self {
         Self {
@@ -1434,6 +1457,7 @@ impl Default for WorkspacePreferences {
             last_view: None,
             list_sort: ListSortSettings::default(),
             list_sorts: RememberedListSorts::default(),
+            column_widths: ColumnWidths::default(),
         }
     }
 }
@@ -2144,6 +2168,38 @@ mod tests {
             ..WorkspacePreferences::default()
         };
         stored.pane_widths.sidebar_releases = 400;
+        let json = serde_json::to_string(&stored).expect("serialise");
+        let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(back, stored);
+    }
+
+    /// The issue list's columns start at the widths they had before they could be resized, and
+    /// preferences saved before then load with those widths (#4).
+    #[test]
+    fn column_widths_default_and_load_from_older_preferences() {
+        let defaults = ColumnWidths::default();
+        assert_eq!(
+            (defaults.key, defaults.status, defaults.updated),
+            (74, 104, 44)
+        );
+
+        let old = r#"{"pane_widths":{"sidebar":300}}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(old).expect("old preferences");
+        assert_eq!(prefs.column_widths, ColumnWidths::default());
+
+        let partial = r#"{"column_widths":{"status":0}}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(partial).expect("partial");
+        assert_eq!(prefs.column_widths.status, 0);
+        assert_eq!(prefs.column_widths.key, 74);
+
+        let stored = WorkspacePreferences {
+            column_widths: ColumnWidths {
+                key: 120,
+                status: 0,
+                updated: 60,
+            },
+            ..WorkspacePreferences::default()
+        };
         let json = serde_json::to_string(&stored).expect("serialise");
         let back: WorkspacePreferences = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(back, stored);

@@ -9,6 +9,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Resize the issue list's columns** ([#4](https://github.com/bovinemagnet/rusty-jira/issues/4)):
+  drag the handle at the edge of the KEY, STATUS or UPD. heading to resize that column, or
+  double-click it to restore the column's width; dragging never sorts. SUMMARY takes the width
+  left over, and the rows stay in line with the headings. View › Widen and Narrow key, status
+  and updated column do the same from the keyboard, and View › Reset layout restores the
+  columns too. The widths are saved with the pane widths and follow Settings › Layout, which
+  can hide a column dragged past its minimum.
 - **Reopen the last session's issue tabs, and close several at once**
   ([#55](https://github.com/bovinemagnet/rusty-jira/issues/55)): the tabs open when the app
   closes come back on the next start, in order and with the same tab active, for each site and

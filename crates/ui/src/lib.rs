@@ -2,6 +2,7 @@ pub mod actions;
 pub mod adf_view;
 pub mod already_running;
 pub mod appearance;
+pub mod column_layout;
 pub mod command_palette;
 pub mod favourites;
 pub mod help;

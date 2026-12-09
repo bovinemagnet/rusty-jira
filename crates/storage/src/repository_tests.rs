@@ -3588,6 +3588,11 @@ async fn preferences_default_until_saved() {
                 (SortField::Status, SortDirection::Desc),
             )]),
         },
+        column_widths: rusty_jira_domain::ColumnWidths {
+            key: 120,
+            status: 0,
+            updated: 60,
+        },
     };
     storage
         .save_preferences(t.clone(), prefs.clone())

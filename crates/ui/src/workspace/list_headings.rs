@@ -11,8 +11,8 @@
 use super::*;
 use crate::list_sort::{
     DEFAULT_SORT, HeadingState, LOCAL_SORT_REASON, ListSort, OFFLINE_SORT_REASON, SortColumn,
-    choose_heading, column_width, heading_label, heading_state, heading_text, local_sort,
-    remember_sort, remembered_sort, sort_for_reading,
+    choose_heading, heading_label, heading_state, heading_text, local_sort, remember_sort,
+    remembered_sort, sort_for_reading,
 };
 use rusty_jira_application::QueryOrder;
 use rusty_jira_domain::{QueryListSort, RememberListSort};
@@ -496,8 +496,15 @@ impl WorkspaceView {
     }
 
     /// The heading row: each column's heading, with ▲ or ▼ on the sorted one.
-    pub(super) fn render_list_headings(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_list_headings(
+        &self,
+        pal: &Palette,
+        columns: &crate::column_layout::Fitted,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
+            .debug_selector(|| "list-headings".to_owned())
+            .on_drag_move(cx.listener(Self::on_column_drag_move))
             .h(px(30.0))
             .px_4()
             .flex()
@@ -508,17 +515,17 @@ impl WorkspaceView {
             .border_color(pal.border)
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .children(
-                SortColumn::ALL
-                    .into_iter()
-                    .map(|column| self.render_list_heading(column, pal, cx)),
-            )
+            .children(SortColumn::ALL.into_iter().map(|column| {
+                let heading = self.render_list_heading(column, columns, pal, cx);
+                self.resizable_heading(column, columns, heading, cx)
+            }))
             .into_any_element()
     }
 
     fn render_list_heading(
         &self,
         column: SortColumn,
+        columns: &crate::column_layout::Fitted,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -558,7 +565,10 @@ impl WorkspaceView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.choose_sort_heading(column, window, cx);
             }));
-        let cell = match column_width(column) {
+        // A resizable column's heading fills the cell that holds it and its handle.
+        let resizable = crate::column_layout::limits(column).is_some();
+        let cell = match columns.width(column) {
+            Some(_) if resizable => cell.w_full(),
             Some(width) => cell.w(px(width)),
             None => cell.flex_1().min_w_0(),
         };
