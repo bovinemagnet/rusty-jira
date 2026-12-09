@@ -22,3 +22,13 @@ Loading a project's hierarchy also looks up, with the same `POST /search/jql`, t
 - **Children.** The children the project's epics have in other projects are searched with `parent in ("E-1", …) AND project != "P" ORDER BY key ASC`, 50 epics a search, at most 200 children. This runs on every load, not behind a setting: it is one bounded search when the project has epics, asks only for metadata, and its failure is isolated.
 - Each search asks only for `summary`, `status`, `issuetype`, `parent`, `project`, `assignee` and `issuelinks`, 100 issues a page. Each lookup makes at most 8 requests, pages included; the two lookups run together and stop after 20 s. Results are kept only if they match what was asked.
 - A failed, refused or slow lookup is not an error: the project's own issues are shown, the parents not loaded are named with why, and a note says what was not loaded. Retries follow the gateway's usual rules for reads. Both lookups run in the same request as the project's issues, so a superseded load, or one for a site that has since been left, is dropped with them.
+
+## Decision update: reading listed issues by key (2026-12-09)
+
+Favourites, Recent and the reopened issue tabs read the issues they name that are not cached with `POST /issue/bulkfetch`, not with a `key in (…)` search ([#141](https://github.com/bovinemagnet/rusty-jira/issues/141)):
+
+- **Why.** Jira refuses a whole `key in` search with 400 when one key names an issue that was deleted or can no longer be seen, so one such issue stopped every other uncached issue from loading. The bulk fetch leaves those issues out of its answer instead, so the issues left out are exactly the ones Jira no longer has or shows.
+- **The request.** One call names up to 100 keys (the lists' `KEYED_LIST_LIMIT`) and asks for the same fields as an issue list's search. It is a read, so it is retried under the gateway's usual rules for reads.
+- **Issues Jira could not return.** Jira lists in `issueErrors` the issues it could not return for another reason, such as a temporary error, by issue ID. While that list is not empty, a key left out may still exist: the issues returned are shown, but none of the rest is taken for deleted. Favourites marks them "could not be read", and their tabs are kept.
+- **Moved issues** are returned under their new key. As with the search before, an issue whose key no longer matches the one asked for is not listed under the old key.
+- The hierarchy's look-ups in other projects (above) still use `key in` searches, with their own handling of 400.

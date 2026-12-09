@@ -3,10 +3,10 @@
 
 use super::*;
 
-/// A live workspace with ARCH-1 cached whose issue searches Jira answers with `answer`, and
+/// A live workspace with ARCH-1 cached whose bulk fetches Jira answers with `answer`, and
 /// ARCH-1 and ARCH-9 marked favourite, ARCH-9 marked last.
-async fn favourites_with_search_answer(answer: ResponseTemplate) -> (MockServer, WorkspaceService) {
-    let (server, svc) = keyed_list_with_search_answer(answer).await;
+async fn favourites_with_fetch_answer(answer: ResponseTemplate) -> (MockServer, WorkspaceService) {
+    let (server, svc) = keyed_list_with_fetch_answer(answer).await;
     let now = session(&svc).await;
     for key in ["ARCH-1", "ARCH-9"] {
         svc.set_issue_favourite(now, &IssueKey::new(key), true)
@@ -26,8 +26,8 @@ fn unavailable(listed: &FavouriteIssues) -> Vec<(&str, FavouriteUnavailable)> {
 
 #[tokio::test]
 async fn a_favourite_jira_no_longer_returns_is_named_as_not_returned() {
-    let (_server, svc) = favourites_with_search_answer(
-        ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "isLast": true })),
+    let (_server, svc) = favourites_with_fetch_answer(
+        ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "issueErrors": [] })),
     )
     .await;
 
@@ -42,11 +42,7 @@ async fn a_favourite_jira_no_longer_returns_is_named_as_not_returned() {
 
 #[tokio::test]
 async fn a_favourite_not_cached_when_jira_fails_is_named_as_not_read() {
-    let (_server, svc) =
-        favourites_with_search_answer(ResponseTemplate::new(400).set_body_json(json!({
-            "errorMessages": ["An issue with key 'ARCH-9' does not exist for field 'key'."]
-        })))
-        .await;
+    let (_server, svc) = favourites_with_fetch_answer(ResponseTemplate::new(503)).await;
 
     let listed = svc.load_favourite_issues().await.expect("listed");
 
@@ -60,7 +56,7 @@ async fn a_favourite_not_cached_when_jira_fails_is_named_as_not_read() {
 
 #[tokio::test]
 async fn with_nothing_cached_a_failed_search_lists_every_favourite_as_not_read() {
-    let (_server, svc) = favourites_with_search_answer(ResponseTemplate::new(503)).await;
+    let (_server, svc) = favourites_with_fetch_answer(ResponseTemplate::new(503)).await;
     let now = session(&svc).await;
     // Only ARCH-9 is left, and it is not cached.
     svc.set_issue_favourite(now, &IssueKey::new("ARCH-1"), false)
@@ -87,7 +83,7 @@ async fn with_nothing_cached_a_failed_search_lists_every_favourite_as_not_read()
 
 #[tokio::test]
 async fn offline_a_favourite_not_cached_is_named_as_not_read() {
-    let (_server, svc) = favourites_with_search_answer(ResponseTemplate::new(200)).await;
+    let (_server, svc) = favourites_with_fetch_answer(ResponseTemplate::new(200)).await;
     svc.set_offline(true).await;
 
     let listed = svc.load_favourite_issues().await.expect("listed");
@@ -101,19 +97,24 @@ async fn offline_a_favourite_not_cached_is_named_as_not_read() {
 
 #[tokio::test]
 async fn a_rejected_sign_in_is_not_hidden_by_the_favourites() {
-    let (_server, svc) = favourites_with_search_answer(ResponseTemplate::new(401)).await;
+    for status in [401, 403] {
+        let (_server, svc) = favourites_with_fetch_answer(ResponseTemplate::new(status)).await;
 
-    let rejected = svc.load_favourite_issues().await;
+        let rejected = svc.load_favourite_issues().await;
 
-    assert!(
-        matches!(rejected, Err(JiraError::Unauthorized(_))),
-        "{rejected:?}"
-    );
+        assert!(
+            matches!(
+                rejected,
+                Err(JiraError::Unauthorized(_) | JiraError::Forbidden(_))
+            ),
+            "HTTP {status}: {rejected:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn favourites_set_for_a_site_no_longer_active_are_refused() {
-    let (_server, svc) = favourites_with_search_answer(ResponseTemplate::new(200)).await;
+    let (_server, svc) = favourites_with_fetch_answer(ResponseTemplate::new(200)).await;
     let before = Generation(session(&svc).await.0.wrapping_sub(1));
 
     let issue = svc

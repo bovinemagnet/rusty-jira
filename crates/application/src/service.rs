@@ -9,7 +9,7 @@ use rusty_jira_credentials::{CredentialPurpose, CredentialStore, SecretToken};
 use rusty_jira_domain::*;
 use rusty_jira_jira_cloud::{ATLASSIAN_API_GATEWAY, JiraAuth, JiraCloudClient, JiraCloudConfig};
 use rusty_jira_mcp_client::{McpConfig, RovoMcpAdapter};
-use rusty_jira_search::{JqlBuilder, SearchService, escape_jql_string};
+use rusty_jira_search::{JqlBuilder, SearchService};
 use rusty_jira_storage::SqliteStorage;
 use rusty_jira_sync::{SyncCoordinator, SyncOptions, SyncReport};
 use std::collections::{HashMap, HashSet};
@@ -1837,15 +1837,16 @@ impl WorkspaceService {
     /// The issues with `keys`, in that order, for the Recent and Favourites lists: at most the
     /// first [`KEYED_LIST_LIMIT`] of them.
     ///
-    /// The cached issues are read in one query. Online, the rest are fetched with one bounded
-    /// JQL search (`key in (…)`) and cached; nothing is read issue by issue. The page's source
-    /// says where the issues came from: the cache, Jira, or both ([`DataSource::Mixed`]).
-    /// Offline, only the cached issues are listed, under the cache-read policy.
+    /// The cached issues are read in one query. Online, the rest are read with one bulk fetch
+    /// ([`JiraGateway::issues_by_keys`]) and cached; nothing is read issue by issue. The page's
+    /// source says where the issues came from: the cache, Jira, or both
+    /// ([`DataSource::Mixed`]). Offline, only the cached issues are listed, under the
+    /// cache-read policy.
     ///
     /// A key that neither the cache nor Jira returns (deleted, moved or no longer visible) is
-    /// left out. Jira may refuse a whole `key in` search that names a key it no longer has, so
-    /// a failed search keeps the cached issues, labelled cached, unless Jira rejected the
-    /// sign-in or access, or nothing was cached.
+    /// left out; the bulk fetch leaves such a key out rather than failing, as a `key in (…)`
+    /// search would (#141). A failed read keeps the cached issues, labelled cached, unless Jira
+    /// rejected the sign-in or access, or nothing was cached.
     pub async fn load_issues_by_keys(&self, keys: &[IssueKey]) -> Result<IssuePage, JiraError> {
         match self.read_keyed_issues(keys).await? {
             (page, KeyedLookup::Failed(e)) if page.issues.is_empty() => Err(e),
@@ -1854,8 +1855,9 @@ impl WorkspaceService {
     }
 
     /// [`Self::load_issues_by_keys`], saying what became of the keys not cached: a failed
-    /// search is returned with the cached issues rather than as an error, unless Jira rejected
-    /// the sign-in or access.
+    /// read is returned with the cached issues rather than as an error, unless Jira rejected
+    /// the sign-in or access. When Jira could not return some issues, those it did return are
+    /// listed, but the read counts as failed, since a key left out may still exist.
     async fn read_keyed_issues(
         &self,
         keys: &[IssueKey],
@@ -1888,17 +1890,11 @@ impl WorkspaceService {
         let mut fetched = 0;
         let mut lookup = KeyedLookup::NotAsked;
         if !offline && !missing.is_empty() {
-            let list = missing
-                .iter()
-                .map(|k| format!("\"{}\"", escape_jql_string(k.as_str())))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut query = IssueQuery::for_jql(format!("key in ({list})"));
-            query.max_results = u32::try_from(missing.len()).unwrap_or(u32::MAX);
-            match gateway.search(query).await {
-                Ok(page) => {
-                    let asked: HashSet<String> = missing.iter().map(|k| wanted(k)).collect();
-                    let issues: Vec<Issue> = page
+            let missing: Vec<IssueKey> = missing.into_iter().cloned().collect();
+            match gateway.issues_by_keys(&missing).await {
+                Ok(read) => {
+                    let asked: HashSet<String> = missing.iter().map(wanted).collect();
+                    let issues: Vec<Issue> = read
                         .issues
                         .into_iter()
                         .filter(|issue| asked.contains(&wanted(&issue.key)))
@@ -1908,7 +1904,21 @@ impl WorkspaceService {
                         .await?;
                     fetched = issues.len();
                     found.extend(issues.into_iter().map(|issue| (wanted(&issue.key), issue)));
-                    lookup = KeyedLookup::Answered;
+                    lookup = if read.unanswered == 0 {
+                        KeyedLookup::Answered
+                    } else {
+                        warn!(
+                            unanswered = read.unanswered,
+                            "Jira could not return some issues"
+                        );
+                        KeyedLookup::Failed(JiraError::Transient {
+                            status: None,
+                            message: format!(
+                                "Jira could not return {} of the issues",
+                                read.unanswered
+                            ),
+                        })
+                    };
                 }
                 Err(e) if is_rejected_access(&e) => return Err(e),
                 Err(e) => {
@@ -2158,9 +2168,10 @@ pub(crate) const KEYED_LIST_LIMIT: usize = 100;
 enum KeyedLookup {
     /// Jira was not asked: every key was cached, or the workspace is offline.
     NotAsked,
-    /// Jira answered the search; a key it left out it no longer has or shows.
+    /// Jira answered; a key it left out it no longer has or shows.
     Answered,
-    /// The search failed, so a key not cached could not be read.
+    /// The read failed, or Jira could not return some issues, so a key not cached and not
+    /// returned could not be read.
     Failed(JiraError),
 }
 
@@ -2586,6 +2597,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     mod favourites_tests;
+    mod keyed_fetch_tests;
     mod open_tabs_tests;
     mod query_list_tests;
     mod relatives_tests;
@@ -6050,16 +6062,15 @@ mod tests {
             .collect()
     }
 
-    /// Answers every issue search with the issues `keys`, ahead of the handshake's answer.
-    async fn mount_search_answer(server: &MockServer, keys: &[usize]) {
+    /// Answers every bulk fetch with the issues `keys`.
+    async fn mount_bulk_fetch_answer(server: &MockServer, keys: &[usize]) {
         let issues: Vec<Value> = keys.iter().map(|&n| project_issue_json(n)).collect();
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "issues": issues,
-                "isLast": true
+                "issueErrors": []
             })))
-            .with_priority(1)
             .mount(server)
             .await;
     }
@@ -6102,12 +6113,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_missing_issues_are_fetched_in_one_search() {
+    async fn only_the_missing_issues_are_fetched_in_one_bulk_fetch() {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, storage, _, tenant) = connect_live(&server).await;
         cache_viewed_issues(&svc, &storage, &tenant, &["ARCH-1", "ARCH-2"]).await;
-        mount_search_answer(&server, &[9]).await;
+        mount_bulk_fetch_answer(&server, &[9]).await;
         let wanted = [
             IssueKey::new("ARCH-1"),
             IssueKey::new("ARCH-9"),
@@ -6120,14 +6131,9 @@ mod tests {
 
         let sent = requests_since(&server, before).await;
         assert_eq!(sent.len(), 1, "one request for the issues not cached");
-        assert_eq!(sent[0].url.path(), "/rest/api/3/search/jql");
+        assert_eq!(sent[0].url.path(), "/rest/api/3/issue/bulkfetch");
         let body: Value = serde_json::from_slice(&sent[0].body).expect("JSON body");
-        assert_eq!(body["jql"], json!(r#"key in ("ARCH-9", "AR\"CH-8")"#));
-        assert_eq!(
-            body["maxResults"],
-            json!(2),
-            "no more than the keys asked for"
-        );
+        assert_eq!(body["issueIdsOrKeys"], json!(["ARCH-9", "AR\"CH-8"]));
         assert_eq!(
             page_keys(&page),
             vec!["ARCH-1", "ARCH-9", "ARCH-2"],
@@ -6149,7 +6155,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
-        mount_search_answer(&server, &[7, 9]).await;
+        mount_bulk_fetch_answer(&server, &[7, 9]).await;
 
         let before = request_count(&server).await;
         let page = svc
@@ -6162,8 +6168,8 @@ mod tests {
         assert_eq!(page.source, DataSource::LiveServer);
     }
 
-    /// A live workspace with ARCH-1 cached, whose issue searches Jira answers with `answer`.
-    async fn keyed_list_with_search_answer(
+    /// A live workspace with ARCH-1 cached, whose bulk fetches Jira answers with `answer`.
+    async fn keyed_list_with_fetch_answer(
         answer: ResponseTemplate,
     ) -> (MockServer, WorkspaceService) {
         let server = MockServer::start().await;
@@ -6171,9 +6177,8 @@ mod tests {
         let (svc, storage, _, tenant) = connect_live(&server).await;
         cache_viewed_issues(&svc, &storage, &tenant, &["ARCH-1"]).await;
         Mock::given(method("POST"))
-            .and(path("/rest/api/3/search/jql"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
             .respond_with(answer)
-            .with_priority(1)
             .mount(&server)
             .await;
         (server, svc)
@@ -6181,12 +6186,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_fetch_keeps_the_cached_issues_labelled_cached() {
-        // Jira refuses a search naming a key it no longer has.
-        let (_server, svc) =
-            keyed_list_with_search_answer(ResponseTemplate::new(400).set_body_json(json!({
-                "errorMessages": ["An issue with key 'ARCH-9' does not exist for field 'key'."]
-            })))
-            .await;
+        let (_server, svc) = keyed_list_with_fetch_answer(ResponseTemplate::new(503)).await;
 
         let page = svc
             .load_issues_by_keys(&[IssueKey::new("ARCH-1"), IssueKey::new("ARCH-9")])
@@ -6199,7 +6199,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_sign_in_is_not_hidden_by_the_cached_issues() {
-        let (_server, svc) = keyed_list_with_search_answer(ResponseTemplate::new(401)).await;
+        let (_server, svc) = keyed_list_with_fetch_answer(ResponseTemplate::new(401)).await;
 
         let rejected = svc
             .load_issues_by_keys(&[IssueKey::new("ARCH-1"), IssueKey::new("ARCH-9")])
@@ -6238,7 +6238,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
-        mount_search_answer(&server, &[1]).await;
+        mount_bulk_fetch_answer(&server, &[1]).await;
         let wanted: Vec<IssueKey> = (1..=KEYED_LIST_LIMIT + 20)
             .map(|n| IssueKey::new(format!("ARCH-{n}")))
             .collect();
@@ -6249,15 +6249,11 @@ mod tests {
         let sent = requests_since(&server, before).await;
         assert_eq!(sent.len(), 1);
         let body: Value = serde_json::from_slice(&sent[0].body).expect("JSON body");
-        assert_eq!(body["maxResults"], json!(KEYED_LIST_LIMIT));
-        let jql = body["jql"].as_str().unwrap_or_default();
-        assert!(
-            jql.contains(&format!("\"ARCH-{KEYED_LIST_LIMIT}\"")),
-            "{jql}"
-        );
-        assert!(
-            !jql.contains(&format!("\"ARCH-{}\"", KEYED_LIST_LIMIT + 1)),
-            "{jql}"
+        let asked = body["issueIdsOrKeys"].as_array().expect("keys");
+        assert_eq!(asked.len(), KEYED_LIST_LIMIT);
+        assert_eq!(
+            asked.last(),
+            Some(&json!(format!("ARCH-{KEYED_LIST_LIMIT}")))
         );
     }
 

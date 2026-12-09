@@ -13,7 +13,7 @@ pub struct SavedTabs {
     pub found: Vec<Issue>,
     /// The tabs to drop: Jira answered without them (deleted, or no longer shown to this
     /// account), or offline, they are not cached. A tab neither found nor dropped could not
-    /// be checked, as when the search failed, and is kept.
+    /// be checked, as when the read failed, and is kept.
     pub dropped: Vec<IssueKey>,
 }
 
@@ -44,8 +44,8 @@ impl WorkspaceService {
     }
 
     /// Reads the issues of the saved tabs `keys` for start-up, as Recent and Favourites are
-    /// read: from the cache, with one search for the rest. Only a rejected sign-in or access,
-    /// a refused offline read, or a local cache failure is an error.
+    /// read: from the cache, with one bulk fetch for the rest. Only a rejected sign-in or
+    /// access, a refused offline read, or a local cache failure is an error.
     pub async fn read_saved_tabs(&self, keys: &[IssueKey]) -> Result<SavedTabs, JiraError> {
         let (page, lookup) = self.read_keyed_issues(keys).await?;
         let found: HashSet<String> = page

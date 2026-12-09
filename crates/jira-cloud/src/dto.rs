@@ -219,6 +219,19 @@ pub struct SearchJqlResponseDto {
     pub is_last: Option<bool>,
 }
 
+/// `POST /issue/bulkfetch` response.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkFetchResponseDto {
+    /// Required: the issues left out of this list are taken as ones Jira no longer has or
+    /// shows, so an answer without it must not read as an empty list.
+    pub issues: Vec<IssueDto>,
+    /// Issues Jira could not return for a reason other than not having or showing them. Only
+    /// their number is used, so an entry of any shape counts.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub issue_errors: Vec<Value>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDto {

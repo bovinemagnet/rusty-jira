@@ -536,6 +536,30 @@ impl JiraGateway for JiraCloudClient {
         })
     }
 
+    async fn issues_by_keys(&self, keys: &[IssueKey]) -> Result<KeyedIssues, JiraError> {
+        // Jira refuses a bulk fetch without keys.
+        if keys.is_empty() {
+            return Ok(KeyedIssues::default());
+        }
+        let payload = json!({
+            "issueIdsOrKeys": keys.iter().map(IssueKey::as_str).collect::<Vec<_>>(),
+            // The fields a `key in (…)` search for an issue list asked for.
+            "fields": IssueQuery::for_jql(String::new()).fields,
+        });
+        let dto: BulkFetchResponseDto = self
+            .send_read(Method::POST, "issue/bulkfetch", &[], Some(&payload))
+            .await?;
+        let site_id = &self.config.site_id;
+        Ok(KeyedIssues {
+            issues: dto
+                .issues
+                .into_iter()
+                .map(|i| map_issue_dto(site_id, i))
+                .collect(),
+            unanswered: dto.issue_errors.len(),
+        })
+    }
+
     async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError> {
         let path = format!("issue/{}", path_segment(id_or_key)?);
         let query = [("fields", issue_detail_fields_param())];
@@ -1749,6 +1773,164 @@ mod tests {
             .iter()
             .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
             .collect()
+    }
+
+    // ---------------------------------------------------------------------
+    // Reading issues by key with the bulk fetch (#141)
+    // ---------------------------------------------------------------------
+
+    fn arch_keys(names: &[&str]) -> Vec<IssueKey> {
+        names.iter().map(|name| IssueKey::new(*name)).collect()
+    }
+
+    /// One bulk fetch reads the keys, with the list fields; an issue Jira does not have or
+    /// show is simply left out, as Jira leaves it out of the answer.
+    #[tokio::test]
+    async fn issues_by_keys_reads_what_jira_has_in_one_bulk_fetch() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "issueIdsOrKeys": ["ARCH-1", "ARCH-9", "ARCH-7"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [
+                    issue_json("10001", "ARCH-1", "One"),
+                    issue_json("10007", "ARCH-7", "Seven")
+                ],
+                "issueErrors": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let read = test_client(&server.uri())
+            .issues_by_keys(&arch_keys(&["ARCH-1", "ARCH-9", "ARCH-7"]))
+            .await
+            .expect("read");
+
+        let keys: Vec<&str> = read.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["ARCH-1", "ARCH-7"]);
+        assert_eq!(read.issues[1].summary, "Seven");
+        assert_eq!(read.unanswered, 0);
+        let body = &request_bodies(&server).await[0];
+        let fields: Vec<&str> = body["fields"]
+            .as_array()
+            .expect("fields listed")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            fields,
+            IssueQuery::for_jql(String::new()).fields,
+            "the fields an issue list shows"
+        );
+        server.verify().await;
+    }
+
+    /// An issue Jira could not return for another reason (`issueErrors`) is counted, so a key
+    /// left out is not taken for one Jira no longer has.
+    #[tokio::test]
+    async fn issues_jira_could_not_return_are_counted_as_unanswered() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [issue_json("10001", "ARCH-1", "One")],
+                "issueErrors": [
+                    { "id": "10009", "errorMessage": "Try again later" },
+                    { "id": "10008" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let read = test_client(&server.uri())
+            .issues_by_keys(&arch_keys(&["ARCH-1", "ARCH-9", "ARCH-8"]))
+            .await
+            .expect("read");
+
+        assert_eq!(read.issues.len(), 1);
+        assert_eq!(read.unanswered, 2);
+    }
+
+    /// An answer without its list of issues is not taken for one saying Jira has none of them,
+    /// which would let the issues asked for be taken for deleted.
+    #[tokio::test]
+    async fn a_bulk_fetch_answer_without_its_issues_fails() {
+        for answer in [json!({}), json!({ "issues": null, "issueErrors": [] })] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+                .mount(&server)
+                .await;
+
+            let read = test_client(&server.uri())
+                .issues_by_keys(&arch_keys(&["ARCH-1"]))
+                .await;
+
+            assert!(read.is_err(), "{answer}: {read:?}");
+        }
+    }
+
+    /// No keys need no request: Jira refuses a bulk fetch without any.
+    #[tokio::test]
+    async fn issues_by_no_keys_asks_nothing() {
+        let server = MockServer::start().await;
+
+        let read = test_client(&server.uri())
+            .issues_by_keys(&[])
+            .await
+            .expect("read");
+
+        assert_eq!(read, KeyedIssues::default());
+        assert_eq!(request_count(&server).await, 0);
+    }
+
+    /// A refused sign-in or access, a rate limit and a server error are reported, not taken
+    /// for issues Jira does not have; the read is retried as any read is.
+    #[tokio::test]
+    async fn a_failed_bulk_fetch_is_reported_not_taken_for_missing_issues() {
+        // The status Jira answers, how many times it is asked, and the error expected.
+        type Case = (u16, usize, fn(&JiraError) -> bool);
+        let cases: [Case; 4] = [
+            (401, 1, |e| matches!(e, JiraError::Unauthorized(_))),
+            (403, 1, |e| matches!(e, JiraError::Forbidden(_))),
+            (429, 3, |e| matches!(e, JiraError::RateLimited { .. })),
+            (503, 3, |e| {
+                matches!(
+                    e,
+                    JiraError::Transient {
+                        status: Some(503),
+                        ..
+                    }
+                )
+            }),
+        ];
+        for (status, attempts, expected) in cases {
+            let server = MockServer::start().await;
+            let mut answer = ResponseTemplate::new(status);
+            if status == 429 {
+                answer = answer.insert_header("Retry-After", "0");
+            }
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(answer)
+                .expect(attempts as u64)
+                .mount(&server)
+                .await;
+
+            let result = test_client(&server.uri())
+                .issues_by_keys(&arch_keys(&["ARCH-1"]))
+                .await;
+
+            let Err(error) = &result else {
+                panic!("HTTP {status} should fail the read: {result:?}");
+            };
+            assert!(expected(error), "HTTP {status}: {error:?}");
+            server.verify().await;
+        }
     }
 
     // ---------------------------------------------------------------------

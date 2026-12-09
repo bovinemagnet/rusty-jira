@@ -1280,6 +1280,26 @@ impl JiraGateway for DemoJiraGateway {
         })
     }
 
+    async fn issues_by_keys(&self, keys: &[IssueKey]) -> Result<KeyedIssues, JiraError> {
+        let g = self
+            .state
+            .read()
+            .map_err(|_| JiraError::Internal("demo lock".into()))?;
+        let now = Utc::now();
+        let issues = keys
+            .iter()
+            .filter_map(|key| Self::find_issue_index(&g.issues, key.as_str()))
+            .map(|idx| Issue {
+                fetched_at: now,
+                ..g.issues[idx].clone()
+            })
+            .collect();
+        Ok(KeyedIssues {
+            issues,
+            unanswered: 0,
+        })
+    }
+
     async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError> {
         let g = self
             .state
@@ -2421,6 +2441,26 @@ mod tests {
         let mut expected = summaries.clone();
         expected.sort_by(|a, b| b.cmp(a));
         assert_eq!(summaries, expected);
+    }
+
+    /// Reading by key answers as Jira's bulk fetch does: an unknown key is left out, without
+    /// failing the read (#141).
+    #[tokio::test]
+    async fn issues_by_keys_leaves_out_keys_it_does_not_have() {
+        let gw = DemoJiraGateway::seeded();
+
+        let read = gw
+            .issues_by_keys(&[
+                IssueKey::new("PLAT-5"),
+                IssueKey::new("NOPE-1"),
+                IssueKey::new("arch-125"),
+            ])
+            .await
+            .expect("read");
+
+        let keys: Vec<&str> = read.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["PLAT-5", "ARCH-125"]);
+        assert_eq!(read.unanswered, 0);
     }
 
     #[tokio::test]
