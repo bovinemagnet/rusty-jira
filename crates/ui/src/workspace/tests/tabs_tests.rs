@@ -515,3 +515,55 @@ fn focusing_tabs_on_hierarchy_keeps_the_shortcuts_working(cx: &mut TestAppContex
 
     assert_shortcuts_work(&mut demo, "Go › Tabs was chosen on Hierarchy");
 }
+
+/// Whether `key`'s tab is shown in full within the tab strip.
+fn tab_in_view(demo: &mut DemoWorkspace, key: &str) -> bool {
+    let strip = demo.cx.debug_bounds("tab-strip").expect("the tab strip");
+    let selector: &'static str = Box::leak(format!("tab-open-{key}").into_boxed_str());
+    let tab = demo.cx.debug_bounds(selector).expect("the tab");
+    tab.left() >= strip.left() && tab.right() <= strip.right()
+}
+
+/// When more tabs are open than the issue panel shows, the strip scrolls sideways to keep the
+/// active tab in view, whether it is chosen or newly opened, including once a new tab's
+/// summary has loaded and widened it (#21).
+#[gpui::test]
+fn the_active_tab_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let open = ["ARCH-110", "ARCH-112", "ARCH-116", "ARCH-118", "ARCH-119"];
+    let mut demo = reopened_with(cx, &open, "ARCH-110");
+    demo.cx.simulate_resize(gpui::size(px(1100.0), px(900.0)));
+    demo.cx.run_until_parked();
+    assert!(tab_in_view(&mut demo, "ARCH-110"));
+    assert!(!tab_in_view(&mut demo, "ARCH-119"), "the strip overflows");
+
+    open_tab(&mut demo, "ARCH-119");
+    assert!(tab_in_view(&mut demo, "ARCH-119"), "a chosen tab");
+
+    open_tab(&mut demo, "ARCH-110");
+    assert!(tab_in_view(&mut demo, "ARCH-110"), "back to the first");
+
+    open_tab(&mut demo, "ARCH-121");
+    assert!(tab_in_view(&mut demo, "ARCH-121"), "a newly opened tab");
+}
+
+/// The strip scrolls only when the active tab changes: a redraw does not undo the user
+/// scrolling it away from the active tab (#21).
+#[gpui::test]
+fn a_redraw_keeps_the_strip_where_the_user_scrolled_it(cx: &mut TestAppContext) {
+    let open = ["ARCH-110", "ARCH-112", "ARCH-116", "ARCH-118", "ARCH-119"];
+    let mut demo = reopened_with(cx, &open, "ARCH-110");
+    demo.cx.simulate_resize(gpui::size(px(1100.0), px(900.0)));
+    demo.cx.run_until_parked();
+    open_tab(&mut demo, "ARCH-119");
+    assert!(tab_in_view(&mut demo, "ARCH-119"));
+
+    // As if the user scrolled the strip back to its start.
+    demo.update(|view| view.tab_scroll.set_offset(gpui::point(px(0.0), px(0.0))));
+    update_and_redraw(&mut demo, |_| {});
+
+    assert!(tab_in_view(&mut demo, "ARCH-110"));
+    assert!(
+        !tab_in_view(&mut demo, "ARCH-119"),
+        "the user's scroll is kept"
+    );
+}

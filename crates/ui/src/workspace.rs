@@ -558,6 +558,11 @@ pub struct WorkspaceView {
     projects_focus: FocusHandle,
     /// Focus for the issue tab strip, given by [`FocusTabs`] (#55).
     tabs_focus: FocusHandle,
+    /// The issue tab strip's sideways scroll, so the active tab can be kept in view (#21).
+    tab_scroll: gpui::ScrollHandle,
+    /// The tab last scrolled into view, with the summary it had then. The strip scrolls only
+    /// when the active tab or its summary changes, so it never undoes the user's own scrolling.
+    tab_scrolled_into_view: Option<(IssueKey, String)>,
     /// The context menu open on an issue tab.
     tab_menu: Option<tabs::TabMenu>,
     /// A close of several tabs waiting for its confirmation.
@@ -1006,6 +1011,8 @@ impl WorkspaceView {
             hierarchy_created: Vec::new(),
             projects_focus: cx.focus_handle(),
             tabs_focus: cx.focus_handle(),
+            tab_scroll: gpui::ScrollHandle::new(),
+            tab_scrolled_into_view: None,
             tab_menu: None,
             close_tabs_prompt: None,
             stored_tabs: None,
@@ -7311,18 +7318,12 @@ impl WorkspaceView {
     // Screen 1 Right: Issue Inspector (§2.1)
     // -------------------------------------------------------------------------
 
-    fn render_inspector_pane(
-        &self,
-        pal: &Palette,
-        tabs_focused: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mono = mono_font(cx);
-        let dark = pal.dark;
-        let now = Utc::now();
-
-        // 38 px Tab Strip (§1.4 & §2.1)
-        let mut tab_strip = div()
+    /// The 38 px issue tab strip, without its tabs (§1.4 & §2.1). It scrolls sideways, and
+    /// [`Self::keep_active_tab_in_view`] keeps the active tab shown (#21). Built here rather
+    /// than in [`Self::render_inspector_pane`] so its builder temporaries do not stay on that
+    /// already large stack frame while the panel is drawn.
+    fn tab_strip(&self, pal: &Palette) -> gpui::Stateful<gpui::Div> {
+        div()
             .id("inspector-tab-bar")
             .h(px(38.0))
             .w_full()
@@ -7333,7 +7334,22 @@ impl WorkspaceView {
             .border_b_1()
             .border_color(pal.border)
             .overflow_x_scroll()
-            .track_focus(&self.tabs_focus);
+            .track_scroll(&self.tab_scroll)
+            .debug_selector(|| "tab-strip".into())
+            .track_focus(&self.tabs_focus)
+    }
+
+    fn render_inspector_pane(
+        &self,
+        pal: &Palette,
+        tabs_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = mono_font(cx);
+        let dark = pal.dark;
+        let now = Utc::now();
+
+        let mut tab_strip = self.tab_strip(pal);
 
         for tab in &self.open_tabs {
             let is_active = self.active_tab_key.as_ref() == Some(&tab.key);
@@ -11324,8 +11340,32 @@ impl Focusable for WorkspaceView {
     }
 }
 
+impl WorkspaceView {
+    /// When the active tab has changed, scrolls the tab strip the least amount that shows it in
+    /// full (#21). The tabs are the strip's first children, in order. A new tab is drawn
+    /// before its issue loads, and its summary then widens it, so a changed summary scrolls
+    /// again.
+    fn keep_active_tab_in_view(&mut self) {
+        let active = self.active_tab_key.as_ref();
+        let Some((ix, tab)) = self
+            .open_tabs
+            .iter()
+            .enumerate()
+            .find(|(_, tab)| Some(&tab.key) == active)
+        else {
+            return;
+        };
+        let shown = (tab.key.clone(), tab.summary.clone());
+        if self.tab_scrolled_into_view.as_ref() != Some(&shown) {
+            self.tab_scroll.scroll_to_item(ix);
+            self.tab_scrolled_into_view = Some(shown);
+        }
+    }
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_active_tab_in_view();
         // A shortcut can open an overlay while the row menu has focus; the overlay replaces it.
         // Focus left on the closed menu would stop the workspace shortcuts, so it returns here.
         if self.overlay != ActiveOverlay::None
