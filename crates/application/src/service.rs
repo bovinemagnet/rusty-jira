@@ -9904,6 +9904,11 @@ mod tests {
                 all_lists: Some((SortField::Summary, SortDirection::Desc)),
                 ..rusty_jira_domain::RememberedListSorts::default()
             },
+            column_widths: rusty_jira_domain::ColumnWidths {
+                key: 120,
+                status: 0,
+                updated: 60,
+            },
         }
     }
 

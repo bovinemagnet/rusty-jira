@@ -96,20 +96,6 @@ impl SortColumn {
     }
 }
 
-/// The width of `column`'s heading and cells, in pixels, the same in the heading row and every
-/// row so they line up. `None` for the summary, which takes the width left over.
-pub fn column_width(column: SortColumn) -> Option<f32> {
-    match column {
-        SortColumn::Key => Some(74.0),
-        SortColumn::Type => Some(24.0),
-        SortColumn::Summary => None,
-        SortColumn::Status => Some(104.0),
-        SortColumn::Priority => Some(24.0),
-        SortColumn::Assignee => Some(24.0),
-        SortColumn::Updated => Some(44.0),
-    }
-}
-
 /// The sort after choosing `column`'s heading: the column in its first direction, or the
 /// other direction when it is already the sorted column.
 pub fn choose_heading(current: Option<ListSort>, column: SortColumn) -> ListSort {
@@ -560,18 +546,6 @@ mod tests {
             heading_state(Some("Own order."), None, SortColumn::Key),
             HeadingState::Unavailable("Own order.")
         );
-    }
-
-    #[test]
-    fn only_the_summary_takes_the_width_left_over() {
-        for column in SortColumn::ALL {
-            match column_width(column) {
-                None => assert_eq!(column, SortColumn::Summary),
-                // Wide enough for the heading and its arrow.
-                Some(width) => assert!(width >= 24.0, "{column:?} is {width} px wide"),
-            }
-        }
-        assert!(column_width(SortColumn::Key).is_some());
     }
 
     #[test]
