@@ -53,6 +53,9 @@ struct FakeSearch {
     others: Vec<Value>,
     refused: Vec<&'static str>,
     page: usize,
+    /// How long the searches for relatives (`key in` and `parent in`) take to answer; the
+    /// project's own search answers at once.
+    relatives_delay: Duration,
 }
 
 impl FakeSearch {
@@ -62,6 +65,7 @@ impl FakeSearch {
             others,
             refused: Vec::new(),
             page: 100,
+            relatives_delay: Duration::ZERO,
         }
     }
 }
@@ -70,6 +74,11 @@ impl Respond for FakeSearch {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         let jql = body["jql"].as_str().unwrap_or_default().to_owned();
+        let delay = if jql.contains("project = \"ARCH\"") {
+            Duration::ZERO
+        } else {
+            self.relatives_delay
+        };
         let matching: Vec<Value> = if jql.contains("project = \"ARCH\"") {
             self.project.clone()
         } else if let Some(keys) = listed(&jql, "key in (") {
@@ -108,7 +117,9 @@ impl Respond for FakeSearch {
         if end < matching.len() {
             answer["nextPageToken"] = json!(end.to_string());
         }
-        ResponseTemplate::new(200).set_body_json(answer)
+        ResponseTemplate::new(200)
+            .set_body_json(answer)
+            .set_delay(delay)
     }
 }
 
@@ -432,16 +443,18 @@ async fn relatives_not_found_in_time_leave_the_projects_hierarchy() {
         site_issue("ARCH-2", "ARCH", "Story", Some("PLAT-5")),
     ];
     let others = vec![site_issue("PLAT-5", "PLAT", "Epic", None)];
-    let (svc, _, _) = connect_with_search(
-        &server,
-        FakeSearch::new(project, others),
-        CachePolicy::default(),
-    )
-    .await;
+    // Jira answers the relatives' searches long after the limit, however busy the machine
+    // (#142), but well within the client's own 20 s request timeout, so they would be found
+    // if the limit were not applied. A zero limit raced a mock that answered at once: the
+    // timeout polls the search before it checks the deadline.
+    let fake = FakeSearch {
+        relatives_delay: Duration::from_secs(3),
+        ..FakeSearch::new(project, others)
+    };
+    let (svc, _, _) = connect_with_search(&server, fake, CachePolicy::default()).await;
 
-    // No time at all: Jira cannot have answered when the limit is checked.
     let hierarchy = svc
-        .load_project_hierarchy_with_relatives_within(&arch(), Duration::ZERO)
+        .load_project_hierarchy_with_relatives_within(&arch(), Duration::from_millis(100))
         .await
         .expect("hierarchy");
 
