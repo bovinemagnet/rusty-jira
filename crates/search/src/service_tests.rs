@@ -431,6 +431,30 @@ fn jql_builder_quotes_every_user_value_and_skips_blank_text() {
 }
 
 #[test]
+fn jql_builder_filters_by_assignee_without_hiding_resolved_issues() {
+    let list = |filter| {
+        JqlBuilder::new()
+            .project(&ProjectKey::new("ARCH"))
+            .issue_type("Bug")
+            .assignee_filter(filter)
+            .order_by(SortField::Key, SortDirection::Asc)
+            .build()
+    };
+    assert_eq!(
+        list(AssigneeFilter::Anyone),
+        "project = \"ARCH\" AND issuetype = \"Bug\" ORDER BY key ASC"
+    );
+    assert_eq!(
+        list(AssigneeFilter::Me),
+        "project = \"ARCH\" AND issuetype = \"Bug\" AND assignee = currentUser() ORDER BY key ASC"
+    );
+    assert_eq!(
+        list(AssigneeFilter::Unassigned),
+        "project = \"ARCH\" AND issuetype = \"Bug\" AND assignee IS EMPTY ORDER BY key ASC"
+    );
+}
+
+#[test]
 fn jql_builder_flattens_newlines_in_text_search() {
     let jql = JqlBuilder::new().text_contains(" line1\nline2 ").build();
     assert!(jql.starts_with("text ~ \"line1 line2\""), "{jql}");

@@ -2393,6 +2393,60 @@ async fn cached_query_filters_by_assignee() {
     assert_eq!(query_keys(&storage, &t, &query, 50).await, vec!["ARCH-1"]);
 }
 
+/// The Assignee chip offline (#5): the user's own issues and unassigned ones are found only in
+/// the tenant asked for, never in another site or account that has the same user or keys.
+#[tokio::test]
+async fn cached_assignee_filters_stay_within_the_tenant() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    let other_site = tenant(&storage, "acc", "site-2").await;
+    let other_account = tenant(&storage, "acc-2", "site").await;
+    let assigned = |id: &str, key: &str, to: Option<&str>| {
+        let mut i = issue(id, key, "ARCH", "S", None);
+        i.assignee = to.map(|to| user(to, "Someone"));
+        i
+    };
+    for (tk, prefix) in [(&t, "a"), (&other_site, "b"), (&other_account, "c")] {
+        upsert(
+            &storage,
+            tk,
+            &[
+                assigned(&format!("{prefix}1"), "ARCH-1", Some("user:me")),
+                assigned(&format!("{prefix}2"), "ARCH-2", Some("user:other")),
+                assigned(&format!("{prefix}3"), "ARCH-3", None),
+            ],
+        )
+        .await;
+    }
+    // A fourth issue in this tenant only, so another tenant's rows would show in the counts.
+    upsert(&storage, &t, &[assigned("a4", "ARCH-4", None)]).await;
+
+    let unassigned = CachedIssueQuery {
+        project_key: Some(ProjectKey::new("ARCH")),
+        unassigned: true,
+        sort: (SortField::Key, SortDirection::Asc),
+        ..CachedIssueQuery::default()
+    };
+    assert_eq!(
+        query_keys(&storage, &t, &unassigned, 50).await,
+        vec!["ARCH-3", "ARCH-4"]
+    );
+    let mine = CachedIssueQuery {
+        assignee: Some(UserAccountId::new("user:me")),
+        unassigned: false,
+        ..unassigned.clone()
+    };
+    assert_eq!(query_keys(&storage, &t, &mine, 50).await, vec!["ARCH-1"]);
+    for other in [&other_site, &other_account] {
+        assert_eq!(
+            query_keys(&storage, other, &unassigned, 50).await,
+            vec!["ARCH-3"],
+            "{other:?}"
+        );
+        assert_eq!(query_keys(&storage, other, &mine, 50).await, vec!["ARCH-1"]);
+    }
+}
+
 #[tokio::test]
 async fn cached_query_matches_status_name_ignoring_case() {
     let storage = SqliteStorage::open_in_memory().expect("open");

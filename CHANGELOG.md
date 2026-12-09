@@ -9,6 +9,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Filter a project's issues by assignee** ([#5](https://github.com/bovinemagnet/rusty-jira/issues/5)):
+  the **Assignee** chip beside Status and Type steps through anyone, the issues assigned to you
+  and the unassigned ones, as do View › Assigned to me and View › Unassigned issues. It works
+  with the view, the other chips and the sort, stays on in other projects until turned off or the
+  app closes, and filters cached issues offline. An empty list says whose issues it looked for.
+  At the default window size the chip row now takes two lines, so the filter box stays wide
+  enough for its placeholder.
 - **Resize the issue list's columns** ([#4](https://github.com/bovinemagnet/rusty-jira/issues/4)):
   drag the handle at the edge of the KEY, STATUS or UPD. heading to resize that column, or
   double-click it to restore the column's width; dragging never sorts. SUMMARY takes the width

@@ -92,6 +92,8 @@ actions!(
         CloseAllTabs,
         FocusTabs,
         SortInOwnOrder,
+        ToggleAssignedToMe,
+        ToggleUnassignedIssues,
     ]
 );
 

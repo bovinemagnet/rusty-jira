@@ -314,7 +314,7 @@ impl WorkspaceView {
                 if self.type_filter != "All" {
                     b = b.issue_type(&self.type_filter);
                 }
-                b
+                b.assignee_filter(self.assignee_filter)
             }
             ActiveView::MyWork => rusty_jira_search::JqlBuilder::new().assigned_to_current_user(),
             ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => {
