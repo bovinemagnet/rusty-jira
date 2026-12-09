@@ -1855,6 +1855,26 @@ mod tests {
         assert_eq!(read.unanswered, 2);
     }
 
+    /// An answer without its list of issues is not taken for one saying Jira has none of them,
+    /// which would let the issues asked for be taken for deleted.
+    #[tokio::test]
+    async fn a_bulk_fetch_answer_without_its_issues_fails() {
+        for answer in [json!({}), json!({ "issues": null, "issueErrors": [] })] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/bulkfetch"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+                .mount(&server)
+                .await;
+
+            let read = test_client(&server.uri())
+                .issues_by_keys(&arch_keys(&["ARCH-1"]))
+                .await;
+
+            assert!(read.is_err(), "{answer}: {read:?}");
+        }
+    }
+
     /// No keys need no request: Jira refuses a bulk fetch without any.
     #[tokio::test]
     async fn issues_by_no_keys_asks_nothing() {

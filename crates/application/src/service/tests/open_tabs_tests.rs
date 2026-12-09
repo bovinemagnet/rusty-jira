@@ -76,6 +76,8 @@ async fn tabs_are_kept_when_the_read_fails() {
             "issueErrors": [{ "id": "60009", "errorMessage": "Try again" }]
         })),
         ResponseTemplate::new(503),
+        // An answer that does not list the issues says nothing about which are gone.
+        ResponseTemplate::new(200).set_body_json(json!({})),
     ] {
         let (_server, svc) = keyed_list_with_fetch_answer(answer).await;
 
