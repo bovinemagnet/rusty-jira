@@ -193,6 +193,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Debug builds use much less stack to draw the issue panel and Releases screen**
+  ([#151](https://github.com/bovinemagnet/rusty-jira/issues/151)): the two largest render
+  functions are split into smaller parts. The deepest UI test needed 2.07 MB of stack and now the
+  whole UI suite runs in about 1.25 MB, inside the 2 MiB each test thread gets. A new test runs
+  the UI suite again on a 1.5 MiB stack, so a render function that grows too large fails that
+  test, naming the test that overflowed, instead of crashing the whole test run.
 - **The active issue tab is always in view** ([#21](https://github.com/bovinemagnet/rusty-jira/issues/21)):
   when more tabs are open than the issue panel shows, the tab strip now scrolls by itself to show
   the tab you choose or open, including once a new tab's summary has loaded. Before, a tab past
