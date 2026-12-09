@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 /// Shown for a user Jira returns without a name, as it does for deleted or anonymised accounts.
 pub const FORMER_USER: &str = "Former user";
 
+/// The name shown for the signed-in account when Jira gives it neither a name nor an email.
+pub const UNNAMED_ACCOUNT: &str = "Unnamed account";
+
 /// Reads a defaulted field, treating an explicit JSON `null` like a missing one.
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -38,11 +41,15 @@ where
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MyselfDto {
-    pub account_id: String,
-    pub display_name: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
     pub email_address: Option<String>,
     #[serde(default = "default_true", deserialize_with = "null_as_true")]
     pub active: bool,
+    #[serde(default, deserialize_with = "lenient")]
     pub avatar_urls: Option<BTreeMap<String, String>>,
 }
 
@@ -50,16 +57,32 @@ fn default_true() -> bool {
     true
 }
 
-impl From<MyselfDto> for UserIdentity {
-    fn from(dto: MyselfDto) -> Self {
-        Self {
-            account_id: UserAccountId::new(dto.account_id),
-            display_name: dto.display_name,
-            email_address: dto.email_address,
-            active: dto.active,
-            avatar_url: dto.avatar_urls.and_then(|m| m.get("48x48").cloned()),
-        }
+impl MyselfDto {
+    /// The signed-in account. Without an account id there is no account to open a session
+    /// for, so that is an error; a missing or blank name falls back to the email, then to
+    /// [`UNNAMED_ACCOUNT`] (#145).
+    pub fn into_identity(self) -> Result<UserIdentity, JiraError> {
+        let account_id = present(self.account_id).ok_or_else(|| {
+            JiraError::UnreadableResponse(
+                "it does not give the signed-in user's account id".to_owned(),
+            )
+        })?;
+        let display_name = present(self.display_name)
+            .or_else(|| present(self.email_address.clone()))
+            .unwrap_or_else(|| UNNAMED_ACCOUNT.to_owned());
+        Ok(UserIdentity {
+            account_id: UserAccountId::new(account_id),
+            display_name,
+            email_address: self.email_address,
+            active: self.active,
+            avatar_url: self.avatar_urls.and_then(|m| m.get("48x48").cloned()),
+        })
     }
+}
+
+/// `text`, unless it is missing or blank.
+fn present(text: Option<String>) -> Option<String> {
+    text.filter(|t| !t.trim().is_empty())
 }
 
 /// `GET /issueLinkType` response.
