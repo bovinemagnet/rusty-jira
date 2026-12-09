@@ -58,6 +58,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::task::AbortHandle;
 
+mod assignee_filter;
 mod command_palette_dialog;
 mod favourite_issues;
 mod hierarchy_menu;
@@ -159,6 +160,7 @@ struct ListRequest {
     view: ActiveView,
     status_filter: String,
     type_filter: String,
+    assignee_filter: AssigneeFilter,
     /// The sort the list was read in; `None` for a list in its own order.
     sort: Option<ListSort>,
 }
@@ -449,6 +451,8 @@ pub struct WorkspaceView {
     active_view: ActiveView,
     status_filter: String,
     type_filter: String,
+    /// The Assignee chip (#5). Unlike Status and Type, opening a project does not reset it.
+    assignee_filter: AssigneeFilter,
     show_jql_bar: bool,
     /// The listed view's sort, `None` being its own order (#4). See [`Self::reading_sort`] for
     /// the sort it is read in.
@@ -947,6 +951,7 @@ impl WorkspaceView {
             active_view: ActiveView::MyWork,
             status_filter: "All".into(),
             type_filter: "All".into(),
+            assignee_filter: AssigneeFilter::Anyone,
             show_jql_bar: false,
             sort: Some(crate::list_sort::DEFAULT_SORT),
             sorted_view: None,
@@ -2570,11 +2575,13 @@ impl WorkspaceView {
         let local_list = matches!(view, ActiveView::Recent | ActiveView::Favourites);
         let status_filter = self.status_filter.clone();
         let type_filter = self.type_filter.clone();
+        let assignee_filter = self.assignee_filter;
         let sort = self.reading_sort();
         let request = ListRequest {
             view: view.clone(),
             status_filter: status_filter.clone(),
             type_filter: type_filter.clone(),
+            assignee_filter,
             sort,
         };
 
@@ -2600,6 +2607,7 @@ impl WorkspaceView {
                         &key,
                         st,
                         it,
+                        assignee_filter,
                         only_open,
                         sort.unwrap_or(crate::list_sort::DEFAULT_SORT),
                         next_page_token,
@@ -7066,31 +7074,30 @@ impl WorkspaceView {
                                         }),
                                     ),
                                 ))
-                                .child(
-                                    div().debug_selector(|| "chip-type".to_owned()).child(
-                                        filter_chip(
-                                            "chip-type",
-                                            &chip_label("Type", &self.type_filter),
-                                            self.type_filter != "All",
-                                            pal,
-                                            cx.listener(|this, _, window, cx| {
-                                                if list_chips_unavailable_reason(&this.active_view)
-                                                    .is_some()
-                                                {
-                                                    return;
-                                                }
-                                                this.type_filter = match this.type_filter.as_str() {
-                                                    "All" => "Story".into(),
-                                                    "Story" => "Bug".into(),
-                                                    "Bug" => "Task".into(),
-                                                    "Task" => "Epic".into(),
-                                                    _ => "All".into(),
-                                                };
-                                                this.load_active_view(None, window, cx);
-                                            }),
-                                        ),
+                                .child(div().debug_selector(|| "chip-type".to_owned()).child(
+                                    filter_chip(
+                                        "chip-type",
+                                        &chip_label("Type", &self.type_filter),
+                                        self.type_filter != "All",
+                                        pal,
+                                        cx.listener(|this, _, window, cx| {
+                                            if list_chips_unavailable_reason(&this.active_view)
+                                                .is_some()
+                                            {
+                                                return;
+                                            }
+                                            this.type_filter = match this.type_filter.as_str() {
+                                                "All" => "Story".into(),
+                                                "Story" => "Bug".into(),
+                                                "Bug" => "Task".into(),
+                                                "Task" => "Epic".into(),
+                                                _ => "All".into(),
+                                            };
+                                            this.load_active_view(None, window, cx);
+                                        }),
                                     ),
-                                )
+                                ))
+                                .child(self.render_assignee_chip(pal, cx))
                             })
                             .when_some(chips_reason, |row, reason| {
                                 row.child(
@@ -7098,7 +7105,7 @@ impl WorkspaceView {
                                         .id("list-chips-project-only")
                                         .debug_selector(|| "list-chips-project-only".to_owned())
                                         .role(gpui::Role::Note)
-                                        .aria_label("Status, type and sort")
+                                        .aria_label("Status, type, assignee and sort")
                                         .aria_description(reason)
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(reason).build(window, cx)
@@ -7108,7 +7115,8 @@ impl WorkspaceView {
                                         .items_center()
                                         .text_size(px(12.0))
                                         .text_color(pal.text_muted)
-                                        .child("Status, type and sort: project lists only"),
+                                        // Short enough for one line; the tooltip names the chips.
+                                        .child("Other filters: project lists only"),
                                 )
                             })
                             .child(div().debug_selector(|| "chip-jql".to_owned()).child(
@@ -7123,12 +7131,13 @@ impl WorkspaceView {
                                     }),
                                 ),
                             ))
-                            // Fills the space before Sort, so it never wraps the row.
+                            // Fills the space left on its line, and is never narrower than its
+                            // placeholder: the row wraps before the filter is cut short.
                             .child(
                                 div()
                                     .debug_selector(|| "local-filter".to_owned())
                                     .flex_1()
-                                    .min_w(px(72.0))
+                                    .min_w(px(152.0))
                                     .child(Input::new(&self.local_filter_input).small()),
                             )
                             .when(chips_reason.is_none(), |row| {
@@ -7256,7 +7265,15 @@ impl WorkspaceView {
                         .px_4()
                         .text_color(pal.danger)
                         .child(msg.clone()),
-                    None => empty.child("No tickets match the current view or filter."),
+                    None => empty
+                        .debug_selector(|| "issue-list-empty".to_owned())
+                        .child(assignee_filter::empty_list_message(
+                            &self.active_view,
+                            &self.status_filter,
+                            &self.type_filter,
+                            self.assignee_filter,
+                            !self.filter_query.is_empty(),
+                        )),
                 }
                 .into_any_element()
             } else {
@@ -11712,6 +11729,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_sort_by_assignee))
             .on_action(cx.listener(Self::on_sort_by_updated))
             .on_action(cx.listener(Self::on_sort_in_own_order))
+            .on_action(cx.listener(Self::on_toggle_assigned_to_me))
+            .on_action(cx.listener(Self::on_toggle_unassigned_issues))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
@@ -12382,18 +12401,18 @@ fn list_chips_unavailable_reason(view: &ActiveView) -> Option<&'static str> {
     match view {
         ActiveView::Project { .. } | ActiveView::Releases(_) | ActiveView::Hierarchy(_) => None,
         ActiveView::MyWork => Some(
-            "Status and type apply to project lists only. My Work is read with its own JQL \
-             query; sort it with the column headings.",
+            "Status, type and assignee apply to project lists only. My Work is read with its \
+             own JQL query; sort it with the column headings.",
         ),
         ActiveView::SavedView { .. } | ActiveView::CustomJql(_) => Some(
-            "Status, type and the Sort button apply to project lists only. This list is read \
-             with its own JQL query, which sets what it shows; sort it with the column headings, \
-             unless Settings › Issue list keeps its own order.",
+            "Status, type and assignee, and the Sort button, apply to project lists only. This \
+             list is read with its own JQL query, which sets what it shows; sort it with the \
+             column headings, unless Settings › Issue list keeps its own order.",
         ),
         ActiveView::Recent | ActiveView::Favourites => Some(
-            "Status, type and the Sort button apply to project lists only. This list is kept on \
-             this device; sort it with the column headings, by key, summary, assignee or \
-             updated.",
+            "Status, type and assignee, and the Sort button, apply to project lists only. This \
+             list is kept on this device; sort it with the column headings, by key, summary, \
+             assignee or updated.",
         ),
     }
 }
@@ -12489,6 +12508,8 @@ fn render_highlighted_snippet(snippet: &str, pal: &Palette) -> AnyElement {
 mod tests {
     use super::*;
 
+    // The Assignee chip and its View menu items (#5).
+    mod assignee_filter_tests;
     // The issue tabs kept between sessions, and closing several at once (#55).
     mod columns_tests;
     mod tabs_tests;
@@ -14408,7 +14429,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn local_filter_sits_on_the_chip_row_without_wrapping_it(cx: &mut TestAppContext) {
+    fn local_filter_sits_on_the_chip_row_of_at_most_two_lines(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
 
@@ -14426,8 +14447,8 @@ mod tests {
             "the filter belongs to the chip row"
         );
         assert!(
-            row.size.height < px(40.0),
-            "the chip row should stay on one line, not {:?}",
+            row.size.height < px(64.0),
+            "the chip row should take at most two lines, not {:?}",
             row.size.height
         );
     }
@@ -14460,6 +14481,11 @@ mod tests {
                 reason.is_some_and(|r| r.contains("column headings")),
                 "{view:?}: {reason:?}"
             );
+            // Nor is it narrowed by the Assignee chip (#5).
+            assert!(
+                reason.is_some_and(|r| r.contains("Status, type and assignee")),
+                "{view:?}: {reason:?}"
+            );
         }
     }
 
@@ -14482,7 +14508,7 @@ mod tests {
                     .is_some_and(|r| r.view == ActiveView::MyWork)
         });
 
-        for chip in ["chip-status", "chip-type", "sort-cycle"] {
+        for chip in ["chip-status", "chip-type", "chip-assignee", "sort-cycle"] {
             assert!(!rendered(&mut demo, chip), "{chip} is shown on My Work");
         }
         assert!(rendered(&mut demo, "list-chips-project-only"));
@@ -14493,6 +14519,15 @@ mod tests {
         assert!(
             rendered(&mut demo, "local-filter"),
             "the filter still applies"
+        );
+        let row = demo
+            .cx
+            .debug_bounds("list-chip-row")
+            .expect("chip row drawn");
+        assert!(
+            row.size.height < px(40.0),
+            "without those chips the row fits on one line, not {:?}",
+            row.size.height
         );
     }
 
@@ -18501,8 +18536,8 @@ mod tests {
             .debug_bounds("list-chip-row")
             .expect("chip row drawn");
         assert!(
-            row.size.height < px(40.0),
-            "the chip row should stay on one line, not {:?}",
+            row.size.height < px(64.0),
+            "the chip row should take at most two lines, not {:?}",
             row.size.height
         );
     }

@@ -2629,6 +2629,9 @@ fn read_cached_issues(
         values.push(acc.as_str().to_owned().into());
         sql.push_str(&format!(" AND assignee_account_id = ?{}", values.len()));
     }
+    if query.unassigned {
+        sql.push_str(" AND assignee_account_id IS NULL");
+    }
     if let Some(status) = &query.status_name {
         values.push(status.clone().into());
         sql.push_str(&format!(

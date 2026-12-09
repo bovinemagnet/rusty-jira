@@ -908,6 +908,7 @@ impl WorkspaceService {
             project_key,
             status_filter,
             None,
+            AssigneeFilter::Anyone,
             only_open,
             sort,
             next_page_token,
@@ -915,11 +916,15 @@ impl WorkspaceService {
         .await
     }
 
+    /// Lists a project's issues, narrowed by the Status, Type and Assignee chips and the Open
+    /// bugs preset (`only_open`), in the order `sort` gives.
+    #[allow(clippy::too_many_arguments)]
     pub async fn load_project_issues_with_type(
         &self,
         project_key: &ProjectKey,
         status_filter: Option<&str>,
         issue_type_filter: Option<&str>,
+        assignee: AssigneeFilter,
         only_open: bool,
         sort: (SortField, SortDirection),
         next_page_token: Option<String>,
@@ -936,17 +941,22 @@ impl WorkspaceService {
         if let Some(it) = issue_type {
             builder = builder.issue_type(it);
         }
-        let jql = builder.order_by(sort.0, sort.1).build();
-        let cached = CachedIssueQuery {
-            project_key: Some(project_key.clone()),
-            assignee: None,
-            status_name: status.map(str::to_owned),
-            exclude_done: only_open,
-            issue_type_name: issue_type.map(str::to_owned),
-            sort,
+        let jql = builder
+            .assignee_filter(assignee)
+            .order_by(sort.0, sort.1)
+            .build();
+        let cached = |me: &UserAccountId| {
+            Ok(CachedIssueQuery {
+                project_key: Some(project_key.clone()),
+                assignee: (assignee == AssigneeFilter::Me).then(|| me.clone()),
+                unassigned: assignee == AssigneeFilter::Unassigned,
+                status_name: status.map(str::to_owned),
+                exclude_done: only_open,
+                issue_type_name: issue_type.map(str::to_owned),
+                sort,
+            })
         };
-        self.load_issue_list(&jql, |_| Ok(cached), next_page_token)
-            .await
+        self.load_issue_list(&jql, cached, next_page_token).await
     }
 
     /// Loads project fix versions (for Releases screen §2.4) and project issues for progress counts.
@@ -7794,6 +7804,7 @@ mod tests {
                     &arch,
                     status,
                     issue_type,
+                    AssigneeFilter::Anyone,
                     only_open,
                     (SortField::Updated, SortDirection::Desc),
                     None,
@@ -7801,6 +7812,107 @@ mod tests {
                 .await
                 .expect("offline project list");
 
+            assert_eq!(key_set(&page.issues), expected, "{context}");
+        }
+    }
+
+    /// The Assignee chip (#5) adds its clause to a project list's JQL with `AND`, after the
+    /// preset, Status and Type, and keeps the sort; "Me" does not leave out resolved issues.
+    #[tokio::test]
+    async fn the_assignee_chip_is_sent_to_jira_with_the_other_filters() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live_with(&server, CachePolicy::MetadataOnly).await;
+        let arch = ProjectKey::new("ARCH");
+        let by_key = (SortField::Key, SortDirection::Asc);
+
+        let cases = [
+            (
+                AssigneeFilter::Me,
+                Some("In Progress"),
+                None,
+                false,
+                "project = \"ARCH\" AND status = \"In Progress\" AND assignee = currentUser() \
+                 ORDER BY key ASC",
+            ),
+            (
+                AssigneeFilter::Unassigned,
+                None,
+                Some("Bug"),
+                true,
+                "project = \"ARCH\" AND statusCategory != Done AND issuetype = \"Bug\" \
+                 AND assignee IS EMPTY ORDER BY key ASC",
+            ),
+            (
+                AssigneeFilter::Anyone,
+                None,
+                None,
+                false,
+                "project = \"ARCH\" ORDER BY key ASC",
+            ),
+        ];
+        for (assignee, status, issue_type, only_open, expected) in cases {
+            svc.load_project_issues_with_type(
+                &arch, status, issue_type, assignee, only_open, by_key, None,
+            )
+            .await
+            .expect("project list");
+            assert_eq!(
+                searched_jqls(&server).await.last().map(String::as_str),
+                Some(expected),
+                "{assignee:?}"
+            );
+        }
+    }
+
+    /// Offline, the Assignee chip filters the cached issues by the signed-in user's account, so
+    /// the list never shows other people's issues as the user's own (#5).
+    #[tokio::test]
+    async fn offline_project_list_honours_the_assignee_chip() {
+        let (svc, _, _) = demo_service().await;
+        let me = svc.connection_snapshot().await.identity.account_id;
+        let arch = ProjectKey::new("ARCH");
+        let cached: Vec<Issue> = all_cached(&svc)
+            .await
+            .into_iter()
+            .filter(|i| i.project_key == arch)
+            .collect();
+        svc.set_offline(true).await;
+
+        let assignee = |i: &Issue| i.assignee.as_ref().map(|a| a.account_id.clone());
+        type Case = (AssigneeFilter, Option<&'static str>, bool);
+        let cases: [Case; 3] = [
+            (AssigneeFilter::Me, None, false),
+            (AssigneeFilter::Me, None, true),
+            (AssigneeFilter::Unassigned, None, false),
+        ];
+        for (filter, status, only_open) in cases {
+            let matches = |i: &Issue| {
+                let whose = match filter {
+                    AssigneeFilter::Me => assignee(i) == Some(me.clone()),
+                    AssigneeFilter::Unassigned => i.assignee.is_none(),
+                    AssigneeFilter::Anyone => true,
+                };
+                whose && (!only_open || i.status.category != StatusCategory::Done)
+            };
+            let expected = key_set(cached.iter().filter(|i| matches(i)));
+            let context = format!("{filter:?}, open {only_open}");
+            assert!(!expected.is_empty(), "{context}: some cached issues match");
+
+            let page = svc
+                .load_project_issues_with_type(
+                    &arch,
+                    status,
+                    None,
+                    filter,
+                    only_open,
+                    (SortField::Updated, SortDirection::Desc),
+                    None,
+                )
+                .await
+                .expect("offline project list");
+
+            assert_eq!(page.source, DataSource::LocalCache);
             assert_eq!(key_set(&page.issues), expected, "{context}");
         }
     }

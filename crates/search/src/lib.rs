@@ -90,6 +90,17 @@ impl JqlBuilder {
         self
     }
 
+    /// Issues assigned to the signed-in user, or to nobody, as `filter` says; resolved issues
+    /// are not left out, unlike [`Self::assigned_to_current_user`].
+    pub fn assignee_filter(mut self, filter: AssigneeFilter) -> Self {
+        match filter {
+            AssigneeFilter::Anyone => {}
+            AssigneeFilter::Me => self.clauses.push("assignee = currentUser()".to_owned()),
+            AssigneeFilter::Unassigned => self.clauses.push("assignee IS EMPTY".to_owned()),
+        }
+        self
+    }
+
     pub fn assignee_account_id(mut self, account_id: &UserAccountId) -> Self {
         self.clauses.push(format!(
             "assignee = \"{}\"",

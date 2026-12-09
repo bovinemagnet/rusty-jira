@@ -1220,6 +1220,9 @@ impl JiraGateway for DemoJiraGateway {
                         return false;
                     }
                 }
+                if jql_lower.contains("assignee is empty") && issue.assignee.is_some() {
+                    return false;
+                }
                 if jql_lower.contains("statuscategory != done")
                     && issue.status.category == StatusCategory::Done
                 {
@@ -2326,6 +2329,41 @@ mod tests {
             .await
             .expect("none");
         assert!(none.issues.is_empty() && none.is_last);
+    }
+
+    /// The Assignee chip (#5) can be tried in the demo: ARCH has issues assigned to the demo
+    /// user, to others and to nobody, and PLAT has none of the demo user's, for the empty list.
+    #[tokio::test]
+    async fn the_demo_lists_issues_by_assignee() {
+        let gw = DemoJiraGateway::seeded();
+        let me = gw.myself().await.expect("me").account_id;
+        let search = async |jql: &str| -> Vec<Issue> {
+            gw.search(all_issues_query(jql))
+                .await
+                .expect("search")
+                .issues
+        };
+        let keys = |issues: &[Issue]| -> std::collections::BTreeSet<String> {
+            issues.iter().map(|i| i.key.as_str().to_owned()).collect()
+        };
+
+        let arch = search("project = \"ARCH\"").await;
+        let assigned_to = |i: &Issue| i.assignee.as_ref().map(|a| a.account_id.clone());
+        assert!(arch.iter().any(|i| assigned_to(i) == Some(me.clone())));
+        assert!(arch.iter().any(|i| assigned_to(i).is_some_and(|a| a != me)));
+        let nobody: Vec<Issue> = arch
+            .iter()
+            .filter(|i| i.assignee.is_none())
+            .cloned()
+            .collect();
+        assert!(!nobody.is_empty());
+
+        let unassigned = search("project = \"ARCH\" AND assignee IS EMPTY").await;
+        assert_eq!(keys(&unassigned), keys(&nobody));
+
+        let plat_mine = search("project = \"PLAT\" AND assignee = currentUser()").await;
+        assert!(plat_mine.is_empty(), "{:?}", keys(&plat_mine));
+        assert!(!search("project = \"PLAT\"").await.is_empty());
     }
 
     /// The demo orders results by the JQL's first `ORDER BY` field, as Jira does, so sorting the

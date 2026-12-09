@@ -731,6 +731,15 @@ pub enum SortDirection {
     Desc,
 }
 
+/// Whose issues a project list shows (#5): anyone's, the signed-in user's, or nobody's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AssigneeFilter {
+    #[default]
+    Anyone,
+    Me,
+    Unassigned,
+}
+
 /// The structured form of an issue list's filter and sort, applied to the local cache when Jira
 /// cannot be reached. Raw JQL is never evaluated against the cache; each list that can be served
 /// offline describes itself with this instead.
@@ -741,6 +750,8 @@ pub struct CachedIssueQuery {
     pub project_key: Option<ProjectKey>,
     /// Only issues assigned to this user (a user account ID, not the tenant's account ID).
     pub assignee: Option<UserAccountId>,
+    /// Only issues assigned to nobody.
+    pub unassigned: bool,
     pub status_name: Option<String>,
     /// Leave out issues whose status category is Done.
     pub exclude_done: bool,
@@ -754,6 +765,7 @@ impl Default for CachedIssueQuery {
         Self {
             project_key: None,
             assignee: None,
+            unassigned: false,
             status_name: None,
             exclude_done: false,
             issue_type_name: None,

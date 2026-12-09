@@ -161,7 +161,7 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - a `Local index` card at the bottom shows the policy state, an accent progress bar and `{issues} issues · {comments} comments`.
 - **Issue list:**
   - breadcrumb `Project / View`, followed by the loaded-results summary (section 3);
-  - a filter chip row and a `Sort: Updated ↓` control; a chip reads `Status ▾` or `Type ▾` while it filters nothing and `Status: {value} ▾` once it does, and the local filter input between the chips and Sort reads `Filter (Ctrl+F)` (`Cmd+F` on macOS), which shows whole beside the open sidebar panel at 1440 px while the chips are unset (longer chip values narrow the input, down to 72 px);
+  - a filter chip row and a `Sort: Updated ↓` control; a chip reads `Status ▾`, `Type ▾` or `Assignee ▾` while it filters nothing and `Status: {value} ▾` once it does (the assignee is `Me` or `Unassigned`), and the local filter input between the chips and Sort reads `Filter (Ctrl+F)` (`Cmd+F` on macOS), which is never narrower than that text (152 px): the row wraps first, and on a project list takes two lines beside the open sidebar panel at 1440 px (one line on other lists, which have no Status, Type, Assignee or Sort);
   - a column header row: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.;
   - each row shows the key (mono), type icon, a summary truncated with an ellipsis, the status pill, priority icon, assignee initials and a relative age;
   - the footer shows the loaded summary, `↑ ↓ move · Enter open` and a `Load next page` button;
