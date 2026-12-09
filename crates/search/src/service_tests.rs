@@ -185,6 +185,9 @@ impl JiraGateway for RecordingGateway {
             source: DataSource::LiveServer,
         })
     }
+    async fn issues_by_keys(&self, _keys: &[IssueKey]) -> Result<KeyedIssues, JiraError> {
+        unused()
+    }
     async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError> {
         self.issue_calls
             .lock()

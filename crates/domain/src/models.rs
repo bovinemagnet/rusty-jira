@@ -809,6 +809,17 @@ pub struct IssuePage {
     pub source: DataSource,
 }
 
+/// The answer to a read of issues by key ([`crate::JiraGateway::issues_by_keys`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyedIssues {
+    /// The issues Jira returned. An issue it does not have, or does not show to this account,
+    /// is left out; one that moved is returned under its new key.
+    pub issues: Vec<Issue>,
+    /// How many issues Jira could not return for another reason, such as a temporary error.
+    /// While this is not zero, a key left out may still exist.
+    pub unanswered: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommentPage {
     pub comments: Vec<Comment>,

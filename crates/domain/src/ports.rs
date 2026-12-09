@@ -10,6 +10,10 @@ pub trait JiraGateway: Send + Sync {
     async fn projects(&self, page: PageRequest) -> Result<ProjectPage, JiraError>;
     async fn versions(&self, project_key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError>;
     async fn search(&self, query: IssueQuery) -> Result<IssuePage, JiraError>;
+    /// The issues with `keys`, at most 100, with the fields an issue list shows. Unlike a
+    /// `key in (…)` search, a key Jira does not have or show is left out rather than failing
+    /// the whole read (#141).
+    async fn issues_by_keys(&self, keys: &[IssueKey]) -> Result<KeyedIssues, JiraError>;
     async fn issue(&self, id_or_key: &str) -> Result<Issue, JiraError>;
     async fn edit_meta(&self, id_or_key: &str) -> Result<EditMeta, JiraError>;
     async fn update(&self, id_or_key: &str, patch: IssuePatch) -> Result<(), JiraError>;

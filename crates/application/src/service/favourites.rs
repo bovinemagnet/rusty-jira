@@ -10,7 +10,8 @@ use std::collections::HashSet;
 pub enum FavouriteUnavailable {
     /// Jira answered without it: deleted, moved, or no longer visible to this account.
     NotReturned,
-    /// Not cached, and Jira could not be read: offline, or the search failed.
+    /// Not cached, and Jira could not be read: offline, the read failed, or Jira could not
+    /// return it.
     NotRead,
 }
 
@@ -24,7 +25,7 @@ pub struct FavouriteIssues {
 
 impl WorkspaceService {
     /// The favourite issues, at most the first [`KEYED_LIST_LIMIT`], read as
-    /// [`Self::load_issues_by_keys`] reads them. Unlike that list, a failed search is not an
+    /// [`Self::load_issues_by_keys`] reads them. Unlike that list, a failed read is not an
     /// error even with nothing cached: each favourite not found is named instead, with the
     /// reason. Only a rejected sign-in or access, a refused offline read, or a local cache
     /// failure is an error.

@@ -193,6 +193,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **One deleted issue no longer hides the rest of Favourites, Recent and the reopened tabs**
+  ([#141](https://github.com/bovinemagnet/rusty-jira/issues/141)): the issues not cached are
+  read with Jira's bulk fetch instead of a `key in` search, which Jira refuses outright when one
+  key names an issue that was deleted or can no longer be seen. Now the other issues are listed,
+  a deleted favourite shows as "Jira did not return it", so Edit › Remove favourites Jira no
+  longer has removes it, Recent leaves out only that issue, and a saved tab whose issue was
+  deleted is dropped at start. When Jira says it could not return some issues, none is taken for
+  deleted.
 - A time Jira sent unreadable, or left out, on an issue, comment or history entry is no longer
   taken as "now". Such an issue showed as just updated, and a comment or change with an
   unreadable time could be reported as new activity on every notification check, while moving

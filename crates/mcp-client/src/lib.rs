@@ -389,6 +389,9 @@ mod tests {
         async fn search(&self, _: IssueQuery) -> Result<IssuePage, JiraError> {
             unimplemented!()
         }
+        async fn issues_by_keys(&self, _: &[IssueKey]) -> Result<KeyedIssues, JiraError> {
+            unimplemented!()
+        }
         async fn issue(&self, _: &str) -> Result<Issue, JiraError> {
             let issue = serde_json::json!({
                 "site_id": self.issue_site,

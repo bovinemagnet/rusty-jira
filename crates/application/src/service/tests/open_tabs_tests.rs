@@ -51,8 +51,8 @@ async fn tabs_and_a_theme_changed_together_are_both_kept() {
 
 #[tokio::test]
 async fn a_tab_jira_no_longer_returns_is_dropped() {
-    let (_server, svc) = keyed_list_with_search_answer(
-        ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "isLast": true })),
+    let (_server, svc) = keyed_list_with_fetch_answer(
+        ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "issueErrors": [] })),
     )
     .await;
 
@@ -65,17 +65,19 @@ async fn a_tab_jira_no_longer_returns_is_dropped() {
     assert_eq!(tabs.dropped, keys(&["ARCH-9"]));
 }
 
-/// A failed search cannot say which tabs are gone: Jira refuses the whole search when one
-/// key no longer exists, so every tab not cached is kept, to be checked when it is opened.
+/// A failed read cannot say which tabs are gone, nor can one where Jira could not return
+/// some issues, so every tab not cached and not returned is kept, to be checked when it is
+/// opened.
 #[tokio::test]
-async fn tabs_are_kept_when_the_search_fails() {
+async fn tabs_are_kept_when_the_read_fails() {
     for answer in [
-        ResponseTemplate::new(400).set_body_json(json!({
-            "errorMessages": ["An issue with key 'ARCH-9' does not exist for field 'key'."]
+        ResponseTemplate::new(200).set_body_json(json!({
+            "issues": [],
+            "issueErrors": [{ "id": "60009", "errorMessage": "Try again" }]
         })),
         ResponseTemplate::new(503),
     ] {
-        let (_server, svc) = keyed_list_with_search_answer(answer).await;
+        let (_server, svc) = keyed_list_with_fetch_answer(answer).await;
 
         let tabs = svc
             .read_saved_tabs(&keys(&["ARCH-1", "ARCH-9"]))
@@ -89,7 +91,7 @@ async fn tabs_are_kept_when_the_search_fails() {
 
 #[tokio::test]
 async fn offline_a_tab_not_cached_is_dropped() {
-    let (_server, svc) = keyed_list_with_search_answer(ResponseTemplate::new(503)).await;
+    let (_server, svc) = keyed_list_with_fetch_answer(ResponseTemplate::new(503)).await;
     let mut config = svc.connection_snapshot().await.site.cache_config;
     config.allow_offline_reads = true;
     svc.update_cache_config(config)

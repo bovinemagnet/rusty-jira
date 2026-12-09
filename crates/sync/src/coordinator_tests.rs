@@ -285,6 +285,9 @@ impl JiraGateway for FakeJira {
             source: DataSource::LiveServer,
         })
     }
+    async fn issues_by_keys(&self, _keys: &[IssueKey]) -> Result<KeyedIssues, JiraError> {
+        unused()
+    }
     async fn issue(&self, _id: &str) -> Result<Issue, JiraError> {
         unused()
     }
