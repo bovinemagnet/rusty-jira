@@ -224,6 +224,14 @@ fn pressing_a_column_handle_never_sorts(cx: &mut TestAppContext) {
     let summary = bounds(&mut demo, "sort-heading-summary".into()).center();
     drag_handle(&mut demo, "updated", f32::from(summary.x), true);
     assert_eq!(demo.read(|view| view.sort), sort, "a drag sorted");
+
+    // A click on the heading itself does sort.
+    click(&mut demo, "sort-heading-key".into());
+    assert_ne!(
+        demo.read(|view| view.sort),
+        sort,
+        "the heading did not sort"
+    );
 }
 
 /// Double-clicking a handle restores its column's default width and stores it; Reset layout
@@ -352,4 +360,23 @@ fn leaving_a_site_forgets_its_column_widths(cx: &mut TestAppContext) {
         demo.read(|view| view.column_widths),
         ColumnWidths::default()
     );
+}
+
+/// The column commands do nothing where the issue list is not shown, so no width changes, or is
+/// stored, out of sight.
+#[gpui::test]
+fn the_column_commands_do_nothing_without_the_issue_list(cx: &mut TestAppContext) {
+    let mut demo = open_issues(cx, |_| {});
+    open_hierarchy_from_the_sidebar(&mut demo);
+
+    demo.cx.dispatch_action(WidenKeyColumn);
+    demo.cx.dispatch_action(NarrowStatusColumn);
+    demo.cx.run_until_parked();
+    drain_tokio(&demo);
+
+    assert_eq!(
+        demo.read(|view| view.column_widths),
+        ColumnWidths::default()
+    );
+    assert_eq!(stored_columns(&mut demo), ColumnWidths::default());
 }

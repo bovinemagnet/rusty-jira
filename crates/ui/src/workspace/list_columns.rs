@@ -64,7 +64,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Widens `column` by `by` pixels, or narrows it when negative, and stores the width.
+    /// Widens `column` by `by` pixels, or narrows it when negative, and stores the width. Does
+    /// nothing where the issue list is not shown.
     fn step_column(
         &mut self,
         column: SortColumn,
@@ -72,6 +73,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pane_screen() != Screen::Issues {
+            return;
+        }
         let list_width = self.list_width(f32::from(window.viewport_size().width));
         self.column_widths = column_layout::stepped(
             &self.column_widths,
