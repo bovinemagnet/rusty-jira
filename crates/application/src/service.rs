@@ -23,12 +23,14 @@ mod favourites;
 mod links;
 mod new_issues;
 mod notification_checks;
+mod open_tabs;
 mod query_lists;
 mod relatives;
 pub use favourites::{FavouriteIssues, FavouriteUnavailable};
 pub use links::LinkResult;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
+pub use open_tabs::SavedTabs;
 pub use query_lists::{QueryListPage, QueryOrder};
 pub use relatives::{
     CrossProjectRelatives, KEYS_PER_SEARCH, MAX_OTHER_PROJECT_CHILDREN, MAX_OTHER_PROJECT_PARENTS,
@@ -2582,6 +2584,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     mod favourites_tests;
+    mod open_tabs_tests;
     mod query_list_tests;
     mod relatives_tests;
 

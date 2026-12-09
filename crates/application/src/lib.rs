@@ -13,5 +13,5 @@ pub use service::{
     CheckReport, ConnectionSnapshot, CrossProjectRelatives, FavouriteIssues, FavouriteUnavailable,
     IssueDetailBundle, LinkResult, MissingParent, NewActivity, NotificationCheck, ProjectHierarchy,
     ProjectIssueSnapshot, QueryListPage, QueryOrder, RESTORE_TIME_LIMIT, RelativesLookup,
-    StartupOutcome, WorkspaceService,
+    SavedTabs, StartupOutcome, WorkspaceService,
 };

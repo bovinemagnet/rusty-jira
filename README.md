@@ -44,7 +44,7 @@ Rusty Jira keeps a SQLite cache, `cache.db`, in a `rusty-jira` folder in the pla
 - The default cache policy is `MetadataOnly`: projects and issue details such as summary, status and assignee, without descriptions, comments or custom fields. Choosing `FullSelectedProjects` in Settings stores descriptions, comments and their search index on disk unencrypted. Sites that already had a policy keep it.
 - On Linux and macOS the folder is readable only by your user account (`0700`) and the database files only by you (`0600`).
 - New issue drafts are kept there too, one per project, until Jira confirms the issue; none are kept under `Disabled`.
-- Preferences such as the theme, layout and the last view are kept for each site and account. On start, the app reopens the view last shown for that site: a project's list with the same preset (All issues, In progress or Open bugs), its Releases or Hierarchy, My Work, or a saved view, with that project expanded in the sidebar. If the project or saved view is no longer there, it opens the first project instead. Recent, Favourites and typed JQL queries are not reopened; the view before them is. Signing out clears them.
+- Preferences such as the theme, layout and the last view are kept for each site and account. On start, the app reopens the view last shown for that site: a project's list with the same preset (All issues, In progress or Open bugs), its Releases or Hierarchy, My Work, or a saved view, with that project expanded in the sidebar. If the project or saved view is no longer there, it opens the first project instead. Recent, Favourites and typed JQL queries are not reopened; the view before them is. The issue tabs open at the end come back too; see [Issue tabs](#issue-tabs). Signing out clears them.
 - Notifications are kept in the same database for each site and account: the issue key and summary, what changed, who changed it and when, never comment or description text. With the cache policy `Disabled` they are kept in memory only.
 - Deleted content is overwritten (`secure_delete`), and temporary tables stay in memory. Signing out, or lowering the cache policy, also rebuilds the database file and empties its write-ahead log, so purged content does not stay on disk.
 
@@ -103,6 +103,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+F` | Filter loaded ticket list |
 | `Up` / `Down` / `Enter` | Navigate & open focused issue |
 | `Ctrl/Cmd+W` | Close active ticket tab (warns on unsaved edits) |
+| `Ctrl/Cmd+Shift+W` | Close all issue tabs, asking once first about any with unsaved edits (also View › Close all tabs) |
 | `Ctrl/Cmd+S` | Save active issue edits |
 | `Ctrl/Cmd+Shift+C` | Copy issue key & link |
 | `Ctrl/Cmd+B` | Show or hide the sidebar panel (the icon rail stays) |
@@ -124,6 +125,12 @@ git push origin vX.Y.Z
 | `Esc` | Dismiss modal / overlay |
 
 Every command is also in the application menu: the button at the left of the title bar opens File, Edit, View, Go and Help, and each item shows its shortcut. Help › Keyboard shortcuts lists the shortcuts in the app, built from the same key-binding table.
+
+### Issue tabs
+
+The issue tabs open when the app closes come back on the next start, in the same order and with the same tab active. Only the active tab's issue is loaded at start; each other tab loads when you first choose it. Up to 20 tabs are kept, the oldest opened dropped first, though never the active one. A tab whose issue was deleted or is no longer shown to you, or that is not cached while offline, is dropped, and one notice says how many were. When Jira's search fails at start, the tabs it could not check are kept, and one whose issue turns out to be gone is dropped quietly when first chosen. Each site, and the demo workspace, keeps its own tabs, and signing out clears them. Unsaved edits are not kept between sessions.
+
+Right-click a tab for **Close tab**, **Close other tabs**, **Close tabs to the left**, **Close tabs to the right** and **Close all tabs**. From the keyboard, use Go › Tabs to focus the tab strip, then `Shift+F10` or the Menu key opens the active tab's menu. When tabs being closed have unsaved edits or a typed comment, one question names them all and offers **Close all**, **Keep unsaved tabs open** or **Cancel**. A save, comment or transition still being sent for a closed tab is not cancelled.
 
 ### Layout
 
