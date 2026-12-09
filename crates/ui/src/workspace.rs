@@ -15,7 +15,7 @@ use crate::hierarchy_view::{
     render_hierarchy_panes,
 };
 use crate::icons::{StrokeIcon, issue_type_icon, priority_icon, stroke_icon};
-use crate::list_sort::SortColumn;
+use crate::list_sort::{ListSort, SortColumn};
 use crate::menus::AppMenu;
 use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
 use crate::notification_schedule::{CheckOutcome, CheckSchedule};
@@ -46,7 +46,7 @@ use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
     CheckReport, ConnectionSnapshot, FavouriteUnavailable, IssueDetailBundle, NewActivity,
-    StartupOutcome, WorkspaceService,
+    QueryOrder, StartupOutcome, WorkspaceService,
 };
 use rusty_jira_credentials::SecretToken;
 use rusty_jira_domain::*;
@@ -124,7 +124,8 @@ struct ListRequest {
     view: ActiveView,
     status_filter: String,
     type_filter: String,
-    sort: (SortField, SortDirection),
+    /// The sort the list was read in; `None` for a list in its own order.
+    sort: Option<ListSort>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,7 +413,15 @@ pub struct WorkspaceView {
     status_filter: String,
     type_filter: String,
     show_jql_bar: bool,
-    sort: (SortField, SortDirection),
+    /// The listed view's sort, `None` being its own order (#4). See [`Self::reading_sort`] for
+    /// the sort it is read in.
+    sort: Option<ListSort>,
+    /// The view [`Self::sort`] was chosen or restored for; another view restores its own.
+    sorted_view: Option<ActiveView>,
+    /// The Settings › Issue list options.
+    list_sort_settings: ListSortSettings,
+    /// The sorts remembered for the lists, as those options say.
+    remembered_sorts: RememberedListSorts,
 
     // Centre ticket list
     issues: Vec<Issue>,
@@ -894,7 +903,10 @@ impl WorkspaceView {
             status_filter: "All".into(),
             type_filter: "All".into(),
             show_jql_bar: false,
-            sort: (SortField::Updated, SortDirection::Desc),
+            sort: Some(crate::list_sort::DEFAULT_SORT),
+            sorted_view: None,
+            list_sort_settings: ListSortSettings::default(),
+            remembered_sorts: RememberedListSorts::default(),
             issues: Vec::new(),
             filter_query: String::new(),
             filtered_rows: Vec::new(),
@@ -1790,6 +1802,10 @@ impl WorkspaceView {
         self.create_permission.clear();
         self.pane_widths = PaneWidths::default();
         self.layout = LayoutSettings::default();
+        // The next site's sorts and options load with its preferences.
+        self.list_sort_settings = ListSortSettings::default();
+        self.remembered_sorts = RememberedListSorts::default();
+        self.sorted_view = None;
         // The checks belong to the site left; the next site's start once it has loaded. Its
         // desktop alerts are withdrawn, so none shows its issues or opens one on the next site.
         self.notification_loop = None;
@@ -1949,6 +1965,9 @@ impl WorkspaceView {
                 this.density = prefs.density;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
                 this.layout = prefs.layout;
+                this.list_sort_settings = prefs.list_sort;
+                this.remembered_sorts = prefs.list_sorts.clone();
+                this.sorted_view = None;
                 this.notification_settings = prefs.notifications;
                 this.start_notification_checks(window, cx);
                 this.ask_about_desktop_alerts(window, cx);
@@ -2224,7 +2243,6 @@ impl WorkspaceView {
         };
         self.status_filter = st.to_owned();
         self.type_filter = it.to_owned();
-        self.show_list_jql(window, cx);
         self.load_active_view(None, window, cx);
     }
 
@@ -2237,7 +2255,6 @@ impl WorkspaceView {
     /// project to fall back on.
     fn show_my_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view = ActiveView::MyWork;
-        self.show_list_jql(window, cx);
         self.load_active_view(None, window, cx);
     }
 
@@ -2490,6 +2507,7 @@ impl WorkspaceView {
 
         let append = next_page_token.is_some();
         if !append {
+            self.restore_view_sort(window, cx);
             self.sort_readable_offline(window, cx);
         }
         let req_gen = self.list_generation.bump();
@@ -2499,9 +2517,10 @@ impl WorkspaceView {
 
         let svc = self.service.clone();
         let view = self.active_view.clone();
+        let local_list = matches!(view, ActiveView::Recent | ActiveView::Favourites);
         let status_filter = self.status_filter.clone();
         let type_filter = self.type_filter.clone();
-        let sort = self.sort;
+        let sort = self.reading_sort();
         let request = ListRequest {
             view: view.clone(),
             status_filter: status_filter.clone(),
@@ -2512,6 +2531,8 @@ impl WorkspaceView {
         let handle = self.run_tokio(async move {
             // The favourites Favourites cannot show, and why (#3); none for other views.
             let mut unavailable = Vec::new();
+            // How a saved view or typed query was ordered (#4); none for other views.
+            let mut order = None;
             let page_res = match view {
                 ActiveView::Project { key, preset } => {
                     let st = if status_filter == "All" {
@@ -2530,15 +2551,22 @@ impl WorkspaceView {
                         st,
                         it,
                         only_open,
-                        sort,
+                        sort.unwrap_or(crate::list_sort::DEFAULT_SORT),
                         next_page_token,
                     )
                     .await
                 }
-                ActiveView::MyWork => svc.load_my_work(sort, next_page_token).await,
-                ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => {
-                    svc.load_issues_by_jql(&jql, next_page_token).await
+                ActiveView::MyWork => {
+                    let sort = sort.unwrap_or(crate::list_sort::DEFAULT_SORT);
+                    svc.load_my_work(sort, next_page_token).await
                 }
+                ActiveView::SavedView { jql, .. } | ActiveView::CustomJql(jql) => svc
+                    .load_query_list(&jql, sort, next_page_token)
+                    .await
+                    .map(|listed| {
+                        order = Some(listed.order);
+                        listed.page
+                    }),
                 // Read from the cache in one query, with one search for the rest.
                 ActiveView::Recent => match svc.list_recent_issues(50).await {
                     Ok(recents) => {
@@ -2562,8 +2590,16 @@ impl WorkspaceView {
                     source: DataSource::LocalCache,
                 }),
             };
+            // Recent and Favourites are kept on this device, so they are sorted here (#4).
+            let page_res = match (page_res, sort) {
+                (Ok(mut page), Some(sort)) if local_list => {
+                    crate::list_sort::sort_issues_locally(&mut page.issues, sort);
+                    Ok(page)
+                }
+                (page_res, _) => page_res,
+            };
             let cov = svc.index_coverage().await.ok();
-            (page_res, unavailable, cov)
+            (page_res, unavailable, order, cov)
         });
         Self::supersede_read(&mut self.list_task, handle.abort_handle());
 
@@ -2573,7 +2609,7 @@ impl WorkspaceView {
                 if this.list_generation != req_gen {
                     return;
                 }
-                let Some((res, unavailable, cov)) = this.task_output(joined) else {
+                let Some((res, unavailable, order, cov)) = this.task_output(joined) else {
                     return;
                 };
                 this.busy_label = None;
@@ -2593,7 +2629,12 @@ impl WorkspaceView {
                             this.append_issues(page.issues);
                         } else {
                             this.set_issues(page.issues);
+                            let mut request = request;
+                            if matches!(order, Some(QueryOrder::KeptOwn(_))) {
+                                request.sort = None;
+                            }
                             this.listed_request = Some(request);
+                            this.apply_query_order(order, window, cx);
                             if this.active_tab_key.is_none()
                                 && let Some(first) = this.filtered_issue(0).cloned()
                             {
@@ -6639,10 +6680,12 @@ impl WorkspaceView {
             format_loaded_summary(row_count, self.total_approx, self.next_page_token.is_some());
         // Where the listed rows came from, when not all were just read from Jira.
         let source_note = list_source_note(self.issues_source).filter(|_| !self.issues.is_empty());
-        let sort_label = crate::list_sort::sort_button_label(self.sort);
+        // The Sort button is on project lists only, which always have a sort.
+        let button_sort = self.sort.unwrap_or(crate::list_sort::DEFAULT_SORT);
+        let sort_label = crate::list_sort::sort_button_label(button_sort);
         let sort_state = {
-            let column = SortColumn::of(self.sort.0).map_or("created", SortColumn::name);
-            let direction = match self.sort.1 {
+            let column = SortColumn::of(button_sort.0).map_or("created", SortColumn::name);
+            let direction = match button_sort.1 {
                 SortDirection::Asc => "asc",
                 SortDirection::Desc => "desc",
             };
@@ -7033,8 +7076,10 @@ impl WorkspaceView {
                                             {
                                                 return;
                                             }
-                                            let next = crate::list_sort::next_preset(this.sort);
-                                            this.set_list_sort(next, window, cx);
+                                            let next = crate::list_sort::next_preset(
+                                                this.sort.unwrap_or(crate::list_sort::DEFAULT_SORT),
+                                            );
+                                            this.set_list_sort(Some(next), window, cx);
                                         })),
                                 )
                             })
@@ -10130,6 +10175,8 @@ impl WorkspaceView {
                     )
                     .child(caption_label("LAYOUT", pal))
                     .child(self.render_layout_settings(pal, cx))
+                    .child(caption_label("ISSUE LIST", pal))
+                    .child(self.render_list_sort_settings(pal, cx))
                     .child(caption_label("NOTIFICATIONS", pal))
                     .child(self.render_notification_settings(pal, cx))
                     .child(caption_label("CACHE POLICY", pal))
@@ -11471,6 +11518,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_sort_by_priority))
             .on_action(cx.listener(Self::on_sort_by_assignee))
             .on_action(cx.listener(Self::on_sort_by_updated))
+            .on_action(cx.listener(Self::on_sort_in_own_order))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
@@ -12135,8 +12183,8 @@ fn width_of(column: SortColumn) -> f32 {
 
 /// Why the Status, Type and Sort chips do not apply to `view`, or `None` on a project list,
 /// the only list they narrow and order. My Work, saved views and custom JQL are read with
-/// their own JQL, whose clauses and `ORDER BY` are not rewritten; Recent and Favourites are
-/// kept on this device in their own order.
+/// their own JQL, whose clauses are not rewritten, and Recent and Favourites are kept on this
+/// device; each is sorted with the column headings instead (#4).
 fn list_chips_unavailable_reason(view: &ActiveView) -> Option<&'static str> {
     match view {
         ActiveView::Project { .. } | ActiveView::Releases(_) | ActiveView::Hierarchy(_) => None,
@@ -12145,12 +12193,14 @@ fn list_chips_unavailable_reason(view: &ActiveView) -> Option<&'static str> {
              query; sort it with the column headings.",
         ),
         ActiveView::SavedView { .. } | ActiveView::CustomJql(_) => Some(
-            "Status, type and sort apply to project lists only. This list is read with its own \
-             JQL query, which sets what it shows and its order.",
+            "Status, type and the Sort button apply to project lists only. This list is read \
+             with its own JQL query, which sets what it shows; sort it with the column headings, \
+             unless Settings › Issue list keeps its own order.",
         ),
         ActiveView::Recent | ActiveView::Favourites => Some(
-            "Status, type and sort apply to project lists only. This list is kept on this \
-             device, in its own order.",
+            "Status, type and the Sort button apply to project lists only. This list is kept on \
+             this device; sort it with the column headings, by key, summary, assignee or \
+             updated.",
         ),
     }
 }
@@ -13274,7 +13324,7 @@ mod tests {
 
         // The cache has no priority rank, so this sort is refused offline.
         demo.update_in(|view, window, cx| {
-            view.sort = (SortField::Priority, SortDirection::Asc);
+            view.sort = Some((SortField::Priority, SortDirection::Asc));
             view.load_active_view(None, window, cx);
         });
         demo.run_until("the sorted load to fail", |view| {
@@ -14136,6 +14186,11 @@ mod tests {
             let reason = list_chips_unavailable_reason(&view);
             assert!(
                 reason.is_some_and(|r| r.contains("project lists")),
+                "{view:?}: {reason:?}"
+            );
+            // Each can still be sorted, by its headings (#4).
+            assert!(
+                reason.is_some_and(|r| r.contains("column headings")),
                 "{view:?}: {reason:?}"
             );
         }
@@ -26041,7 +26096,7 @@ mod tests {
     }
 
     /// Waits for the list to be read again in `sort`.
-    fn wait_for_sorted_list(demo: &mut DemoWorkspace, sort: (SortField, SortDirection)) {
+    fn wait_for_sorted_list(demo: &mut DemoWorkspace, sort: Option<ListSort>) {
         demo.run_until("the list to be read in the chosen order", |view| {
             view.busy_label.is_none()
                 && view.listed_request.as_ref().is_some_and(|r| r.sort == sort)
@@ -26072,13 +26127,13 @@ mod tests {
         assert!(rendered(&mut demo, "sort-heading-summary-off"));
 
         click(&mut demo, "sort-heading-summary".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Asc)));
         assert_summaries_sorted(&mut demo, SortDirection::Asc);
         assert!(rendered(&mut demo, "sort-heading-summary-asc"));
         assert!(rendered(&mut demo, "sort-heading-updated-off"));
 
         click(&mut demo, "sort-heading-summary".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Desc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Desc)));
         assert_summaries_sorted(&mut demo, SortDirection::Desc);
         assert!(rendered(&mut demo, "sort-heading-summary-desc"));
     }
@@ -26091,7 +26146,7 @@ mod tests {
             let selector = format!("sort-heading-{}", column.name());
             click(&mut demo, selector);
             let sort = demo.read(|view| view.sort);
-            assert_eq!(sort.0, column.field(), "{column:?}");
+            assert_eq!(sort.map(|s| s.0), Some(column.field()), "{column:?}");
             wait_for_sorted_list(&mut demo, sort);
         }
     }
@@ -26111,7 +26166,7 @@ mod tests {
         let detail_generation = demo.read(|view| view.detail_generation);
 
         click(&mut demo, "sort-heading-key".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Key, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Key, SortDirection::Asc)));
 
         demo.read(|view| {
             let selected = view
@@ -26138,12 +26193,12 @@ mod tests {
         assert!(rendered(&mut demo, "sort-cycle-updated-desc"));
 
         click(&mut demo, "sort-cycle".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Priority, SortDirection::Desc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Priority, SortDirection::Desc)));
         assert!(rendered(&mut demo, "sort-heading-priority-desc"));
         assert!(rendered(&mut demo, "sort-heading-updated-off"));
 
         click(&mut demo, "sort-heading-status".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Asc)));
         assert!(
             rendered(&mut demo, "sort-cycle-status-asc"),
             "the Sort button names the heading's sort"
@@ -26159,7 +26214,7 @@ mod tests {
             view.choose_sort_heading(crate::list_sort::SortColumn::Summary, window, cx);
             view.choose_sort_heading(crate::list_sort::SortColumn::Summary, window, cx);
         });
-        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Desc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Desc)));
         drain_tokio(&demo);
         demo.cx.run_until_parked();
         assert_summaries_sorted(&mut demo, SortDirection::Desc);
@@ -26179,36 +26234,12 @@ mod tests {
         });
 
         click(&mut demo, "sort-heading-summary".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Asc)));
         assert_summaries_sorted(&mut demo, SortDirection::Asc);
         assert!(demo.read(|view| view.active_view == ActiveView::MyWork));
         let mut jql = String::new();
         demo.update_in(|view, _, cx| jql = view.jql_input.read(cx).value().to_string());
         assert!(jql.ends_with("ORDER BY summary ASC, key ASC"), "{jql}");
-    }
-
-    #[gpui::test]
-    fn lists_in_their_own_order_do_not_sort_by_heading(cx: &mut TestAppContext) {
-        let mut demo = DemoWorkspace::open(cx);
-        wait_for_workspace_loaded(&mut demo);
-        click(&mut demo, "nav-recent".to_owned());
-        demo.run_until("Recent to be listed", |view| {
-            view.busy_label.is_none()
-                && view
-                    .listed_request
-                    .as_ref()
-                    .is_some_and(|r| r.view == ActiveView::Recent)
-        });
-        assert!(rendered(&mut demo, "sort-heading-summary-unavailable"));
-        let (generation, sort) = demo.read(|view| (view.list_generation, view.sort));
-
-        click(&mut demo, "sort-heading-summary".to_owned());
-
-        assert_eq!(
-            demo.read(|view| (view.list_generation, view.sort)),
-            (generation, sort),
-            "the list is not read again in another order"
-        );
     }
 
     #[gpui::test]
@@ -26225,7 +26256,7 @@ mod tests {
         assert_eq!(demo.read(|view| view.list_generation), generation);
 
         click(&mut demo, "sort-heading-summary".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Summary, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Asc)));
         assert_summaries_sorted(&mut demo, SortDirection::Asc);
         assert!(demo.read(|view| view.list_error.is_none()));
     }
@@ -26237,13 +26268,13 @@ mod tests {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
         click(&mut demo, "sort-heading-status".to_owned());
-        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Asc)));
 
         switch_offline(&mut demo);
-        wait_for_sorted_list(&mut demo, crate::list_sort::DEFAULT_SORT);
+        wait_for_sorted_list(&mut demo, Some(crate::list_sort::DEFAULT_SORT));
 
         demo.read(|view| {
-            assert_eq!(view.sort, crate::list_sort::DEFAULT_SORT);
+            assert_eq!(view.sort, Some(crate::list_sort::DEFAULT_SORT));
             assert!(!view.issues.is_empty(), "the cached rows are listed");
             assert!(view.list_error.is_none());
             let toast = view.toast_banner.clone().unwrap_or_default();
@@ -26256,9 +26287,9 @@ mod tests {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
         demo.cx.dispatch_action(SortByStatus);
-        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Asc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Asc)));
         demo.cx.dispatch_action(SortByStatus);
-        wait_for_sorted_list(&mut demo, (SortField::Status, SortDirection::Desc));
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Desc)));
         let actions: [(Box<dyn gpui::Action>, SortField); 7] = [
             (Box::new(SortByKey), SortField::Key),
             (Box::new(SortByType), SortField::IssueType),
@@ -26271,7 +26302,7 @@ mod tests {
         for (action, field) in actions {
             demo.update_in(|_, window, cx| window.dispatch_action(action, cx));
             let sort = demo.read(|view| view.sort);
-            assert_eq!(sort.0, field);
+            assert_eq!(sort.map(|s| s.0), Some(field));
             wait_for_sorted_list(&mut demo, sort);
         }
     }
@@ -26289,10 +26320,282 @@ mod tests {
         assert_eq!(demo.read(|view| (view.sort, view.list_generation)), before);
     }
 
+    /// Views a few issues, so Recent lists more than one, then opens Recent.
+    fn open_recent_with_viewed_issues(demo: &mut DemoWorkspace) {
+        let service = demo.read(|view| view.service.clone());
+        for key in ["ARCH-110", "ARCH-118", "ARCH-124", "INT-42"] {
+            demo.runtime
+                .block_on(service.load_issue_detail(&IssueKey::new(key)))
+                .expect("view an issue");
+        }
+        click(demo, "nav-recent".to_owned());
+        demo.run_until("Recent to be listed", |view| {
+            view.busy_label.is_none()
+                && view.issues.len() > 3
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::Recent)
+        });
+    }
+
     #[gpui::test]
     fn the_view_menu_says_why_a_list_cannot_be_sorted(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
+        open_recent_with_viewed_issues(&mut demo);
+        let before = demo.read(|view| (view.sort, view.list_generation));
+
+        demo.cx.dispatch_action(SortByPriority);
+
+        demo.read(|view| {
+            assert_eq!((view.sort, view.list_generation), before);
+            assert_eq!(
+                view.toast_banner.as_deref(),
+                Some(crate::list_sort::LOCAL_SORT_REASON),
+                "the reason is shown"
+            );
+        });
+    }
+
+    /// Recent is kept on this device, so it is sorted here, by the columns the cache has.
+    #[gpui::test]
+    fn recent_is_sorted_on_this_device_by_the_columns_it_has(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        open_recent_with_viewed_issues(&mut demo);
+        assert_eq!(
+            demo.read(|view| view.sort),
+            None,
+            "in its own order at first"
+        );
+        assert!(rendered(&mut demo, "sort-heading-summary-off"));
+        for unavailable in ["status", "priority", "type"] {
+            let selector: &'static str = format!("sort-heading-{unavailable}-unavailable").leak();
+            assert!(rendered(&mut demo, selector), "{selector}");
+        }
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Asc)));
+        assert_summaries_sorted(&mut demo, SortDirection::Asc);
+        assert!(rendered(&mut demo, "sort-heading-summary-asc"));
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Desc)));
+        assert_summaries_sorted(&mut demo, SortDirection::Desc);
+    }
+
+    /// The JQL bar's text.
+    fn jql_bar(demo: &mut DemoWorkspace) -> String {
+        let mut jql = String::new();
+        demo.update_in(|view, _, cx| jql = view.jql_input.read(cx).value().to_string());
+        jql
+    }
+
+    /// Opens `saved` and waits until it is listed in `sort`.
+    fn open_saved_view_in(demo: &mut DemoWorkspace, saved: &SavedView, sort: Option<ListSort>) {
+        demo.update_in(|view, window, cx| view.open_saved_view(saved, window, cx));
+        demo.run_until("the saved view to be listed", |view| {
+            view.busy_label.is_none()
+                && view.listed_request.as_ref().is_some_and(|r| {
+                    matches!(&r.view, ActiveView::SavedView { id, .. } if id == &saved.id)
+                        && r.sort == sort
+                })
+        });
+    }
+
+    /// A heading sorts a saved view by replacing its query's ORDER BY, without changing the
+    /// view as saved; View › Sort by own order puts it back (#4).
+    #[gpui::test]
+    fn a_saved_view_is_sorted_by_replacing_its_order_and_put_back_in_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let saved = store_saved_view(&mut demo);
+        open_saved_view_in(&mut demo, &saved, None);
+        assert!(rendered(&mut demo, "sort-heading-summary-off"));
+        assert_eq!(jql_bar(&mut demo), "project = PLAT");
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Summary, SortDirection::Asc)));
+        assert_summaries_sorted(&mut demo, SortDirection::Asc);
+        assert_eq!(
+            jql_bar(&mut demo),
+            "project = PLAT ORDER BY summary ASC, key ASC"
+        );
+        let memory = format!("saved:{}", saved.id);
+        stored_preferences_when(&mut demo, "the saved view's sort to be stored", |prefs| {
+            prefs.list_sorts.by_view.get(&memory) == Some(&(SortField::Summary, SortDirection::Asc))
+        });
+        let service = demo.read(|view| view.service.clone());
+        let stored = demo
+            .runtime
+            .block_on(service.list_saved_views())
+            .expect("saved views");
+        assert_eq!(
+            stored
+                .iter()
+                .find(|v| v.id == saved.id)
+                .map(|v| v.jql.as_str()),
+            Some("project = PLAT"),
+            "the view as saved keeps its own query"
+        );
+
+        demo.cx.dispatch_action(SortInOwnOrder);
+        wait_for_sorted_list(&mut demo, None);
+        assert_eq!(jql_bar(&mut demo), "project = PLAT");
+        stored_preferences_when(
+            &mut demo,
+            "the saved view's sort to be forgotten",
+            |prefs| !prefs.list_sorts.by_view.contains_key(&memory),
+        );
+    }
+
+    #[gpui::test]
+    fn a_project_list_has_no_own_order_to_go_back_to(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let before = demo.read(|view| (view.sort, view.list_generation));
+
+        demo.cx.dispatch_action(SortInOwnOrder);
+
+        demo.read(|view| {
+            assert_eq!((view.sort, view.list_generation), before);
+            assert!(view.toast_banner.is_some(), "the reason is shown");
+        });
+    }
+
+    /// Under Keep the view's own order, a saved view's headings say why they do not sort it,
+    /// and a sort remembered for it is not applied.
+    #[gpui::test]
+    fn saved_views_can_keep_their_own_order(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let saved = store_saved_view(&mut demo);
+        open_saved_view_in(&mut demo, &saved, None);
+        click(&mut demo, "sort-heading-key".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Key, SortDirection::Asc)));
+
+        demo.update_in(|view, window, cx| {
+            view.set_query_list_sort(QueryListSort::KeepOwnOrder, window, cx);
+        });
+        wait_for_sorted_list(&mut demo, None);
+        assert_eq!(jql_bar(&mut demo), "project = PLAT");
+        assert!(rendered(&mut demo, "sort-heading-key-unavailable"));
+        let generation = demo.read(|view| view.list_generation);
+        click(&mut demo, "sort-heading-summary".to_owned());
+        assert_eq!(demo.read(|view| view.list_generation), generation);
+
+        demo.update_in(|view, window, cx| {
+            view.set_query_list_sort(QueryListSort::ReplaceOrder, window, cx);
+        });
+        wait_for_sorted_list(&mut demo, Some((SortField::Key, SortDirection::Asc)));
+    }
+
+    /// A typed query whose ORDER BY cannot be found safely keeps its own order, and says so.
+    #[gpui::test]
+    fn a_query_that_cannot_be_rewritten_keeps_its_own_order(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let jql = "project = ARCH AND (status != Done".to_owned();
+        let typed = jql.clone();
+        demo.update_in(|view, window, cx| view.load_custom_jql(typed, None, window, cx));
+        demo.run_until("the query to be listed", |view| {
+            view.busy_label.is_none()
+                && view
+                    .listed_request
+                    .as_ref()
+                    .is_some_and(|r| r.view == ActiveView::CustomJql(jql.clone()))
+        });
+
+        click(&mut demo, "sort-heading-summary".to_owned());
+        wait_for_sorted_list(&mut demo, None);
+
+        demo.read(|view| {
+            let toast = view.toast_banner.as_deref().unwrap_or_default();
+            assert!(toast.contains("keeps its own order"), "{toast}");
+            assert_eq!(view.sort, None);
+        });
+        assert_eq!(jql_bar(&mut demo), jql);
+    }
+
+    /// Each view's sort is stored, and a view opens in its own on the next start (#4).
+    #[gpui::test]
+    fn each_view_reopens_in_the_sort_chosen_for_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let status = (SortField::Status, SortDirection::Asc);
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, Some(status));
+        let project = demo.read(|view| match &view.active_view {
+            ActiveView::Project { key, .. } => key.clone(),
+            other => panic!("a project is listed, not {other:?}"),
+        });
+        stored_preferences_when(&mut demo, "the project's sort to be stored", |prefs| {
+            prefs.list_sorts.by_view.get(&format!("project:{project}")) == Some(&status)
+        });
+
+        let mut demo = restart(cx, demo);
+        wait_for_start_on(
+            &mut demo,
+            ActiveView::Project {
+                key: project.clone(),
+                preset: ProjectPreset::All,
+            },
+        );
+        wait_for_sorted_list(&mut demo, Some(status));
+
+        // Another view opens in its own sort, and the first in its again.
+        demo.update_in(|view, window, cx| view.select_my_work(window, cx));
+        wait_for_sorted_list(&mut demo, Some(crate::list_sort::DEFAULT_SORT));
+        demo.update_in(|view, window, cx| {
+            view.select_project(project.clone(), ProjectPreset::All, window, cx);
+        });
+        wait_for_sorted_list(&mut demo, Some(status));
+        assert!(jql_bar(&mut demo).ends_with("ORDER BY status ASC, key ASC"));
+    }
+
+    /// Leaving a site forgets its list sorts and their options; the next site's load with its
+    /// own preferences.
+    #[gpui::test]
+    fn leaving_a_site_forgets_its_list_sorts(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.list_sort.query_lists = QueryListSort::KeepOwnOrder;
+        });
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Asc)));
+        assert!(demo.read(|view| !view.remembered_sorts.by_view.is_empty()));
+
+        demo.update_in(|view, window, cx| view.leave_site(window, cx));
+
+        demo.read(|view| {
+            assert_eq!(view.remembered_sorts, RememberedListSorts::default());
+            assert_eq!(view.list_sort_settings, ListSortSettings::default());
+            assert_eq!(view.sorted_view, None);
+        });
+    }
+
+    #[gpui::test]
+    fn one_sort_can_serve_every_list(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.list_sort.remember = RememberListSort::OneForAllLists;
+        });
+        wait_for_workspace_loaded(&mut demo);
+        let key = (SortField::Key, SortDirection::Asc);
+        click(&mut demo, "sort-heading-key".to_owned());
+        wait_for_sorted_list(&mut demo, Some(key));
+
+        demo.update_in(|view, window, cx| view.select_my_work(window, cx));
+        wait_for_sorted_list(&mut demo, Some(key));
+        stored_preferences_when(&mut demo, "the sort for all lists to be stored", |prefs| {
+            prefs.list_sorts.all_lists == Some(key) && prefs.list_sorts.by_view.is_empty()
+        });
+
+        // Recent cannot be sorted by priority on this device, so it keeps its own order.
+        click(&mut demo, "sort-heading-priority".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Priority, SortDirection::Desc)));
         click(&mut demo, "nav-recent".to_owned());
         demo.run_until("Recent to be listed", |view| {
             view.busy_label.is_none()
@@ -26301,13 +26604,108 @@ mod tests {
                     .as_ref()
                     .is_some_and(|r| r.view == ActiveView::Recent)
         });
-        let sort = demo.read(|view| view.sort);
+        wait_for_sorted_list(&mut demo, None);
+    }
 
-        demo.cx.dispatch_action(SortBySummary);
+    /// A saved view that cannot be sorted is not a reason to forget the sort every list shares.
+    #[gpui::test]
+    fn a_view_that_keeps_its_own_order_leaves_the_shared_sort_alone(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.list_sort.remember = RememberListSort::OneForAllLists;
+        });
+        wait_for_workspace_loaded(&mut demo);
+        let key = (SortField::Key, SortDirection::Asc);
+        click(&mut demo, "sort-heading-key".to_owned());
+        wait_for_sorted_list(&mut demo, Some(key));
+        let service = demo.read(|view| view.service.clone());
+        let saved = demo
+            .runtime
+            .block_on(service.save_view(
+                "Open platform",
+                "project = PLAT AND (status != Done",
+                None,
+            ))
+            .expect("save a view");
 
-        demo.read(|view| {
-            assert_eq!(view.sort, sort);
-            assert!(view.toast_banner.is_some(), "the reason is shown");
+        open_saved_view_in(&mut demo, &saved, None);
+
+        assert_eq!(demo.read(|view| view.remembered_sorts.all_lists), Some(key));
+        demo.update_in(|view, window, cx| view.select_my_work(window, cx));
+        wait_for_sorted_list(&mut demo, Some(key));
+    }
+
+    /// Changing how sorts are remembered keeps the list's sort, remembered the new way.
+    #[gpui::test]
+    fn changing_how_sorts_are_remembered_keeps_the_lists_sort(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let status = (SortField::Status, SortDirection::Asc);
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, Some(status));
+
+        demo.update_in(|view, _, cx| {
+            view.set_remember_list_sort(RememberListSort::OneForAllLists, cx);
+        });
+
+        wait_for_sorted_list(&mut demo, Some(status));
+        stored_preferences_when(&mut demo, "the sort to be shared", |prefs| {
+            prefs.list_sort.remember == RememberListSort::OneForAllLists
+                && prefs.list_sorts.all_lists == Some(status)
+        });
+    }
+
+    #[gpui::test]
+    fn a_list_sort_can_be_left_unremembered(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open_with_stored_preferences(cx, |prefs| {
+            prefs.list_sort.remember = RememberListSort::DontRemember;
+        });
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Asc)));
+
+        // Another view and back: the sort was not kept.
+        demo.update_in(|view, window, cx| view.select_my_work(window, cx));
+        wait_for_sorted_list(&mut demo, Some(crate::list_sort::DEFAULT_SORT));
+        let project = demo.read(|view| view.projects[0].key.clone());
+        demo.update_in(|view, window, cx| {
+            view.select_project(project, ProjectPreset::All, window, cx);
+        });
+        wait_for_sorted_list(&mut demo, Some(crate::list_sort::DEFAULT_SORT));
+        let prefs = stored_preferences_when(&mut demo, "the preferences", |_| true);
+        assert_eq!(prefs.list_sorts, RememberedListSorts::default());
+    }
+
+    /// The Settings › Issue list options are shown, applied and stored when clicked.
+    #[gpui::test]
+    fn the_issue_list_settings_are_stored_when_chosen(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        click(&mut demo, "sort-heading-status".to_owned());
+        wait_for_sorted_list(&mut demo, Some((SortField::Status, SortDirection::Asc)));
+        click(&mut demo, "hdr-settings".to_owned());
+        assert!(rendered(&mut demo, "set-sort-per-view-on"));
+        assert!(rendered(&mut demo, "set-query-sort-replace-on"));
+
+        click(&mut demo, "set-sort-all-lists".to_owned());
+        click(&mut demo, "set-query-sort-keep".to_owned());
+
+        assert!(rendered(&mut demo, "set-sort-all-lists-on"));
+        assert!(rendered(&mut demo, "set-sort-per-view-off"));
+        assert!(rendered(&mut demo, "set-query-sort-keep-on"));
+        stored_preferences_when(&mut demo, "the issue list options to be stored", |prefs| {
+            prefs.list_sort
+                == ListSortSettings {
+                    remember: RememberListSort::OneForAllLists,
+                    query_lists: QueryListSort::KeepOwnOrder,
+                }
+        });
+
+        click(&mut demo, "set-sort-dont-remember".to_owned());
+        assert!(rendered(&mut demo, "set-sort-dont-remember-on"));
+        // Not remembering forgets the sorts kept so far.
+        stored_preferences_when(&mut demo, "the kept sorts to be forgotten", |prefs| {
+            prefs.list_sort.remember == RememberListSort::DontRemember
+                && prefs.list_sorts == RememberedListSorts::default()
         });
     }
 }

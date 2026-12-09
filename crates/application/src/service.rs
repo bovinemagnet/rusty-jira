@@ -24,12 +24,14 @@ mod links;
 mod new_issues;
 mod notification_checks;
 mod open_tabs;
+mod query_lists;
 mod relatives;
 pub use favourites::{FavouriteIssues, FavouriteUnavailable};
 pub use links::LinkResult;
 use notification_checks::NotificationMemory;
 pub use notification_checks::{CheckReport, NewActivity, NotificationCheck};
 pub use open_tabs::SavedTabs;
+pub use query_lists::{QueryListPage, QueryOrder};
 pub use relatives::{
     CrossProjectRelatives, KEYS_PER_SEARCH, MAX_OTHER_PROJECT_CHILDREN, MAX_OTHER_PROJECT_PARENTS,
     MAX_RELATIVE_SEARCHES, MissingParent, ProjectHierarchy, RELATIVE_FIELDS, RELATIVES_TIME_LIMIT,
@@ -1969,13 +1971,9 @@ impl WorkspaceService {
         session: Generation,
         view: rusty_jira_domain::LastView,
     ) -> Result<(), JiraError> {
-        let tenant = {
-            let s = self.session.read().await;
-            if Generation(s.site_changes) != session {
-                debug!("did not store a last view opened before the site changed");
-                return Ok(());
-            }
-            s.site.tenant_key()
+        let Some(tenant) = self.tenant_of_session(session).await else {
+            debug!("did not store a last view opened before the site changed");
+            return Ok(());
         };
         self.storage
             .update_preferences(tenant, move |prefs| {
@@ -1985,6 +1983,32 @@ impl WorkspaceService {
                 prefs.last_view = Some(view);
             })
             .await
+    }
+
+    /// Stores the Settings › Issue list options and the sorts they keep (#4), unless they were
+    /// chosen in an earlier `session`, before the site changed: they belong to that site.
+    pub async fn save_list_sorts(
+        &self,
+        session: Generation,
+        settings: rusty_jira_domain::ListSortSettings,
+        sorts: rusty_jira_domain::RememberedListSorts,
+    ) -> Result<(), JiraError> {
+        let Some(tenant) = self.tenant_of_session(session).await else {
+            debug!("did not store list sorts chosen before the site changed");
+            return Ok(());
+        };
+        self.storage
+            .update_preferences(tenant, move |prefs| {
+                prefs.list_sort = settings;
+                prefs.list_sorts = sorts;
+            })
+            .await
+    }
+
+    /// The active tenant, while the site is still the one `session` belongs to.
+    async fn tenant_of_session(&self, session: Generation) -> Option<TenantKey> {
+        let s = self.session.read().await;
+        (Generation(s.site_changes) == session).then(|| s.site.tenant_key())
     }
 
     /// Changes the active tenant's stored preferences with `edit`, keeping changes made to
@@ -2561,6 +2585,7 @@ mod tests {
 
     mod favourites_tests;
     mod open_tabs_tests;
+    mod query_list_tests;
     mod relatives_tests;
 
     const LIVE_ACCOUNT: &str = "acc-live";
@@ -3950,6 +3975,42 @@ mod tests {
             svc.load_preferences().await.expect("preferences").last_view,
             Some(LastView::MyWork)
         );
+    }
+
+    /// The issue lists' sort settings and remembered sorts are stored together, and only for
+    /// the session they were chosen in (#4).
+    #[tokio::test]
+    async fn list_sorts_are_stored_only_for_their_own_session() {
+        let (svc, _, _) = demo_service().await;
+        let session = svc.connection_snapshot().await.session;
+        let settings = rusty_jira_domain::ListSortSettings {
+            remember: rusty_jira_domain::RememberListSort::OneForAllLists,
+            ..rusty_jira_domain::ListSortSettings::default()
+        };
+        let sorts = rusty_jira_domain::RememberedListSorts {
+            all_lists: Some((SortField::Status, SortDirection::Desc)),
+            ..rusty_jira_domain::RememberedListSorts::default()
+        };
+        svc.save_list_sorts(session, settings, sorts.clone())
+            .await
+            .expect("store the sorts");
+        let stored = svc.load_preferences().await.expect("preferences");
+        assert_eq!(
+            (stored.list_sort, stored.list_sorts.clone()),
+            (settings, sorts.clone())
+        );
+
+        let mut earlier = session;
+        earlier.0 = earlier.0.wrapping_sub(1);
+        svc.save_list_sorts(
+            earlier,
+            rusty_jira_domain::ListSortSettings::default(),
+            rusty_jira_domain::RememberedListSorts::default(),
+        )
+        .await
+        .expect("sorts from another site are ignored, not an error");
+        let stored = svc.load_preferences().await.expect("preferences");
+        assert_eq!((stored.list_sort, stored.list_sorts), (settings, sorts));
     }
 
     #[tokio::test]
@@ -9835,6 +9896,14 @@ mod tests {
             layout: rusty_jira_domain::LayoutSettings::default(),
             notifications: rusty_jira_domain::NotificationSettings::default(),
             last_view: Some(rusty_jira_domain::LastView::MyWork),
+            list_sort: rusty_jira_domain::ListSortSettings {
+                remember: rusty_jira_domain::RememberListSort::OneForAllLists,
+                ..rusty_jira_domain::ListSortSettings::default()
+            },
+            list_sorts: rusty_jira_domain::RememberedListSorts {
+                all_lists: Some((SortField::Summary, SortDirection::Desc)),
+                ..rusty_jira_domain::RememberedListSorts::default()
+            },
         }
     }
 

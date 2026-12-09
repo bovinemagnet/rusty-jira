@@ -127,25 +127,7 @@ impl JqlBuilder {
     }
 
     pub fn order_by(mut self, field: SortField, dir: SortDirection) -> Self {
-        let f = match field {
-            SortField::Updated => "updated",
-            SortField::Created => "created",
-            SortField::Priority => "priority",
-            SortField::Key => "key",
-            SortField::Status => "status",
-            SortField::IssueType => "issuetype",
-            SortField::Summary => "summary",
-            SortField::Assignee => "assignee",
-        };
-        let d = match dir {
-            SortDirection::Asc => "ASC",
-            SortDirection::Desc => "DESC",
-        };
-        // `key` is the stable tiebreak; repeating it when it is already the sort field is redundant.
-        self.order_by = Some(match field {
-            SortField::Key => format!("ORDER BY key {d}"),
-            _ => format!("ORDER BY {f} {d}, key ASC"),
-        });
+        self.order_by = Some(order_by_clause(field, dir));
         self
     }
 
@@ -158,6 +140,108 @@ impl JqlBuilder {
             (false, None) => format!("{where_part} ORDER BY updated DESC, key ASC"),
         }
     }
+}
+
+/// `ORDER BY` for `field` in `dir`, with the key as the stable tiebreak; repeating the key
+/// when it is already the sort field would be redundant.
+pub fn order_by_clause(field: SortField, dir: SortDirection) -> String {
+    let f = match field {
+        SortField::Updated => "updated",
+        SortField::Created => "created",
+        SortField::Priority => "priority",
+        SortField::Key => "key",
+        SortField::Status => "status",
+        SortField::IssueType => "issuetype",
+        SortField::Summary => "summary",
+        SortField::Assignee => "assignee",
+    };
+    let d = match dir {
+        SortDirection::Asc => "ASC",
+        SortDirection::Desc => "DESC",
+    };
+    match field {
+        SortField::Key => format!("ORDER BY key {d}"),
+        _ => format!("ORDER BY {f} {d}, key ASC"),
+    }
+}
+
+/// `jql` sorted by `field` in `dir` instead (#4): its trailing `ORDER BY` clause, if it has
+/// one, is replaced, and otherwise one is added. `ORDER BY` inside quoted text or brackets is
+/// left alone. `None` when the query cannot be read safely, with a quote left open or
+/// unbalanced brackets, so it is not rewritten by guesswork.
+pub fn replace_order_by(jql: &str, field: SortField, dir: SortDirection) -> Option<String> {
+    let clause = order_by_clause(field, dir);
+    let filter = match trailing_order_by(jql)? {
+        Some(start) => &jql[..start],
+        None => jql,
+    }
+    .trim();
+    Some(if filter.is_empty() {
+        clause
+    } else {
+        format!("{filter} {clause}")
+    })
+}
+
+/// Where `jql`'s last `ORDER BY` outside quotes and brackets starts, if it has one; `None`
+/// when a quote is left open or the brackets do not balance. Offsets are found in `jql`
+/// itself, as lower-casing a copy can change its length.
+fn trailing_order_by(jql: &str) -> Option<Option<usize>> {
+    let mut found = None;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut previous: Option<char> = None;
+    for (at, ch) in jql.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth = depth.checked_sub(1)?,
+                _ => {
+                    let starts_word = previous.is_none_or(|p| p.is_whitespace() || p == ')');
+                    if depth == 0 && starts_word && order_by_at(&jql[at..]) {
+                        found = Some(at);
+                    }
+                }
+            }
+        }
+        previous = Some(ch);
+    }
+    (quote.is_none() && depth == 0).then_some(found)
+}
+
+/// Whether `rest` starts with the words `ORDER BY`, in any case and with any whitespace
+/// between them, followed by whitespace or the end.
+fn order_by_at(rest: &str) -> bool {
+    let Some(after_order) = rest
+        .get(..5)
+        .filter(|word| word.eq_ignore_ascii_case("order"))
+        .map(|_| &rest[5..])
+    else {
+        return false;
+    };
+    let after_space = after_order.trim_start();
+    if after_space.len() == after_order.len() {
+        return false;
+    }
+    after_space
+        .get(..2)
+        .filter(|word| word.eq_ignore_ascii_case("by"))
+        .is_some_and(|_| {
+            after_space[2..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        })
 }
 
 /// Longest local search query, in characters; the rest is ignored. Jira caps summaries at
@@ -498,6 +582,90 @@ mod tests {
         );
     }
 
+    fn by_summary(jql: &str) -> Option<String> {
+        replace_order_by(jql, SortField::Summary, SortDirection::Asc)
+    }
+
+    #[test]
+    fn a_query_without_an_order_gets_one() {
+        assert_eq!(
+            by_summary("project = ARCH").as_deref(),
+            Some("project = ARCH ORDER BY summary ASC, key ASC")
+        );
+        assert_eq!(
+            by_summary("  ").as_deref(),
+            Some("ORDER BY summary ASC, key ASC")
+        );
+        assert_eq!(
+            replace_order_by("project = ARCH", SortField::Key, SortDirection::Desc).as_deref(),
+            Some("project = ARCH ORDER BY key DESC")
+        );
+    }
+
+    #[test]
+    fn a_trailing_order_is_replaced_whatever_its_case_and_fields() {
+        for jql in [
+            "project = ARCH ORDER BY created DESC",
+            "project = ARCH order by created",
+            "project = ARCH Order   By priority DESC, created ASC",
+            "project = ARCH\nORDER\n  BY rank",
+        ] {
+            assert_eq!(
+                by_summary(jql).as_deref(),
+                Some("project = ARCH ORDER BY summary ASC, key ASC"),
+                "{jql:?}"
+            );
+        }
+        assert_eq!(
+            by_summary("ORDER BY created DESC").as_deref(),
+            Some("ORDER BY summary ASC, key ASC")
+        );
+        assert_eq!(
+            by_summary("issue in linkedIssues(\"ARCH-1\") ORDER BY key").as_deref(),
+            Some("issue in linkedIssues(\"ARCH-1\") ORDER BY summary ASC, key ASC")
+        );
+    }
+
+    #[test]
+    fn order_by_inside_quotes_brackets_or_words_is_left_alone() {
+        for jql in [
+            "summary ~ \"order by me\"",
+            "summary ~ 'order by me'",
+            "summary ~ \"say \\\"order by\\\" now\"",
+            "labels = border",
+            "labels in (\"order\", by)",
+            "\"order by\" = x",
+        ] {
+            assert_eq!(
+                by_summary(jql),
+                Some(format!("{jql} ORDER BY summary ASC, key ASC")),
+                "{jql:?}"
+            );
+        }
+        // The quoted text stays as it was, and only the real clause goes.
+        assert_eq!(
+            by_summary("summary ~ \"order by me\" ORDER BY created").as_deref(),
+            Some("summary ~ \"order by me\" ORDER BY summary ASC, key ASC")
+        );
+        // Text that lower-casing would lengthen does not shift where the clause is found.
+        assert_eq!(
+            by_summary("summary ~ \"İİİ\" ORDER BY created").as_deref(),
+            Some("summary ~ \"İİİ\" ORDER BY summary ASC, key ASC")
+        );
+    }
+
+    #[test]
+    fn a_query_that_cannot_be_read_safely_is_not_rewritten() {
+        for jql in [
+            "summary ~ \"open",
+            "summary ~ 'open",
+            "project = ARCH AND (status = Done",
+            "project = ARCH) ORDER BY created",
+        ] {
+            assert_eq!(by_summary(jql), None, "{jql:?}");
+        }
+    }
+
     #[test]
     fn fts_sanitization_preserves_technical_identifiers() {
         assert_eq!(
@@ -598,6 +766,24 @@ mod tests {
             .expect("search");
         assert_eq!(resp.hits.len(), 2);
         assert_eq!(resp.hits[0].issue_key.as_str(), "ARCH-124");
+    }
+
+    proptest! {
+        /// Replacing the order of a built query gives what building it with that order would,
+        /// whatever text it searches for.
+        #[test]
+        fn replacing_a_built_querys_order_matches_building_it(text in ".*", status in ".*") {
+            let base = || JqlBuilder::new()
+                .project(&ProjectKey::new("ARCH"))
+                .status(&status)
+                .text_contains(&text);
+            let built = base().order_by(SortField::Updated, SortDirection::Desc).build();
+            let expected = base().order_by(SortField::Assignee, SortDirection::Desc).build();
+            prop_assert_eq!(
+                replace_order_by(&built, SortField::Assignee, SortDirection::Desc),
+                Some(expected)
+            );
+        }
     }
 
     proptest! {

@@ -85,6 +85,7 @@ actions!(
         SortByUpdated,
         CloseAllTabs,
         FocusTabs,
+        SortInOwnOrder,
     ]
 );
 
