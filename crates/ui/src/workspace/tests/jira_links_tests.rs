@@ -433,25 +433,24 @@ fn boards_arriving_after_the_site_was_left_are_dropped(cx: &mut TestAppContext) 
     demo.runtime.block_on(
         Mock::given(method("GET"))
             .and(path("/rest/agile/1.0/board"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(300))
-                    .set_body_json(serde_json::json!({
-                        "isLast": true,
-                        "values": [{ "id": 7, "name": "Live board" }]
-                    })),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "isLast": true,
+                "values": [{ "id": 7, "name": "Live board" }]
+            })))
             .mount(&server),
     );
     connect_from_settings(&mut demo, &server);
     demo.update(|view| view.overlay = ActiveOverlay::None);
     demo.cx.run_until_parked();
 
+    // The boards are asked for, but cannot arrive until the site has been left.
+    let release = hold_tokio_worker(&demo);
     open_row_submenu(&mut demo, LIVE_ISSUE);
     demo.press("up right");
     demo.cx.run_until_parked();
     let dropped = demo.read(|view| view.stale_reads_dropped);
     demo.update_in(|view, window, cx| view.leave_site(window, cx));
+    release.send(()).expect("release tokio worker");
     demo.run_until("the boards to arrive", move |view| {
         view.stale_reads_dropped > dropped || !view.project_boards.is_empty()
     });
