@@ -5492,6 +5492,29 @@ fn the_next_open_succeeds_once_every_clone_of_the_first_storage_is_dropped() {
     SqliteStorage::open_file(&path).expect("open after the first storage is gone");
 }
 
+/// A child process shares its parent's open files from when it is created until it starts its
+/// own program, and a shared file keeps its lock when only one side closes it. Closing the
+/// storage releases the lock all the same. A duplicate of the lock file stands in for the child.
+#[cfg(unix)]
+#[test]
+fn closing_the_storage_releases_the_lock_even_while_a_child_process_shares_the_lock_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("first open");
+    let _shared = storage
+        .inner
+        ._instance_lock
+        .as_ref()
+        .expect("a file database holds the lock")
+        .0
+        .try_clone()
+        .expect("share the lock file");
+
+    drop(storage);
+
+    SqliteStorage::open_file(&path).expect("the same file reopens at once");
+}
+
 /// The lock is per data directory: copies with different data directories run side by side.
 #[test]
 fn different_data_directories_do_not_block_each_other() {
@@ -6836,6 +6859,47 @@ fn dropping_the_last_handle_finishes_queued_writes_and_the_file_reopens_at_once(
         vec![(1, "only".to_owned()), (2, "only".to_owned())],
         "the queued writes ran before the drop returned"
     );
+    assert!(!gate.gave_up());
+}
+
+/// A write that may scrub is like any other queued write: dropping the last handle waits for
+/// it, even when its caller has gone, so the file reopens as soon as the drop returns.
+#[test]
+fn dropping_the_last_handle_waits_for_a_queued_scrub_and_the_file_reopens_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = file_storage_with_write_log(&dir);
+    let gate = Gate::new();
+
+    current_thread_runtime(READERS + 1).block_on(async {
+        let job_gate = Arc::clone(&gate);
+        let mut scrubbing = Box::pin(storage.write_and_scrub("a test write", move |tx| {
+            job_gate.pass();
+            log_write(tx, 1, "only")?;
+            Ok(((), true))
+        }));
+        assert!(poll_once(&mut scrubbing).await.is_pending());
+        gate.arrivals(1).await;
+        // The caller goes away. Its write was sent, so it still runs.
+    });
+
+    let (dropped, has_dropped) = std::sync::mpsc::channel();
+    let dropping = std::thread::spawn(move || {
+        drop(storage);
+        let _ = dropped.send(());
+    });
+    // The write is held at the gate, so a drop that waits for it cannot end in this time.
+    assert!(
+        has_dropped
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "the drop returned while the write was still running"
+    );
+    gate.open();
+    dropping.join().expect("drop the storage");
+
+    let reopened = SqliteStorage::open_file(&path).expect("the same file reopens at once");
+    assert_eq!(write_log(&reopened), vec![(1, "only".to_owned())]);
     assert!(!gate.gave_up());
 }
 

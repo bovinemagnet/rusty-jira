@@ -27,7 +27,7 @@ This is a new proposed ADR, not a decision update to ADR-006. In this repository
 These rules refine "closed and joined before the drop returns" for the two cases where it cannot hold:
 
 - **A dropped read still stopping.** A running async read holds a storage handle until its connection is back. If the last caller's handle goes while a dropped read is still stopping, the drop returns at once, and the storage, instance lock included, closes when that read ends. Until then a new open of the same data directory is refused as `AlreadyRunning`. Waiting in the drop instead could deadlock, for example if the read's own closure held the last handle.
-- **A write that drops the last handle.** That drop runs on the writer thread, which cannot join itself. The thread finishes the job and stops; the writer connection closes when it does.
+- **A write that drops the last handle.** That drop runs on the writer thread, which cannot join itself. The thread finishes the job and stops; the writer connection closes when it does. None of the storage's own jobs does this: a job that may scrub holds the read pool, not a storage handle. A handle would outlive the job's reply, so a caller could drop its own last handle and find the data directory still locked ([#154](https://github.com/bovinemagnet/rusty-jira/issues/154)).
 - **A multi-statement read.** SQLite clears an interrupt that arrives while no statement is running. A read dropped between two of its statements therefore runs to its end, holding its permit, before it reports `Cancelled`.
 
 ## Decision update: until the callers move (2026-12-08)
