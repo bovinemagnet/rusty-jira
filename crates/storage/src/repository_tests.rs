@@ -7117,3 +7117,11 @@ async fn an_issue_favourite_is_set_to_a_state_rather_than_toggled() {
     }
     assert!(favourites(&t).await.expect("list").is_empty());
 }
+
+#[test]
+fn the_bundled_sqlite_is_not_open_to_cve_2026_119375() {
+    // RUSTSEC-2026-0459: SQLite before 3.54.0 can return uninitialised memory when a database
+    // and its WAL have different page sizes.
+    let version = rusqlite::version_number();
+    assert!(version >= 3_054_000, "SQLite {}", rusqlite::version());
+}

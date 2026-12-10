@@ -662,6 +662,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RawValue` could get past the nesting-depth limit and overflow the stack. Rusty Jira does not
   use `RawValue`, but it parses untrusted Jira responses
   ([#88](https://github.com/bovinemagnet/rusty-jira/issues/88)).
+- `rusqlite` is upgraded from 0.35 to 0.43, which brings the bundled SQLite from 3.49.1 to 3.54.1,
+  for [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459) (CVE-2026-119375),
+  where a crafted database and `-wal` file pair could return uninitialised memory. Rusty Jira only
+  opens its own cache file. Existing caches open as before
+  ([#161](https://github.com/bovinemagnet/rusty-jira/issues/161)).
 - The optional Rovo MCP support, still a stub, now enforces its trust boundary before any
   AI-proposed write can be applied ([#93](https://github.com/bovinemagnet/rusty-jira/issues/93)):
   - An AI-proposed change can no longer be altered after it is built. It records the site it was
