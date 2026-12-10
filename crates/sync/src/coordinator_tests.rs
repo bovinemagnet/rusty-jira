@@ -374,6 +374,9 @@ impl JiraGateway for FakeJira {
     async fn can_link_issues(&self, _: &ProjectKey) -> Result<bool, JiraError> {
         unused()
     }
+    async fn boards(&self, _: &ProjectKey) -> Result<Vec<Board>, JiraError> {
+        unused()
+    }
 }
 
 struct Harness {

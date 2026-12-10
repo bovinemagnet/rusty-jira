@@ -45,6 +45,8 @@ pub enum StrokeIcon {
     Bell,
     /// A bell struck through: notifications paused.
     BellOff,
+    /// A drawing pin: a tab kept open when others are closed.
+    Pin,
 }
 
 pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
@@ -184,6 +186,18 @@ pub fn stroke_icon(icon: StrokeIcon, size: f32, color: Rgba) -> AnyElement {
                     b.line_to(pt(3.0, 9.6));
                     b.line_to(pt(9.2, 8.7));
                     b.close();
+                }
+                StrokeIcon::Pin => {
+                    b.move_to(pt(7.0, 4.0));
+                    b.line_to(pt(17.0, 4.0));
+                    b.move_to(pt(9.0, 4.0));
+                    b.line_to(pt(9.0, 10.0));
+                    b.line_to(pt(6.0, 14.0));
+                    b.line_to(pt(18.0, 14.0));
+                    b.line_to(pt(15.0, 10.0));
+                    b.line_to(pt(15.0, 4.0));
+                    b.move_to(pt(12.0, 14.0));
+                    b.line_to(pt(12.0, 21.0));
                 }
                 StrokeIcon::Filter => {
                     b.move_to(pt(3.0, 5.0));

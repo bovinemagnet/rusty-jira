@@ -165,10 +165,11 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - a column header row: KEY, type, SUMMARY, STATUS, priority, assignee, UPD.;
   - each row shows the key (mono), type icon, a summary truncated with an ellipsis, the status pill, priority icon, assignee initials and a relative age;
   - the footer shows the loaded summary, `↑ ↓ move · Enter open` and a `Load next page` button;
-  - right-clicking a row, or `Shift+F10` or the Menu key on the selected row, opens a menu with `Open`, `Open in Hierarchy` (selects and scrolls to the issue in its project's hierarchy) and `Copy link`.
+  - right-clicking a row, or `Shift+F10` or the Menu key on the selected row, opens a menu with `Open`, `Open in Hierarchy` (selects and scrolls to the issue in its project's hierarchy), `Copy link` and, last, an `Open in Jira` submenu: the issue, its parent, its project and a `Board` submenu.
 - **Inspector:**
-  - the tab strip shows issue keys; a tab with a retained draft shows an `accent` dot labelled "Unsaved draft"; a `+` button opens a new tab;
-  - the header shows a type icon, `{Type} · {Project} /`, the key, and `Copy link` and `Open in Jira ↗` buttons;
+  - the tab strip shows issue keys; a tab with a retained draft shows an `accent` dot labelled "Unsaved draft", and a pinned tab a pin before its key, labelled "Pinned"; a `+` button opens a new tab;
+  - a tab's menu closes it or others, pins it, opens its issue in Jira (the same submenu) or Hierarchy, reveals it in the issue list, and copies its key, link, or key and summary;
+  - the header shows a type icon, `{Type} · {Project} /`, the key, and `Copy link` and `Open in Jira ↗` buttons; right-clicking `Open in Jira ↗` opens the same submenu's pages, and in the demo workspace the button is dimmed and says why;
   - the summary is a heading;
   - three field cards (Status, Priority, Assignee) act as dropdown buttons: Status opens the valid transitions, Assignee opens assignable users;
   - a labels row ends with `Reporter {name} · Updated {age} ago`;

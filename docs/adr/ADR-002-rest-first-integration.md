@@ -32,3 +32,17 @@ Favourites, Recent and the reopened issue tabs read the issues they name that ar
 - **Issues Jira could not return.** Jira lists in `issueErrors` the issues it could not return for another reason, such as a temporary error, by issue ID. While that list is not empty, a key left out may still exist: the issues returned are shown, but none of the rest is taken for deleted. Favourites marks them "could not be read", and their tabs are kept.
 - **Moved issues** are returned under their new key. As with the search before, an issue whose key no longer matches the one asked for is not listed under the old key.
 - The hierarchy's look-ups in other projects (above) still use `key in` searches, with their own handling of 400.
+
+## Decision update: a project's boards, and the pages opened in Jira (2026-12-10)
+
+The **Open in Jira** menus offer the boards of an issue's project ([#29](https://github.com/bovinemagnet/rusty-jira/issues/29)). Boards are not part of the platform REST API v3, so this is the one call made to the Jira Software Agile API:
+
+- **The request.** `GET /rest/agile/1.0/board?projectKeyOrId={key}`, 50 boards a page, beside the `/rest/api/3` base and with the same sign-in, retries and limits as other reads. Pages are followed with `startAt` until `isLast`, or by `total` when `isLast` is missing, up to the limit on pages every collection has.
+- **When.** Only when a **Board** submenu is shown. The answer is kept in memory for the project until the next sync or until the site is left. A failure is not kept: the submenu says why, and the next one asks again.
+- **Access.** Atlassian documents 401 for a rejected sign-in and 403 for a user without a valid Jira Software licence. Personal API tokens work with it. A future OAuth flow would need the granular scopes `read:board-scope:jira-software` and `read:project:jira`, as the Agile API has no classic scopes.
+- **A board's page.** The API gives a board's REST address but not its web address, and Atlassian's developer documentation does not give the format. Pages are opened at `/secure/RapidBoard.jspa?rapidView={id}`, the form in [Atlassian's support documentation](https://support.atlassian.com/migration/kb/issue-source-of-type-board-with-value-board_id-could-not-be-found/) for Cloud. The newer `/jira/software/c/projects/{key}/boards/{id}` form depends on the kind of project, which the board list alone does not settle.
+- **A project's page** is opened at `/browse/{key}`. That Jira leads from there to the project is widely reported but not officially documented.
+- **Not confirmed on a live site.** Both addresses come from the sources above and have yet to be checked against a test site. If one is wrong, `JiraPage::url` in the `domain` crate is the only place to change.
+- **What may be opened.** Every page goes through one check: it must be `https`, on the connected site's origin and without user information. Nothing is opened from the demo workspace.
+
+Sources: [boards](https://developer.atlassian.com/cloud/jira/software/rest/api-group-board/), [scopes](https://developer.atlassian.com/cloud/jira/software/scopes-for-oauth-2-3LO-and-forge-apps/).

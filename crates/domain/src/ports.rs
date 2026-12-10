@@ -1,5 +1,6 @@
 use crate::error::JiraError;
 use crate::ids::*;
+use crate::jira_pages::Board;
 use crate::models::*;
 use async_trait::async_trait;
 
@@ -94,6 +95,8 @@ pub trait JiraGateway: Send + Sync {
     async fn link_issues(&self, link: &NewIssueLink) -> Result<(), JiraError>;
     /// Whether the user may link issues in `project` (`LINK_ISSUES`).
     async fn can_link_issues(&self, project: &ProjectKey) -> Result<bool, JiraError>;
+    /// The Jira Software boards that show `project`'s issues and that the user may see, by name.
+    async fn boards(&self, project: &ProjectKey) -> Result<Vec<Board>, JiraError>;
 }
 
 /// Optional semantic search adapter port (Atlassian Rovo MCP — PRD Section 11).
