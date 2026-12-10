@@ -148,6 +148,18 @@ fn a_dialog_opened_from_the_submenu_gives_focus_back(cx: &mut TestAppContext) {
     demo.press("escape");
     demo.press("secondary-k");
     assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    demo.press("escape");
+
+    // Nor is focus left in the submenu by a dialog that appears without taking it, as one shown
+    // for a background result may.
+    open_row_submenu(&mut demo, "ARCH-131");
+    demo.update_in(|view, _, cx| {
+        view.overlay = ActiveOverlay::Help;
+        cx.notify();
+    });
+    demo.cx.run_until_parked();
+    assert_eq!(row_menu_issue(&mut demo), None);
+    assert!(workspace_focused(&mut demo));
 }
 
 #[gpui::test]
@@ -401,5 +413,47 @@ fn boards_are_forgotten_when_the_site_is_left(cx: &mut TestAppContext) {
             .insert(ProjectKey::new("ARCH"), Vec::new());
     });
     demo.update_in(|view, window, cx| view.leave_site(window, cx));
+    assert!(demo.read(|view| view.project_boards.is_empty()));
+}
+
+/// Boards that arrive after the site was left are dropped, not kept for the next site.
+#[gpui::test]
+fn boards_arriving_after_the_site_was_left_are_dropped(cx: &mut TestAppContext) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let mut demo = DemoWorkspace::open(cx);
+    wait_for_workspace_loaded(&mut demo);
+    let server = mock_live_site(
+        &demo,
+        LiveSite {
+            listed: vec![LIVE_ISSUE, LIVE_OTHER_ISSUE],
+            ..Default::default()
+        },
+    );
+    demo.runtime.block_on(
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(serde_json::json!({
+                        "isLast": true,
+                        "values": [{ "id": 7, "name": "Live board" }]
+                    })),
+            )
+            .mount(&server),
+    );
+    connect_from_settings(&mut demo, &server);
+    demo.update(|view| view.overlay = ActiveOverlay::None);
+    demo.cx.run_until_parked();
+
+    open_row_submenu(&mut demo, LIVE_ISSUE);
+    demo.press("up right");
+    demo.cx.run_until_parked();
+    let dropped = demo.read(|view| view.stale_reads_dropped);
+    demo.update_in(|view, window, cx| view.leave_site(window, cx));
+    demo.run_until("the boards to arrive", move |view| {
+        view.stale_reads_dropped > dropped || !view.project_boards.is_empty()
+    });
     assert!(demo.read(|view| view.project_boards.is_empty()));
 }

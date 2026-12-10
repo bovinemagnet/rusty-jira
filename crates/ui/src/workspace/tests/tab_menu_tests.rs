@@ -149,11 +149,14 @@ fn the_tab_menu_shows_its_issue_in_hierarchy(cx: &mut TestAppContext) {
 fn a_tabs_issue_is_revealed_in_the_list_on_show(cx: &mut TestAppContext) {
     let mut demo = four_tabs(cx);
     let generation = demo.read(|view| view.list_generation);
-    demo.update_in(|view, window, cx| {
-        view.local_filter_input
-            .update(cx, |s, cx| s.set_value("ARCH-118", window, cx));
-    });
+    demo.press("secondary-f");
+    demo.cx.simulate_input("ARCH-118");
     demo.cx.run_until_parked();
+    assert_eq!(
+        demo.read(|view| view.filtered_rows.len()),
+        1,
+        "the filter hides ARCH-131"
+    );
 
     choose_from_last(&mut demo, "ARCH-131", 4);
     demo.cx.run_until_parked();
@@ -227,4 +230,54 @@ fn pins_come_back_with_their_tabs(cx: &mut TestAppContext) {
     stored_preferences_when(&mut demo, "both pins to be stored", |prefs| {
         prefs.pinned_tab_keys == keys(&["ARCH-110", "ARCH-118"])
     });
+}
+
+/// A list chosen while a reveal waits for its own is not searched for the issue.
+#[gpui::test]
+fn another_list_chosen_meanwhile_ends_the_reveal(cx: &mut TestAppContext) {
+    let mut demo = four_tabs(cx);
+    demo.update_in(|view, window, cx| {
+        view.reveal_in_list(IssueKey::new("ARCH-9999"), window, cx);
+        assert!(view.reveal_when_listed.is_some(), "it waits for the list");
+        view.select_project(ProjectKey::new("PLAT"), ProjectPreset::All, window, cx);
+    });
+    demo.run_until("PLAT to be listed", |view| view.busy_label.is_none());
+    assert_eq!(demo.read(|view| view.toast_banner.clone()), None);
+}
+
+/// A tab opened from the list learns its issue's parent when the issue loads.
+#[gpui::test]
+fn a_loaded_tab_knows_its_parent(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open(cx);
+    wait_for_workspace_loaded(&mut demo);
+    let key = IssueKey::new("ARCH-131");
+    open_tab_and_wait(&mut demo, &key);
+    assert_eq!(
+        demo.read(|view| {
+            view.open_tabs
+                .iter()
+                .find(|t| t.key == key)
+                .and_then(|t| t.parent_key.clone())
+        }),
+        Some(IssueKey::new("ARCH-116"))
+    );
+}
+
+/// A dialog that appears without taking focus, as one shown for a background result may, closes
+/// the menu, and focus left in the submenu returns to the workspace.
+#[gpui::test]
+fn a_dialog_opened_from_the_tab_submenu_gives_focus_back(cx: &mut TestAppContext) {
+    let mut demo = four_tabs(cx);
+    as_live_site(&mut demo, SITE);
+    let key = IssueKey::new("ARCH-131");
+    demo.update_in(move |view, window, cx| view.open_tab_menu(key, None, window, cx));
+    demo.cx.run_until_parked();
+    demo.press("up up up up up up enter");
+    demo.update_in(|view, _, cx| {
+        view.overlay = ActiveOverlay::Help;
+        cx.notify();
+    });
+    demo.cx.run_until_parked();
+    assert!(demo.read(|view| view.tab_menu.is_none()));
+    assert!(workspace_focused(&mut demo));
 }
