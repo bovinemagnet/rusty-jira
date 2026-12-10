@@ -254,6 +254,10 @@ struct OpenIssueTab {
     /// Reopened from the last session and not loaded since (#55). If its first load finds the
     /// issue gone, the tab is dropped quietly rather than reported.
     reopened: bool,
+    /// Kept open by the actions that close other tabs (#29).
+    pinned: bool,
+    /// The issue's parent, once the issue has been read, for the tab's Open in Jira menu.
+    parent_key: Option<IssueKey>,
 }
 
 /// An open tab's unsaved inspector state, kept while the shared inputs show another issue and
@@ -575,6 +579,8 @@ pub struct WorkspaceView {
     /// The tabs last stored for the site; `None` until its saved tabs have been put back, so
     /// nothing is stored over them before then.
     stored_tabs: Option<tabs::StoredTabs>,
+    /// An issue to select once the list being loaded arrives (#29).
+    reveal_when_listed: Option<IssueKey>,
     /// The latest write of the open tabs, which the next one waits for.
     tabs_write: Option<tokio::task::JoinHandle<()>>,
     /// Set while the saved tabs are read at start-up, until a tab is opened.
@@ -1027,6 +1033,7 @@ impl WorkspaceView {
             tab_menu: None,
             close_tabs_prompt: None,
             stored_tabs: None,
+            reveal_when_listed: None,
             tabs_write: None,
             awaiting_saved_tabs: false,
             project_cursor: None,
@@ -1817,6 +1824,7 @@ impl WorkspaceView {
         // The next site's tabs are put back from its own preferences; until then none are
         // stored, and writes already sent are left to their session check.
         self.stored_tabs = None;
+        self.reveal_when_listed = None;
         self.awaiting_saved_tabs = false;
         self.conflict_state = None;
         self.pending_transition = None;
@@ -2576,6 +2584,8 @@ impl WorkspaceView {
             self.sort_readable_offline(window, cx);
         }
         let req_gen = self.list_generation.bump();
+        // Only the list a reveal asked for may answer it.
+        self.reveal_when_listed = None;
         self.busy_label = Some("Loading tickets…".into());
         self.error_banner = None;
         cx.notify();
@@ -2709,6 +2719,7 @@ impl WorkspaceView {
                                 this.selected_index = Some(0);
                                 this.open_issue_in_tab(first.key, Some(first.summary), window, cx);
                             }
+                            this.reveal_listed(window, cx);
                         }
                     }
                     Err(e) => {
@@ -2784,6 +2795,8 @@ impl WorkspaceView {
                 conflict: None,
                 unavailable: false,
                 reopened: false,
+                pinned: false,
+                parent_key: None,
             });
         }
         // Keep the unsaved inspector state of the issue being left (or reloaded) on its tab
@@ -2852,6 +2865,7 @@ impl WorkspaceView {
                         let key = bundle.issue.key.clone();
                         if let Some(tab) = this.open_tabs.iter_mut().find(|t| t.key == key) {
                             tab.summary = bundle.issue.summary.clone();
+                            tab.parent_key = bundle.issue.parent_key.clone();
                             tab.reopened = false;
                         }
                         this.populate_inspector_inputs(&bundle, window, cx);
@@ -4400,19 +4414,19 @@ impl WorkspaceView {
     }
 
     fn copy_active_issue_link(&mut self, cx: &mut Context<Self>) {
-        let Some(issue) = self.active_detail.as_ref().map(|d| d.issue.clone()) else {
+        let Some(key) = self.active_detail.as_ref().map(|d| d.issue.key.clone()) else {
             return;
         };
-        self.copy_issue_link(&issue, cx);
+        self.copy_issue_link(&key, cx);
     }
 
-    /// Copies `issue`'s key and browser link to the clipboard: the link Open in Jira opens.
-    fn copy_issue_link(&mut self, issue: &Issue, cx: &mut Context<Self>) {
-        match issue.browser_url(&self.site_base_url()) {
+    /// Copies `key` and its browser link to the clipboard: the link Open in Jira opens.
+    fn copy_issue_link(&mut self, key: &IssueKey, cx: &mut Context<Self>) {
+        match rusty_jira_domain::JiraPage::Issue(key.clone()).url(&self.site_base_url()) {
             Ok(link) => {
-                let text = format!("{} — {link}", issue.key);
+                let text = format!("{key} — {link}");
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.toast_banner = Some(format!("Copied {} link", issue.key));
+                self.toast_banner = Some(format!("Copied {key} link"));
             }
             Err(error) => self.record_error(format!("The link could not be copied. {error}")),
         }
@@ -4474,7 +4488,7 @@ impl WorkspaceView {
                 }))
                 .separator()
                 .item(item("Copy link", |this, issue, _, cx| {
-                    this.copy_issue_link(&issue, cx);
+                    this.copy_issue_link(&issue.key, cx);
                 }))
                 .separator()
                 .item(
@@ -7546,6 +7560,7 @@ impl WorkspaceView {
                                     this.open_issue_in_tab(open_key.clone(), None, window, cx);
                                 },
                             ))
+                            .when(tab.pinned, |el| el.child(tabs::pinned_mark(&tab.key, pal)))
                             .child(
                                 div()
                                     .font_family(mono.clone())
@@ -12520,6 +12535,7 @@ mod tests {
     mod columns_tests;
     // Opening Jira's pages in the browser (#29).
     mod jira_links_tests;
+    mod tab_menu_tests;
     mod tabs_tests;
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
@@ -14960,6 +14976,8 @@ mod tests {
                 conflict: None,
                 unavailable: false,
                 reopened: false,
+                pinned: false,
+                parent_key: None,
             });
         });
     }

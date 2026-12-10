@@ -1097,6 +1097,8 @@ pub struct WorkspacePreferences {
     pub sidebar_collapsed: bool,
     pub open_tab_keys: Vec<IssueKey>,
     pub active_tab_key: Option<IssueKey>,
+    /// Those of the open tabs that are pinned (#29).
+    pub pinned_tab_keys: Vec<IssueKey>,
     pub selected_project_key: Option<ProjectKey>,
     /// The widths the user gave the resizable panes (#21).
     pub pane_widths: PaneWidths,
@@ -1484,6 +1486,7 @@ impl Default for WorkspacePreferences {
             sidebar_collapsed: false,
             open_tab_keys: Vec::new(),
             active_tab_key: None,
+            pinned_tab_keys: Vec::new(),
             selected_project_key: None,
             pane_widths: PaneWidths::default(),
             layout: LayoutSettings::default(),

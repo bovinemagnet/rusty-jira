@@ -18,21 +18,24 @@ async fn open_tabs_are_stored_only_for_their_own_session() {
         now,
         keys(&["ARCH-1", "ARCH-2"]),
         Some(IssueKey::new("ARCH-2")),
+        keys(&["ARCH-1"]),
     )
     .await
     .expect("store the tabs");
     let stored = svc.load_preferences().await.expect("preferences");
     assert_eq!(stored.open_tab_keys, keys(&["ARCH-1", "ARCH-2"]));
     assert_eq!(stored.active_tab_key, Some(IssueKey::new("ARCH-2")));
+    assert_eq!(stored.pinned_tab_keys, keys(&["ARCH-1"]));
 
     let mut earlier = now;
     earlier.0 = earlier.0.wrapping_sub(1);
-    svc.save_open_tabs(earlier, keys(&["OPS-1"]), None)
+    svc.save_open_tabs(earlier, keys(&["OPS-1"]), None, Vec::new())
         .await
         .expect("stale tabs are ignored, not an error");
     let stored = svc.load_preferences().await.expect("preferences");
     assert_eq!(stored.open_tab_keys, keys(&["ARCH-1", "ARCH-2"]));
     assert_eq!(stored.active_tab_key, Some(IssueKey::new("ARCH-2")));
+    assert_eq!(stored.pinned_tab_keys, keys(&["ARCH-1"]));
 }
 
 #[tokio::test]
@@ -40,7 +43,12 @@ async fn tabs_and_a_theme_changed_together_are_both_kept() {
     let (svc, _, _) = demo_service().await;
     let now = svc.connection_snapshot().await.session;
     let theme = svc.update_preferences(|prefs| prefs.theme = ThemePreference::Light);
-    let tabs = svc.save_open_tabs(now, keys(&["ARCH-1"]), Some(IssueKey::new("ARCH-1")));
+    let tabs = svc.save_open_tabs(
+        now,
+        keys(&["ARCH-1"]),
+        Some(IssueKey::new("ARCH-1")),
+        Vec::new(),
+    );
     let (theme, tabs) = tokio::join!(theme, tabs);
     theme.expect("theme");
     tabs.expect("tabs");

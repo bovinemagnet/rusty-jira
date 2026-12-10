@@ -7,19 +7,25 @@ use rusty_jira_domain::IssueKey;
 pub const MAX_SAVED_TABS: usize = 20;
 
 /// The tabs kept for the next start, in tab order: at most [`MAX_SAVED_TABS`], dropping the
-/// oldest opened first but never the active one. Tabs are opened at the end of the strip, so
-/// the oldest are the first.
-pub fn tabs_to_save(keys: &[IssueKey], active: Option<&IssueKey>) -> Vec<IssueKey> {
-    let mut over = keys.len().saturating_sub(MAX_SAVED_TABS);
+/// oldest opened first, `pinned` ones only when there are no others, but never the active one.
+/// Tabs are opened at the end of the strip, so the oldest are the first.
+pub fn tabs_to_save(
+    keys: &[IssueKey],
+    active: Option<&IssueKey>,
+    pinned: &[IssueKey],
+) -> Vec<IssueKey> {
+    let is_pinned = |key: &IssueKey| pinned.contains(key);
+    // Oldest first, pinned ones after the rest.
+    let droppable = |pin: bool| {
+        keys.iter()
+            .filter(move |key| Some(*key) != active && is_pinned(key) == pin)
+    };
+    let dropped: Vec<&IssueKey> = droppable(false)
+        .chain(droppable(true))
+        .take(keys.len().saturating_sub(MAX_SAVED_TABS))
+        .collect();
     keys.iter()
-        .filter(|key| {
-            if over > 0 && Some(*key) != active {
-                over -= 1;
-                false
-            } else {
-                true
-            }
-        })
+        .filter(|key| !dropped.contains(key))
         .cloned()
         .collect()
 }
@@ -38,11 +44,13 @@ pub enum CloseScope {
 }
 
 /// The tabs `scope` closes, in tab order, when chosen on `target`'s menu. `None` when the
-/// target is not open, except for [`CloseScope::All`], which needs none.
+/// target is not open, except for [`CloseScope::All`], which needs none. A `pinned` tab is
+/// closed only by [`CloseScope::All`], or on its own.
 pub fn tabs_to_close(
     keys: &[IssueKey],
     target: Option<&IssueKey>,
     scope: CloseScope,
+    pinned: &[IssueKey],
 ) -> Vec<IssueKey> {
     let at = target.and_then(|target| keys.iter().position(|key| key == target));
     let closes = |index: usize| match (scope, at) {
@@ -54,7 +62,9 @@ pub fn tabs_to_close(
     };
     keys.iter()
         .enumerate()
-        .filter(|(index, _)| closes(*index))
+        .filter(|(index, key)| {
+            closes(*index) && (scope == CloseScope::All || !pinned.contains(key))
+        })
         .map(|(_, key)| key.clone())
         .collect()
 }
@@ -128,12 +138,12 @@ mod tests {
     #[test]
     fn up_to_twenty_tabs_are_kept_dropping_the_oldest() {
         let few = keys(&["A-1", "A-2", "A-3"]);
-        assert_eq!(tabs_to_save(&few, Some(&key("A-2"))), few);
-        assert_eq!(tabs_to_save(&[], None), Vec::<IssueKey>::new());
+        assert_eq!(tabs_to_save(&few, Some(&key("A-2")), &[]), few);
+        assert_eq!(tabs_to_save(&[], None, &[]), Vec::<IssueKey>::new());
 
         let names: Vec<String> = (1..=25).map(|n| format!("A-{n}")).collect();
         let many: Vec<IssueKey> = names.iter().map(|n| IssueKey::new(n.as_str())).collect();
-        let kept = tabs_to_save(&many, Some(&key("A-25")));
+        let kept = tabs_to_save(&many, Some(&key("A-25")), &[]);
         assert_eq!(kept.len(), MAX_SAVED_TABS);
         assert_eq!(kept, many[5..].to_vec(), "the five oldest are dropped");
     }
@@ -142,7 +152,7 @@ mod tests {
     fn the_active_tab_is_kept_however_old() {
         let names: Vec<String> = (1..=25).map(|n| format!("A-{n}")).collect();
         let many: Vec<IssueKey> = names.iter().map(|n| IssueKey::new(n.as_str())).collect();
-        let kept = tabs_to_save(&many, Some(&key("A-2")));
+        let kept = tabs_to_save(&many, Some(&key("A-2")), &[]);
         assert_eq!(kept.len(), MAX_SAVED_TABS);
         let mut expected = vec![key("A-2")];
         expected.extend(many[6..].iter().cloned());
@@ -153,26 +163,58 @@ mod tests {
     }
 
     #[test]
+    fn pinned_tabs_are_the_last_to_be_dropped() {
+        let names: Vec<String> = (1..=23).map(|n| format!("A-{n}")).collect();
+        let many: Vec<IssueKey> = names.iter().map(|n| IssueKey::new(n.as_str())).collect();
+        let kept = tabs_to_save(&many, Some(&key("A-2")), &keys(&["A-1"]));
+        assert_eq!(kept.len(), MAX_SAVED_TABS);
+        let mut expected = keys(&["A-1", "A-2"]);
+        expected.extend(many[5..].iter().cloned());
+        assert_eq!(
+            kept, expected,
+            "A-3 to A-5 go, the oldest neither pinned nor active"
+        );
+
+        // With nothing else to drop, pinned ones go too, oldest first.
+        let kept = tabs_to_save(&many, Some(&key("A-1")), &many);
+        assert_eq!(kept.len(), MAX_SAVED_TABS);
+        assert_eq!(kept.first(), Some(&key("A-1")), "never the active one");
+        assert_eq!(kept.get(1), Some(&key("A-5")));
+    }
+
+    #[test]
+    fn a_pinned_tab_is_closed_only_with_every_tab() {
+        let open = keys(&["A-1", "A-2", "A-3", "A-4"]);
+        let pinned = keys(&["A-1", "A-4"]);
+        let on = key("A-3");
+        let closes = |scope| tabs_to_close(&open, Some(&on), scope, &pinned);
+        assert_eq!(closes(CloseScope::Others), keys(&["A-2"]));
+        assert_eq!(closes(CloseScope::ToTheLeft), keys(&["A-2"]));
+        assert!(closes(CloseScope::ToTheRight).is_empty());
+        assert_eq!(closes(CloseScope::All), open);
+    }
+
+    #[test]
     fn each_scope_closes_its_own_tabs() {
         let open = keys(&["A-1", "A-2", "A-3", "A-4"]);
         let b = key("A-2");
         assert_eq!(
-            tabs_to_close(&open, Some(&b), CloseScope::Others),
+            tabs_to_close(&open, Some(&b), CloseScope::Others, &[]),
             keys(&["A-1", "A-3", "A-4"])
         );
         assert_eq!(
-            tabs_to_close(&open, Some(&b), CloseScope::ToTheLeft),
+            tabs_to_close(&open, Some(&b), CloseScope::ToTheLeft, &[]),
             keys(&["A-1"])
         );
         assert_eq!(
-            tabs_to_close(&open, Some(&b), CloseScope::ToTheRight),
+            tabs_to_close(&open, Some(&b), CloseScope::ToTheRight, &[]),
             keys(&["A-3", "A-4"])
         );
-        assert_eq!(tabs_to_close(&open, Some(&b), CloseScope::All), open);
-        assert_eq!(tabs_to_close(&open, None, CloseScope::All), open);
+        assert_eq!(tabs_to_close(&open, Some(&b), CloseScope::All, &[]), open);
+        assert_eq!(tabs_to_close(&open, None, CloseScope::All, &[]), open);
         // At either end, nothing lies beyond.
-        assert!(tabs_to_close(&open, Some(&key("A-1")), CloseScope::ToTheLeft).is_empty());
-        assert!(tabs_to_close(&open, Some(&key("A-4")), CloseScope::ToTheRight).is_empty());
+        assert!(tabs_to_close(&open, Some(&key("A-1")), CloseScope::ToTheLeft, &[]).is_empty());
+        assert!(tabs_to_close(&open, Some(&key("A-4")), CloseScope::ToTheRight, &[]).is_empty());
         // A tab that is no longer open closes nothing but, for All, the rest.
         for scope in [
             CloseScope::Others,
@@ -180,10 +222,13 @@ mod tests {
             CloseScope::ToTheRight,
         ] {
             assert!(
-                tabs_to_close(&open, Some(&key("A-9")), scope).is_empty(),
+                tabs_to_close(&open, Some(&key("A-9")), scope, &[]).is_empty(),
                 "{scope:?}"
             );
-            assert!(tabs_to_close(&open, None, scope).is_empty(), "{scope:?}");
+            assert!(
+                tabs_to_close(&open, None, scope, &[]).is_empty(),
+                "{scope:?}"
+            );
         }
     }
 

@@ -18,14 +18,15 @@ pub struct SavedTabs {
 }
 
 impl WorkspaceService {
-    /// Stores `keys`, in tab order, and the `active` tab as the tabs to reopen, for the session
-    /// they were open in; tabs open before the site changed are not stored for the site now
-    /// active. Other preferences changed meanwhile are kept (#6).
+    /// Stores `keys`, in tab order, the `active` tab and those `pinned` as the tabs to reopen,
+    /// for the session they were open in; tabs open before the site changed are not stored for
+    /// the site now active. Other preferences changed meanwhile are kept (#6).
     pub async fn save_open_tabs(
         &self,
         session: Generation,
         keys: Vec<IssueKey>,
         active: Option<IssueKey>,
+        pinned: Vec<IssueKey>,
     ) -> Result<(), JiraError> {
         let tenant = {
             let s = self.session.read().await;
@@ -39,6 +40,7 @@ impl WorkspaceService {
             .update_preferences(tenant, move |prefs| {
                 prefs.open_tab_keys = keys;
                 prefs.active_tab_key = active;
+                prefs.pinned_tab_keys = pinned;
             })
             .await
     }

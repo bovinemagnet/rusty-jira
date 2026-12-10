@@ -8,7 +8,9 @@
 //!
 //! A tab's context menu, opened by right-clicking it or by Shift+F10 or the Menu key while the
 //! tab strip has focus (Go › Tabs), closes it, the others, those to its left or right, or all.
-//! Tabs with unsaved edits are closed only after one confirmation that names them all.
+//! Tabs with unsaved edits are closed only after one confirmation that names them all. The menu
+//! also pins the tab, which keeps it open when others are closed, opens its issue's pages in
+//! Jira, shows it in Hierarchy or the issue list, and copies its key, link or summary (#29).
 
 use super::*;
 use crate::open_tabs::{
@@ -16,8 +18,14 @@ use crate::open_tabs::{
 };
 use rusty_jira_application::SavedTabs;
 
-/// The tabs last stored for the site, in tab order, and the active one.
-pub(super) type StoredTabs = (Vec<IssueKey>, Option<IssueKey>);
+/// The tabs last stored for the site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredTabs {
+    /// In tab order.
+    keys: Vec<IssueKey>,
+    active: Option<IssueKey>,
+    pinned: Vec<IssueKey>,
+}
 
 /// A close of several tabs waiting for the answer to its confirmation.
 pub(super) struct CloseTabsPrompt {
@@ -41,6 +49,17 @@ pub(super) struct TabMenu {
     _subscriptions: [Subscription; 2],
 }
 
+/// The pin shown on a pinned tab.
+pub(super) fn pinned_mark(key: &IssueKey, pal: &Palette) -> impl IntoElement {
+    let selector = format!("tab-pinned-{key}");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .role(gpui::Role::Image)
+        .aria_label("Pinned")
+        .child(stroke_icon(StrokeIcon::Pin, 11.0, pal.text_muted))
+}
+
 impl WorkspaceView {
     /// Stores the open tabs and the active one for the next start, when they differ from those
     /// last stored. Nothing is stored before the site's saved tabs have been put back. Each
@@ -51,7 +70,13 @@ impl WorkspaceView {
         };
         let keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
         let active = self.active_tab_key.clone();
-        let tabs = (tabs_to_save(&keys, active.as_ref()), active);
+        let pinned = self.pinned_tabs();
+        let keys = tabs_to_save(&keys, active.as_ref(), &pinned);
+        let tabs = StoredTabs {
+            pinned: pinned.into_iter().filter(|k| keys.contains(k)).collect(),
+            keys,
+            active,
+        };
         if *stored == tabs {
             return;
         }
@@ -63,8 +88,12 @@ impl WorkspaceView {
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
-            let (keys, active) = tabs;
-            if let Err(error) = svc.save_open_tabs(session, keys, active).await {
+            let StoredTabs {
+                keys,
+                active,
+                pinned,
+            } = tabs;
+            if let Err(error) = svc.save_open_tabs(session, keys, active, pinned).await {
                 tracing::warn!(%error, "the open tabs were not stored");
             }
         }));
@@ -90,8 +119,13 @@ impl WorkspaceView {
             .clone()
             .filter(|key| saved.contains(key))
             .or_else(|| saved.last().cloned());
-        let saved = tabs_to_save(&saved, active.as_ref());
-        self.stored_tabs = Some((saved.clone(), active.clone()));
+        let pinned = &prefs.pinned_tab_keys;
+        let saved = tabs_to_save(&saved, active.as_ref(), pinned);
+        self.stored_tabs = Some(StoredTabs {
+            keys: saved.clone(),
+            active: active.clone(),
+            pinned: pinned.clone(),
+        });
         if saved.is_empty() {
             return;
         }
@@ -105,6 +139,8 @@ impl WorkspaceView {
                 conflict: None,
                 unavailable: false,
                 reopened: true,
+                pinned: pinned.contains(key),
+                parent_key: None,
             })
             .collect();
         self.active_tab_key = active.clone();
@@ -144,6 +180,7 @@ impl WorkspaceView {
                     && tab.reopened
                 {
                     tab.summary = issue.summary;
+                    tab.parent_key = issue.parent_key;
                 }
             }
             let gone: Vec<IssueKey> = saved
@@ -177,6 +214,15 @@ impl WorkspaceView {
         }
         self.store_open_tabs();
         cx.notify();
+    }
+
+    /// The pinned tabs, in order.
+    fn pinned_tabs(&self) -> Vec<IssueKey> {
+        self.open_tabs
+            .iter()
+            .filter(|tab| tab.pinned)
+            .map(|tab| tab.key.clone())
+            .collect()
     }
 
     /// The open tabs in order, each with whether its issue can be loaded.
@@ -231,7 +277,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
-        let closing = tabs_to_close(&keys, target.as_ref(), scope);
+        let closing = tabs_to_close(&keys, target.as_ref(), scope, &self.pinned_tabs());
         if closing.is_empty() {
             return;
         }
@@ -400,14 +446,23 @@ impl WorkspaceView {
         let view = cx.entity().downgrade();
         let workspace_focus = self.focus_handle.clone();
         let keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
-        let closes_any = |scope| !tabs_to_close(&keys, Some(&key), scope).is_empty();
+        let pinned = self.pinned_tabs();
+        let closes_any = |scope| !tabs_to_close(&keys, Some(&key), scope, &pinned).is_empty();
         let (others, left, right) = (
             closes_any(CloseScope::Others),
             closes_any(CloseScope::ToTheLeft),
             closes_any(CloseScope::ToTheRight),
         );
+        let tab = self.open_tabs.iter().find(|tab| tab.key == key);
+        let pin_label = if tab.is_some_and(|tab| tab.pinned) {
+            "Unpin tab"
+        } else {
+            "Pin tab"
+        };
+        let parent = tab.and_then(|tab| tab.parent_key.as_ref());
+        let pages = self.jira_pages_menu(&key, parent, cx);
         let for_items = key.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let item = |label: &'static str, scope: Option<CloseScope>, enabled: bool| {
                 let view = view.clone();
                 let key = for_items.clone();
@@ -421,7 +476,22 @@ impl WorkspaceView {
                         });
                     })
             };
-            menu.action_context(workspace_focus)
+            let acts = |label: &'static str,
+                        act: fn(
+                &mut WorkspaceView,
+                IssueKey,
+                &mut Window,
+                &mut Context<WorkspaceView>,
+            )| {
+                let view = view.clone();
+                let key = for_items.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let key = key.clone();
+                    let _ = view.update(cx, |this, cx| act(this, key, window, cx));
+                })
+            };
+            let menu = menu
+                .action_context(workspace_focus)
                 .item(item("Close tab", None, true))
                 .item(item("Close other tabs", Some(CloseScope::Others), others))
                 .item(item(
@@ -436,6 +506,30 @@ impl WorkspaceView {
                 ))
                 .separator()
                 .item(item("Close all tabs", Some(CloseScope::All), true))
+                .separator()
+                .item(acts(pin_label, |this, key, _, cx| {
+                    this.toggle_tab_pin(&key, cx);
+                }))
+                .separator();
+            pages
+                .clone()
+                .add_to(menu, window, cx)
+                .item(acts("Open in Hierarchy", |this, key, window, cx| {
+                    if let Some(project) = key.project_key() {
+                        this.open_hierarchy(project, Some(key), window, cx);
+                    }
+                }))
+                .item(acts("Reveal in issue list", Self::reveal_in_list))
+                .separator()
+                .item(acts("Copy key", |this, key, _, cx| {
+                    this.copy_text(key.to_string(), format!("Copied {key}"), cx);
+                }))
+                .item(acts("Copy link", |this, key, _, cx| {
+                    this.copy_issue_link(&key, cx);
+                }))
+                .item(acts("Copy key and summary", |this, key, _, cx| {
+                    this.copy_key_and_summary(&key, cx);
+                }))
         });
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.tab_menu = None;
@@ -453,6 +547,96 @@ impl WorkspaceView {
             _subscriptions: [dismissed, blurred],
         });
         cx.notify();
+    }
+
+    /// Pins `key`'s tab, or unpins it.
+    fn toggle_tab_pin(&mut self, key: &IssueKey, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_mut(key) {
+            tab.pinned = !tab.pinned;
+        }
+        self.store_open_tabs();
+        cx.notify();
+    }
+
+    /// Copies `key` and its tab's summary, as in `ARCH-124 Design event integration`. A tab
+    /// whose issue has not been read has only its key to copy.
+    fn copy_key_and_summary(&mut self, key: &IssueKey, cx: &mut Context<Self>) {
+        let summary = self
+            .open_tabs
+            .iter()
+            .find(|tab| &tab.key == key)
+            .map(|tab| tab.summary.as_str())
+            .filter(|summary| *summary != key.as_str());
+        let text = match summary {
+            Some(summary) => format!("{key} {summary}"),
+            None => key.to_string(),
+        };
+        self.copy_text(text, format!("Copied {key}"), cx);
+    }
+
+    fn copy_text(&mut self, text: String, message: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast_banner = Some(message);
+        cx.notify();
+    }
+
+    /// Selects `key`'s row in the list on show, or when that list does not hold it, in all the
+    /// issues of its project, which are then listed. The active tab stays as it is.
+    pub(super) fn reveal_in_list(
+        &mut self,
+        key: IssueKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.select_listed(&key, window, cx) {
+            return;
+        }
+        let Some(project) = key.project_key() else {
+            return;
+        };
+        self.select_project(project, ProjectPreset::All, window, cx);
+        self.reveal_when_listed = Some(key);
+    }
+
+    /// Selects `key` in the list just loaded when [`Self::reveal_in_list`] is waiting for it,
+    /// or says it is not there.
+    pub(super) fn reveal_listed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.reveal_when_listed.take() else {
+            return;
+        };
+        if !self.select_listed(&key, window, cx) {
+            self.toast_banner = Some(format!(
+                "{key} is not among the issues listed. It may be on a later page, or left out by \
+                 the Assignee filter."
+            ));
+        }
+    }
+
+    /// Selects `key`'s row and scrolls to it, clearing the local filter if that hides it.
+    /// `false` when the list does not hold the issue.
+    fn select_listed(
+        &mut self,
+        key: &IssueKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.issues.iter().position(|issue| &issue.key == key) else {
+            return false;
+        };
+        if !self.filtered_rows.contains(&index) {
+            self.local_filter_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.filter_query.clear();
+            self.recompute_filter();
+        }
+        let Some(row) = self.filtered_rows.iter().position(|row| *row == index) else {
+            return false;
+        };
+        self.selected_index = Some(row);
+        self.list_scroll
+            .scroll_to_item(row, gpui::ScrollStrategy::Center);
+        cx.notify();
+        true
     }
 
     /// Whether the tab strip has keyboard focus.

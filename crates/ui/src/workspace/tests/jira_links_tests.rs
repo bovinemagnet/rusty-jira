@@ -361,3 +361,45 @@ fn each_failure_to_list_boards_is_explained() {
         assert!(label.contains(why), "{error:?}: {label}");
     }
 }
+
+/// A project with no boards says so, and its Board submenu has nothing to choose.
+#[gpui::test]
+fn a_project_without_boards_says_so(cx: &mut TestAppContext) {
+    let mut demo = live(cx);
+    let plat = ProjectKey::new("PLAT");
+    demo.update_in(|view, window, cx| {
+        view.select_project(ProjectKey::new("PLAT"), ProjectPreset::All, window, cx);
+    });
+    demo.run_until("PLAT to be listed", |view| view.busy_label.is_none());
+    let key = demo
+        .read(|view| view.filtered_issue(0).map(|i| i.key.to_string()))
+        .expect("PLAT has issues");
+
+    open_row_submenu(&mut demo, &key);
+    demo.press("up right");
+    let listed = plat.clone();
+    demo.run_until("the boards to be listed", move |view| {
+        view.project_boards.contains_key(&listed)
+    });
+    demo.cx.run_until_parked();
+    demo.press("down enter");
+
+    assert_eq!(demo.read(|view| view.project_boards[&plat].len()), 0);
+    assert_eq!(opened(&demo), None, "the note cannot be chosen");
+    assert!(
+        row_menu_issue(&mut demo).is_some(),
+        "the menu stays to be read"
+    );
+}
+
+/// Another site's boards are not offered: they are forgotten with the site.
+#[gpui::test]
+fn boards_are_forgotten_when_the_site_is_left(cx: &mut TestAppContext) {
+    let mut demo = live(cx);
+    demo.update(|view| {
+        view.project_boards
+            .insert(ProjectKey::new("ARCH"), Vec::new());
+    });
+    demo.update_in(|view, window, cx| view.leave_site(window, cx));
+    assert!(demo.read(|view| view.project_boards.is_empty()));
+}

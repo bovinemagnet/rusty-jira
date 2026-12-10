@@ -3,15 +3,15 @@
 use super::*;
 use crate::open_tabs::CloseScope;
 
-fn keys(names: &[&str]) -> Vec<IssueKey> {
+pub(super) fn keys(names: &[&str]) -> Vec<IssueKey> {
     names.iter().map(|name| IssueKey::new(*name)).collect()
 }
 
-fn open_tab_keys(demo: &mut DemoWorkspace) -> Vec<IssueKey> {
+pub(super) fn open_tab_keys(demo: &mut DemoWorkspace) -> Vec<IssueKey> {
     demo.read(|view| view.open_tabs.iter().map(|t| t.key.clone()).collect())
 }
 
-fn active_tab(demo: &mut DemoWorkspace) -> Option<IssueKey> {
+pub(super) fn active_tab(demo: &mut DemoWorkspace) -> Option<IssueKey> {
     demo.read(|view| view.active_tab_key.clone())
 }
 
@@ -53,7 +53,7 @@ fn reopened_with(cx: &mut TestAppContext, tabs: &[&str], active: &str) -> DemoWo
 }
 
 /// Waits until start-up has listed issues and loaded `active`'s tab.
-fn wait_for_reopened_tabs(demo: &mut DemoWorkspace, active: IssueKey) {
+pub(super) fn wait_for_reopened_tabs(demo: &mut DemoWorkspace, active: IssueKey) {
     demo.run_until("the reopened tab to load", move |view| {
         view.busy_label.is_none()
             && !view.issues.is_empty()
@@ -192,6 +192,8 @@ fn a_reopened_tab_whose_issue_is_gone_is_dropped_when_opened(cx: &mut TestAppCon
             conflict: None,
             unavailable: false,
             reopened: true,
+            pinned: false,
+            parent_key: None,
         });
     });
 
@@ -269,7 +271,7 @@ fn each_site_keeps_its_own_tabs(cx: &mut TestAppContext) {
 }
 
 /// A workspace reopened with tabs ARCH-110, ARCH-118, ARCH-124 and ARCH-131, ARCH-118 active.
-fn four_tabs(cx: &mut TestAppContext) -> DemoWorkspace {
+pub(super) fn four_tabs(cx: &mut TestAppContext) -> DemoWorkspace {
     reopened_with(
         cx,
         &["ARCH-110", "ARCH-118", "ARCH-124", "ARCH-131"],
