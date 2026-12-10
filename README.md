@@ -106,6 +106,8 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+Shift+W` | Close all issue tabs, asking once first about any with unsaved edits (also View › Close all tabs) |
 | `Ctrl/Cmd+S` | Save active issue edits |
 | `Ctrl/Cmd+Shift+C` | Copy issue key & link |
+| `Ctrl/Cmd+Shift+O` | Open the issue in Jira, in your browser (also Go › Open in Jira): the issue of the row or tab menu that is open, on Hierarchy the selected node's, or else the active tab's |
+| `Ctrl/Cmd` + click | On an issue row, an issue tab or the issue panel's key: open that issue in Jira |
 | `Ctrl/Cmd+B` | Show or hide the sidebar panel (the icon rail stays) |
 | `Ctrl/Cmd+Alt+=` / `Ctrl/Cmd+Alt+-` | Widen or narrow the issue panel, Release Detail or Hierarchy tree |
 | `Ctrl/Cmd+D` | Add the open issue to your favourites, or remove it (also Edit › Add or remove favourite) |
@@ -113,7 +115,7 @@ git push origin vX.Y.Z
 | `Ctrl/Cmd+Shift+R` | Full resync of the active project: list projects again, re-read every issue and drop what Jira no longer has |
 | `Ctrl/Cmd+,` | Open Settings |
 | `F1` / `Ctrl/Cmd+/` | Help on connecting to Jira Cloud |
-| `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link, Link issue…), on Hierarchy for the selected node (New child issue… or Add sub-issue…, Open, Link issue…), or on the sidebar's projects for the highlighted project (New issue…); right-click opens it too |
+| `Shift+F10` / `Menu` | Context menu for the selected issue row (Open, Open in Hierarchy, Copy link, Link issue…, Open in Jira), on Hierarchy for the selected node (New child issue… or Add sub-issue…, Open, Link issue…), or on the sidebar's projects for the highlighted project (New issue…); right-click opens it too |
 | `Tab` / `Shift+Tab` | On Hierarchy: move from the tree to the graph and back. For an issue that is not an epic the graph shows how it is connected, and `Up` / `Down` / `Left` / `Right` move between its cards by where they are; for an epic they step through its links under the graph. `Enter` opens the card's or link's issue in a tab and `Shift+F10` opens its node menu |
 | `Ctrl/Cmd+Shift+E` | Focus the sidebar's projects (also Go › Projects): `Up` / `Down` move, `Enter` opens the project, `Shift+F10` opens its menu and `Esc` goes back |
 | `Ctrl/Cmd+=` / `Ctrl/Cmd+-` | On Releases: zoom the timeline in or out (Year, Quarter, Month) |
@@ -133,6 +135,21 @@ The issue tabs open when the app closes come back on the next start, in the same
 When more tabs are open than the issue panel shows, the tab strip scrolls sideways, with the mouse wheel or trackpad, and it scrolls by itself to show the active tab whenever you choose or open one. Widening the issue panel shows more tabs at once.
 
 Right-click a tab for **Close tab**, **Close other tabs**, **Close tabs to the left**, **Close tabs to the right** and **Close all tabs**. From the keyboard, use Go › Tabs to focus the tab strip, then `Shift+F10` or the Menu key opens the active tab's menu. When tabs being closed have unsaved edits or a typed comment, one question names them all and offers **Close all**, **Keep unsaved tabs open** or **Cancel**. A save, comment or transition still being sent for a closed tab is not cancelled.
+
+The same menu has:
+
+- **Pin tab** / **Unpin tab**: a pinned tab shows a pin and stays open when you close other tabs, or those to the left or right. **Close tab** and **Close all tabs** still close it. Pins are kept between sessions, and when more than 20 tabs are open, pinned ones are the last to be dropped.
+- **Open in Jira**, described below, and **Open in Hierarchy**.
+- **Reveal in issue list**: selects the issue's row in the list on screen, clearing the filter box if it hides the row, or else lists all the issues of its project and selects it there. If it is not among those loaded, a message says so.
+- **Copy key**, **Copy link** and **Copy key and summary**.
+
+### Opening issues in Jira
+
+**Open in Jira** on an issue row's menu or a tab's menu, or on a right-click of the issue panel's **Open in Jira ↗** button, lists the Jira pages the issue leads to: the issue, its parent if it has one, its project and, under **Board**, its project's boards. From the keyboard, `Enter` opens a submenu. Clicking the button itself opens the issue.
+
+The boards are read from Jira Software when you first open **Board**, and kept for that project until you sync or change site. If they cannot be read, for example offline or without access to Jira Software, the submenu says why, and opening it again tries again.
+
+Only `https` pages of the connected site are opened. The demo workspace has no Jira site, so there the menu items are disabled and the buttons say why. Offline, pages can still be opened, as your browser makes its own request.
 
 ### Layout
 

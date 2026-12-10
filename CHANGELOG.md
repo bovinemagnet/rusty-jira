@@ -9,6 +9,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Open in Jira from tabs, issue rows and the keyboard**
+  ([#29](https://github.com/bovinemagnet/rusty-jira/issues/29)): `Ctrl/Cmd+Shift+O`, Go › Open in
+  Jira, and `Ctrl/Cmd`+click on a row, a tab or the issue panel's key open the issue in your
+  browser. Row and tab menus, and a right-click on **Open in Jira ↗**, also offer its parent, its
+  project and the project's boards, which are read from Jira Software when first asked for. A
+  tab's menu can now also pin the tab, so closing other tabs leaves it open, show the issue in
+  Hierarchy or the issue list, and copy its key, link, or key and summary.
 - **Filter a project's issues by assignee** ([#5](https://github.com/bovinemagnet/rusty-jira/issues/5)):
   the **Assignee** chip beside Status and Type steps through anyone, the issues assigned to you
   and the unassigned ones, as do View › Assigned to me and View › Unassigned issues. It works
