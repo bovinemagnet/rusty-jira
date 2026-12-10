@@ -2316,6 +2316,9 @@ impl WorkspaceView {
         };
         self.status_filter = st.to_owned();
         self.type_filter = it.to_owned();
+        // Loading shows the JQL of a view just opened, but not of the one already listed, whose
+        // chips this may have reset.
+        self.show_list_jql(window, cx);
         self.load_active_view(None, window, cx);
     }
 
@@ -7106,6 +7109,7 @@ impl WorkspaceView {
                                                 "In Review" => "Done".into(),
                                                 _ => "All".into(),
                                             };
+                                            this.show_list_jql(window, cx);
                                             this.load_active_view(None, window, cx);
                                         }),
                                     ),
@@ -7129,6 +7133,7 @@ impl WorkspaceView {
                                                 "Task" => "Epic".into(),
                                                 _ => "All".into(),
                                             };
+                                            this.show_list_jql(window, cx);
                                             this.load_active_view(None, window, cx);
                                         }),
                                     ),
@@ -12533,6 +12538,8 @@ mod tests {
     mod assignee_filter_tests;
     // The issue tabs kept between sessions, and closing several at once (#55).
     mod columns_tests;
+    // The Status and Type chips and the JQL bar (#158).
+    mod filter_chips_tests;
     // Opening Jira's pages in the browser (#29).
     mod jira_links_tests;
     mod tab_menu_tests;
