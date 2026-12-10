@@ -34,6 +34,7 @@ actions!(
         UseDarkTheme,
         FollowSystemTheme,
         OpenInHierarchy,
+        OpenInJira,
         ShowKeyboardShortcuts,
         FullResync,
         ZoomTimelineIn,
@@ -218,6 +219,12 @@ pub(crate) fn default_bindings() -> Vec<DefaultBinding> {
             Box::new(CopyIssueLink),
             "Workspace",
             "Copy the open issue's link",
+        ),
+        binding(
+            "secondary-shift-o",
+            Box::new(OpenInJira),
+            "Workspace",
+            "Open the issue in Jira, in your browser",
         ),
         binding(
             "escape",

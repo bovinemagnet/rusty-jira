@@ -62,6 +62,7 @@ mod assignee_filter;
 mod command_palette_dialog;
 mod favourite_issues;
 mod hierarchy_menu;
+mod jira_links;
 mod link_issue_dialog;
 mod list_columns;
 mod list_headings;
@@ -283,7 +284,7 @@ impl TabDraft {
     }
 }
 
-/// The context menu open on an issue list row.
+/// The context menu open on an issue list row, or on the inspector's Open in Jira button.
 struct RowMenu {
     /// The issue the menu acts on; its row is highlighted while the menu is open.
     issue_key: IssueKey,
@@ -596,6 +597,8 @@ pub struct WorkspaceView {
     link_generation: Generation,
     /// Whether Jira lets the user link issues in each project, once asked.
     link_permission: BTreeMap<ProjectKey, bool>,
+    /// The boards Jira listed for each project, for the Open in Jira menus (#29).
+    project_boards: BTreeMap<ProjectKey, Vec<rusty_jira_domain::Board>>,
     /// The Link issue form's lookup in flight, aborted when the text changes again.
     link_lookup_task: Option<AbortHandle>,
     /// The New issue form, while open (#107).
@@ -696,6 +699,9 @@ pub struct WorkspaceView {
     /// were dropped.
     #[cfg(test)]
     stale_reads_dropped: usize,
+    /// How often a project's boards could not be listed.
+    #[cfg(test)]
+    boards_refused: usize,
     /// When set, a switch to the demo reports that the demo could not be seeded once the
     /// service has switched, as when its cache cannot be written.
     #[cfg(test)]
@@ -1029,6 +1035,7 @@ impl WorkspaceView {
             link_issue: None,
             link_generation: Generation::default(),
             link_permission: BTreeMap::new(),
+            project_boards: BTreeMap::new(),
             link_lookup_task: None,
             new_issue: None,
             new_issue_generation: Generation::default(),
@@ -1095,6 +1102,8 @@ impl WorkspaceView {
             project_screen_results_held: 0,
             #[cfg(test)]
             stale_reads_dropped: 0,
+            #[cfg(test)]
+            boards_refused: 0,
             #[cfg(test)]
             demo_seed_fails: false,
             #[cfg(test)]
@@ -1847,6 +1856,7 @@ impl WorkspaceView {
             self.overlay = ActiveOverlay::None;
         }
         self.link_permission.clear();
+        self.project_boards.clear();
         // A form for the site left is dropped unsaved: its draft would land on the next site.
         self.new_issue = None;
         self.new_issue_generation.bump();
@@ -3887,6 +3897,8 @@ impl WorkspaceView {
     /// projects again. While a sync runs for this session another is not started, only
     /// reported, so two never run at once.
     fn run_sync(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Boards are listed again when next asked for (#29).
+        self.project_boards.clear();
         if self.sync_session == Some(self.session_generation) {
             self.toast_banner = Some(SYNC_ALREADY_RUNNING.to_owned());
             cx.notify();
@@ -4415,18 +4427,6 @@ impl WorkspaceView {
             .unwrap_or_else(|| "https://demo.atlassian.net".into())
     }
 
-    /// Opens `link` in the default browser. The platform does so off the UI thread, so a slow
-    /// browser launch never stalls the window.
-    fn open_link(&mut self, link: Result<String, JiraError>, cx: &mut Context<Self>) {
-        match link {
-            Ok(url) => cx.open_url(&url),
-            Err(error) => {
-                self.record_error(format!("The link could not be opened. {error}"));
-                cx.notify();
-            }
-        }
-    }
-
     // -------------------------------------------------------------------------
     // Issue row context menu
     // -------------------------------------------------------------------------
@@ -4446,8 +4446,9 @@ impl WorkspaceView {
         let (link_label, link_enabled) = self.link_menu_item(&issue.project_key);
         let favourite_label =
             crate::favourites::issue_favourite_item(self.is_favourite_issue(&issue.key));
+        let pages = self.jira_pages_menu(&issue.key, issue.parent_key.as_ref(), cx);
         let for_items = issue.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let item = |label: &'static str,
                         act: fn(
                 &mut WorkspaceView,
@@ -4463,7 +4464,8 @@ impl WorkspaceView {
                 })
             };
             // Closing the menu returns focus here, since its row may no longer be shown.
-            menu.action_context(workspace_focus)
+            let menu = menu
+                .action_context(workspace_focus)
                 .item(item("Open", |this, issue, window, cx| {
                     this.open_issue_in_tab(issue.key, Some(issue.summary), window, cx);
                 }))
@@ -4486,7 +4488,21 @@ impl WorkspaceView {
                     let favourite = !this.is_favourite_issue(&issue.key);
                     this.set_issue_favourite(issue.key, favourite, window, cx);
                 }))
+                .separator();
+            pages.clone().add_to(menu, window, cx)
         });
+        self.show_row_menu(issue.key, position, menu, window, cx);
+    }
+
+    /// Shows `menu`, which acts on the issue `issue_key`, and gives it focus.
+    fn show_row_menu(
+        &mut self,
+        issue_key: IssueKey,
+        position: gpui::Point<gpui::Pixels>,
+        menu: Entity<PopupMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.row_menu = None;
             cx.notify();
@@ -4498,7 +4514,7 @@ impl WorkspaceView {
         });
         window.focus(&menu.focus_handle(cx), cx);
         self.row_menu = Some(RowMenu {
-            issue_key: issue.key,
+            issue_key,
             position,
             menu,
             _subscriptions: [dismissed, blurred],
@@ -6846,15 +6862,21 @@ impl WorkspaceView {
                                     }
                                 }),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.selected_index = Some(idx);
-                                this.open_issue_in_tab(
-                                    key_click.clone(),
-                                    Some(sum_click.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }))
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    if event.modifiers().secondary(cx) {
+                                        this.open_issue_in_jira(key_click.clone(), cx);
+                                        return;
+                                    }
+                                    this.selected_index = Some(idx);
+                                    this.open_issue_in_tab(
+                                        key_click.clone(),
+                                        Some(sum_click.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
                             // KEY (mono, accent when selected)
                             .child(
                                 div()
@@ -7375,8 +7397,7 @@ impl WorkspaceView {
 
         let issue = &bundle.issue;
         let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
-        let browse_url = issue.browser_url(&self.site_base_url());
-        let transition_prompt = self.render_transition_prompt(&browse_url, pal, cx);
+        let transition_prompt = self.render_transition_prompt(&issue.key, pal, cx);
         let dropdown_tray = self.render_dropdown_tray(bundle, is_offline, pal, cx);
         let labels_row = self.render_labels_row(issue, now, is_offline, pal, cx);
         let links_section = self.render_links_section(issue, pal, cx);
@@ -7409,7 +7430,7 @@ impl WorkspaceView {
                     .flex_col()
                     .gap(px(18.0))
                     // Inspector Header: Type icon, {Type} · {Project} /, key, Copy link, Open in Jira ↗
-                    .child(self.render_inspector_header(issue, is_offline, browse_url, pal, cx))
+                    .child(self.render_inspector_header(issue, is_offline, pal, cx))
                     // Conflict banner if concurrent server change detected (ADR-008)
                     .when_some(self.conflict_state.clone(), |el, conflict| {
                         el.child(self.render_conflict_banner(conflict, is_offline, pal, cx))
@@ -7516,9 +7537,15 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_issue_in_tab(open_key.clone(), None, window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    if event.modifiers().secondary(cx) {
+                                        this.open_issue_in_jira(open_key.clone(), cx);
+                                        return;
+                                    }
+                                    this.open_issue_in_tab(open_key.clone(), None, window, cx);
+                                },
+                            ))
                             .child(
                                 div()
                                     .font_family(mono.clone())
@@ -8346,11 +8373,9 @@ impl WorkspaceView {
         &self,
         issue: &Issue,
         is_offline: bool,
-        browse_url: Result<String, JiraError>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mono = mono_font(cx);
         let proj_name = self.project_display_name(&issue.project_key);
         div()
             .flex()
@@ -8380,13 +8405,7 @@ impl WorkspaceView {
                                     .text_color(pal.text_muted)
                                     .child(format!("{} · {} /", issue.issue_type.name, proj_name)),
                             )
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_primary)
-                                    .child(issue.key.as_str().to_owned()),
-                            ),
+                            .child(self.render_inspector_key(&issue.key, pal, cx)),
                     )
                     .child(
                         div()
@@ -8413,25 +8432,7 @@ impl WorkspaceView {
                                     })),
                             )
                             .child(self.render_favourite_button(&issue.key, pal, cx))
-                            .child(
-                                div()
-                                    .id("insp-open-jira")
-                                    .debug_selector(|| "insp-open-jira".to_owned())
-                                    .h(px(28.0))
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(pal.border_control)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_secondary)
-                                    .child("Open in Jira ↗")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_link(browse_url.clone(), cx);
-                                    })),
-                            ),
+                            .child(self.render_open_in_jira_button(issue, pal, cx)),
                     ),
             )
             // Summary 21 px heading (click to edit inline)
@@ -8985,7 +8986,7 @@ impl WorkspaceView {
     /// offers Open in Jira instead of Confirm.
     fn render_transition_prompt(
         &self,
-        browse_url: &Result<String, JiraError>,
+        issue_key: &IssueKey,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -9019,14 +9020,17 @@ impl WorkspaceView {
             .gap_2();
 
         if !prompt.blocked.is_empty() {
-            let link = browse_url.clone();
+            let issue_key = issue_key.clone();
             let open_jira = button("tr-open-jira")
                 .border_1()
                 .border_color(pal.border_control)
                 .text_color(pal.text_secondary)
                 .child("Open in Jira ↗")
+                .when_some(self.jira_closed_reason(), |el, reason| {
+                    el.text_color(pal.text_muted).aria_description(reason)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_link(link.clone(), cx);
+                    this.open_issue_in_jira(issue_key.clone(), cx);
                 }));
             panel = panel
                 .child(
@@ -11464,7 +11468,7 @@ impl Render for WorkspaceView {
         // Focus left on the closed menu would stop the workspace shortcuts, so it returns here.
         if self.overlay != ActiveOverlay::None
             && let Some(row_menu) = self.row_menu.take()
-            && row_menu.menu.focus_handle(cx).is_focused(window)
+            && row_menu.menu.focus_handle(cx).contains_focused(window, cx)
         {
             cx.defer_in(window, |this, window, cx| {
                 window.focus(&this.focus_handle, cx);
@@ -11472,7 +11476,7 @@ impl Render for WorkspaceView {
         }
         if self.overlay != ActiveOverlay::None
             && let Some(tab_menu) = self.tab_menu.take()
-            && tab_menu.menu.focus_handle(cx).is_focused(window)
+            && tab_menu.menu.focus_handle(cx).contains_focused(window, cx)
         {
             cx.defer_in(window, |this, window, cx| {
                 window.focus(&this.focus_handle, cx);
@@ -11575,6 +11579,7 @@ impl Render for WorkspaceView {
             ActiveView::Releases(_) => render_releases_panes(
                 &self.releases_state,
                 &site_base_url,
+                self.jira_closed_reason(),
                 &pal,
                 dark,
                 cx,
@@ -11601,7 +11606,7 @@ impl Render for WorkspaceView {
                     cx.notify();
                 },
                 |link, this, _, cx| {
-                    this.open_link(link, cx);
+                    this.open_site_link("the release", link, cx);
                 },
                 |command, this, window, cx| this.on_timeline_command(command, window, cx),
             ),
@@ -11763,6 +11768,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_use_dark_theme))
             .on_action(cx.listener(Self::on_follow_system_theme))
             .on_action(cx.listener(Self::on_open_in_hierarchy))
+            .on_action(cx.listener(Self::on_open_in_jira))
             .on_action(cx.listener(Self::on_show_keyboard_shortcuts))
             .on_action(cx.listener(Self::on_zoom_timeline_in))
             .on_action(cx.listener(Self::on_zoom_timeline_out))
@@ -12512,6 +12518,8 @@ mod tests {
     mod assignee_filter_tests;
     // The issue tabs kept between sessions, and closing several at once (#55).
     mod columns_tests;
+    // Opening Jira's pages in the browser (#29).
+    mod jira_links_tests;
     mod tabs_tests;
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
@@ -17287,6 +17295,7 @@ mod tests {
     fn open_in_jira_hands_the_platform_the_link_copy_link_copies(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
+        as_live_site(&mut demo, "https://example.atlassian.net");
         let key = demo
             .read(|view| view.active_tab_key.clone())
             .expect("an issue is open");
@@ -17311,7 +17320,10 @@ mod tests {
     fn open_in_jira_on_releases_hands_the_platform_the_version_link(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         open_releases_from_the_sidebar(&mut demo);
+        click(&mut demo, "rel-open-jira".to_owned());
+        assert_eq!(demo.cx.opened_url(), None, "the demo has no site to open");
 
+        as_live_site(&mut demo, "https://example.atlassian.net");
         click(&mut demo, "rel-open-jira".to_owned());
         let opened = demo
             .cx
@@ -17548,6 +17560,17 @@ mod tests {
             matches!(view.verify, VerifyState::Done(_))
         });
         verify_outcome(demo).unwrap_or_else(|| panic!("Verify finished"))
+    }
+
+    /// Has the workspace take the seeded data for that of a live site at `base_url`, as nothing
+    /// is opened in a browser from the demo.
+    fn as_live_site(demo: &mut DemoWorkspace, base_url: &str) {
+        let base_url = base_url.to_owned();
+        update_and_redraw(demo, move |view| {
+            let connection = view.connection.as_mut().expect("connected");
+            connection.is_demo = false;
+            connection.site.base_url = base_url;
+        });
     }
 
     fn rendered(demo: &mut DemoWorkspace, selector: &'static str) -> bool {
@@ -20001,6 +20024,9 @@ mod tests {
         assert!(rendered(&mut demo, "tr-open-jira"));
         assert_eq!(writes_sent(&mut demo), 0);
 
+        click(&mut demo, "tr-open-jira".to_owned());
+        assert_eq!(demo.cx.opened_url(), None, "the demo has no site to open");
+        as_live_site(&mut demo, "https://example.atlassian.net");
         click(&mut demo, "tr-open-jira".to_owned());
         let opened = demo
             .cx

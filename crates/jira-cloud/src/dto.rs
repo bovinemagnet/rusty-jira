@@ -132,6 +132,37 @@ pub struct UserPermissionDto {
     pub have_permission: Option<bool>,
 }
 
+/// A page of `GET /rest/agile/1.0/board`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardsPageDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub values: Vec<BoardDto>,
+    pub total: Option<u64>,
+    pub is_last: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BoardDto {
+    pub id: Option<u64>,
+    pub name: Option<String>,
+}
+
+impl BoardDto {
+    /// The board, named by its number when Jira gives no name, or `None` without the number,
+    /// as its page could not be opened.
+    pub fn into_domain(self) -> Option<Board> {
+        let id = self.id?;
+        Some(Board {
+            id,
+            name: self
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("Board {id}")),
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSearchDto {

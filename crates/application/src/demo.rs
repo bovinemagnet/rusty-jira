@@ -1928,6 +1928,23 @@ impl JiraGateway for DemoJiraGateway {
         self.require_project(project)?;
         Ok(true)
     }
+
+    async fn boards(&self, project: &ProjectKey) -> Result<Vec<Board>, JiraError> {
+        self.require_project(project)?;
+        Ok(match project.as_str() {
+            "ARCH" => vec![
+                Board {
+                    id: 84,
+                    name: "Architecture backlog".into(),
+                },
+                Board {
+                    id: 92,
+                    name: "Architecture sprint".into(),
+                },
+            ],
+            _ => Vec::new(),
+        })
+    }
 }
 
 /// The link types the demo site offers.

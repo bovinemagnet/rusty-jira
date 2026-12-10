@@ -491,6 +491,9 @@ mod tests {
         async fn can_link_issues(&self, _: &ProjectKey) -> Result<bool, JiraError> {
             unimplemented!()
         }
+        async fn boards(&self, _: &ProjectKey) -> Result<Vec<Board>, JiraError> {
+            unimplemented!()
+        }
     }
 
     fn summary_proposal(site: &str) -> ProposedMutation {

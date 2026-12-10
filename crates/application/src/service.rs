@@ -19,6 +19,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod boards;
 mod favourites;
 mod links;
 mod new_issues;
@@ -9530,6 +9531,30 @@ mod tests {
         );
         svc.set_offline(true).await;
         let offline = svc.link_issue(session(&svc).await, &site, link).await;
+        assert!(
+            matches!(offline, Err(JiraError::Offline { .. })),
+            "{offline:?}"
+        );
+    }
+
+    /// Boards are listed for the project asked about, and offline nothing is asked (#29).
+    #[tokio::test]
+    async fn boards_are_listed_for_a_project_and_refused_offline() {
+        let (svc, _, _) = demo_service().await;
+        let boards = svc.project_boards(&ProjectKey::new("ARCH")).await;
+        assert_eq!(
+            boards
+                .expect("boards")
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![84, 92]
+        );
+        let none = svc.project_boards(&ProjectKey::new("PLAT")).await;
+        assert_eq!(none.expect("boards"), Vec::new());
+
+        svc.set_offline(true).await;
+        let offline = svc.project_boards(&ProjectKey::new("ARCH")).await;
         assert!(
             matches!(offline, Err(JiraError::Offline { .. })),
             "{offline:?}"

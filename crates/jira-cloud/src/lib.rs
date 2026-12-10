@@ -97,6 +97,11 @@ const COLLECTION_PAGE_SIZE: u32 = 100;
 /// by the requested size, so it must not exceed what Jira honours.
 const ASSIGNABLE_USERS_PAGE_SIZE: u32 = 50;
 
+/// Page size for a project's boards: the documented default.
+const BOARDS_PAGE_SIZE: u32 = 50;
+/// The boards resource of Jira Software's Agile API. See [`JiraCloudClient::endpoint`].
+const AGILE_BOARDS: &str = "agile/1.0/board";
+
 /// Production Atlassian API gateway used for OAuth 2.0 (3LO) requests.
 pub const ATLASSIAN_API_GATEWAY: &str = "https://api.atlassian.com";
 
@@ -236,9 +241,16 @@ impl JiraCloudClient {
         })
     }
 
+    /// The address of `relative_path` under the REST v3 base, or beside it for a path of Jira
+    /// Software's Agile API, `agile/1.0/…`, which has no v3 counterpart.
     fn endpoint(&self, relative_path: &str) -> String {
         let base = self.config.rest_base_url.as_str().trim_end_matches('/');
         let rel = relative_path.trim_start_matches('/');
+        let base = if rel.starts_with("agile/") {
+            base.trim_end_matches("/api/3")
+        } else {
+            base
+        };
         format!("{base}/{rel}")
     }
 
@@ -1028,6 +1040,33 @@ impl JiraGateway for JiraCloudClient {
             .get("LINK_ISSUES")
             .and_then(|p| p.have_permission)
             .unwrap_or(false))
+    }
+
+    async fn boards(&self, project: &ProjectKey) -> Result<Vec<Board>, JiraError> {
+        let mut boards = Vec::new();
+        let mut start_at: u64 = 0;
+        for _ in 0..MAX_COLLECTION_PAGES {
+            let query = [
+                ("projectKeyOrId", project.as_str().to_owned()),
+                ("orderBy", "name".to_owned()),
+                ("startAt", start_at.to_string()),
+                ("maxResults", BOARDS_PAGE_SIZE.to_string()),
+            ];
+            let page: BoardsPageDto = self
+                .send_read::<(), _>(Method::GET, AGILE_BOARDS, &query, None)
+                .await?;
+            let received = page.values.len() as u64;
+            start_at += received;
+            boards.extend(page.values.into_iter().filter_map(BoardDto::into_domain));
+            // Jira may leave out either. Without both, the page is taken for the last.
+            let is_last = page
+                .is_last
+                .unwrap_or_else(|| page.total.is_none_or(|total| start_at >= total));
+            if received == 0 || is_last {
+                break;
+            }
+        }
+        Ok(boards)
     }
 
     async fn create_issue(&self, request: CreateIssueRequest) -> Result<Issue, JiraError> {
@@ -2127,6 +2166,142 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
                 ("OPS", false, false),
                 ("INT", false, false)
             ]
+        );
+    }
+
+    /// Answers `GET /rest/agile/1.0/board` for ARCH from `start_at` with `body`, once.
+    async fn mock_board_page(server: &MockServer, start_at: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(query_param("projectKeyOrId", "ARCH"))
+            .and(query_param("orderBy", "name"))
+            .and(query_param("startAt", start_at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn board(id: u64, name: &str) -> Board {
+        Board {
+            id,
+            name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn boards_are_read_from_the_agile_api_a_page_at_a_time() {
+        let server = MockServer::start().await;
+        mock_board_page(
+            &server,
+            "0",
+            json!({
+                "isLast": false, "maxResults": 2, "startAt": 0, "total": 3,
+                "values": [
+                    { "id": 84, "name": "Kanban", "type": "kanban", "self": "https://x" },
+                    { "id": 92, "name": "Sprint", "type": "scrum" }
+                ]
+            }),
+        )
+        .await;
+        mock_board_page(
+            &server,
+            "2",
+            json!({ "isLast": true, "values": [{ "id": 7, "name": null }, { "name": "No id" }] }),
+        )
+        .await;
+
+        let boards = test_client(&server.uri())
+            .boards(&ProjectKey::new("ARCH"))
+            .await
+            .expect("boards");
+
+        assert_eq!(
+            boards,
+            vec![
+                board(84, "Kanban"),
+                board(92, "Sprint"),
+                board(7, "Board 7")
+            ],
+            "an unnamed board is named by its number, and one without a number left out"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_board_page_without_is_last_goes_by_its_total() {
+        let server = MockServer::start().await;
+        mock_board_page(
+            &server,
+            "0",
+            json!({ "total": 2, "values": [{ "id": 1, "name": "A" }] }),
+        )
+        .await;
+        mock_board_page(
+            &server,
+            "1",
+            json!({ "values": [{ "id": 2, "name": "B" }] }),
+        )
+        .await;
+
+        let boards = test_client(&server.uri())
+            .boards(&ProjectKey::new("ARCH"))
+            .await
+            .expect("boards");
+
+        assert_eq!(boards, vec![board(1, "A"), board(2, "B")]);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn refused_boards_are_an_error_not_an_empty_list() {
+        for (status, matches) in [
+            (
+                403,
+                (|e| matches!(e, JiraError::Forbidden(_))) as fn(&JiraError) -> bool,
+            ),
+            (404, |e| matches!(e, JiraError::NotFound(_))),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/agile/1.0/board"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = test_client(&server.uri())
+                .boards(&ProjectKey::new("ARCH"))
+                .await
+                .expect_err("refused");
+            assert!(matches(&error), "{status}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn the_agile_api_sits_beside_rest_v3_through_the_oauth_gateway_too() {
+        let client = |config| {
+            JiraCloudClient::new(
+                config,
+                JiraAuth::OAuthBearer {
+                    access_token: SecretToken::new("secret-token"),
+                },
+            )
+            .expect("client")
+        };
+        let site = JiraCloudConfig::for_site(SiteId::new("s"), "https://example.com/jira/");
+        assert_eq!(
+            client(site.expect("config")).endpoint("agile/1.0/board"),
+            "https://example.com/jira/rest/agile/1.0/board"
+        );
+        let cloud = JiraCloudConfig::for_oauth_cloud_id(SiteId::new("s"), "abc-123");
+        let cloud = client(cloud.expect("config"));
+        assert_eq!(
+            cloud.endpoint("agile/1.0/board"),
+            "https://api.atlassian.com/ex/jira/abc-123/rest/agile/1.0/board"
+        );
+        assert_eq!(
+            cloud.endpoint("myself"),
+            "https://api.atlassian.com/ex/jira/abc-123/rest/api/3/myself"
         );
     }
 

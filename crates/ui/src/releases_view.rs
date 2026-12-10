@@ -677,10 +677,12 @@ fn detail_time_labels(
 }
 
 /// Renders Screen 4: (middle Releases Timeline + List pane, right Release Detail pane).
+/// `jira_closed` says why a release cannot be opened in Jira, if so; its button is then dimmed.
 #[allow(clippy::too_many_arguments)]
 pub fn render_releases_panes<V: 'static>(
     state: &ReleasesState,
     site_base_url: &str,
+    jira_closed: Option<&'static str>,
     pal: &Palette,
     dark: bool,
     cx: &mut Context<V>,
@@ -1229,6 +1231,7 @@ pub fn render_releases_panes<V: 'static>(
         state,
         selected,
         site_base_url,
+        jira_closed,
         today,
         now_offset,
         pal,
@@ -1263,6 +1266,7 @@ fn render_release_detail<V: 'static>(
     state: &ReleasesState,
     selected: Option<&ProjectVersion>,
     site_base_url: &str,
+    jira_closed: Option<&'static str>,
     today: NaiveDate,
     now_offset: FixedOffset,
     pal: &Palette,
@@ -1546,6 +1550,13 @@ fn render_release_detail<V: 'static>(
                                         .items_center()
                                         .text_size(px(12.0))
                                         .text_color(pal.text_secondary)
+                                        .when_some(jira_closed, |el, reason| {
+                                            el.text_color(pal.text_muted)
+                                                .aria_description(reason)
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(reason).build(window, cx)
+                                                })
+                                        })
                                         .child("Open in Jira ↗")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_open_url(open_url.clone(), this, window, cx);
