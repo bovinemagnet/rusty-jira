@@ -320,13 +320,6 @@ pub struct Issue {
     pub capabilities: IssueCapabilities,
 }
 
-impl Issue {
-    /// The issue's page on the Jira site at `site_base_url`. See [`site_link`].
-    pub fn browser_url(&self, site_base_url: &str) -> Result<String, JiraError> {
-        site_link(site_base_url, &["browse", self.key.as_str()])
-    }
-}
-
 /// A link to a page of the Jira site at `site_base_url`, for opening in a browser or copying.
 ///
 /// The site address must be an `http` or `https` URL. Any user name, password, query or
@@ -1678,22 +1671,25 @@ mod tests {
     }
 
     #[test]
-    fn issue_browser_url_tolerates_trailing_slashes() {
+    fn an_issue_link_tolerates_trailing_slashes() {
         let issue = sample_issue();
         assert_eq!(
-            issue
-                .browser_url("https://example.atlassian.net/")
+            issue_link(&issue, "https://example.atlassian.net/")
                 .ok()
                 .as_deref(),
             Some("https://example.atlassian.net/browse/ARCH-124")
         );
         assert_eq!(
-            issue
-                .browser_url("https://example.atlassian.net")
+            issue_link(&issue, "https://example.atlassian.net")
                 .ok()
                 .as_deref(),
             Some("https://example.atlassian.net/browse/ARCH-124")
         );
+    }
+
+    /// The address of `issue`'s page, as Open in Jira and Copy link build it.
+    fn issue_link(issue: &Issue, base: &str) -> Result<String, JiraError> {
+        crate::JiraPage::Issue(issue.key.clone()).url(base)
     }
 
     /// The path segments of `link`, decoded, after checking it carries no user info, query or
@@ -1734,9 +1730,11 @@ mod tests {
     fn an_issue_link_encodes_its_key_and_drops_user_info_query_and_fragment() {
         let mut issue = sample_issue();
         issue.key = IssueKey::new("AR CH/1?x=1#top%");
-        let link = issue
-            .browser_url("https://dev:secret@example.atlassian.net/?next=/evil#frag")
-            .expect("a link");
+        let link = issue_link(
+            &issue,
+            "https://dev:secret@example.atlassian.net/?next=/evil#frag",
+        )
+        .expect("a link");
 
         assert!(link.starts_with("https://example.atlassian.net/"), "{link}");
         assert_eq!(
@@ -1748,9 +1746,7 @@ mod tests {
     #[test]
     fn an_issue_link_keeps_the_site_path() {
         let issue = sample_issue();
-        let link = issue
-            .browser_url("https://example.com/jira/")
-            .expect("a link");
+        let link = issue_link(&issue, "https://example.com/jira/").expect("a link");
         assert_eq!(
             bare_link_segments(&link),
             vec!["jira", "browse", "ARCH-124"]
@@ -1761,12 +1757,12 @@ mod tests {
     fn a_link_is_refused_for_a_non_web_site_address_or_a_dot_segment_key() {
         let mut issue = sample_issue();
         for base in ["javascript:alert(1)", "file:///etc", "not a url", ""] {
-            assert!(issue.browser_url(base).is_err(), "{base}");
+            assert!(issue_link(&issue, base).is_err(), "{base}");
         }
         for key in ["", ".", ".."] {
             issue.key = IssueKey::new(key);
             assert!(
-                issue.browser_url("https://example.atlassian.net").is_err(),
+                issue_link(&issue, "https://example.atlassian.net").is_err(),
                 "{key:?}"
             );
         }
