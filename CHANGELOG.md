@@ -182,6 +182,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The local cache is upgraded the first time this version opens it, and 0.0.1 cannot then use
+  it** ([#156](https://github.com/bovinemagnet/rusty-jira/issues/156)): a column nothing used is
+  dropped from the cached issues, and everything else is kept. An earlier version opened on the
+  upgraded cache fails to read or save issues; to go back to one, delete `cache.db` first, which
+  also removes drafts and settings kept only there.
 - The demo workspace orders search results as the query's `ORDER BY` asks, as Jira does,
   rather than always by last update. Hierarchy, which is read in key order, now opens on the
   first epic by key.

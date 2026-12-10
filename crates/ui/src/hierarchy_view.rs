@@ -3470,7 +3470,6 @@ mod tests {
             custom_fields: Default::default(),
             links: Vec::new(),
             comment_count: 0,
-            capabilities: IssueCapabilities::default(),
         }
     }
 

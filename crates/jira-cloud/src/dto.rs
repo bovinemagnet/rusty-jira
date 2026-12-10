@@ -773,9 +773,6 @@ pub fn map_issue_dto(site_id: &SiteId, dto: IssueDto) -> Issue {
         custom_fields,
         links,
         comment_count,
-        // Neither the search nor the issue response says what the caller may do, so nothing
-        // is claimed. Edits are checked against editmeta and transitions when they are made.
-        capabilities: IssueCapabilities::default(),
     }
 }
 

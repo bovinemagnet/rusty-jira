@@ -274,20 +274,6 @@ impl NewIssueLink {
     }
 }
 
-/// What the signed-in user may do to an issue.
-///
-/// Not read from Jira yet: issues from Jira Cloud carry the default (nothing granted, no
-/// fields listed), so these flags must not be used to allow or hide an action. Edits are
-/// checked against editmeta and transitions when they are made.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct IssueCapabilities {
-    pub can_edit: bool,
-    pub can_transition: bool,
-    pub can_comment: bool,
-    pub can_assign: bool,
-    pub editable_fields: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
     pub site_id: SiteId,
@@ -317,7 +303,6 @@ pub struct Issue {
     pub custom_fields: BTreeMap<String, serde_json::Value>,
     pub links: Vec<IssueLink>,
     pub comment_count: u32,
-    pub capabilities: IssueCapabilities,
 }
 
 /// A link to a page of the Jira site at `site_base_url`, for opening in a browser or copying.
@@ -1594,7 +1579,6 @@ mod tests {
             custom_fields: BTreeMap::new(),
             links: Vec::new(),
             comment_count: 0,
-            capabilities: IssueCapabilities::default(),
         }
     }
 

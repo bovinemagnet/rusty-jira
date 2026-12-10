@@ -2705,7 +2705,6 @@ mod tests {
             custom_fields: BTreeMap::new(),
             links: Vec::new(),
             comment_count: 0,
-            capabilities: IssueCapabilities::default(),
         };
         let a = mk("ARCH-1", "Story", "Order events");
         let b = mk("ARCH-2", "Bug", "Deadlock fix");

@@ -247,19 +247,6 @@ impl DemoJiraGateway {
         });
 
         let site_id = SiteId::new("demo-site");
-        let caps = IssueCapabilities {
-            can_edit: true,
-            can_transition: true,
-            can_comment: true,
-            can_assign: true,
-            editable_fields: vec![
-                "summary".into(),
-                "description".into(),
-                "priority".into(),
-                "labels".into(),
-                "assignee".into(),
-            ],
-        };
 
         let status_todo = || Status {
             id: StatusId::new("1"),
@@ -334,7 +321,6 @@ impl DemoJiraGateway {
             custom_fields: BTreeMap::new(),
             links,
             comment_count: 0,
-            capabilities: caps.clone(),
         };
 
         let mut arch_124 = mk(
@@ -1802,13 +1788,6 @@ impl JiraGateway for DemoJiraGateway {
             custom_fields: request.fields,
             links: Vec::new(),
             comment_count: 0,
-            capabilities: IssueCapabilities {
-                can_edit: true,
-                can_transition: true,
-                can_comment: true,
-                can_assign: true,
-                editable_fields: vec!["summary".into(), "description".into(), "priority".into()],
-            },
         };
         g.issues.insert(0, issue.clone());
         Ok(issue)

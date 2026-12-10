@@ -79,7 +79,6 @@ fn issue(id: &str, key: &str, project: &str, summary: &str, desc: Option<&str>) 
         custom_fields: BTreeMap::new(),
         links: Vec::new(),
         comment_count: 0,
-        capabilities: IssueCapabilities::default(),
     }
 }
 
@@ -155,8 +154,7 @@ async fn issue_by_id(
                         description_adf_json, status_id, status_name, status_category,
                         issue_type_json, priority_json, assignee_json, reporter_json,
                         labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                        custom_fields_json, links_json, comment_count, capabilities_json,
-                        fix_versions_json
+                        custom_fields_json, links_json, comment_count, fix_versions_json
                  FROM issues
                  WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
                 params![t.account_id.as_str(), t.site_id.as_str(), id.as_str()],
@@ -277,9 +275,148 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
         (versions, mode, fk)
     })
     .await;
-    assert_eq!(versions, vec![1]);
+    assert_eq!(versions, vec![1, 2]);
     assert_eq!(mode.to_ascii_lowercase(), "wal");
     assert_eq!(fk, 1);
+}
+
+/// The names of `table`'s columns, over a connection of the test's own.
+fn columns(path: &Path, table: &str) -> Vec<String> {
+    Connection::open(path)
+        .expect("connection")
+        .prepare("SELECT name FROM pragma_table_info(?1)")
+        .expect("prepare")
+        .query_map([table], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+#[test]
+fn a_new_database_has_no_issue_capabilities_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    drop(SqliteStorage::open_file(&path).expect("open"));
+    let columns = columns(&path, "issues");
+    assert!(columns.contains(&"fix_versions_json".to_owned()));
+    assert!(!columns.contains(&"capabilities_json".to_owned()));
+}
+
+/// A cache from before migration 0002 loses only the issues' unused capabilities column: its
+/// issues, comments and search entries are kept, and it can be written to and opened again.
+#[tokio::test]
+async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let t = site("acc", "site").tenant_key();
+    let cached = [
+        ("1", "ARCH-1", "First", "[\"1.0\",\"1.1\"]"),
+        ("2", "ARCH-2", "Second", "[]"),
+    ];
+    {
+        // Version 1 of the schema, as earlier versions of the app made and filled it.
+        let old = Connection::open(&path).expect("connection");
+        old.execute_batch(MIGRATION_0001).expect("version 1 schema");
+        let config = serde_json::to_string(&site("acc", "site").cache_config).expect("config");
+        old.execute_batch("INSERT INTO schema_migrations VALUES (1, '2026-01-01T00:00:00Z')")
+            .expect("version");
+        old.execute(
+            "INSERT INTO accounts_sites
+                 (account_id, site_id, display_name, base_url, auth_mode_json,
+                  cache_config_json, created_at)
+             VALUES ('acc', 'site', 'acc@site', 'https://example.atlassian.net', '\"Demo\"',
+                     ?1, '2026-01-01T00:00:00Z')",
+            [config],
+        )
+        .expect("site");
+        for (id, key, summary, fix_versions) in cached {
+            old.execute(
+                "INSERT INTO issues VALUES (
+                    'acc', 'site', ?1, ?2, 'p-ARCH', 'ARCH', ?3, NULL, '1', 'Open', 'new',
+                    '{\"id\":\"10001\",\"name\":\"Task\",\"subtask\":false}', NULL, 'u-1',
+                    '{\"account_id\":\"u-1\",\"display_name\":\"Alice\"}', NULL, '[\"backend\"]',
+                    ?4, 'ARCH-9', '2026-03-01', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z',
+                    '2026-01-03T00:00:00Z', '{\"customfield_1\":5}', '[]', 3,
+                    '{\"can_edit\":true,\"can_transition\":true,\"can_comment\":true,
+                      \"can_assign\":true,\"editable_fields\":[\"summary\"]}')",
+                params![id, key, summary, fix_versions],
+            )
+            .expect("issue");
+            old.execute(
+                "INSERT INTO search_documents
+                     (account_id, site_id, issue_id, issue_key, project_key, source_type,
+                      source_id, updated_at, extracted_text)
+                 VALUES ('acc', 'site', ?1, ?2, 'ARCH', 'summary', ?1, '2026-01-02T00:00:00Z', ?3)",
+                params![id, key, summary],
+            )
+            .expect("search document");
+            old.execute(
+                "INSERT INTO search_fts (rowid, extracted_text) VALUES (last_insert_rowid(), ?1)",
+                [summary],
+            )
+            .expect("search entry");
+        }
+        old.execute_batch(
+            "INSERT INTO comments VALUES
+                 ('acc', 'site', 'c1', '1', '{\"account_id\":\"u-1\",\"display_name\":\"Alice\"}',
+                  '{\"type\":\"doc\",\"version\":1,\"content\":[]}', '2026-01-02T00:00:00Z',
+                  '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z');",
+        )
+        .expect("comment");
+    }
+    let before = columns(&path, "issues");
+
+    let storage = SqliteStorage::open_file(&path).expect("upgrade");
+
+    let kept: Vec<String> = before
+        .into_iter()
+        .filter(|c| c != "capabilities_json")
+        .collect();
+    assert_eq!(columns(&path, "issues"), kept);
+    let indexes: i64 = count(
+        &storage,
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index' AND tbl_name = 'issues' AND name LIKE 'idx_issues_%'
+           AND ?1 = 'acc' AND ?2 = 'site'",
+        &t,
+    )
+    .await;
+    assert_eq!(indexes, 3);
+    let mut first = issue("1", "ARCH-1", "ARCH", "First", None);
+    first.site_id = SiteId::new("site");
+    first.assignee = Some(user("u-1", "Alice"));
+    first.labels = vec!["backend".into()];
+    first.fix_versions = vec!["1.0".into(), "1.1".into()];
+    first.parent_key = Some(IssueKey::new("ARCH-9"));
+    first.due_date = Some("2026-03-01".into());
+    first.created_at = ts("2026-01-01T00:00:00Z");
+    first.updated_at = ts("2026-01-02T00:00:00Z");
+    first.fetched_at = ts("2026-01-03T00:00:00Z");
+    first.custom_fields = BTreeMap::from([("customfield_1".into(), serde_json::json!(5))]);
+    first.comment_count = 3;
+    let read = issue_by_id(&storage, &t, &first.id).await.expect("read");
+    assert_eq!(read.as_ref(), Some(&first));
+    assert_eq!(hit_keys(&storage, &t, "\"second\"").await, ["ARCH-2"]);
+    assert_fts_consistent(&storage).await;
+    let comments = "SELECT COUNT(*) FROM comments WHERE account_id = ?1 AND site_id = ?2";
+    assert_eq!(count(&storage, comments, &t).await, 1);
+
+    // The upgraded cache can be written to, and opens again.
+    upsert(&storage, &t, &[issue("3", "ARCH-3", "ARCH", "Third", None)]).await;
+    drop(storage);
+    let storage = SqliteStorage::open_file(&path).expect("open again");
+    let issues = "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2";
+    assert_eq!(count(&storage, issues, &t).await, 3);
+    let versions: Vec<i64> = on_writer(&storage, |conn| {
+        conn.prepare("SELECT version FROM schema_migrations ORDER BY version")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    })
+    .await;
+    assert_eq!(versions, [1, 2]);
 }
 
 #[tokio::test]
@@ -801,7 +938,6 @@ async fn issue_round_trips_all_persisted_fields() {
     }];
     i.status.category = StatusCategory::InProgress;
     i.comment_count = 4;
-    i.capabilities.can_edit = true;
     upsert(&storage, &t, std::slice::from_ref(&i)).await;
 
     let mut back = issue_by_id(&storage, &t, &i.id)
@@ -5727,7 +5863,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
     let path = dir.path().join("cache.db");
     {
         // A `schema_migrations` table the migration keeps, with a trigger that refuses its
-        // last step, the record of the migration.
+        // last step, the record of the last migration.
         let seed = Connection::open(&path).expect("seed");
         seed.execute_batch(
             "CREATE TABLE schema_migrations (
@@ -5735,6 +5871,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
                  applied_at TEXT NOT NULL
              );
              CREATE TRIGGER refuse_migration_record BEFORE INSERT ON schema_migrations
+             WHEN NEW.version = 2
              BEGIN
                  SELECT RAISE(ABORT, 'refused');
              END;",
@@ -5744,7 +5881,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
 
     match SqliteStorage::open_file(&path) {
         Err(JiraError::Storage(message)) => assert!(
-            message.starts_with("record migration"),
+            message.starts_with("record migration 2"),
             "fails at the last step: {message}"
         ),
         Err(other) => panic!("expected a storage error, got {other:?}"),
