@@ -548,13 +548,14 @@ struct StorageInner {
     /// so that it is stopped and joined, closing that connection, before the readers close
     /// and the instance lock is released.
     writer: Writer,
-    /// The read-only connections that reads use.
-    readers: ReadPool,
+    /// The read-only connections that reads use. A queued scrub shares them, and has ended
+    /// once the writer is joined.
+    readers: Arc<ReadPool>,
     /// Where the database lives, so another connection to it can be opened.
     location: DatabaseLocation,
-    /// The locked [`INSTANCE_LOCK_FILE`] of a file database, released when the storage is
-    /// dropped. Declared after the connections, so they close before the lock is released.
-    _instance_lock: Option<std::fs::File>,
+    /// The instance lock of a file database, released when the storage is dropped. Declared
+    /// after the connections, so they close before the lock is released.
+    _instance_lock: Option<InstanceLock>,
 }
 
 impl SqliteStorage {
@@ -598,11 +599,11 @@ impl SqliteStorage {
 
     fn initialize(
         location: DatabaseLocation,
-        instance_lock: Option<std::fs::File>,
+        instance_lock: Option<InstanceLock>,
     ) -> Result<Self, JiraError> {
         let mut conn = location.open_connection()?;
         migrate(&mut conn)?;
-        let readers = ReadPool::open(&location)?;
+        let readers = Arc::new(ReadPool::open(&location)?);
         Ok(Self {
             inner: Arc::new(StorageInner {
                 writer: Writer::start(conn)?,
@@ -683,19 +684,23 @@ impl SqliteStorage {
     /// superseded load or a sync is dropped: like any queued write, the job is never
     /// cancelled. A failure whose caller has gone is logged, with the error only. The scrub
     /// waits for running reads, which never wait for the writer, so it cannot deadlock.
+    ///
+    /// The job holds the read pool but not the storage. A handle in the job would outlive the
+    /// reply, so a caller dropping its last handle could return before the storage had closed.
     async fn write_and_scrub<T, F>(&self, what: &'static str, write: F) -> Result<T, JiraError>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<(T, bool), JiraError> + Send + 'static,
     {
         let (reply, answer) = oneshot::channel();
-        let storage = self.clone();
+        let readers = Arc::clone(&self.inner.readers);
+        let is_file = self.inner.location.is_file();
         self.inner
             .writer
             .queue(Box::new(move |conn: &mut Connection| {
                 let done = write_in_transaction(conn, write).and_then(|(out, removed)| {
                     if removed {
-                        storage.scrub_purged_content(conn)?;
+                        Self::scrub_purged_content(conn, &readers, is_file)?;
                     }
                     Ok(out)
                 });
@@ -1400,11 +1405,15 @@ impl SqliteStorage {
     /// busy, so the scrub first waits for running reads to finish and keeps new ones waiting
     /// until it ends (ADR-011). The caller holds the writer connection meanwhile; that cannot
     /// deadlock, because a pooled read never waits for the writer.
-    fn scrub_purged_content(&self, conn: &Connection) -> Result<(), JiraError> {
-        let _no_reads = self.inner.readers.hold_all();
+    fn scrub_purged_content(
+        conn: &Connection,
+        readers: &ReadPool,
+        is_file: bool,
+    ) -> Result<(), JiraError> {
+        let _no_reads = readers.hold_all();
         conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
             .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
-        if self.inner.location.is_file() {
+        if is_file {
             checkpoint_and_truncate_wal(conn)?;
             conn.execute_batch("VACUUM")
                 .map_err(|e| JiraError::Storage(format!("vacuum: {e}")))?;
@@ -3497,14 +3506,27 @@ fn create_private_file(path: &Path) -> Result<(), JiraError> {
     restrict_existing_file(path)
 }
 
+/// A data directory's locked [`INSTANCE_LOCK_FILE`]. Dropping it releases the lock.
+struct InstanceLock(std::fs::File);
+
+impl Drop for InstanceLock {
+    /// Unlocks the file rather than only closing it. On Unix a child process shares the open
+    /// file from when it is created until it starts its own program, and closing one side of a
+    /// shared file leaves it locked.
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock once no child shares it.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Locks `data_dir` for this process by taking an exclusive lock on its
-/// [`INSTANCE_LOCK_FILE`] (0600 on Unix), and returns the file that holds the lock.
+/// [`INSTANCE_LOCK_FILE`] (0600 on Unix), and returns the guard that holds the lock.
 ///
-/// The operating system releases the lock when the file is closed or the process ends, even
-/// after a crash, so a lock is never left behind. Another holder, in this process or another,
-/// is [`JiraError::AlreadyRunning`]. Any other failure is a storage error that names the
-/// directory: the database is then not opened unlocked.
-fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, JiraError> {
+/// The lock is released when the guard is dropped, and the operating system releases it when
+/// the process ends, even after a crash, so a lock is never left behind. Another holder, in
+/// this process or another, is [`JiraError::AlreadyRunning`]. Any other failure is a storage
+/// error that names the directory: the database is then not opened unlocked.
+fn lock_data_dir(data_dir: &Path) -> Result<InstanceLock, JiraError> {
     let lock_path = data_dir.join(INSTANCE_LOCK_FILE);
     let unavailable = |e: std::io::Error| {
         JiraError::Storage(format!(
@@ -3526,7 +3548,7 @@ fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, JiraError> {
         ))
     })?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(InstanceLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(JiraError::AlreadyRunning {
             data_dir: data_dir.display().to_string(),
         }),
