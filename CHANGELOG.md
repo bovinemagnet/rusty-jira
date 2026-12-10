@@ -207,6 +207,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The **Status** and **Type** chips now update the query shown in the JQL bar, as sorting and the
+  **Assignee** chip already did. Choosing the project list already open, which clears both chips,
+  updates it too ([#158](https://github.com/bovinemagnet/rusty-jira/issues/158)).
 - **Debug builds use much less stack to draw the issue panel and Releases screen**
   ([#151](https://github.com/bovinemagnet/rusty-jira/issues/151)): the two largest render
   functions are split into smaller parts. The deepest UI test needed 2.07 MB of stack and now the
