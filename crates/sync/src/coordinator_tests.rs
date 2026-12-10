@@ -52,7 +52,6 @@ fn issue(id: &str, key: &str, summary: &str) -> Issue {
         custom_fields: BTreeMap::new(),
         links: Vec::new(),
         comment_count: 0,
-        capabilities: IssueCapabilities::default(),
     }
 }
 

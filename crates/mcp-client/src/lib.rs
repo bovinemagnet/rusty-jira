@@ -415,8 +415,6 @@ mod tests {
                 "custom_fields": {},
                 "links": [],
                 "comment_count": 0,
-                "capabilities": serde_json::to_value(IssueCapabilities::default())
-                    .expect("capabilities json"),
             });
             Ok(serde_json::from_value(issue).expect("synthetic issue"))
         }

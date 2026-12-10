@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
+const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_capabilities.sql");
 
 /// The file, beside the cache database, whose lock one running copy of Rusty Jira holds for as
 /// long as its storage lives (ADR-010). It is never deleted, and its contents are not used.
@@ -2163,8 +2164,7 @@ fn read_issues_by_keys(
                 description_adf_json, status_id, status_name, status_category,
                 issue_type_json, priority_json, assignee_json, reporter_json,
                 labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                custom_fields_json, links_json, comment_count, capabilities_json,
-                fix_versions_json
+                custom_fields_json, links_json, comment_count, fix_versions_json
          FROM issues
          WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) IN ({placeholders})"
     );
@@ -2204,8 +2204,7 @@ fn read_cached_children(
                 description_adf_json, status_id, status_name, status_category,
                 issue_type_json, priority_json, assignee_json, reporter_json,
                 labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                custom_fields_json, links_json, comment_count, capabilities_json,
-                fix_versions_json
+                custom_fields_json, links_json, comment_count, fix_versions_json
          FROM issues
          WHERE account_id = ?1 AND site_id = ?2 AND project_key != ?3
            AND UPPER(parent_key) IN ({placeholders})
@@ -2243,8 +2242,7 @@ fn read_issues(
                 description_adf_json, status_id, status_name, status_category,
                 issue_type_json, priority_json, assignee_json, reporter_json,
                 labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                custom_fields_json, links_json, comment_count, capabilities_json,
-                fix_versions_json
+                custom_fields_json, links_json, comment_count, fix_versions_json
          FROM issues
          WHERE account_id = ?1 AND site_id = ?2",
     );
@@ -2418,8 +2416,7 @@ fn read_quick_lookup_issues(
                     description_adf_json, status_id, status_name, status_category,
                     issue_type_json, priority_json, assignee_json, reporter_json,
                     labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                    custom_fields_json, links_json, comment_count, capabilities_json,
-                    fix_versions_json
+                    custom_fields_json, links_json, comment_count, fix_versions_json
              FROM issues
              WHERE account_id = ?1 AND site_id = ?2
                AND (UPPER(issue_key) LIKE UPPER(?3) ESCAPE '\\'
@@ -2620,8 +2617,7 @@ fn read_cached_issues(
                 description_adf_json, status_id, status_name, status_category,
                 issue_type_json, priority_json, assignee_json, reporter_json,
                 labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                custom_fields_json, links_json, comment_count, capabilities_json,
-                fix_versions_json
+                custom_fields_json, links_json, comment_count, fix_versions_json
          FROM issues
          WHERE account_id = ?1 AND site_id = ?2",
     );
@@ -2799,8 +2795,7 @@ fn read_issue_by_key(
                     description_adf_json, status_id, status_name, status_category,
                     issue_type_json, priority_json, assignee_json, reporter_json,
                     labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-                    custom_fields_json, links_json, comment_count, capabilities_json,
-                    fix_versions_json
+                    custom_fields_json, links_json, comment_count, fix_versions_json
              FROM issues
              WHERE account_id = ?1 AND site_id = ?2 AND UPPER(issue_key) = UPPER(?3)",
         )
@@ -3403,9 +3398,9 @@ fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
-/// Brings the schema up to date in one transaction (ADR-011): the embedded migration, run
-/// idempotently (which also verifies FTS5 support), the columns added since, and its record.
-/// If any step fails, none is kept.
+/// Brings the schema up to date in one transaction (ADR-011): migration 0001, run idempotently
+/// on every open (which also verifies FTS5 support), the columns added since, then migration
+/// 0002, run once, with a record of each. If any step fails, none is kept.
 fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
     let tx = begin_write(conn).map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
     tx.execute_batch(MIGRATION_0001)
@@ -3427,13 +3422,31 @@ fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
         &tx,
         "ALTER TABLE projects ADD COLUMN starred_in_jira INTEGER NOT NULL DEFAULT 0",
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-        params![Utc::now().to_rfc3339()],
-    )
-    .map_err(|e| JiraError::Storage(format!("record migration: {e}")))?;
+    record_migration(&tx, 1)?;
+    let dropped_capabilities: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 2)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| JiraError::Storage(format!("read the schema version: {e}")))?;
+    if !dropped_capabilities {
+        tx.execute_batch(MIGRATION_0002)
+            .map_err(|e| JiraError::Storage(format!("apply migration 0002: {e}")))?;
+        record_migration(&tx, 2)?;
+    }
     tx.commit()
         .map_err(|e| JiraError::Storage(format!("commit migration: {e}")))
+}
+
+/// Records that migration `version` has been applied, keeping when it first was.
+fn record_migration(conn: &Connection, version: i64) -> Result<(), JiraError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        params![version, Utc::now().to_rfc3339()],
+    )
+    .map(|_| ())
+    .map_err(|e| JiraError::Storage(format!("record migration {version}: {e}")))
 }
 
 /// Copies every WAL frame into the database and truncates the WAL to zero bytes.
@@ -3632,8 +3645,6 @@ fn upsert_issue_tx(
     };
     let links_json =
         serde_json::to_string(&issue.links).map_err(|e| JiraError::Storage(e.to_string()))?;
-    let capabilities_json = serde_json::to_string(&issue.capabilities)
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
 
     let dropped_stale = drop_stale_key_holder_tx(tx, tenant, issue)?;
     tx.execute(
@@ -3642,13 +3653,13 @@ fn upsert_issue_tx(
             summary, description_adf_json, status_id, status_name, status_category,
             issue_type_json, priority_json, assignee_account_id, assignee_json, reporter_json,
             labels_json, parent_key, due_date, created_at, updated_at, fetched_at,
-            custom_fields_json, links_json, comment_count, capabilities_json, fix_versions_json
+            custom_fields_json, links_json, comment_count, fix_versions_json
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16,
             ?17, ?18, ?19, ?20, ?21, ?22,
-            ?23, ?24, ?25, ?26, ?27
+            ?23, ?24, ?25, ?26
          )
          ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
             issue_key = excluded.issue_key,
@@ -3672,7 +3683,6 @@ fn upsert_issue_tx(
             custom_fields_json = excluded.custom_fields_json,
             links_json = excluded.links_json,
             comment_count = excluded.comment_count,
-            capabilities_json = excluded.capabilities_json,
             fix_versions_json = excluded.fix_versions_json",
         params![
             tenant.account_id.as_str(),
@@ -3700,7 +3710,6 @@ fn upsert_issue_tx(
             custom_fields_json,
             links_json,
             issue.comment_count as i64,
-            capabilities_json,
             fix_versions_json,
         ],
     )
@@ -4229,8 +4238,7 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
     let labels_json: String = row.get(14)?;
     let custom_fields_json: String = row.get(20)?;
     let links_json: String = row.get(21)?;
-    let capabilities_json: String = row.get(23)?;
-    let fix_versions_json: String = row.get(24).unwrap_or_else(|_| "[]".to_owned());
+    let fix_versions_json: String = row.get(23).unwrap_or_else(|_| "[]".to_owned());
 
     Ok(Issue {
         site_id: SiteId::new(row.get::<_, String>(0)?),
@@ -4267,7 +4275,6 @@ fn row_to_issue(row: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
         .unwrap_or_default(),
         links: serde_json::from_str(&links_json).unwrap_or_default(),
         comment_count: row.get::<_, i64>(22)?.max(0) as u32,
-        capabilities: serde_json::from_str(&capabilities_json).unwrap_or_default(),
     })
 }
 
@@ -4423,7 +4430,6 @@ mod tests {
             custom_fields: BTreeMap::new(),
             links: Vec::new(),
             comment_count: 0,
-            capabilities: IssueCapabilities::default(),
         }
     }
 

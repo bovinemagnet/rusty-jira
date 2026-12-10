@@ -4985,14 +4985,6 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
         assert_eq!(id_from(Some("not a link"), "ARCH-1").as_str(), "");
     }
 
-    #[test]
-    fn issue_mapping_does_not_claim_capabilities_jira_did_not_report() {
-        let dto: IssueDto =
-            serde_json::from_value(issue_json("1", "ARCH-1", "Summary")).expect("dto");
-        let issue = map_issue_dto(&SiteId::new("site"), dto);
-        assert_eq!(issue.capabilities, IssueCapabilities::default());
-    }
-
     /// A missing or unreadable created time is unknown rather than "now", and an unreadable
     /// updated time falls back to the created one, as a missing one does (#24).
     #[test]

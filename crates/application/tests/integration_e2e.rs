@@ -220,7 +220,6 @@ fn fts5_search_meets_sub_250ms_target_on_synthetic_corpus() {
             custom_fields: BTreeMap::new(),
             links: Vec::new(),
             comment_count: 0,
-            capabilities: IssueCapabilities::default(),
         });
     }
     runtime
