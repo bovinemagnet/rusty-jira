@@ -22287,6 +22287,8 @@ mod tests {
             prefs.pane_widths.sidebar = 300;
             prefs.pane_widths.issue_panel = 700;
         });
+        // The stored widths are read by the start-up load.
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
         demo.cx.run_until_parked();
         assert_eq!(drawn_width(&mut demo, "pane-sidebar"), 300.0);
