@@ -5967,24 +5967,25 @@ impl WorkspaceView {
                             this.open_settings(window, cx);
                         }),
                     ))
-                    .when_some(avatar, |el, (initials, av_bg)| {
-                        el.child(
-                            div()
-                                .id("hdr-user-avatar")
-                                .ml_1()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(14.0))
-                                .bg(av_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.text_strong)
-                                .child(initials),
-                        )
-                    }),
+                    // Its place is kept while nobody is known, so the buttons beside it don't
+                    // move from under the pointer when the workspace loads.
+                    .child(
+                        div()
+                            .id("hdr-user-avatar")
+                            .ml_1()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_strong)
+                            .when_some(avatar, |el, (initials, av_bg)| {
+                                el.bg(av_bg).child(initials)
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -17385,6 +17386,41 @@ mod tests {
 
         assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
         assert_escape_closes_help(&mut demo);
+    }
+
+    /// The site and person loaded at start-up arrive whenever they are ready, so they must not
+    /// move the title bar's buttons from under the pointer (#159).
+    #[gpui::test]
+    fn title_bar_buttons_stay_put_when_the_workspace_loads(cx: &mut TestAppContext) {
+        const BUTTONS: [&str; 4] = ["hdr-content-search", "hdr-sync", "hdr-help", "hdr-settings"];
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_workspace_loaded(&mut demo);
+        let loaded = BUTTONS.map(|button| demo.cx.debug_bounds(button));
+
+        let connection = set_connection(&mut demo, None);
+        assert!(connection.is_some());
+        assert_eq!(BUTTONS.map(|button| demo.cx.debug_bounds(button)), loaded);
+
+        // Loading finishes between the press and the release.
+        let help = demo.cx.debug_bounds("hdr-help").expect("Help").center();
+        demo.cx
+            .simulate_mouse_down(help, gpui::MouseButton::Left, gpui::Modifiers::none());
+        set_connection(&mut demo, connection);
+        demo.cx
+            .simulate_mouse_up(help, gpui::MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Help);
+    }
+
+    /// Draws the workspace as loaded with `connection`, or as still loading, and returns what
+    /// it was loaded with.
+    fn set_connection(
+        demo: &mut DemoWorkspace,
+        connection: Option<ConnectionSnapshot>,
+    ) -> Option<ConnectionSnapshot> {
+        demo.update_in(|view, _, cx| {
+            cx.notify();
+            std::mem::replace(&mut view.connection, connection)
+        })
     }
 
     #[gpui::test]

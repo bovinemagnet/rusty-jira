@@ -207,6 +207,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The title bar's Content search, Sync, Help and Settings buttons no longer move left when the
+  workspace finishes loading at start-up. A click on Help at that moment could do nothing or open
+  Settings ([#159](https://github.com/bovinemagnet/rusty-jira/issues/159)).
 - The **Status** and **Type** chips now update the query shown in the JQL bar, as sorting and the
   **Assignee** chip already did. Choosing the project list already open, which clears both chips,
   updates it too ([#158](https://github.com/bovinemagnet/rusty-jira/issues/158)).
