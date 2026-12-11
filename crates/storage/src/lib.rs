@@ -2,7 +2,7 @@
 //!
 //! Enforces:
 //! - Partitioning by `(account_id, site_id)` on every query and mutation.
-//! - Transactional FTS5 synchronization with `search_documents`.
+//! - Transactional FTS5 synchronization with `search_documents`, with an index per tenant.
 //! - Policy-controlled caching (`Disabled`, `MetadataOnly`, `FullSelectedProjects`).
 //! - Full tenant purge on sign-out/cache reset.
 
@@ -22,6 +22,7 @@ use tracing::warn;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_capabilities.sql");
+const MIGRATION_0003: &str = include_str!("../../../migrations/0003_search_index_per_tenant.sql");
 
 /// The file, beside the cache database, whose lock one running copy of Rusty Jira holds for as
 /// long as its storage lives (ADR-010). It is never deleted, and its contents are not used.
@@ -104,33 +105,42 @@ fn score_sql(relevance: &str, key_param: usize) -> String {
 struct MatchSql {
     from_where: String,
     values: Vec<rusqlite::types::Value>,
-    excerpt: &'static str,
-    rank: &'static str,
-    relevance: &'static str,
+    excerpt: String,
+    rank: String,
+    relevance: String,
 }
 
 impl MatchSql {
+    /// The search of the tenant's own index for FTS5 text, or of its documents for literal
+    /// text. `None` when the tenant has no index, so nothing can match.
     fn new(
+        conn: &Connection,
         text: &TextMatch,
         tenant: &TenantKey,
         filter: &SearchFilter,
         include_content: bool,
-    ) -> Self {
+    ) -> Result<Option<Self>, JiraError> {
         let join_issues = "JOIN issues i ON i.account_id = d.account_id AND i.site_id = d.site_id AND i.issue_id = d.issue_id";
         let (mut from_where, first, excerpt, rank, relevance) = match text {
-            TextMatch::Fts(expr) => (
-                format!(
-                    "FROM search_fts
-                     JOIN search_documents d ON d.doc_id = search_fts.rowid
-                     {join_issues}
-                     WHERE search_fts MATCH ?1"
-                ),
-                expr.clone(),
-                "snippet(search_fts, 0, '«', '»', '…', 20)",
-                "search_fts.rank",
-                // BM25 is negative, more negative being better.
-                "max(-search_fts.rank, 0.1)",
-            ),
+            TextMatch::Fts(expr) => {
+                let Some(index) = SearchIndex::find(conn, tenant)? else {
+                    return Ok(None);
+                };
+                let fts = index.table();
+                (
+                    format!(
+                        "FROM {fts}
+                         JOIN search_documents d ON d.doc_id = {fts}.rowid
+                         {join_issues}
+                         WHERE {fts} MATCH ?1"
+                    ),
+                    expr.clone(),
+                    format!("snippet({fts}, 0, '«', '»', '…', 20)"),
+                    format!("{fts}.rank"),
+                    // BM25 is negative, more negative being better.
+                    format!("max(-{fts}.rank, 0.1)"),
+                )
+            }
             TextMatch::Literal(needle) => (
                 format!(
                     "FROM search_documents d
@@ -138,9 +148,9 @@ impl MatchSql {
                      WHERE instr(rj_casefold(d.extracted_text), ?1) > 0"
                 ),
                 fold_case(needle),
-                "d.extracted_text",
-                "0.0",
-                "0.1",
+                "d.extracted_text".to_owned(),
+                "0.0".to_owned(),
+                "0.1".to_owned(),
             ),
         };
         from_where.push_str(" AND d.account_id = ?2 AND d.site_id = ?3");
@@ -153,14 +163,160 @@ impl MatchSql {
         if !include_content {
             from_where.push_str(" AND d.source_type IN ('key', 'summary')");
         }
-        Self {
+        Ok(Some(Self {
             from_where,
             values,
             excerpt,
             rank,
             relevance,
+        }))
+    }
+}
+
+/// One tenant's FTS5 index over its rows of `search_documents`, by its number in
+/// `search_indexes` (ADR-004). FTS5 ranks a match by how common its terms are in the whole
+/// index, so tenants sharing one would change each other's ranking.
+///
+/// The index and its view are named by the number alone, so no account or site ID is ever
+/// part of the SQL. The index keeps no text: FTS5 reads it through the view, which holds only
+/// this tenant's rows, so FTS5's own `rebuild` and `integrity-check` cover them and no others.
+#[derive(Debug, Clone, Copy)]
+struct SearchIndex(i64);
+
+impl SearchIndex {
+    /// The tenant's index, if anything has been indexed for it since it was last purged.
+    fn find(conn: &Connection, tenant: &TenantKey) -> Result<Option<Self>, JiraError> {
+        conn.query_row(
+            "SELECT index_id FROM search_indexes WHERE account_id = ?1 AND site_id = ?2",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+            |r| r.get(0).map(Self),
+        )
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("find the search index: {e}")))
+    }
+
+    /// Every tenant's index.
+    fn all(conn: &Connection) -> Result<Vec<Self>, JiraError> {
+        let list = || -> rusqlite::Result<Vec<Self>> {
+            conn.prepare("SELECT index_id FROM search_indexes ORDER BY index_id")?
+                .query_map([], |r| r.get(0).map(Self))?
+                .collect()
+        };
+        list().map_err(|e| JiraError::Storage(format!("list the search indexes: {e}")))
+    }
+
+    /// Makes an index for a tenant that has none, with nothing in it.
+    fn create(conn: &Connection, tenant: &TenantKey) -> Result<Self, JiraError> {
+        let create_err = |e| JiraError::Storage(format!("create the search index: {e}"));
+        conn.execute(
+            "INSERT INTO search_indexes (account_id, site_id) VALUES (?1, ?2)",
+            params![tenant.account_id.as_str(), tenant.site_id.as_str()],
+        )
+        .map_err(create_err)?;
+        let index = Self(conn.last_insert_rowid());
+        // tokenchars '._-' keeps technical identifiers whole, such as ARCH-124,
+        // com.example.Service, spring.graphql and snake_case symbols.
+        conn.execute_batch(&format!(
+            "CREATE VIEW {view} AS
+                 SELECT d.doc_id, d.extracted_text
+                 FROM search_indexes x
+                 JOIN search_documents d ON d.account_id = x.account_id AND d.site_id = x.site_id
+                 WHERE x.index_id = {id};
+             CREATE VIRTUAL TABLE {table} USING fts5(
+                 extracted_text,
+                 content='{view}',
+                 content_rowid='doc_id',
+                 tokenize='unicode61 tokenchars ''._-'''
+             );",
+            view = index.view(),
+            table = index.table(),
+            id = index.0,
+        ))
+        .map_err(create_err)?;
+        Ok(index)
+    }
+
+    /// The name of the FTS5 table.
+    fn table(self) -> String {
+        format!("search_fts_{}", self.0)
+    }
+
+    /// The name of the view FTS5 reads the indexed text through.
+    fn view(self) -> String {
+        format!("search_documents_{}", self.0)
+    }
+
+    /// Removes the whole index. The tenant's rows of `search_documents` are left.
+    fn drop_whole(self, conn: &Connection) -> Result<(), JiraError> {
+        conn.execute_batch(&format!(
+            "DROP TABLE {table};
+             DROP VIEW {view};
+             DELETE FROM search_indexes WHERE index_id = {id};",
+            table = self.table(),
+            view = self.view(),
+            id = self.0,
+        ))
+        .map_err(|e| JiraError::Storage(format!("drop the search index: {e}")))
+    }
+
+    /// Indexes the document `doc_id`, which holds `text`.
+    fn add(self, conn: &Connection, doc_id: i64, text: &str) -> Result<(), JiraError> {
+        let sql = format!(
+            "INSERT INTO {}(rowid, extracted_text) VALUES(?1, ?2)",
+            self.table()
+        );
+        conn.execute(&sql, params![doc_id, text])
+            .map(|_| ())
+            .map_err(|e| JiraError::Storage(format!("fts insert: {e}")))
+    }
+
+    /// Takes the document `doc_id` out of the index. `text` must be the text it was indexed
+    /// with, which FTS5 needs to find its entries.
+    fn remove(self, conn: &Connection, doc_id: i64, text: &str) -> Result<(), JiraError> {
+        let sql = format!(
+            "INSERT INTO {table}({table}, rowid, extracted_text) VALUES('delete', ?1, ?2)",
+            table = self.table()
+        );
+        conn.execute(&sql, params![doc_id, text])
+            .map(|_| ())
+            .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))
+    }
+
+    /// Fills the index from the tenant's rows of `search_documents`.
+    fn rebuild(self, conn: &Connection) -> Result<(), JiraError> {
+        self.command(conn, "rebuild")
+            .map_err(|e| JiraError::Storage(format!("rebuild search index: {e}")))
+    }
+
+    /// Merges the index into one segment, so no entry of a removed document is left in it.
+    fn optimise(self, conn: &Connection) -> Result<(), JiraError> {
+        self.command(conn, "optimize")
+            .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))
+    }
+
+    /// Runs one of FTS5's own commands on the index.
+    fn command(self, conn: &Connection, command: &str) -> rusqlite::Result<()> {
+        let sql = format!(
+            "INSERT INTO {table}({table}) VALUES(?1)",
+            table = self.table()
+        );
+        conn.execute(&sql, [command]).map(|_| ())
+    }
+}
+
+/// Takes the tenant's documents `docs`, each with the text it was indexed with, out of its
+/// index.
+fn unindex_docs(
+    conn: &Connection,
+    tenant: &TenantKey,
+    docs: &[(i64, String)],
+) -> Result<(), JiraError> {
+    if let Some(index) = SearchIndex::find(conn, tenant)? {
+        for (doc_id, text) in docs {
+            index.remove(conn, *doc_id, text)?;
         }
     }
+    Ok(())
 }
 
 /// Where a storage's database lives, so that more than one connection can open it with the
@@ -885,7 +1041,7 @@ impl SqliteStorage {
 
     /// Evicts issues in a project that are no longer present in a COMPLETE server membership
     /// scan, with their comments, search entries, recents and favourites, in one transaction
-    /// that keeps `search_documents` and `search_fts` in step. Drafts are kept: they hold the
+    /// that keeps `search_documents` and the tenant's index in step. Drafts are kept: they hold the
     /// user's unsent text, and reappear if the issue returns. When anything was evicted, the
     /// removed content is then scrubbed from the database files (see
     /// [`Self::scrub_purged_content`]), in the same writer job, so the scrub runs even if the
@@ -952,7 +1108,7 @@ impl SqliteStorage {
     // -------------------------------------------------------------------------
 
     /// Replaces the cached comments for an issue when a full comment scan completes,
-    /// ensuring deleted server comments are evicted from both `comments` and `search_fts`.
+    /// ensuring deleted server comments are evicted from both `comments` and the search index.
     /// Under `MetadataOnly` nothing is stored, but comments cached under a fuller policy
     /// are still evicted. Under `Disabled` nothing is written.
     pub async fn replace_issue_comments(
@@ -1389,8 +1545,8 @@ impl SqliteStorage {
         .await
     }
 
-    /// Removes committed, purged content from the database files. The FTS5 index is merged
-    /// first, because its `delete` command only records tombstones and the purged terms stay
+    /// Removes committed, purged content from the database files. The FTS5 indexes are merged
+    /// first, because their `delete` command only records tombstones and the purged terms stay
     /// in older index segments until a merge. A file database then has its WAL checkpointed
     /// and truncated, so older page images go, and is rebuilt with `VACUUM`, so no free page
     /// keeps a copy; a last checkpoint truncates the WAL that `VACUUM` wrote. `secure_delete`
@@ -1412,8 +1568,9 @@ impl SqliteStorage {
         is_file: bool,
     ) -> Result<(), JiraError> {
         let _no_reads = readers.hold_all();
-        conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])
-            .map_err(|e| JiraError::Storage(format!("optimise search index: {e}")))?;
+        for index in SearchIndex::all(conn)? {
+            index.optimise(conn)?;
+        }
         if is_file {
             checkpoint_and_truncate_wal(conn)?;
             conn.execute_batch("VACUUM")
@@ -1445,13 +1602,7 @@ fn purge_issue_content_tx(tx: &Connection, tenant: &TenantKey) -> Result<usize, 
             .map_err(|e| JiraError::Storage(e.to_string()))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| JiraError::Storage(e.to_string()))?;
-        for (doc_id, text) in docs {
-            tx.execute(
-                "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-                params![doc_id, text],
-            )
-            .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
-        }
+        unindex_docs(tx, tenant, &docs)?;
     }
     let mut removed = tx
         .execute(
@@ -1487,28 +1638,8 @@ fn purge_tenant_tx(
     tenant: &TenantKey,
     remove_account_record: bool,
 ) -> Result<usize, JiraError> {
-    // Delete FTS5 entries matching tenant's search_documents first
-    {
-        let mut stmt = tx
-            .prepare(
-                "SELECT doc_id, extracted_text FROM search_documents WHERE account_id = ?1 AND site_id = ?2",
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-        let docs: Vec<(i64, String)> = stmt
-            .query_map(
-                params![tenant.account_id.as_str(), tenant.site_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-        for (doc_id, text) in docs {
-            tx.execute(
-                "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-                params![doc_id, text],
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))?;
-        }
+    if let Some(index) = SearchIndex::find(tx, tenant)? {
+        index.drop_whole(tx)?;
     }
 
     let mut removed = 0;
@@ -2290,7 +2421,12 @@ fn read_search_page(
 ) -> Result<SearchPage, JiraError> {
     let offset = filter.offset;
     let storage_err = |e: rusqlite::Error| JiraError::Storage(format!("search page: {e}"));
-    let base = MatchSql::new(text, tenant, filter, include_content);
+    let Some(base) = MatchSql::new(conn, text, tenant, filter, include_content)? else {
+        return Ok(SearchPage {
+            matches: Vec::new(),
+            total_issues: 0,
+        });
+    };
 
     let total: i64 = conn
         .query_row(
@@ -2322,7 +2458,7 @@ fn read_search_page(
          GROUP BY d.issue_id
          ORDER BY exact DESC, best DESC, upd DESC, d.issue_id ASC
          LIMIT ?{limit_param} OFFSET ?{offset_param}",
-        score = score_sql(base.relevance, key_param),
+        score = score_sql(&base.relevance, key_param),
         from_where = base.from_where,
         limit_param = key_param + 1,
         offset_param = key_param + 2,
@@ -2351,7 +2487,7 @@ fn read_search_page(
         values.push(id.clone().into());
         placeholders.push(format!("?{}", values.len()));
     }
-    let score = score_sql(base.relevance, key_param);
+    let score = score_sql(&base.relevance, key_param);
     let docs_sql = format!(
         "SELECT {MATCH_COLUMNS}, {excerpt}, {rank}, {score}
          {from_where} AND d.doc_id IN (
@@ -3399,8 +3535,9 @@ fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
 }
 
 /// Brings the schema up to date in one transaction (ADR-011): migration 0001, run idempotently
-/// on every open (which also verifies FTS5 support), the columns added since, then migration
-/// 0002, run once, with a record of each. If any step fails, none is kept.
+/// on every open, the columns added since, then migrations 0002 and 0003, each run once, with
+/// a record of each, and last the tenants' search indexes (see
+/// [`split_shared_search_index`]). If any step fails, none is kept.
 fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
     let tx = begin_write(conn).map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
     tx.execute_batch(MIGRATION_0001)
@@ -3423,20 +3560,67 @@ fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
         "ALTER TABLE projects ADD COLUMN starred_in_jira INTEGER NOT NULL DEFAULT 0",
     )?;
     record_migration(&tx, 1)?;
-    let dropped_capabilities: bool = tx
+    for (version, sql) in [(2, MIGRATION_0002), (3, MIGRATION_0003)] {
+        let applied: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                [version],
+                |r| r.get(0),
+            )
+            .map_err(|e| JiraError::Storage(format!("read the schema version: {e}")))?;
+        if !applied {
+            tx.execute_batch(sql)
+                .map_err(|e| JiraError::Storage(format!("apply migration {version:04}: {e}")))?;
+            record_migration(&tx, version)?;
+        }
+    }
+    split_shared_search_index(&tx)?;
+    tx.commit()
+        .map_err(|e| JiraError::Storage(format!("commit migration: {e}")))
+}
+
+/// Gives each tenant with documents an index of its own, filled from `search_documents`, in
+/// place of `search_fts`, the one index every tenant shared before migration 0003 (#92).
+///
+/// It goes by whether that table is there, not by the version, because an older build that
+/// opens the database later makes the table again, and changes documents without changing the
+/// tenants' indexes. Those are then out of step, so they are dropped and filled again too.
+fn split_shared_search_index(conn: &Connection) -> Result<(), JiraError> {
+    let split_err =
+        |e: rusqlite::Error| JiraError::Storage(format!("split the shared search index: {e}"));
+    let shared: bool = conn
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 2)",
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'search_fts')",
             [],
             |r| r.get(0),
         )
-        .map_err(|e| JiraError::Storage(format!("read the schema version: {e}")))?;
-    if !dropped_capabilities {
-        tx.execute_batch(MIGRATION_0002)
-            .map_err(|e| JiraError::Storage(format!("apply migration 0002: {e}")))?;
-        record_migration(&tx, 2)?;
+        .map_err(split_err)?;
+    if !shared {
+        return Ok(());
     }
-    tx.commit()
-        .map_err(|e| JiraError::Storage(format!("commit migration: {e}")))
+    conn.execute_batch("DROP TABLE search_fts")
+        .map_err(split_err)?;
+    for index in SearchIndex::all(conn)? {
+        index.drop_whole(conn)?;
+    }
+    let tenants = {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT account_id, site_id FROM search_documents")
+            .map_err(split_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TenantKey {
+                    account_id: AccountId::new(r.get::<_, String>(0)?),
+                    site_id: SiteId::new(r.get::<_, String>(1)?),
+                })
+            })
+            .map_err(split_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(split_err)?
+    };
+    for tenant in tenants {
+        SearchIndex::create(conn, &tenant)?.rebuild(conn)?;
+    }
+    Ok(())
 }
 
 /// Records that migration `version` has been applied, keeping when it first was.
@@ -3866,12 +4050,9 @@ fn delete_search_doc_tx(
         )
         .optional()
         .map_err(|e| JiraError::Storage(e.to_string()))?;
-    if let Some((doc_id, text)) = existing {
-        tx.execute(
-            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-            params![doc_id, text],
-        )
-        .map_err(|e| JiraError::Storage(format!("fts delete: {e}")))?;
+    if let Some(doc) = existing {
+        let doc_id = doc.0;
+        unindex_docs(tx, tenant, &[doc])?;
         tx.execute(
             "DELETE FROM search_documents WHERE doc_id = ?1",
             params![doc_id],
@@ -3975,12 +4156,12 @@ fn upsert_search_doc_tx(
         .optional()
         .map_err(|e| JiraError::Storage(e.to_string()))?;
 
+    let index = match SearchIndex::find(tx, tenant)? {
+        Some(index) => index,
+        None => SearchIndex::create(tx, tenant)?,
+    };
     if let Some((old_id, old_text)) = existing {
-        tx.execute(
-            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-            params![old_id, old_text],
-        )
-        .map_err(|e| JiraError::Storage(format!("fts delete old: {e}")))?;
+        index.remove(tx, old_id, &old_text)?;
 
         tx.execute(
             "UPDATE search_documents
@@ -3997,11 +4178,7 @@ fn upsert_search_doc_tx(
         )
         .map_err(|e| JiraError::Storage(format!("update search_doc: {e}")))?;
 
-        tx.execute(
-            "INSERT INTO search_fts(rowid, extracted_text) VALUES(?1, ?2)",
-            params![old_id, extracted_text],
-        )
-        .map_err(|e| JiraError::Storage(format!("fts reinsert: {e}")))?;
+        index.add(tx, old_id, extracted_text)?;
     } else {
         tx.execute(
             "INSERT INTO search_documents
@@ -4021,12 +4198,7 @@ fn upsert_search_doc_tx(
             ],
         )
         .map_err(|e| JiraError::Storage(format!("insert search_doc: {e}")))?;
-        let new_id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO search_fts(rowid, extracted_text) VALUES(?1, ?2)",
-            params![new_id, extracted_text],
-        )
-        .map_err(|e| JiraError::Storage(format!("fts insert: {e}")))?;
+        index.add(tx, tx.last_insert_rowid(), extracted_text)?;
     }
     Ok(())
 }
@@ -4118,13 +4290,7 @@ fn delete_search_docs_for_issue_tx(
             .map_err(|e| JiraError::Storage(e.to_string()))?
     };
 
-    for (doc_id, text) in docs {
-        tx.execute(
-            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-            params![doc_id, text],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-    }
+    unindex_docs(tx, tenant, &docs)?;
     tx.execute(
         "DELETE FROM search_documents WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
         params![
@@ -4162,13 +4328,7 @@ fn delete_comment_search_docs_for_issue_tx(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| JiraError::Storage(e.to_string()))?
     };
-    for (doc_id, text) in docs {
-        tx.execute(
-            "INSERT INTO search_fts(search_fts, rowid, extracted_text) VALUES('delete', ?1, ?2)",
-            params![doc_id, text],
-        )
-        .map_err(|e| JiraError::Storage(e.to_string()))?;
-    }
+    unindex_docs(tx, tenant, &docs)?;
     tx.execute(
         "DELETE FROM search_documents
          WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3 AND source_type = 'comment'",

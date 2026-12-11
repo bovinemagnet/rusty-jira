@@ -48,3 +48,21 @@ The parents and children a hierarchy loads from other projects ([#124](https://g
 
 - They are read with only the fields the tree needs. An upsert replaces every column, so writing them would blank the description, custom fields and comment counts that a full read cached under `FullSelectedProjects`, and would record a read that the other project's sync did not make.
 - Offline, when the policy allows cached reads, they come only from the cache: issues of other projects that their own sync or another read cached. Parents not cached are named as `not cached`, never fetched, and the note gives the age of the oldest cached one.
+
+## Decision update: each tenant has its own search index (2026-12-11)
+
+Every account and site shared one FTS5 table, `search_fts`. Results were always limited to the tenant, but BM25 weighs a term by how common it is in the whole table, so one tenant's cache changed the order of another's results ([#92](https://github.com/bovinemagnet/rusty-jira/issues/92)). In a test, 100 issues of one tenant that mention a term brought the scores of another's two matches down to the same minimum, and the worse match came first. In principle that also showed whether a term was common in another tenant's cache.
+
+Each tenant now has an FTS5 table of its own in the same database file:
+
+- `search_indexes` gives each tenant's index a number, and its table is `search_fts_<number>`. No account or site ID is ever part of a table name or other SQL. A number is never used again.
+- The index keeps no text. It reads it through a view of that tenant's rows of `search_documents`, so FTS5's `rebuild` and `integrity-check` cover that tenant alone.
+- The index is made when the tenant's first document is cached, in the same transaction. A tenant without one finds nothing.
+- Purging a tenant drops its index whole instead of deleting each document from it. The scrub that follows a purge or an eviction merges every index that is left.
+- Migration 0003 moves a cache made before it: each tenant's index is filled from `search_documents`, and the shared table is dropped, in the start-up migration's one transaction. Nothing is read from Jira again. In a release build on an Apple silicon Mac, 120,000 synthetic documents took 0.4 seconds, once.
+- A build from before this change makes the shared table again when it opens the cache. It finds nothing in it, can fail to update issues already cached, and cannot purge them, so signing out there leaves them on disk. Start-up therefore goes by whether the shared table is there, not by the recorded version: when it is, every tenant's index is made again.
+
+Alternatives:
+
+- **One database file per tenant** would also separate the WAL and backups, and make a purge a file deletion. It changes how the storage opens, its single writer (ADR-011), its lock (ADR-010) and start-up, which reads every site, for the same ranking. Encryption ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)) covers a whole file, indexes included, so it does not need the tenants apart. If it is to use a key for each tenant, this should be looked at again there.
+- **Keeping one table** and recording the skew as a known limit would leave search results in the wrong order for anyone with more than one site. The demo workspace is a tenant too.

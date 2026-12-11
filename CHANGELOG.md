@@ -212,6 +212,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **One site's cached issues no longer change the order of another's search results**
+  ([#92](https://github.com/bovinemagnet/rusty-jira/issues/92)): each account and site, the demo
+  workspace included, now has a search index of its own. They shared one, so a word common in one
+  site's issues could put a worse match first in another's. Signing out of a site now drops its
+  whole index. The existing cache is indexed again, without reading Jira, the first time this
+  version opens it. An earlier build then finds nothing when searching that cache, can fail to
+  update issues in it, and cannot clear it when you sign out; opening it in this version again
+  repairs it.
 - The title bar's Content search, Sync, Help and Settings buttons no longer move left when the
   workspace finishes loading at start-up. A click on Help at that moment could do nothing or open
   Settings ([#159](https://github.com/bovinemagnet/rusty-jira/issues/159)).

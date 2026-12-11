@@ -219,7 +219,7 @@ Suggested logical schema:
 | issues | Site/account/issue ID, key, project, status, summary, ADF JSON, updated, fetched_at |
 | comments | Site/account/issue/comment IDs, author, body ADF, updated, fetched_at |
 | search_documents | Stable document ID, issue reference, source type, source ID, extracted text |
-| search_fts | FTS5 index linked to search_documents; transactional updates |
+| search_indexes, search_fts_&lt;n&gt; | One FTS5 index per account and site, linked to its search_documents; transactional updates |
 | sync_state | Scope, watermarks, last completion, coverage, errors |
 | saved_views | JQL, columns, grouping, name, scope |
 | drafts/preferences | Local unsent changes, favourites, layout and tabs |
