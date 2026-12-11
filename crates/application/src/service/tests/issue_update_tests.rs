@@ -317,7 +317,7 @@ async fn a_notification_check_finds_updates_for_the_lists_too() {
     let site = Site::connect(&server, CachePolicy::default()).await;
     // To the millisecond, as Jira writes times.
     let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).expect("time");
-    let mut issues = site.opened(2, 10).await;
+    let mut issues = site.opened(3, 10).await;
     for issue in &mut issues {
         issue.updated_at = now;
     }
@@ -341,14 +341,40 @@ async fn a_notification_check_finds_updates_for_the_lists_too() {
         .await;
     mount_activity(&server, "ARCH-1000", "bo", now).await;
     mount_activity(&server, "ARCH-1001", LIVE_ACCOUNT, now).await;
+    // The last one's changelog goes back to before it was opened, but its newest comments, all
+    // the user's own, may hide an older one by someone else.
+    let old = changed_json("1002", 10, "bo", "status", 9);
+    let own: Vec<Value> = (0..20)
+        .map(|id| {
+            json!({
+                "id": id.to_string(),
+                "author": { "accountId": LIVE_ACCOUNT, "displayName": "Live Developer" },
+                "body": { "version": 1, "type": "doc", "content": [] },
+                "created": jira_time(now)
+            })
+        })
+        .collect();
+    for (read, answer) in [
+        (
+            "changelog",
+            json!({ "values": old["changelog"]["histories"], "total": 1, "isLast": true }),
+        ),
+        ("comment", json!({ "comments": own, "total": 21 })),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/ARCH-1002/{read}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
 
     let check = site.svc.check_notifications().await;
     check.result.expect("second");
     assert_eq!(check.activity.len(), 1);
     assert_eq!(site.updated(&issues).await, ["1000"]);
-    // Nothing by anyone else was found on the other, but the changelog might hold more.
+    // Nothing by anyone else was found on the others, but there might be more.
     site.find(&issues).await.expect("the rest");
-    assert_eq!(asked(&server).await, [["1001"]]);
+    assert_eq!(asked(&server).await, [["1001", "1002"]]);
 }
 
 /// An issue has been seen as far as what its panel shows, by Jira's clock.
