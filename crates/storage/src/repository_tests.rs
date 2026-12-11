@@ -2445,6 +2445,9 @@ async fn opening_a_cache_with_a_shared_index_gives_each_tenant_its_own() {
         })
         .await;
         assert_eq!(versions, ["1", "2", "3"], "{opening}");
+        // Numbers are never used again, so the first two show the indexes were made only once.
+        let indexes = on_writer(&storage, fts_tables).await;
+        assert_eq!(indexes, ["search_fts_1", "search_fts_2"], "{opening}");
     }
 }
 

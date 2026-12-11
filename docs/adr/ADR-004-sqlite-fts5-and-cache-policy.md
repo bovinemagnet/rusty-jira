@@ -60,7 +60,7 @@ Each tenant now has an FTS5 table of its own in the same database file:
 - The index is made when the tenant's first document is cached, in the same transaction. A tenant without one finds nothing.
 - Purging a tenant drops its index whole instead of deleting each document from it. The scrub that follows a purge or an eviction merges every index that is left.
 - Migration 0003 moves a cache made before it: each tenant's index is filled from `search_documents`, and the shared table is dropped, in the start-up migration's one transaction. Nothing is read from Jira again. In a release build on an Apple silicon Mac, 120,000 synthetic documents took 0.4 seconds, once.
-- A build from before this change makes the shared table again when it opens the cache. It finds nothing in it, and can fail to update issues already cached. Start-up therefore goes by whether the shared table is there, not by the recorded version: when it is, every tenant's index is made again.
+- A build from before this change makes the shared table again when it opens the cache. It finds nothing in it, can fail to update issues already cached, and cannot purge them, so signing out there leaves them on disk. Start-up therefore goes by whether the shared table is there, not by the recorded version: when it is, every tenant's index is made again.
 
 Alternatives:
 
