@@ -43,6 +43,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
+use highlights::{OpenedBy, new_marker, row_label};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
     CheckReport, ConnectionSnapshot, FavouriteUnavailable, IssueDetailBundle, NewActivity,
@@ -62,6 +63,7 @@ mod assignee_filter;
 mod command_palette_dialog;
 mod favourite_issues;
 mod hierarchy_menu;
+mod highlights;
 mod jira_links;
 mod link_issue_dialog;
 mod list_columns;
@@ -422,6 +424,10 @@ pub struct WorkspaceView {
     expanded_projects: HashSet<ProjectKey>,
     density: ListDensity,
     zebra_stripes: ZebraStripes,
+    /// How new issues stand out in the lists (#33).
+    highlights: HighlightSettings,
+    /// What the user has seen of the list shown, and the issues they are known to have opened.
+    list_seen: ListSeen,
     /// The stored theme preference; the theme shown is read from gpui-component's global theme.
     theme_preference: ThemePreference,
     busy_label: Option<String>,
@@ -943,6 +949,8 @@ impl WorkspaceView {
             expanded_projects: HashSet::new(),
             density: ListDensity::Compact,
             zebra_stripes: ZebraStripes::default(),
+            highlights: HighlightSettings::default(),
+            list_seen: ListSeen::default(),
             theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
             connecting_to: None,
@@ -1850,6 +1858,7 @@ impl WorkspaceView {
         }
 
         self.set_issues(Vec::new());
+        self.list_seen = ListSeen::default();
         self.listed_request = None;
         self.list_error = None;
         self.next_page_token = None;
@@ -2044,6 +2053,7 @@ impl WorkspaceView {
                 this.coverage = coverage;
                 this.density = prefs.density;
                 this.zebra_stripes = prefs.zebra_stripes;
+                this.highlights = prefs.highlights;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
                 this.layout = prefs.layout;
                 this.list_sort_settings = prefs.list_sort;
@@ -2608,6 +2618,8 @@ impl WorkspaceView {
         let type_filter = self.type_filter.clone();
         let assignee_filter = self.assignee_filter;
         let sort = self.reading_sort();
+        let session = self.service_session;
+        let seen_list = list_headings::sort_memory_key(&view);
         let request = ListRequest {
             view: view.clone(),
             status_filter: status_filter.clone(),
@@ -2687,8 +2699,19 @@ impl WorkspaceView {
                 }
                 (page_res, _) => page_res,
             };
+            // Without it nothing is highlighted, which is no reason to fail the list.
+            let seen = match (&page_res, &seen_list) {
+                (Ok(page), Some(list)) => svc
+                    .view_list(session, list, &page.issues)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "what was seen of the list was not read");
+                        ListSeen::default()
+                    }),
+                _ => ListSeen::default(),
+            };
             let cov = svc.index_coverage().await.ok();
-            (page_res, unavailable, order, cov)
+            (page_res, seen, unavailable, order, cov)
         });
         Self::supersede_read(&mut self.list_task, handle.abort_handle());
 
@@ -2698,7 +2721,7 @@ impl WorkspaceView {
                 if this.list_generation != req_gen {
                     return;
                 }
-                let Some((res, unavailable, order, cov)) = this.task_output(joined) else {
+                let Some((res, seen, unavailable, order, cov)) = this.task_output(joined) else {
                     return;
                 };
                 this.busy_label = None;
@@ -2714,6 +2737,7 @@ impl WorkspaceView {
                         } else {
                             page.next_page_token
                         };
+                        this.apply_list_seen(seen, &request.view);
                         if append {
                             this.append_issues(page.issues);
                         } else {
@@ -2728,7 +2752,13 @@ impl WorkspaceView {
                                 && let Some(first) = this.filtered_issue(0).cloned()
                             {
                                 this.selected_index = Some(0);
-                                this.open_issue_in_tab(first.key, Some(first.summary), window, cx);
+                                this.open_issue(
+                                    first.key,
+                                    Some(first.summary),
+                                    OpenedBy::App,
+                                    window,
+                                    cx,
+                                );
                             }
                             this.reveal_listed(window, cx);
                         }
@@ -2766,10 +2796,22 @@ impl WorkspaceView {
         self.load_active_view(next_page_token, window, cx);
     }
 
+    /// Opens `key`'s issue in a tab, as the user asked, which marks it as seen once it loads.
     fn open_issue_in_tab(
         &mut self,
         key: IssueKey,
         summary_hint: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_issue(key, summary_hint, OpenedBy::User, window, cx);
+    }
+
+    fn open_issue(
+        &mut self,
+        key: IssueKey,
+        summary_hint: Option<String>,
+        opened_by: OpenedBy,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2783,7 +2825,7 @@ impl WorkspaceView {
                 self.load_active_view(None, window, cx);
             }
         }
-        self.show_issue_tab(key, summary_hint, window, cx);
+        self.show_issue_tab(key, summary_hint, opened_by, window, cx);
     }
 
     /// Makes `key`'s tab active, adding it if it is not open, and loads its issue, without
@@ -2792,6 +2834,7 @@ impl WorkspaceView {
         &mut self,
         key: IssueKey,
         summary_hint: Option<String>,
+        opened_by: OpenedBy,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2878,6 +2921,9 @@ impl WorkspaceView {
                             tab.summary = bundle.issue.summary.clone();
                             tab.parent_key = bundle.issue.parent_key.clone();
                             tab.reopened = false;
+                        }
+                        if opened_by == OpenedBy::User {
+                            this.mark_issue_seen(bundle.issue.id.clone());
                         }
                         this.populate_inspector_inputs(&bundle, window, cx);
                         this.active_detail = Some(bundle);
@@ -4344,7 +4390,7 @@ impl WorkspaceView {
                 .find(|t| !t.unavailable)
                 .cloned()
             {
-                self.open_issue_in_tab(next.key, Some(next.summary), window, cx);
+                self.open_issue(next.key, Some(next.summary), OpenedBy::App, window, cx);
             } else {
                 self.active_tab_key = None;
                 self.active_detail = None;
@@ -6858,6 +6904,9 @@ impl WorkspaceView {
                                 .row_menu
                                 .as_ref()
                                 .is_some_and(|menu| menu.issue_key == issue.key);
+                        let is_new = this.is_new(issue, now);
+                        let tinted = is_new && this.highlights.style.has_tint();
+                        let marked = is_new && this.highlights.style.has_marker();
                         let key_click = issue.key.clone();
                         let sum_click = issue.summary.clone();
                         let sc = status_pill_colors(issue.status.category, dark);
@@ -6893,6 +6942,8 @@ impl WorkspaceView {
                         div()
                             .id(SharedString::from(format!("issue-row-{idx}")))
                             .debug_selector(|| format!("issue-row-{}", issue.key))
+                            .role(gpui::Role::ListItem)
+                            .aria_label(row_label(issue, is_new))
                             .h(row_h)
                             .w_full()
                             .px_4()
@@ -6905,6 +6956,7 @@ impl WorkspaceView {
                             .bg(row_background(
                                 idx,
                                 is_selected,
+                                tinted.then_some(pal_copy.bg_new),
                                 pal_copy.bg_list,
                                 this.zebra_stripes,
                                 &pal_copy,
@@ -6973,6 +7025,7 @@ impl WorkspaceView {
                                         pal_copy.dark,
                                     )),
                             )
+                            .when(marked, |row| row.child(new_marker(&issue.key, &pal_copy)))
                             // Summary (truncated)
                             .child(
                                 div()
@@ -7261,6 +7314,7 @@ impl WorkspaceView {
                                         })),
                                 )
                             })
+                            .children(self.render_mark_all_seen(now, pal, cx))
                             .child(
                                 div()
                                     .id("density-toggle")
@@ -9626,6 +9680,7 @@ impl WorkspaceView {
                             row_background(
                                 position,
                                 selected,
+                                None,
                                 pal.bg_input,
                                 self.zebra_stripes,
                                 pal,
@@ -9979,6 +10034,7 @@ impl WorkspaceView {
                         .bg(row_background(
                             position,
                             false,
+                            None,
                             pal.bg_input,
                             self.zebra_stripes,
                             pal,
@@ -10455,6 +10511,7 @@ impl WorkspaceView {
                             ),
                     )
                     .child(self.render_zebra_stripes_setting(pal, cx))
+                    .child(self.render_highlight_settings(pal, cx))
                     .child(caption_label("LAYOUT", pal))
                     .child(self.render_layout_settings(pal, cx))
                     .child(caption_label("ISSUE LIST", pal))
@@ -11875,6 +11932,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_sort_in_own_order))
             .on_action(cx.listener(Self::on_toggle_assigned_to_me))
             .on_action(cx.listener(Self::on_toggle_unassigned_issues))
+            .on_action(cx.listener(Self::on_mark_all_seen))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_refresh))
@@ -12659,6 +12717,8 @@ mod tests {
     mod columns_tests;
     // The Status and Type chips and the JQL bar (#158).
     mod filter_chips_tests;
+    // Highlighting the issues new to a list (#33).
+    mod highlight_tests;
     // Opening Jira's pages in the browser (#29).
     mod jira_links_tests;
     mod tab_menu_tests;

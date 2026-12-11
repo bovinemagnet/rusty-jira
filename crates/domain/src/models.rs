@@ -1,4 +1,5 @@
 use crate::error::JiraError;
+use crate::highlights::HighlightSettings;
 use crate::ids::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -1082,6 +1083,8 @@ pub enum ThemePreference {
 pub struct WorkspacePreferences {
     pub density: ListDensity,
     pub zebra_stripes: ZebraStripes,
+    /// How new issues stand out in the issue lists (#33).
+    pub highlights: HighlightSettings,
     pub theme: ThemePreference,
     pub sidebar_collapsed: bool,
     pub open_tab_keys: Vec<IssueKey>,
@@ -1472,6 +1475,7 @@ impl Default for WorkspacePreferences {
         Self {
             density: ListDensity::Compact,
             zebra_stripes: ZebraStripes::default(),
+            highlights: HighlightSettings::default(),
             theme: ThemePreference::Dark,
             sidebar_collapsed: false,
             open_tab_keys: Vec::new(),

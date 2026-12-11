@@ -328,7 +328,7 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
         (versions, mode, fk)
     })
     .await;
-    assert_eq!(versions, vec![1, 2, 3]);
+    assert_eq!(versions, vec![1, 2, 3, 4]);
     assert_eq!(mode.to_ascii_lowercase(), "wal");
     assert_eq!(fk, 1);
 }
@@ -470,7 +470,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
             .expect("rows")
     })
     .await;
-    assert_eq!(versions, [1, 2, 3]);
+    assert_eq!(versions, [1, 2, 3, 4]);
 }
 
 #[tokio::test]
@@ -668,6 +668,15 @@ async fn seed_tenant(
         .record_recent_issue(t.clone(), FULL, i.clone())
         .await
         .expect("recent");
+    let opened = ts("2026-02-02T00:00:00Z");
+    storage
+        .mark_issue_seen(t.clone(), FULL, i.id.clone(), opened)
+        .await
+        .expect("seen");
+    storage
+        .start_list(t.clone(), FULL, "my_work".into(), opened)
+        .await
+        .expect("list view");
     assert!(
         storage
             .toggle_favourite_issue(t.clone(), i.key.clone())
@@ -871,9 +880,15 @@ async fn purge_on_sign_out_removes_cached_content_but_keeps_other_tenants() {
         "drafts",
         "favourite_issues",
         "recent_issues",
+        "seen_issues",
+        "list_views",
     ] {
         let sql = format!("SELECT COUNT(*) FROM {table} WHERE account_id = ?1 AND site_id = ?2");
         assert_eq!(count(&storage, &sql, t).await, 0, "{table} not purged");
+        assert!(
+            count(&storage, &sql, &a2.tenant).await > 0,
+            "{table} of another site"
+        );
     }
     assert!(hits(&storage, t, "\"alpha\"").await.is_empty());
     let coverage = storage
@@ -2444,7 +2459,7 @@ async fn opening_a_cache_with_a_shared_index_gives_each_tenant_its_own() {
             )
         })
         .await;
-        assert_eq!(versions, ["1", "2", "3"], "{opening}");
+        assert_eq!(versions, ["1", "2", "3", "4"], "{opening}");
         // Numbers are never used again, so the first two show the indexes were made only once.
         let indexes = on_writer(&storage, fts_tables).await;
         assert_eq!(indexes, ["search_fts_1", "search_fts_2"], "{opening}");
@@ -4009,6 +4024,11 @@ async fn preferences_default_until_saved() {
     let prefs = WorkspacePreferences {
         density: ListDensity::Comfortable,
         zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
+        highlights: rusty_jira_domain::HighlightSettings {
+            new_issues: false,
+            style: rusty_jira_domain::HighlightStyle::MarkerOnly,
+            clear_after_days: Some(7),
+        },
         theme: ThemePreference::Light,
         sidebar_collapsed: true,
         open_tab_keys: vec![IssueKey::new("ARCH-1")],
@@ -5254,6 +5274,18 @@ async fn a_write_queued_after_lowering_to_disabled_stores_nothing() {
         )
         .await
         .expect("late draft");
+    storage
+        .mark_issue_seen(t.clone(), FULL, late.id.clone(), Utc::now())
+        .await
+        .expect("late seen issue");
+    storage
+        .start_list(t.clone(), FULL, "my_work".into(), Utc::now())
+        .await
+        .expect("late list view");
+    storage
+        .mark_list_seen(t.clone(), FULL, "project:ARCH".into(), Utc::now())
+        .await
+        .expect("late seen list");
     let mut noticed = notification("ARCH-1", 1);
     noticed.summary = format!("Late {SENTINEL} summary");
     storage
@@ -5267,6 +5299,8 @@ async fn a_write_queued_after_lowering_to_disabled_stores_nothing() {
         "comments",
         "projects",
         "recent_issues",
+        "seen_issues",
+        "list_views",
         "drafts",
         "notifications",
     ] {
@@ -6149,7 +6183,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
                  applied_at TEXT NOT NULL
              );
              CREATE TRIGGER refuse_migration_record BEFORE INSERT ON schema_migrations
-             WHEN NEW.version = 3
+             WHEN NEW.version = 4
              BEGIN
                  SELECT RAISE(ABORT, 'refused');
              END;",
@@ -6159,7 +6193,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
 
     match SqliteStorage::open_file(&path) {
         Err(JiraError::Storage(message)) => assert!(
-            message.starts_with("record migration 3"),
+            message.starts_with("record migration 4"),
             "fails at the last step: {message}"
         ),
         Err(other) => panic!("expected a storage error, got {other:?}"),
@@ -7594,4 +7628,140 @@ fn the_bundled_sqlite_is_not_open_to_cve_2026_119375() {
     // and its WAL have different page sizes.
     let version = rusqlite::version_number();
     assert!(version >= 3_054_000, "SQLite {}", rusqlite::version());
+}
+
+// -----------------------------------------------------------------------------
+// What the user has seen of each list (#33)
+// -----------------------------------------------------------------------------
+
+/// What `t` has seen of `list`, asking about the issues `ids`.
+async fn seen_of(storage: &SqliteStorage, t: &TenantKey, list: &str, ids: &[&str]) -> ListSeen {
+    storage
+        .list_seen(
+            t.clone(),
+            list.to_owned(),
+            ids.iter().map(|id| IssueId::new(*id)).collect(),
+        )
+        .await
+        .expect("list seen")
+}
+
+#[tokio::test]
+async fn a_list_keeps_when_it_was_first_viewed_until_it_is_marked_as_seen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let storage = SqliteStorage::open_file(&path).expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    let other = tenant(&storage, "acc", "other").await;
+    let (first, later) = (ts("2026-03-01T00:00:00Z"), ts("2026-03-02T00:00:00Z"));
+    assert_eq!(seen_of(&storage, &t, "my_work", &[]).await.since, None);
+
+    for at in [first, later] {
+        storage
+            .start_list(t.clone(), FULL, "my_work".into(), at)
+            .await
+            .expect("view");
+        assert_eq!(
+            seen_of(&storage, &t, "my_work", &[]).await.since,
+            Some(first),
+            "viewing it again does not move it"
+        );
+    }
+    assert_eq!(seen_of(&storage, &t, "project:ARCH", &[]).await.since, None);
+    assert_eq!(seen_of(&storage, &other, "my_work", &[]).await.since, None);
+
+    storage
+        .mark_list_seen(t.clone(), FULL, "my_work".into(), later)
+        .await
+        .expect("mark as seen");
+    drop(storage);
+    let storage = SqliteStorage::open_file(&path).expect("open again");
+    assert_eq!(
+        seen_of(&storage, &t, "my_work", &[]).await.since,
+        Some(later)
+    );
+}
+
+#[tokio::test]
+async fn an_opened_issue_is_seen_in_every_list_of_its_site_while_it_is_cached() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    let other = tenant(&storage, "acc", "other").await;
+    let issues = [
+        issue("1", "ARCH-1", "ARCH", "Kept", None),
+        issue("2", "ARCH-2", "ARCH", "Deleted", None),
+        issue("3", "ARCH-3", "ARCH", "Not opened", None),
+    ];
+    upsert(&storage, &t, &issues).await;
+    upsert(&storage, &other, &issues).await;
+    let at = ts("2026-03-01T00:00:00Z");
+    // Issue 4 is not cached, so it has nothing to keep the time with. Issue 2 is opened twice.
+    for id in ["1", "2", "4", "2"] {
+        storage
+            .mark_issue_seen(t.clone(), FULL, IssueId::new(id), at)
+            .await
+            .expect("open");
+    }
+    let ids = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| IssueId::new(*id))
+            .collect::<HashSet<_>>()
+    };
+    let all = ["1", "2", "3", "4"];
+    for list in ["my_work", "project:ARCH"] {
+        assert_eq!(
+            seen_of(&storage, &t, list, &all).await.opened,
+            ids(&["1", "2"]),
+            "{list}"
+        );
+    }
+    assert_eq!(
+        seen_of(&storage, &t, "my_work", &["2", "3"]).await.opened,
+        ids(&["2"]),
+        "only the issues asked about"
+    );
+    assert!(
+        seen_of(&storage, &other, "my_work", &all)
+            .await
+            .opened
+            .is_empty()
+    );
+
+    // Reading the issue again keeps it seen; losing it from the cache does not.
+    upsert(&storage, &t, &issues).await;
+    storage
+        .reconcile_project_membership(t.clone(), ProjectKey::new("ARCH"), ids(&["1", "3"]))
+        .await
+        .expect("reconcile");
+    assert_eq!(
+        seen_of(&storage, &t, "my_work", &all).await.opened,
+        ids(&["1"])
+    );
+}
+
+#[tokio::test]
+async fn nothing_seen_is_stored_under_disabled() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "Kept", None)]).await;
+    let (disabled, at) = (CachePolicy::Disabled, ts("2026-03-01T00:00:00Z"));
+    storage
+        .mark_issue_seen(t.clone(), disabled, IssueId::new("1"), at)
+        .await
+        .expect("open");
+    storage
+        .start_list(t.clone(), disabled, "my_work".into(), at)
+        .await
+        .expect("view");
+    storage
+        .mark_list_seen(t.clone(), disabled, "project:ARCH".into(), at)
+        .await
+        .expect("mark");
+    for list in ["my_work", "project:ARCH"] {
+        assert_eq!(
+            seen_of(&storage, &t, list, &["1"]).await,
+            ListSeen::default(),
+            "{list}"
+        );
+    }
 }

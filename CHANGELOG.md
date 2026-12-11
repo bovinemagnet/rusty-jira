@@ -9,6 +9,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Highlight new issues in lists** ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)):
+  an issue created since you first viewed a list now has a light blue-green row and a NEW marker
+  there until you open it, from anywhere. **Mark all as seen**, above the list and in the View
+  menu, clears the list shown. Nothing is highlighted the first time you view a list. Settings ›
+  Appearance turns highlighting off, shows only the tint or only the marker, or also clears it
+  after 7 or 30 days. Issues that others have changed are not highlighted yet.
 - **Zebra stripes in long lists** ([#34](https://github.com/bovinemagnet/rusty-jira/issues/34)):
   every other row of the issue list, the releases and a release's issues, the Hierarchy tree and
   content search results is now lightly shaded. The stripes stay even after filtering, sorting

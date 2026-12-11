@@ -28,6 +28,8 @@ The design is dark first, with a dense native layout like an editor. One rust ac
 | `bg.chrome` | `#121316` | title bar, sidebar |
 | `bg.list` | `#15171A` | centre pane |
 | `bg.list.alt` | subtle `#111316` / strong `#0C0D10` | every other row of a long list (zebra stripes) |
+| `bg.new` | `#0A1E20` | a row new to its list |
+| `new.text` | `#5CC8D0` | the NEW marker's text and outline |
 | `bg.inspector` | `#131417` | right pane |
 | `bg.graph` | `#111214` | graph canvas (20 px dot grid in `#23262B`) |
 | `bg.raised` | `#16181B` | field cards, linked-issue rows |
@@ -50,6 +52,8 @@ The selection treatment is `bg.selected` plus an inset 2 px left bar in `accent`
 
 Zebra stripes alternate `bg.list` and `bg.list.alt` by a row's position, in the issue list, the releases and a release's issues, the Hierarchy tree and content search results. Settings › Appearance offers *Off*, *Subtle* (default) and *Strong*; with stripes off, each list keeps its own background. A release's issues are cards on `bg.inspector`, which a stripe can nearly match, so stripes also give them a 1 px `border.row` outline (`#1E2125` dark, `#E7EAEF` light). `bg.selected` always wins over a stripe. The dark stripes are darker than `bg.list`, because `bg.hover` and `bg.selected` are lighter and leave little room between.
 
+A row of the issue list that is new to it is drawn on `bg.new`, with a `NEW` marker (9.5 px, 600, outlined) before the summary, and its accessible label reads `{KEY}, new: {summary}`. The marker is not in the KEY column, which has no room for it beside a key at its default 74 px and can be collapsed. The order is selected, then new, then stripe: a selected new row is drawn on `bg.selected` and keeps its marker. `bg.new` is a blue to teal, away from the accent, and is at least 6 apart in CIELAB from the list, both stripes, hover, selection and the status pills drawn on it. `Mark all as seen` shows in the chip row while the list holds anything new.
+
 ### 1.2 Colour tokens (light theme)
 
 The light theme has the same tokens and roles as §1.1. The surfaces are cool greys around a white list pane, and text is near-black. The rust accent keeps its hue but is deeper (`#AD4E1A`), because it must work both as issue-key text on `bg.selected` and behind white button labels.
@@ -60,6 +64,8 @@ The light theme has the same tokens and roles as §1.1. The surfaces are cool gr
 | `bg.chrome` | `#EFF1F4` | title bar, sidebar |
 | `bg.list` | `#FFFFFF` | centre pane |
 | `bg.list.alt` | subtle `#FAFBFC` / strong `#F5F7F9` | every other row of a long list (zebra stripes) |
+| `bg.new` | `#E2F8FC` | a row new to its list |
+| `new.text` | `#0B6670` | the NEW marker's text and outline |
 | `bg.inspector` | `#FAFAFB` | right pane |
 | `bg.graph` | `#F4F5F7` | graph canvas (20 px dot grid in `#D4D8DF`) |
 | `bg.raised` | `#F2F4F7` | field cards, linked-issue rows |
@@ -150,7 +156,7 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - content search, sync and settings icon buttons, each with an accessible label and a tooltip ("Content search", "Sync", "Settings"); Settings shows a toothed gear, not a sun-like shape that could be read as a theme toggle;
   - a `?` button, also `F1` or `Ctrl/Cmd+/`, opening Help on connecting to Jira Cloud (also linked as `How to connect` beside the Settings connection form); Help ends with a keyboard shortcut list built from the key-binding table, which Help › Keyboard shortcuts opens directly;
   - the signed-in user's initials.
-- **Settings connection form:** `Connect` and, beside it, `Verify`, which checks the site address, email and token without connecting or storing anything. While it runs it reads `Verifying…`; it then shows `Signed in as {name}`, `{n} projects visible` (or `Project count unavailable`), a row per checked permission (Browse projects, Create issues, Edit issues, Transition issues, Assign issues, Add comments) with a tick or cross and the word `granted` or `missing`, and a summary: `Ready: can read and edit`, `Read-only: missing …`, `Can read and make some changes: missing …` or `Cannot browse projects — ask your Jira admin`. A note says permissions are checked across the user's projects and may differ for particular projects or issues. A rejected token, refused access, rate limit or network failure is shown as plain copy, never Jira's own message or the token. Editing any field clears the result. The `APPEARANCE & OFFLINE` chips (theme, follow system appearance, network) wrap onto a second line rather than run past the dialog's edge; below them, `Zebra stripes in long lists:` offers `Off`, `Subtle` and `Strong`.
+- **Settings connection form:** `Connect` and, beside it, `Verify`, which checks the site address, email and token without connecting or storing anything. While it runs it reads `Verifying…`; it then shows `Signed in as {name}`, `{n} projects visible` (or `Project count unavailable`), a row per checked permission (Browse projects, Create issues, Edit issues, Transition issues, Assign issues, Add comments) with a tick or cross and the word `granted` or `missing`, and a summary: `Ready: can read and edit`, `Read-only: missing …`, `Can read and make some changes: missing …` or `Cannot browse projects — ask your Jira admin`. A note says permissions are checked across the user's projects and may differ for particular projects or issues. A rejected token, refused access, rate limit or network failure is shown as plain copy, never Jira's own message or the token. Editing any field clears the result. The `APPEARANCE & OFFLINE` chips (theme, follow system appearance, network) wrap onto a second line rather than run past the dialog's edge; below them, `Zebra stripes in long lists:` offers `Off`, `Subtle` and `Strong`, then `Highlight issues new to a list:` is `On` or `Off`, `Show highlights with:` offers `Tint and marker`, `Marker only` and `Tint only`, and `Clear highlights:` offers `When opened`, `Also after 7 days` and `Also after 30 days`.
 - **Icon rail (activity bar):**
   - the button for the screen on show is lit, and Content search is lit as well while its overlay is open; opening Content search never lights another screen's button;
   - shown on every screen (project lists, presets, My work, saved searches, Releases and Hierarchy), with the same buttons in the same place: Issues, Hierarchy, Releases and Content search, then a chevron at the bottom;

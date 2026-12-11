@@ -1370,7 +1370,14 @@ fn render_release_detail<V: 'static>(
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(6.0))
-                            .bg(row_background(position, false, pal.bg_raised, stripes, pal))
+                            .bg(row_background(
+                                position,
+                                false,
+                                None,
+                                pal.bg_raised,
+                                stripes,
+                                pal,
+                            ))
                             .when(outlined, |row| row.border_1().border_color(pal.border_row))
                             .cursor_pointer()
                             .flex()
@@ -1448,7 +1455,14 @@ fn render_release_detail<V: 'static>(
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(row_background(position, false, pal.bg_raised, stripes, pal))
+                                .bg(row_background(
+                                    position,
+                                    false,
+                                    None,
+                                    pal.bg_raised,
+                                    stripes,
+                                    pal,
+                                ))
                                 .when(outlined, |row| row.border_1().border_color(pal.border_row))
                                 .cursor_pointer()
                                 .flex()
@@ -1827,7 +1841,14 @@ fn render_release_rows<V: 'static>(
                 .items_center()
                 .gap_3()
                 .cursor_pointer()
-                .bg(row_background(position, is_sel, pal.bg_list, stripes, pal))
+                .bg(row_background(
+                    position,
+                    is_sel,
+                    None,
+                    pal.bg_list,
+                    stripes,
+                    pal,
+                ))
                 .border_b_1()
                 .border_color(pal.border_row)
                 .when(is_sel, |el| el.border_l_2().border_color(pal.accent))

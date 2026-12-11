@@ -27,6 +27,7 @@ mod notification_checks;
 mod open_tabs;
 mod query_lists;
 mod relatives;
+mod seen_lists;
 pub use favourites::{FavouriteIssues, FavouriteUnavailable};
 pub use links::LinkResult;
 use notification_checks::NotificationMemory;
@@ -38,6 +39,7 @@ pub use relatives::{
     MAX_RELATIVE_SEARCHES, MissingParent, ProjectHierarchy, RELATIVE_FIELDS, RELATIVES_TIME_LIMIT,
     RelativesLookup,
 };
+use seen_lists::SeenMemory;
 
 #[derive(Debug, Clone)]
 pub struct IssueDetailBundle {
@@ -206,6 +208,8 @@ pub struct WorkspaceService {
     notification_check: Arc<tokio::sync::Mutex<()>>,
     /// Notifications kept in memory rather than stored (#32).
     notification_memory: Arc<std::sync::Mutex<NotificationMemory>>,
+    /// What has been seen of each list, where that is kept in memory rather than stored (#33).
+    seen_memory: Arc<std::sync::Mutex<SeenMemory>>,
 }
 
 impl WorkspaceService {
@@ -263,6 +267,7 @@ impl WorkspaceService {
             site_to_restore,
             notification_check: Arc::default(),
             notification_memory: Arc::default(),
+            seen_memory: Arc::default(),
         };
 
         // Seed demo projects, issues, comments, and default saved views into SQLite FTS5
@@ -2650,6 +2655,7 @@ mod tests {
     mod open_tabs_tests;
     mod query_list_tests;
     mod relatives_tests;
+    mod seen_list_tests;
 
     const LIVE_ACCOUNT: &str = "acc-live";
     const LIVE_KEY: &str = "ARCH-501";
@@ -10301,6 +10307,10 @@ mod tests {
         WorkspacePreferences {
             density: ListDensity::Comfortable,
             zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
+            highlights: rusty_jira_domain::HighlightSettings {
+                new_issues: false,
+                ..rusty_jira_domain::HighlightSettings::default()
+            },
             theme: ThemePreference::Light,
             sidebar_collapsed: true,
             open_tab_keys: vec![IssueKey::new("ARCH-124")],

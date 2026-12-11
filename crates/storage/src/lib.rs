@@ -20,9 +20,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
+mod seen_issues;
+
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_capabilities.sql");
 const MIGRATION_0003: &str = include_str!("../../../migrations/0003_search_index_per_tenant.sql");
+const MIGRATION_0004: &str = include_str!("../../../migrations/0004_seen_issues.sql");
 
 /// The file, beside the cache database, whose lock one running copy of Rusty Jira holds for as
 /// long as its storage lives (ADR-010). It is never deleted, and its contents are not used.
@@ -1646,12 +1649,14 @@ fn purge_tenant_tx(
     for table in [
         "search_documents",
         "comments",
+        "seen_issues",
         "issues",
         "projects",
         "sync_state",
         "drafts",
         "favourite_issues",
         "recent_issues",
+        "list_views",
         "notifications",
         "notification_checkpoints",
     ] {
@@ -3535,8 +3540,8 @@ fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
 }
 
 /// Brings the schema up to date in one transaction (ADR-011): migration 0001, run idempotently
-/// on every open, the columns added since, then migrations 0002 and 0003, each run once, with
-/// a record of each, and last the tenants' search indexes (see
+/// on every open, the columns added since, then migrations 0002 to 0004, each run once, with a
+/// record of each, and last the tenants' search indexes (see
 /// [`split_shared_search_index`]). If any step fails, none is kept.
 fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
     let tx = begin_write(conn).map_err(|e| JiraError::Storage(format!("begin migration: {e}")))?;
@@ -3560,7 +3565,11 @@ fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
         "ALTER TABLE projects ADD COLUMN starred_in_jira INTEGER NOT NULL DEFAULT 0",
     )?;
     record_migration(&tx, 1)?;
-    for (version, sql) in [(2, MIGRATION_0002), (3, MIGRATION_0003)] {
+    for (version, sql) in [
+        (2, MIGRATION_0002),
+        (3, MIGRATION_0003),
+        (4, MIGRATION_0004),
+    ] {
         let applied: bool = tx
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
