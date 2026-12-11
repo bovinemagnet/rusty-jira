@@ -163,6 +163,10 @@ Settings › Layout changes how the panes and columns behave:
 - **Remember pane and column widths between sessions:** on by default. When off, every start uses the default layout and resizing is not saved.
 - **Collapse panes and columns dragged past their minimum:** off by default. When on, a pane dragged past its minimum width, or narrowed from the keyboard when already at its minimum, collapses to its divider. Double-click the divider, drag it back out or use View › Reset layout to open it again; `Ctrl/Cmd+B` also reopens the sidebar. A column is hidden the same way, leaving its handle, and comes back the same ways. Turning the option off opens every collapsed pane and column.
 
+### Zebra stripes
+
+Long lists shade every other row, so that a row is easier to follow across: the issue list in every view, the releases and a release's issues, the Hierarchy tree, and content search results. Stripes go by a row's place in the list, so they still alternate after filtering, sorting or loading more, and a selected row keeps its own colour. Settings › Appearance › **Zebra stripes in long lists** turns them *Off*, or makes them *Subtle* (the default) or *Strong*. The choice is saved for each site and account.
+
 ### Filtering by assignee
 
 The **Assignee** chip beside Status and Type narrows a project's issue list, on All issues, In progress and Open bugs alike. Choosing it steps through `Assignee` (anyone), `Assignee: Me`, the issues assigned to you, and `Assignee: Unassigned`, those assigned to nobody. From the keyboard, View › Assigned to me and View › Unassigned issues turn each one on, or off again. Resolved issues are listed too. The filter works together with the view, the Status and Type chips and the sort, and the list is read again from its first page, keeping the selected issue if it is still listed. It stays on when you open another project, until you turn it off or close the app. Offline, the cached issues are filtered by the account you last signed in with. It applies to project lists only: My Work already lists your own issues, and saved views and typed JQL use their own query.

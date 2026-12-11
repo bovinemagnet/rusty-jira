@@ -10300,6 +10300,7 @@ mod tests {
     fn custom_preferences() -> WorkspacePreferences {
         WorkspacePreferences {
             density: ListDensity::Comfortable,
+            zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
             theme: ThemePreference::Light,
             sidebar_collapsed: true,
             open_tab_keys: vec![IssueKey::new("ARCH-124")],

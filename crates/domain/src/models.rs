@@ -1058,6 +1058,16 @@ pub enum ListDensity {
     Comfortable,
 }
 
+/// How strongly every other row of a long list is shaded: Settings › Appearance › Zebra
+/// stripes (#34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ZebraStripes {
+    Off,
+    #[default]
+    Subtle,
+    Strong,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemePreference {
     #[default]
@@ -1071,6 +1081,7 @@ pub enum ThemePreference {
 #[serde(default)]
 pub struct WorkspacePreferences {
     pub density: ListDensity,
+    pub zebra_stripes: ZebraStripes,
     pub theme: ThemePreference,
     pub sidebar_collapsed: bool,
     pub open_tab_keys: Vec<IssueKey>,
@@ -1460,6 +1471,7 @@ impl Default for WorkspacePreferences {
     fn default() -> Self {
         Self {
             density: ListDensity::Compact,
+            zebra_stripes: ZebraStripes::default(),
             theme: ThemePreference::Dark,
             sidebar_collapsed: false,
             open_tab_keys: Vec::new(),
@@ -2027,6 +2039,19 @@ mod tests {
         assert!(prefs.open_tab_keys.is_empty());
         assert!(prefs.active_tab_key.is_none());
         assert!(prefs.selected_project_key.is_none());
+    }
+
+    /// Lists are striped subtly unless the user chose otherwise, also after an update from a
+    /// version without the setting (#34).
+    #[test]
+    fn preferences_saved_without_zebra_stripes_load_as_subtle() {
+        let prefs: WorkspacePreferences =
+            serde_json::from_str(r#"{"density":"Comfortable"}"#).expect("old preferences");
+        assert_eq!(prefs.zebra_stripes, ZebraStripes::Subtle);
+        assert_eq!(
+            WorkspacePreferences::default().zebra_stripes,
+            ZebraStripes::Subtle
+        );
     }
 
     /// Pane widths start at the layout's long-standing defaults (#21).

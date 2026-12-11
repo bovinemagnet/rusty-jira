@@ -13,6 +13,9 @@ pub struct Palette {
     pub bg_window: Rgba,
     pub bg_chrome: Rgba,
     pub bg_list: Rgba,
+    /// Every other row of a long list, by how strongly Settings › Appearance stripes them.
+    pub bg_list_alt_subtle: Rgba,
+    pub bg_list_alt_strong: Rgba,
     pub bg_inspector: Rgba,
     pub bg_graph: Rgba,
     pub bg_graph_dot: Rgba,
@@ -61,6 +64,8 @@ impl Palette {
             bg_window: rgb(0x0F1012),
             bg_chrome: rgb(0x121316),
             bg_list: rgb(0x15171A),
+            bg_list_alt_subtle: rgb(0x111316),
+            bg_list_alt_strong: rgb(0x0C0D10),
             bg_inspector: rgb(0x131417),
             bg_graph: rgb(0x111214),
             bg_graph_dot: rgb(0x23262B),
@@ -111,6 +116,8 @@ impl Palette {
             bg_window: rgb(0xF6F7F9),
             bg_chrome: rgb(0xEFF1F4),
             bg_list: rgb(0xFFFFFF),
+            bg_list_alt_subtle: rgb(0xFAFBFC),
+            bg_list_alt_strong: rgb(0xF5F7F9),
             bg_inspector: rgb(0xFAFAFB),
             bg_graph: rgb(0xF4F5F7),
             bg_graph_dot: rgb(0xD4D8DF),
@@ -154,6 +161,30 @@ impl Palette {
 
     pub fn for_mode(dark: bool) -> Self {
         if dark { Self::dark() } else { Self::light() }
+    }
+}
+
+/// The background of the row at `position`, from the top of its list. A selected row always
+/// looks selected. With stripes on, rows alternate between `bg.list` and the stripe in every
+/// list, so stripes look the same whatever the list sits on; with them off, a row keeps
+/// `plain`, its list's own background.
+pub fn row_background(
+    position: usize,
+    selected: bool,
+    plain: Rgba,
+    stripes: ZebraStripes,
+    pal: &Palette,
+) -> Rgba {
+    let stripe = match stripes {
+        _ if selected => return pal.bg_selected,
+        ZebraStripes::Off => return plain,
+        ZebraStripes::Subtle => pal.bg_list_alt_subtle,
+        ZebraStripes::Strong => pal.bg_list_alt_strong,
+    };
+    if position % 2 == 1 {
+        stripe
+    } else {
+        pal.bg_list
     }
 }
 
@@ -645,10 +676,12 @@ pub(crate) mod tests {
     }
 
     /// Surfaces that carry body text: panes, chrome, raised cards, inputs and row states.
-    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 9] {
+    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 11] {
         [
             ("bg.chrome", p.bg_chrome),
             ("bg.list", p.bg_list),
+            ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+            ("bg.list.alt.strong", p.bg_list_alt_strong),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
             ("bg.input", p.bg_input),
@@ -660,9 +693,11 @@ pub(crate) mod tests {
     }
 
     /// Surfaces an issue-type or priority icon is drawn on (list rows, inspector, cards).
-    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 5] {
+    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 7] {
         [
             ("bg.list", p.bg_list),
+            ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+            ("bg.list.alt.strong", p.bg_list_alt_strong),
             ("bg.selected", p.bg_selected),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
@@ -687,6 +722,8 @@ pub(crate) mod tests {
         // Issue keys, links and the active pane title are drawn in the accent at 12–13 px.
         for (surface, bg) in [
             ("bg.list", p.bg_list),
+            ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+            ("bg.list.alt.strong", p.bg_list_alt_strong),
             ("bg.selected", p.bg_selected),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
@@ -717,6 +754,8 @@ pub(crate) mod tests {
         for (surface, bg) in [
             ("bg.status_bar", p.bg_status_bar),
             ("bg.list", p.bg_list),
+            ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+            ("bg.list.alt.strong", p.bg_list_alt_strong),
             ("bg.selected", p.bg_selected),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
@@ -825,6 +864,8 @@ pub(crate) mod tests {
             // label and dot straight on the row, without the pill background.
             for (surface, bg) in [
                 ("bg.list", p.bg_list),
+                ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+                ("bg.list.alt.strong", p.bg_list_alt_strong),
                 ("bg.selected", p.bg_selected),
                 ("bg.inspector", p.bg_inspector),
                 ("bg.raised", p.bg_raised),
@@ -968,6 +1009,68 @@ pub(crate) mod tests {
             "dark semantic map failures:\n{}",
             failed.join("\n")
         );
+    }
+
+    /// CIE L*, from 0 (black) to 100 (white): equal steps look about equally large, which a
+    /// contrast ratio between two near-black or near-white colours does not show.
+    fn lightness(colour: Rgba) -> f32 {
+        let y = relative_luminance(colour);
+        if y > 0.008856 {
+            116.0 * y.cbrt() - 16.0
+        } else {
+            903.3 * y
+        }
+    }
+
+    /// Stripes can be told from plain rows, and strong ones from subtle ones, without being
+    /// taken for a selected or hovered row (#34).
+    #[test]
+    fn stripes_show_on_the_list_but_do_not_look_selected() {
+        // About the smallest step seen between two large areas side by side.
+        const VISIBLE: f32 = 1.2;
+        for p in [Palette::dark(), Palette::light()] {
+            let apart = |a: Rgba, b: Rgba| (lightness(a) - lightness(b)).abs();
+            let subtle = apart(p.bg_list, p.bg_list_alt_subtle);
+            let strong = apart(p.bg_list, p.bg_list_alt_strong);
+            let theme = if p.dark { "dark" } else { "light" };
+            assert!(subtle >= VISIBLE, "{theme} subtle: {subtle}");
+            assert!(strong >= subtle + VISIBLE, "{theme} strong: {strong}");
+            for stripe in [p.bg_list_alt_subtle, p.bg_list_alt_strong] {
+                let hover = apart(stripe, p.bg_hover);
+                let selected = apart(stripe, p.bg_selected);
+                assert!(hover >= VISIBLE, "{theme} hover: {hover}");
+                assert!(selected >= 2.0 * VISIBLE, "{theme} selected: {selected}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_row_is_striped_unless_it_is_selected() {
+        for p in [Palette::dark(), Palette::light()] {
+            let plain = p.bg_raised;
+            let row = |position, selected, stripes| {
+                row_background(position, selected, plain, stripes, &p)
+            };
+            for (stripes, alternate) in [
+                (ZebraStripes::Subtle, p.bg_list_alt_subtle),
+                (ZebraStripes::Strong, p.bg_list_alt_strong),
+            ] {
+                assert_eq!(row(0, false, stripes), p.bg_list, "{stripes:?}");
+                assert_eq!(row(1, false, stripes), alternate, "{stripes:?}");
+                assert_eq!(row(2, false, stripes), p.bg_list, "{stripes:?}");
+                assert_eq!(row(3, false, stripes), alternate, "{stripes:?}");
+            }
+            for position in [0, 1] {
+                assert_eq!(row(position, false, ZebraStripes::Off), plain);
+                for stripes in [
+                    ZebraStripes::Off,
+                    ZebraStripes::Subtle,
+                    ZebraStripes::Strong,
+                ] {
+                    assert_eq!(row(position, true, stripes), p.bg_selected, "{stripes:?}");
+                }
+            }
+        }
     }
 
     /// A tinted chip follows its theme's polarity: dark text on a pale chip in the light theme,

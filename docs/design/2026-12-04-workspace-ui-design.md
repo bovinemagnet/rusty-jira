@@ -27,6 +27,7 @@ The design is dark first, with a dense native layout like an editor. One rust ac
 | `bg.window` | `#0F1012` | window background |
 | `bg.chrome` | `#121316` | title bar, sidebar |
 | `bg.list` | `#15171A` | centre pane |
+| `bg.list.alt` | subtle `#111316` / strong `#0C0D10` | every other row of a long list (zebra stripes) |
 | `bg.inspector` | `#131417` | right pane |
 | `bg.graph` | `#111214` | graph canvas (20 px dot grid in `#23262B`) |
 | `bg.raised` | `#16181B` | field cards, linked-issue rows |
@@ -47,6 +48,8 @@ The design is dark first, with a dense native layout like an editor. One rust ac
 
 The selection treatment is `bg.selected` plus an inset 2 px left bar in `accent`, and an issue key drawn in `accent`. Focus is shown by a 2 px `accent` outline.
 
+Zebra stripes alternate `bg.list` and `bg.list.alt` by a row's position, in the issue list, the releases and a release's issues, the Hierarchy tree and content search results. Settings › Appearance offers *Off*, *Subtle* (default) and *Strong*; with stripes off, each list keeps its own background. `bg.selected` always wins over a stripe. The dark stripes are darker than `bg.list`, because `bg.hover` and `bg.selected` are lighter and leave little room between.
+
 ### 1.2 Colour tokens (light theme)
 
 The light theme has the same tokens and roles as §1.1. The surfaces are cool greys around a white list pane, and text is near-black. The rust accent keeps its hue but is deeper (`#AD4E1A`), because it must work both as issue-key text on `bg.selected` and behind white button labels.
@@ -56,6 +59,7 @@ The light theme has the same tokens and roles as §1.1. The surfaces are cool gr
 | `bg.window` | `#F6F7F9` | window background |
 | `bg.chrome` | `#EFF1F4` | title bar, sidebar |
 | `bg.list` | `#FFFFFF` | centre pane |
+| `bg.list.alt` | subtle `#FAFBFC` / strong `#F5F7F9` | every other row of a long list (zebra stripes) |
 | `bg.inspector` | `#FAFAFB` | right pane |
 | `bg.graph` | `#F4F5F7` | graph canvas (20 px dot grid in `#D4D8DF`) |
 | `bg.raised` | `#F2F4F7` | field cards, linked-issue rows |

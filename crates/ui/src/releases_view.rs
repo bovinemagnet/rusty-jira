@@ -9,7 +9,7 @@ use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, stroke_icon};
 use crate::timeline_zoom::{DateRange, TimelineZoom, version_range};
 use crate::tokens::{
-    Palette, format_clock_time, incomplete_snapshot_note, local_date, local_offset,
+    Palette, format_clock_time, incomplete_snapshot_note, local_date, local_offset, row_background,
     status_pill_colors, version_state_colors,
 };
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, Utc};
@@ -685,6 +685,7 @@ pub fn render_releases_panes<V: 'static>(
     jira_closed: Option<&'static str>,
     pal: &Palette,
     dark: bool,
+    stripes: ZebraStripes,
     cx: &mut Context<V>,
     on_toggle_archived: impl Fn(bool, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_select_version: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -1020,6 +1021,7 @@ pub fn render_releases_panes<V: 'static>(
         today,
         pal,
         dark,
+        stripes,
         cx,
         on_select_version.clone(),
         on_timeline.clone(),
@@ -1236,6 +1238,7 @@ pub fn render_releases_panes<V: 'static>(
         now_offset,
         pal,
         dark,
+        stripes,
         cx,
         on_toggle_done,
         on_open_issue,
@@ -1271,6 +1274,7 @@ fn render_release_detail<V: 'static>(
     now_offset: FixedOffset,
     pal: &Palette,
     dark: bool,
+    stripes: ZebraStripes,
     cx: &mut Context<V>,
     on_toggle_done: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_open_issue: impl Fn(IssueKey, String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -1352,7 +1356,7 @@ fn render_release_detail<V: 'static>(
                         .child("Every issue in this version is done."),
                 );
             } else {
-                for issue in &open_issues {
+                for (position, issue) in open_issues.iter().enumerate() {
                     let isc = status_pill_colors(issue.status.category, dark);
                     let k = issue.key.clone();
                     let s = issue.summary.clone();
@@ -1360,10 +1364,11 @@ fn render_release_detail<V: 'static>(
                     open_col = open_col.child(
                         div()
                             .id(SharedString::from(format!("rel-open-{}", issue.key)))
+                            .debug_selector(|| format!("rel-open-{}", issue.key))
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(6.0))
-                            .bg(pal.bg_raised)
+                            .bg(row_background(position, false, pal.bg_raised, stripes, pal))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -1428,17 +1433,19 @@ fn render_release_detail<V: 'static>(
                         })),
                 );
                 if state.show_done_issues {
-                    for issue in &stats.done {
+                    // The stripes carry on from the issues not done, listed above.
+                    for (position, issue) in (open_issues.len()..).zip(&stats.done) {
                         let k = issue.key.clone();
                         let s = issue.summary.clone();
                         let open_cb = on_open_issue.clone();
                         open_col = open_col.child(
                             div()
                                 .id(SharedString::from(format!("rel-done-{}", issue.key)))
+                                .debug_selector(|| format!("rel-done-{}", issue.key))
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(pal.bg_raised)
+                                .bg(row_background(position, false, pal.bg_raised, stripes, pal))
                                 .cursor_pointer()
                                 .flex()
                                 .flex_row()
@@ -1755,6 +1762,7 @@ fn render_release_rows<V: 'static>(
     today: NaiveDate,
     pal: &Palette,
     dark: bool,
+    stripes: ZebraStripes,
     cx: &mut Context<V>,
     on_select_version: impl Fn(String, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_timeline: impl Fn(TimelineCommand, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -1768,7 +1776,7 @@ fn render_release_rows<V: 'static>(
         .flex()
         .flex_col();
 
-    for ver in listed_versions {
+    for (position, ver) in listed_versions.iter().enumerate() {
         let stats = compute_version_stats(ver, &state.project_issues, today);
         let total = stats.total();
         let is_sel = selected.is_some_and(|s| s.id == ver.id);
@@ -1815,7 +1823,7 @@ fn render_release_rows<V: 'static>(
                 .items_center()
                 .gap_3()
                 .cursor_pointer()
-                .bg(if is_sel { pal.bg_selected } else { pal.bg_list })
+                .bg(row_background(position, is_sel, pal.bg_list, stripes, pal))
                 .border_b_1()
                 .border_color(pal.border_row)
                 .when(is_sel, |el| el.border_l_2().border_color(pal.accent))
