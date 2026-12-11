@@ -237,6 +237,16 @@ New activity can also raise a **desktop notification**, which opens the issue wh
 
 On macOS, desktop notifications only work when Rusty Jira runs from an app bundle (`Rusty Jira.app`); the release's bare binary cannot show them, and Settings says so.
 
+### Activity and connection lights
+
+Two lights at the left of the status bar, each with its state beside it, show how Rusty Jira is getting on with Jira.
+
+The **activity light** blinks green (*Fetching*) while any request is under way, background checks and syncs included. Amber (*Near limit*) means that Jira said a rate limit is near, or that one was reached in the last five minutes. Red (*Rate limited*) means that Jira refused a request because of a limit, and no request sent since has succeeded. Hover over it for the requests under way, the last one's outcome, which limit was reached and how long Jira said to wait, the limits Jira has reported, and what the app has counted this hour. Settings › Appearance › **Animate activity light** keeps it lit instead of blinking.
+
+Jira does not report everything. It says how much of an hourly quota is left only when little is, and never what a request cost, so Rusty Jira shows only what Jira reported and calls its own counts that. Atlassian says the hourly quotas do not apply to personal API tokens, which stay under the limits per second. With a token, then, amber usually means that a limit was reached a short while ago.
+
+The **connection light** is green when connected and in the demo workspace, amber when you have gone offline, and red with the reason when Jira rejects the sign-in (*Sign in again*), cannot be reached, or is unavailable after retrying, or when something else answers in its place, such as a network's sign-in page. It is green again once a request succeeds. While connecting it is off, and the requests that make the connection do not show in the activity light. The demo sends no requests to Jira, so its activity light stays off.
+
 ### Releases
 
 The Releases screen lists a project's versions beside a timeline that fills its pane, with the selected release's issues in the Release Detail pane. The timeline opens fitted to every release. Its header names the zoom level and the dates shown, and has Zoom out, Zoom in, Fit all, Today and Focus timeline buttons; the same commands are in the View menu. With the mouse, `Ctrl/Cmd` and the scroll wheel zoom around the pointer, scrolling or dragging a zoomed timeline pans it, double-clicking a bar zooms to its release, and right-clicking a bar or row offers Zoom to release. While zoomed, the list shows only the releases with dates in view and says how many are hidden. Each project keeps its zoom until the app quits.

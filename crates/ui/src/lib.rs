@@ -19,6 +19,7 @@ pub mod pane_layout;
 pub mod releases_view;
 #[cfg(test)]
 mod stack_headroom_tests;
+pub mod status_lights;
 pub mod timeline_zoom;
 pub mod tokens;
 mod transition_prompt;

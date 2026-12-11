@@ -210,6 +210,16 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                  retries reads by itself; wait a moment before trying again.",
             ),
             HelpLine::Text(
+                "The status bar's first light blinks green while Rusty Jira sends requests to \
+                 Jira, and turns amber near a rate limit and red while one is in force. Hover \
+                 over it for which limit, and how long Jira said to wait. Jira says how much of \
+                 a limit is left only when little is.",
+            ),
+            HelpLine::Text(
+                "The second light is green when connected, amber offline, and red with the \
+                 reason when Jira rejects the sign-in or cannot be reached.",
+            ),
+            HelpLine::Text(
                 "\"OS credential store unavailable\": unlock your keychain or keyring (on \
                  Linux, make sure a Secret Service provider is running), then connect again.",
             ),

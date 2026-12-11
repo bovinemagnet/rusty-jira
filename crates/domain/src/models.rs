@@ -1103,6 +1103,9 @@ pub struct WorkspacePreferences {
     pub zebra_stripes: ZebraStripes,
     /// How new issues stand out in the issue lists (#33).
     pub highlights: HighlightSettings,
+    /// Whether the status bar's activity light blinks while requests are sent, rather than
+    /// staying lit (#46).
+    pub animate_activity_light: bool,
     pub theme: ThemePreference,
     pub sidebar_collapsed: bool,
     pub open_tab_keys: Vec<IssueKey>,
@@ -1494,6 +1497,7 @@ impl Default for WorkspacePreferences {
             density: ListDensity::Compact,
             zebra_stripes: ZebraStripes::default(),
             highlights: HighlightSettings::default(),
+            animate_activity_light: true,
             theme: ThemePreference::Dark,
             sidebar_collapsed: false,
             open_tab_keys: Vec::new(),

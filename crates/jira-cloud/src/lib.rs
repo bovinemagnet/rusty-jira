@@ -13,6 +13,8 @@
 //!   NEVER blindly retries ambiguous mutations (PUT/POST edits, transitions, comments).
 
 pub mod dto;
+mod rate_limits;
+mod status;
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -25,9 +27,10 @@ use rusty_jira_domain::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use status::StatusTracker;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tracing::{debug, warn};
 use url::Url;
 use zeroize::Zeroizing;
@@ -261,6 +264,7 @@ pub struct JiraCloudClient {
     auth: JiraAuth,
     http: Client,
     semaphore: Arc<Semaphore>,
+    status: StatusTracker,
 }
 
 impl JiraCloudClient {
@@ -282,6 +286,7 @@ impl JiraCloudClient {
             auth,
             http,
             semaphore: Arc::new(Semaphore::new(concurrency)),
+            status: StatusTracker::new(concurrency),
         })
     }
 
@@ -322,16 +327,22 @@ impl JiraCloudClient {
     {
         let mut attempt = 0u32;
         loop {
+            let last = attempt >= self.config.max_read_retries;
             let result = self
-                .send_once(method.clone(), relative_path, query, body, false)
+                .send_once(method.clone(), relative_path, query, body, false, last)
                 .await;
             match result {
                 // Neither a body cut short nor one that will not decode is retried: the same
                 // request is likely to get the same answer. A body that will not decode is not
                 // a network failure either: something answered, if not as Jira does (#145).
                 Ok(Ok(bytes)) => {
-                    return serde_json::from_slice::<R>(&bytes)
-                        .map_err(|e| JiraError::UnreadableResponse(decode_failure(&e)));
+                    return serde_json::from_slice::<R>(&bytes).map_err(|e| {
+                        // JSON of an unexpected shape is a fault in this one answer.
+                        if !e.is_data() {
+                            self.status.not_jira();
+                        }
+                        JiraError::UnreadableResponse(decode_failure(&e))
+                    });
                 }
                 Ok(Err(BodyError::TooLarge)) => return Err(response_too_large()),
                 Ok(Err(BodyError::Transport(message))) => {
@@ -351,6 +362,7 @@ impl JiraCloudClient {
                         path = relative_path,
                         "retrying safe Jira read"
                     );
+                    self.status.retrying();
                     tokio::time::sleep(delay).await;
                 }
                 Err(err) => return Err(err),
@@ -372,10 +384,12 @@ impl JiraCloudClient {
     where
         B: Serialize + ?Sized,
     {
-        self.send_once(method, relative_path, &[], Some(body), true)
+        self.send_once(method, relative_path, &[], Some(body), true, true)
             .await
     }
 
+    /// Sends one request. `last` says that it will not be sent again if no answer arrives, or
+    /// one that says to try later.
     async fn send_once<B>(
         &self,
         method: Method,
@@ -383,10 +397,12 @@ impl JiraCloudClient {
         query: &[(&str, String)],
         body: Option<&B>,
         is_mutation: bool,
+        last: bool,
     ) -> Result<Result<Vec<u8>, BodyError>, JiraError>
     where
         B: Serialize + ?Sized,
     {
+        let mut tracked = self.status.queue();
         // Held until the body has been read, so no more than `max_concurrency` responses are
         // ever downloading at once.
         let _permit = self
@@ -411,7 +427,9 @@ impl JiraCloudClient {
             req = req.json(b);
         }
 
+        tracked.sent();
         let resp = req.send().await.map_err(|e| {
+            tracked.unanswered(last.then_some(ConnectionProblem::Unreachable));
             // A failure to build the request or to connect means nothing reached Jira.
             // Any later failure (timeout, reset, closed connection) may follow delivery.
             let never_sent = e.is_builder() || e.is_connect();
@@ -421,6 +439,7 @@ impl JiraCloudClient {
             if e.is_connect()
                 && let Some(reason) = tls_failure(&e)
             {
+                tracked.unanswered(Some(ConnectionProblem::NotSecure));
                 return JiraError::Tls(reason);
             }
             if is_mutation && !never_sent {
@@ -441,8 +460,14 @@ impl JiraCloudClient {
         })?;
 
         let status = resp.status();
+        tracked.answered(status, resp.headers(), retry_after(resp.headers()), last);
         if status.is_success() {
-            return Ok(read_capped(resp).await);
+            let body = read_capped(resp).await;
+            if let Err(BodyError::Transport(_)) = body {
+                // It is not asked for again, whichever attempt this was.
+                tracked.unanswered(Some(ConnectionProblem::Unreachable));
+            }
+            return Ok(body);
         }
 
         if status.is_redirection() {
@@ -515,6 +540,10 @@ impl JiraCloudClient {
 
 #[async_trait]
 impl JiraGateway for JiraCloudClient {
+    fn status(&self) -> Option<watch::Receiver<JiraStatus>> {
+        Some(self.status.subscribe())
+    }
+
     async fn myself(&self) -> Result<UserIdentity, JiraError> {
         let dto: MyselfDto = self
             .send_read::<(), _>(Method::GET, "myself", &[], None)
@@ -1421,13 +1450,9 @@ fn map_http_error(
         StatusCode::UNAUTHORIZED => JiraError::Unauthorized(msg),
         StatusCode::FORBIDDEN => JiraError::Forbidden(msg),
         StatusCode::NOT_FOUND => JiraError::NotFound(format!("{path} ({msg})")),
-        StatusCode::TOO_MANY_REQUESTS => {
-            let retry_after_secs = headers
-                .get(RETRY_AFTER)
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| parse_retry_after(s, chrono::Utc::now()));
-            JiraError::RateLimited { retry_after_secs }
-        }
+        StatusCode::TOO_MANY_REQUESTS => JiraError::RateLimited {
+            retry_after_secs: retry_after(headers),
+        },
         // 408 (the server gave up waiting for the request) and 425 (it declined to process a
         // possibly replayed request) both say the request was not acted on, so a read may be
         // repeated. Every other 4xx is a refusal that repeating will not change.
@@ -1444,6 +1469,12 @@ fn map_http_error(
             message: msg,
         },
     }
+}
+
+/// How many seconds Jira said to wait, if it said.
+fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    let said = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(said, chrono::Utc::now())
 }
 
 /// Parses `Retry-After` as delay-seconds or as an HTTP-date (RFC 7231 IMF-fixdate,
@@ -1850,7 +1881,10 @@ mod tests {
     use std::time::Instant;
     use wiremock::matchers::{body_json, header, query_param_is_missing};
 
-    fn client_with(uri: &str, tweak: impl FnOnce(&mut JiraCloudConfig)) -> JiraCloudClient {
+    pub(crate) fn client_with(
+        uri: &str,
+        tweak: impl FnOnce(&mut JiraCloudConfig),
+    ) -> JiraCloudClient {
         let mut cfg = JiraCloudConfig::for_site(SiteId::new("test-site"), uri).expect("valid cfg");
         tweak(&mut cfg);
         JiraCloudClient::new(
@@ -3177,7 +3211,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     /// Starts a plain TCP listener that answers every connection at once with a plaintext
     /// HTTP response, so a TLS client fails its handshake. Returns an `https://` origin for it
     /// and a count of the connections it accepted.
-    fn start_plaintext_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) fn start_plaintext_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::Write;
         use std::sync::atomic::{AtomicUsize, Ordering};
 

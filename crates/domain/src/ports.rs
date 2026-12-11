@@ -1,8 +1,10 @@
 use crate::error::JiraError;
 use crate::ids::*;
 use crate::jira_pages::Board;
+use crate::jira_status::JiraStatus;
 use crate::models::*;
 use async_trait::async_trait;
+use tokio::sync::watch;
 
 /// The most issues one [`JiraGateway::recent_activity`] asks about: Jira's limit for a bulk
 /// fetch with changelogs or comments is 100, and a page of an issue list holds 50.
@@ -11,6 +13,11 @@ pub const MAX_ACTIVITY_ISSUES: usize = 50;
 /// Authoritative remote Jira REST v3 gateway port (PRD Section 10).
 #[async_trait]
 pub trait JiraGateway: Send + Sync {
+    /// What this gateway's requests are doing, as it changes (#46). By default `None`, for a
+    /// gateway that sends none.
+    fn status(&self) -> Option<watch::Receiver<JiraStatus>> {
+        None
+    }
     async fn myself(&self) -> Result<UserIdentity, JiraError>;
     async fn projects(&self, page: PageRequest) -> Result<ProjectPage, JiraError>;
     async fn versions(&self, project_key: &ProjectKey) -> Result<Vec<ProjectVersion>, JiraError>;

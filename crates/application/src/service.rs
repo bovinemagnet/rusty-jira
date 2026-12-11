@@ -15,7 +15,7 @@ use rusty_jira_sync::{SyncCoordinator, SyncOptions, SyncReport};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -732,6 +732,13 @@ impl WorkspaceService {
             is_demo: s.is_demo,
             session: Generation(s.site_changes),
         }
+    }
+
+    /// What the active site's requests are doing, as it changes (#46), or `None` for the demo,
+    /// which sends none. It follows the session it was asked for in, so it is asked for again
+    /// after a change of site.
+    pub async fn jira_status(&self) -> Option<watch::Receiver<JiraStatus>> {
+        self.session.read().await.gateway.status()
     }
 
     pub async fn set_offline(&self, offline: bool) {
@@ -2658,6 +2665,7 @@ mod tests {
     mod query_list_tests;
     mod relatives_tests;
     mod seen_list_tests;
+    mod status_tests;
 
     const LIVE_ACCOUNT: &str = "acc-live";
     const LIVE_KEY: &str = "ARCH-501";
@@ -10307,6 +10315,7 @@ mod tests {
 
     fn custom_preferences() -> WorkspacePreferences {
         WorkspacePreferences {
+            animate_activity_light: false,
             density: ListDensity::Comfortable,
             zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
             highlights: rusty_jira_domain::HighlightSettings {
