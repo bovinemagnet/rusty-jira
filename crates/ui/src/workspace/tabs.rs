@@ -201,13 +201,19 @@ impl WorkspaceView {
         if std::mem::take(&mut self.awaiting_saved_tabs) {
             let remaining = self.tabs_left();
             match next_active(&remaining, saved_active.as_ref(), None) {
-                Some(key) => self.show_issue_tab(key, None, window, cx),
+                Some(key) => self.show_issue_tab(key, None, OpenedBy::App, window, cx),
                 None => {
                     self.active_tab_key = None;
                     // The list may have loaded meanwhile without opening its first issue.
                     if let Some(first) = self.filtered_issue(0).cloned() {
                         self.selected_index = Some(0);
-                        self.show_issue_tab(first.key, Some(first.summary), window, cx);
+                        self.show_issue_tab(
+                            first.key,
+                            Some(first.summary),
+                            OpenedBy::App,
+                            window,
+                            cx,
+                        );
                     }
                 }
             }
@@ -253,7 +259,7 @@ impl WorkspaceView {
              longer shown to you."
         ));
         match next_active(&self.tabs_left(), Some(&key), None) {
-            Some(next) => self.show_issue_tab(next, None, window, cx),
+            Some(next) => self.show_issue_tab(next, None, OpenedBy::App, window, cx),
             None => self.clear_active_tab(),
         }
         self.store_open_tabs();
@@ -353,7 +359,7 @@ impl WorkspaceView {
         let next = next_active(&self.tabs_left(), self.active_tab_key.as_ref(), target);
         if next != self.active_tab_key {
             match next {
-                Some(key) => self.show_issue_tab(key, None, window, cx),
+                Some(key) => self.show_issue_tab(key, None, OpenedBy::App, window, cx),
                 None => self.clear_active_tab(),
             }
         }

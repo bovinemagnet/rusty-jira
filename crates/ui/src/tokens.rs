@@ -16,6 +16,9 @@ pub struct Palette {
     /// Every other row of a long list, by how strongly Settings › Appearance stripes them.
     pub bg_list_alt_subtle: Rgba,
     pub bg_list_alt_strong: Rgba,
+    /// A row new to its list, and the marker on it.
+    pub bg_new: Rgba,
+    pub new_text: Rgba,
     pub bg_inspector: Rgba,
     pub bg_graph: Rgba,
     pub bg_graph_dot: Rgba,
@@ -66,6 +69,8 @@ impl Palette {
             bg_list: rgb(0x15171A),
             bg_list_alt_subtle: rgb(0x111316),
             bg_list_alt_strong: rgb(0x0C0D10),
+            bg_new: rgb(0x0A1E20),
+            new_text: rgb(0x5CC8D0),
             bg_inspector: rgb(0x131417),
             bg_graph: rgb(0x111214),
             bg_graph_dot: rgb(0x23262B),
@@ -118,6 +123,8 @@ impl Palette {
             bg_list: rgb(0xFFFFFF),
             bg_list_alt_subtle: rgb(0xFAFBFC),
             bg_list_alt_strong: rgb(0xF5F7F9),
+            bg_new: rgb(0xE2F8FC),
+            new_text: rgb(0x0B6670),
             bg_inspector: rgb(0xFAFAFB),
             bg_graph: rgb(0xF4F5F7),
             bg_graph_dot: rgb(0xD4D8DF),
@@ -165,16 +172,20 @@ impl Palette {
 }
 
 /// The background of the row at `position`, from the top of its list. A selected row always
-/// looks selected. With stripes on, rows alternate between `bg.list` and the stripe in every
+/// looks selected, and any other row with a `tint` is drawn in it. With stripes on, other rows alternate between `bg.list` and the stripe in every
 /// list, so stripes look the same whatever the list sits on; with them off, a row keeps
 /// `plain`, its list's own background.
 pub fn row_background(
     position: usize,
     selected: bool,
+    tint: Option<Rgba>,
     plain: Rgba,
     stripes: ZebraStripes,
     pal: &Palette,
 ) -> Rgba {
+    if let (false, Some(tint)) = (selected, tint) {
+        return tint;
+    }
     let stripe = match stripes {
         _ if selected => return pal.bg_selected,
         ZebraStripes::Off => return plain,
@@ -676,12 +687,13 @@ pub(crate) mod tests {
     }
 
     /// Surfaces that carry body text: panes, chrome, raised cards, inputs and row states.
-    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 11] {
+    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 12] {
         [
             ("bg.chrome", p.bg_chrome),
             ("bg.list", p.bg_list),
             ("bg.list.alt.subtle", p.bg_list_alt_subtle),
             ("bg.list.alt.strong", p.bg_list_alt_strong),
+            ("bg.new", p.bg_new),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
             ("bg.input", p.bg_input),
@@ -693,11 +705,12 @@ pub(crate) mod tests {
     }
 
     /// Surfaces an issue-type or priority icon is drawn on (list rows, inspector, cards).
-    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 7] {
+    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 8] {
         [
             ("bg.list", p.bg_list),
             ("bg.list.alt.subtle", p.bg_list_alt_subtle),
             ("bg.list.alt.strong", p.bg_list_alt_strong),
+            ("bg.new", p.bg_new),
             ("bg.selected", p.bg_selected),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
@@ -742,6 +755,16 @@ pub(crate) mod tests {
                 bg,
                 GRAPHIC,
             ));
+        }
+        // The NEW marker, also on rows that are selected or not tinted.
+        for (surface, bg) in [
+            ("bg.new", p.bg_new),
+            ("bg.list", p.bg_list),
+            ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+            ("bg.list.alt.strong", p.bg_list_alt_strong),
+            ("bg.selected", p.bg_selected),
+        ] {
+            pairs.push(pair(format!("new.text on {surface}"), p.new_text, bg, TEXT));
         }
         pairs.push(pair("accent.on on accent", p.accent_on, p.accent, TEXT));
         pairs.push(pair(
@@ -1053,12 +1076,88 @@ pub(crate) mod tests {
         }
     }
 
+    /// How far apart two colours look, in hue and strength as well as lightness: the distance
+    /// between them in CIELAB.
+    fn colour_distance(a: Rgba, b: Rgba) -> f32 {
+        let lab = |colour: Rgba| {
+            let linear = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let (r, g, b) = (linear(colour.r), linear(colour.g), linear(colour.b));
+            let f = |t: f32| {
+                if t > 0.008856 {
+                    t.cbrt()
+                } else {
+                    7.787 * t + 16.0 / 116.0
+                }
+            };
+            let x = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047);
+            let y = f(0.2126 * r + 0.7152 * g + 0.0722 * b);
+            let z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883);
+            [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+        };
+        let (a, b) = (lab(a), lab(b));
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+    }
+
+    /// A row new to its list stands out from plain, striped, hovered and selected rows, and
+    /// hides none of the pills drawn on it (#33).
+    #[test]
+    fn the_new_tint_is_told_from_every_other_row_and_the_pills_on_it() {
+        // Well over the 2.3 or so that is just noticeable side by side.
+        const DISTINCT: f32 = 6.0;
+        for p in [Palette::dark(), Palette::light()] {
+            let theme = if p.dark { "dark" } else { "light" };
+            let mut others = vec![
+                ("bg.list", p.bg_list),
+                ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+                ("bg.list.alt.strong", p.bg_list_alt_strong),
+                ("bg.hover", p.bg_hover),
+                ("bg.selected", p.bg_selected),
+                ("accent", p.accent),
+            ];
+            for (name, category) in [
+                ("to do pill", StatusCategory::ToDo),
+                ("in progress pill", StatusCategory::InProgress),
+                ("done pill", StatusCategory::Done),
+            ] {
+                others.push((name, status_pill_colors(category, p.dark).bg));
+            }
+            for (name, other) in others {
+                let apart = colour_distance(p.bg_new, other);
+                assert!(apart >= DISTINCT, "{theme} {name}: {apart}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tinted_row_keeps_its_tint_unless_it_is_selected() {
+        let p = Palette::dark();
+        for stripes in [
+            ZebraStripes::Off,
+            ZebraStripes::Subtle,
+            ZebraStripes::Strong,
+        ] {
+            for position in [0, 1] {
+                let row = |selected| {
+                    row_background(position, selected, Some(p.bg_new), p.bg_list, stripes, &p)
+                };
+                assert_eq!(row(false), p.bg_new, "{stripes:?}, row {position}");
+                assert_eq!(row(true), p.bg_selected, "{stripes:?}, row {position}");
+            }
+        }
+    }
+
     #[test]
     fn every_other_row_is_striped_unless_it_is_selected() {
         for p in [Palette::dark(), Palette::light()] {
             let plain = p.bg_raised;
             let row = |position, selected, stripes| {
-                row_background(position, selected, plain, stripes, &p)
+                row_background(position, selected, None, plain, stripes, &p)
             };
             for (stripes, alternate) in [
                 (ZebraStripes::Subtle, p.bg_list_alt_subtle),

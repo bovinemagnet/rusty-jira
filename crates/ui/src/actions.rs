@@ -95,6 +95,7 @@ actions!(
         SortInOwnOrder,
         ToggleAssignedToMe,
         ToggleUnassignedIssues,
+        MarkAllSeen,
     ]
 );
 

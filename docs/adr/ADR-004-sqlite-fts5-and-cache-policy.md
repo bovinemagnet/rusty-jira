@@ -66,3 +66,14 @@ Alternatives:
 
 - **One database file per tenant** would also separate the WAL and backups, and make a purge a file deletion. It changes how the storage opens, its single writer (ADR-011), its lock (ADR-010) and start-up, which reads every site, for the same ranking. Encryption ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)) covers a whole file, indexes included, so it does not need the tenants apart. If it is to use a key for each tenant, this should be looked at again there.
 - **Keeping one table** and recording the skew as a known limit would leave search results in the wrong order for anyone with more than one site. The demo workspace is a tenant too.
+
+## Decision update: what has been seen of each list is stored (2026-12-11)
+
+Lists highlight the issues created since the user first viewed them ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)). Migration 0004 adds two tables, scoped by account and site:
+
+- `list_views` holds one time for each list: when it was first viewed, or last marked as seen. Viewing the list again does not move it. If it did, a refresh or a new sort would clear every highlight before the user had read it.
+- `seen_issues` holds when each issue was last opened. A row refers to the cached issue and goes with it, so an issue evicted from the cache leaves nothing behind. `recent_issues` is not used for this, because it is a list that is shown to the user and may be cut short, which would make issues look new again.
+
+Both hold times, an issue ID or a list's name, and no issue content, so `MetadataOnly` keeps them. A purge removes them. Under `Disabled` they are kept in memory for the session.
+
+Issue creation times come from Jira's clock and the list's time from this device's. So that nothing is new at first view, a list's time is never earlier than the newest issue read with it. If this device's clock is ahead of Jira's, an issue created within that difference after the list was viewed is not highlighted.

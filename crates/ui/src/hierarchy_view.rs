@@ -1553,7 +1553,8 @@ pub fn render_hierarchy_panes<V: 'static>(
         if scroll_pending && row_key.is_some_and(is_selected) {
             state.tree_scroll.scroll_to_item(row_ix);
         }
-        let background = |selected| row_background(row_ix, selected, pal.bg_list, stripes, pal);
+        let background =
+            |selected| row_background(row_ix, selected, None, pal.bg_list, stripes, pal);
         tree_rows = tree_rows.child(match row {
             TreeRow::Epic { issue: epic, open } => {
                 let ek = epic.key.clone();
