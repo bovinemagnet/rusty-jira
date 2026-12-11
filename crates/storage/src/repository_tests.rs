@@ -4023,6 +4023,7 @@ async fn preferences_default_until_saved() {
     );
     let prefs = WorkspacePreferences {
         animate_activity_light: false,
+        status_desktop_alerts: true,
         density: ListDensity::Comfortable,
         zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
         highlights: rusty_jira_domain::HighlightSettings {

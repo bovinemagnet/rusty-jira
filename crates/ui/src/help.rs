@@ -220,6 +220,13 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                  reason when Jira rejects the sign-in or cannot be reached.",
             ),
             HelpLine::Text(
+                "When either light turns amber or red, a bar under the title bar says why, \
+                 once; it goes when the light is back to normal. If Jira rejected the \
+                 sign-in, its Sign in again button opens the connection form. Settings › \
+                 Appearance can also show a desktop alert for rate limits and connection \
+                 problems; it is off at first.",
+            ),
+            HelpLine::Text(
                 "\"OS credential store unavailable\": unlock your keychain or keyring (on \
                  Linux, make sure a Secret Service provider is running), then connect again.",
             ),
@@ -282,6 +289,8 @@ mod tests {
             "403",
             "https://",
             "429",
+            "Sign in again",
+            "desktop alert for rate limits and connection problems",
         ] {
             assert!(text.contains(expected), "help should mention {expected:?}");
         }

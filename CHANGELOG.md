@@ -9,6 +9,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Alerts when Jira refuses requests or cannot be reached** ([#46](https://github.com/bovinemagnet/rusty-jira/issues/46)):
+  when the activity or connection light turns amber or red, a bar under the title bar says why,
+  once, and goes when the light is back to normal. If Jira rejected the sign-in, its
+  **Sign in again** button opens the connection form. Settings › Appearance can also show these
+  as desktop alerts; that is off at first, and pausing notifications pauses them too.
 - **See when Rusty Jira is talking to Jira** ([#46](https://github.com/bovinemagnet/rusty-jira/issues/46)):
   a new light at the left of the status bar blinks green while requests are sent, background
   checks and syncs included. It turns amber when a rate limit is near or was reached in the last

@@ -2066,6 +2066,7 @@ impl WorkspaceView {
                 this.zebra_stripes = prefs.zebra_stripes;
                 this.highlights = prefs.highlights;
                 this.lights.animate = prefs.animate_activity_light;
+                this.lights.desktop = prefs.status_desktop_alerts;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
                 this.layout = prefs.layout;
                 this.list_sort_settings = prefs.list_sort;
@@ -10489,6 +10490,7 @@ impl WorkspaceView {
                     .child(self.render_zebra_stripes_setting(pal, cx))
                     .child(self.render_highlight_settings(pal, cx))
                     .child(self.render_activity_light_setting(pal, cx))
+                    .children(self.render_status_alert_setting(pal, cx))
                     .child(caption_label("LAYOUT", pal))
                     .child(self.render_layout_settings(pal, cx))
                     .child(caption_label("ISSUE LIST", pal))
@@ -11971,6 +11973,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_mark_all_notifications_read))
             .child(self.render_title_bar(&pal, cx))
             .children(self.render_desktop_alert_prompt(&pal, cx))
+            .children(self.render_status_alert(&pal, cx))
             .child(
                 div()
                     .flex_1()

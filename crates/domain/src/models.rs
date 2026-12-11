@@ -1106,6 +1106,8 @@ pub struct WorkspacePreferences {
     /// Whether the status bar's activity light blinks while requests are sent, rather than
     /// staying lit (#46).
     pub animate_activity_light: bool,
+    /// Whether a light turning amber or red also raises a desktop alert (#46).
+    pub status_desktop_alerts: bool,
     pub theme: ThemePreference,
     pub sidebar_collapsed: bool,
     pub open_tab_keys: Vec<IssueKey>,
@@ -1498,6 +1500,7 @@ impl Default for WorkspacePreferences {
             zebra_stripes: ZebraStripes::default(),
             highlights: HighlightSettings::default(),
             animate_activity_light: true,
+            status_desktop_alerts: false,
             theme: ThemePreference::Dark,
             sidebar_collapsed: false,
             open_tab_keys: Vec::new(),

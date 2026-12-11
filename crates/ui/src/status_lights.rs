@@ -163,13 +163,7 @@ fn limit_reached_text(
     now: DateTime<Utc>,
     clock: &impl Fn(DateTime<Utc>) -> String,
 ) -> String {
-    let reason = match reached.reason {
-        Some(RateLimitReason::GlobalQuota) => "the hourly quota for this app is used up",
-        Some(RateLimitReason::SiteQuota) => "the hourly quota for this site is used up",
-        Some(RateLimitReason::Burst) => "too many requests a second",
-        Some(RateLimitReason::IssueWrites) => "too many changes to one issue",
-        None => "Jira did not say which limit",
-    };
+    let reason = reason_text(reached.reason);
     let next = match reached.retry_at {
         _ if reached.passed => "Requests have succeeded since".to_owned(),
         None => "Jira did not say how long to wait".to_owned(),
@@ -183,6 +177,16 @@ fn limit_reached_text(
         },
     };
     format!("Rate limited at {}: {reason}. {next}", clock(reached.at))
+}
+
+fn reason_text(reason: Option<RateLimitReason>) -> &'static str {
+    match reason {
+        Some(RateLimitReason::GlobalQuota) => "the hourly quota for this app is used up",
+        Some(RateLimitReason::SiteQuota) => "the hourly quota for this site is used up",
+        Some(RateLimitReason::Burst) => "too many requests a second",
+        Some(RateLimitReason::IssueWrites) => "too many changes to one issue",
+        None => "Jira did not say which limit",
+    }
 }
 
 fn quota_text(quota: &QuotaReport, clock: &impl Fn(DateTime<Utc>) -> String) -> String {
@@ -215,6 +219,114 @@ fn quota_text(quota: &QuotaReport, clock: &impl Fn(DateTime<Utc>) -> String) -> 
         }
     };
     format!("Hourly quota for {whose} at {at}: {left}")
+}
+
+/// Which light an alert is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertAbout {
+    RateLimit,
+    Connection,
+}
+
+/// What is said once when a light turns amber or red.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusAlert {
+    pub about: AlertAbout,
+    pub message: String,
+    /// Whether the light is red rather than amber.
+    pub serious: bool,
+    /// Whether to offer to sign in again.
+    pub sign_in: bool,
+}
+
+/// Which lights have been alerted about, so each alerts once until it is back to normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatusAlerts {
+    rate_limit: bool,
+    connection: bool,
+}
+
+impl StatusAlerts {
+    /// The alerts for lights that have just turned amber or red, given `status` behind them.
+    /// A light that has alerted does not alert again, even if it turns from amber to red,
+    /// until it has been back to normal.
+    /// Whether the light `about` has alerted and is not back to normal.
+    pub fn raised(&self, about: AlertAbout) -> bool {
+        match about {
+            AlertAbout::RateLimit => self.rate_limit,
+            AlertAbout::Connection => self.connection,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        activity: ActivityLight,
+        connection: ConnectionLight,
+        status: &JiraStatus,
+    ) -> Vec<StatusAlert> {
+        let mut found = Vec::new();
+        let limited = matches!(
+            activity,
+            ActivityLight::NearLimit | ActivityLight::RateLimited
+        );
+        if limited && !self.rate_limit {
+            let serious = activity == ActivityLight::RateLimited;
+            let message = if serious {
+                let reason = reason_text(status.limit_reached.and_then(|r| r.reason));
+                format!(
+                    "Jira is refusing requests: {reason}. Hover over the activity light to see \
+                     when to try again."
+                )
+            } else {
+                "Close to a Jira rate limit. Hover over the activity light for details.".to_owned()
+            };
+            found.push(StatusAlert {
+                about: AlertAbout::RateLimit,
+                message,
+                serious,
+                sign_in: false,
+            });
+        }
+        self.rate_limit = limited;
+
+        let problem = match connection {
+            ConnectionLight::Problem(problem) => Some(problem),
+            _ => None,
+        };
+        if let Some(problem) = problem
+            && !self.connection
+        {
+            found.push(StatusAlert {
+                about: AlertAbout::Connection,
+                message: problem_message(problem),
+                serious: true,
+                sign_in: problem == ConnectionProblem::SignInRejected,
+            });
+        }
+        self.connection = problem.is_some();
+        found
+    }
+}
+
+/// What an alert says about a connection problem.
+fn problem_message(problem: ConnectionProblem) -> String {
+    match problem {
+        ConnectionProblem::SignInRejected => {
+            "Jira rejected the sign-in. Sign in again with a new API token.".to_owned()
+        }
+        ConnectionProblem::Unreachable => {
+            "Can't reach Jira. Check your network connection.".to_owned()
+        }
+        ConnectionProblem::NotSecure => "Can't connect to Jira securely. A proxy or the network \
+                                         may be intercepting the connection."
+            .to_owned(),
+        ConnectionProblem::NotJira => {
+            "Something other than Jira is answering, such as a network's sign-in page.".to_owned()
+        }
+        ConnectionProblem::Unavailable(code) => {
+            format!("Jira is unavailable (HTTP {code}). Try again later.")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +535,114 @@ mod tests {
             assert_eq!(
                 lines(&status, now())[2],
                 format!("Rate limited at 08:00:00: {text}. Jira did not say how long to wait")
+            );
+        }
+    }
+
+    fn alerts(
+        alerts: &mut StatusAlerts,
+        activity: ActivityLight,
+        connection: ConnectionLight,
+        status: &JiraStatus,
+    ) -> Vec<(AlertAbout, bool, bool)> {
+        let found = alerts.update(activity, connection, status);
+        found
+            .iter()
+            .map(|a| (a.about, a.serious, a.sign_in))
+            .collect()
+    }
+
+    #[test]
+    fn each_light_alerts_once_until_it_is_back_to_normal() {
+        use ActivityLight::*;
+        use AlertAbout::*;
+        use ConnectionLight::*;
+        let status = JiraStatus::default();
+        let mut sent = StatusAlerts::default();
+        let mut step = |activity, connection| alerts(&mut sent, activity, connection, &status);
+        assert_eq!(step(Fetching, Connected), []);
+        assert_eq!(step(NearLimit, Connected), [(RateLimit, false, false)]);
+        assert_eq!(step(NearLimit, Connected), []);
+        assert_eq!(step(RateLimited, Connected), [], "already alerted");
+        assert_eq!(step(Idle, Connected), []);
+        assert_eq!(step(RateLimited, Connected), [(RateLimit, true, false)]);
+
+        let rejected = Problem(ConnectionProblem::SignInRejected);
+        let unreachable = Problem(ConnectionProblem::Unreachable);
+        assert_eq!(step(Fetching, rejected), [(Connection, true, true)]);
+        assert_eq!(step(Fetching, unreachable), []);
+        assert_eq!(step(Fetching, Connected), []);
+        assert_eq!(step(Fetching, unreachable), [(Connection, true, false)]);
+        // Going offline, or loading another site, is not a problem.
+        assert_eq!(step(Idle, Offline), []);
+        assert_eq!(step(Idle, unreachable), [(Connection, true, false)]);
+        assert_eq!(step(Idle, Off), []);
+        assert_eq!(
+            step(RateLimited, rejected),
+            [(RateLimit, true, false), (Connection, true, true)]
+        );
+    }
+
+    #[test]
+    fn an_alert_says_what_is_wrong() {
+        let mut sent = StatusAlerts::default();
+        let limited = JiraStatus {
+            limit_reached: reached(false),
+            ..JiraStatus::default()
+        };
+        let messages = |sent: &mut StatusAlerts, activity, connection| {
+            let found = sent.update(activity, connection, &limited);
+            found.into_iter().map(|a| a.message).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            messages(
+                &mut sent,
+                ActivityLight::RateLimited,
+                ConnectionLight::Connected
+            ),
+            [
+                "Jira is refusing requests: too many requests a second. Hover over the activity \
+              light to see when to try again."
+            ]
+        );
+        assert_eq!(
+            messages(
+                &mut StatusAlerts::default(),
+                ActivityLight::NearLimit,
+                ConnectionLight::Connected
+            ),
+            ["Close to a Jira rate limit. Hover over the activity light for details."]
+        );
+        for (problem, said) in [
+            (
+                ConnectionProblem::SignInRejected,
+                "Jira rejected the sign-in. Sign in again with a new API token.",
+            ),
+            (
+                ConnectionProblem::Unreachable,
+                "Can't reach Jira. Check your network connection.",
+            ),
+            (
+                ConnectionProblem::NotSecure,
+                "Can't connect to Jira securely. A proxy or the network may be intercepting \
+                 the connection.",
+            ),
+            (
+                ConnectionProblem::NotJira,
+                "Something other than Jira is answering, such as a network's sign-in page.",
+            ),
+            (
+                ConnectionProblem::Unavailable(503),
+                "Jira is unavailable (HTTP 503). Try again later.",
+            ),
+        ] {
+            assert_eq!(
+                messages(
+                    &mut StatusAlerts::default(),
+                    ActivityLight::Idle,
+                    ConnectionLight::Problem(problem)
+                ),
+                [said]
             );
         }
     }

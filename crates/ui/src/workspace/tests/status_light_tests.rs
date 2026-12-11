@@ -273,6 +273,7 @@ fn the_lights_follow_the_site_in_use(cx: &mut TestAppContext) {
         view.lights.jira.problem == Some(ConnectionProblem::SignInRejected)
     });
     connection(&mut demo, "Sign in again");
+    assert!(alert(&mut demo).is_some());
 
     demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
     wait_for_demo_loaded(&mut demo);
@@ -285,4 +286,116 @@ fn the_lights_follow_the_site_in_use(cx: &mut TestAppContext) {
         JiraStatus::default()
     );
     connection(&mut demo, "Connected (Demo)");
+    assert_eq!(alert(&mut demo), None, "the site left's alert goes with it");
+}
+
+fn problem(problem: ConnectionProblem) -> JiraStatus {
+    JiraStatus {
+        problem: Some(problem),
+        ..JiraStatus::default()
+    }
+}
+
+/// The alert bar's text, if it is drawn.
+fn alert(demo: &mut DemoWorkspace) -> Option<String> {
+    demo.cx.run_until_parked();
+    let shown = demo.read(|view| view.lights.alert.as_ref().map(|a| a.message.clone()));
+    assert_eq!(
+        demo.cx.debug_bounds("status-alert").is_some(),
+        shown.is_some(),
+        "drawn as held"
+    );
+    shown
+}
+
+/// Each light that turns amber or red says why once, in a bar that can be closed and goes once
+/// the light is back to normal.
+#[gpui::test]
+fn a_light_turning_amber_or_red_says_why_once(cx: &mut TestAppContext) {
+    let mut demo = open(cx);
+    take(&mut demo, busy());
+    assert_eq!(alert(&mut demo), None);
+    take(&mut demo, limited(false));
+    let said = alert(&mut demo).expect("an alert");
+    assert!(said.starts_with("Jira is refusing requests"), "{said}");
+    click(&mut demo, "status-alert-close".to_owned());
+    assert_eq!(alert(&mut demo), None);
+    take(&mut demo, limited(false));
+    assert_eq!(alert(&mut demo), None, "said once");
+
+    // Back to normal, the light alerts again when it next turns.
+    take(&mut demo, limited(false));
+    take(&mut demo, JiraStatus::default());
+    take(&mut demo, limited(false));
+    assert!(alert(&mut demo).is_some());
+    take(&mut demo, JiraStatus::default());
+    assert_eq!(alert(&mut demo), None, "it goes once the light is normal");
+    assert!(
+        demo.cx.shown_system_notifications().is_empty(),
+        "desktop alerts are off by default"
+    );
+}
+
+/// A rejected sign-in offers to sign in again, which opens the connection form.
+#[gpui::test]
+fn a_rejected_sign_in_offers_to_sign_in_again(cx: &mut TestAppContext) {
+    let mut demo = open(cx);
+    take(&mut demo, problem(ConnectionProblem::Unreachable));
+    assert_eq!(
+        alert(&mut demo).as_deref(),
+        Some("Can't reach Jira. Check your network connection.")
+    );
+    assert!(demo.cx.debug_bounds("status-alert-sign-in").is_none());
+    take(&mut demo, JiraStatus::default());
+    take(&mut demo, problem(ConnectionProblem::SignInRejected));
+    assert!(alert(&mut demo).is_some());
+    click(&mut demo, "status-alert-sign-in".to_owned());
+    assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
+    assert_eq!(alert(&mut demo), None, "answered");
+}
+
+/// With the setting on, an alert also shows on the desktop, unless notifications are paused,
+/// and is withdrawn when the site is left.
+#[gpui::test]
+fn alerts_show_on_the_desktop_when_turned_on(cx: &mut TestAppContext) {
+    let mut demo = open(cx);
+    demo.press("secondary-,");
+    click(&mut demo, "set-status-desktop-alerts".to_owned());
+    stored_preferences_when(&mut demo, "the desktop alert setting", |prefs| {
+        prefs.status_desktop_alerts
+    });
+    demo.press("escape");
+    take(&mut demo, problem(ConnectionProblem::SignInRejected));
+    let shown = demo.cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].title.as_ref(), "Rusty Jira");
+    assert_eq!(
+        shown[0].body.as_ref(),
+        "Jira rejected the sign-in. Sign in again with a new API token."
+    );
+    // Already on the demo, so it is left and opened again.
+    demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+    demo.run_until("the site to be left", |view| view.lights.alert.is_none());
+    wait_for_demo_loaded(&mut demo);
+    assert!(
+        demo.cx.delivered_system_notifications().is_empty(),
+        "withdrawn"
+    );
+
+    demo.update(|view| {
+        view.notification_settings.pause = NotificationPause::UntilResumed;
+    });
+    take(&mut demo, limited(false));
+    assert!(alert(&mut demo).is_some());
+    assert_eq!(demo.cx.shown_system_notifications().len(), 1, "paused");
+    demo.update(|view| view.desktop_alerts_available = false);
+    demo.update(|view| view.notification_settings.pause = NotificationPause::default());
+    take(&mut demo, JiraStatus::default());
+    take(&mut demo, limited(false));
+    assert_eq!(demo.cx.shown_system_notifications().len(), 1, "unavailable");
+
+    // It is read back with the other preferences.
+    demo.update(|view| view.lights.desktop = false);
+    demo.update_in(|view, window, cx| view.bootstrap_load(None, window, cx));
+    demo.run_until("the stored setting", |view| view.lights.desktop);
 }
