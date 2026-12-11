@@ -3,7 +3,7 @@
 //! blocking dependencies, fix versions, rich ADF descriptions, comments, and history).
 
 use async_trait::async_trait;
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
 use serde_json::json;
@@ -24,6 +24,14 @@ struct DemoState {
 
 pub struct DemoJiraGateway {
     state: RwLock<DemoState>,
+}
+
+/// When the seeded issues were created. It does not move with the clock: they are made again at
+/// every start, and would otherwise become new to lists seen in an earlier session (#33).
+fn issues_created() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(2026, 11, 1)
+        .and_then(|day| day.and_hms_opt(8, 0, 0))
+        .map_or(UNKNOWN_TIME, |time| time.and_utc())
 }
 
 impl DemoJiraGateway {
@@ -315,7 +323,7 @@ impl DemoJiraGateway {
             fix_versions: fix_versions.iter().map(|s| (*s).to_owned()).collect(),
             parent_key: parent_key.map(IssueKey::new),
             due_date: None,
-            created_at: now - Duration::days(10),
+            created_at: issues_created(),
             updated_at: now - Duration::minutes(mins_ago),
             fetched_at: now,
             custom_fields: BTreeMap::new(),

@@ -176,3 +176,86 @@ async fn what_was_seen_before_the_site_changed_is_not_kept_for_the_new_one() {
         assert_eq!(stored, rusty_jira_domain::ListSeen::default(), "{list}");
     }
 }
+
+/// The demo's issues are made again at every start, so they must not look newer each time than
+/// a list last seen in an earlier session.
+#[tokio::test]
+async fn the_demos_issues_do_not_become_new_as_time_passes() {
+    let (svc, _, _) = demo_service().await;
+    let page = svc
+        .load_my_work((SortField::Updated, SortDirection::Desc), None)
+        .await
+        .expect("my work");
+    assert!(!page.issues.is_empty());
+    let earlier = Utc::now() - chrono::Duration::days(11);
+    svc.mark_list_seen(session(&svc).await, MY_WORK, earlier)
+        .await
+        .expect("seen in an earlier session");
+    assert_eq!(
+        new_in(&svc, MY_WORK, &page.issues).await,
+        Vec::<String>::new()
+    );
+}
+
+/// Every kind of list asks Jira for when its issues were created, and an issue created after
+/// the list was viewed is new in it.
+#[tokio::test]
+async fn an_issue_created_in_jira_after_a_list_was_viewed_is_new() {
+    let server = MockServer::start().await;
+    mount_live_handshake(&server).await;
+    let (svc, _, _, _) = connect_live(&server).await;
+    let sort = (SortField::Updated, SortDirection::Desc);
+    let project = ProjectKey::new("ARCH");
+    for when in ["first view", "later"] {
+        let lists = [
+            (
+                ARCH_LIST,
+                svc.load_project_issues_with_type(
+                    &project,
+                    None,
+                    None,
+                    AssigneeFilter::Anyone,
+                    false,
+                    sort,
+                    None,
+                )
+                .await
+                .expect("project"),
+            ),
+            (
+                MY_WORK,
+                svc.load_my_work(sort, None).await.expect("my work"),
+            ),
+            (
+                "saved:1",
+                svc.load_query_list("project = ARCH", Some(sort), None)
+                    .await
+                    .expect("saved view")
+                    .page,
+            ),
+        ];
+        for (list, page) in lists {
+            let expected: &[&str] = if when == "later" { &["ARCH-900"] } else { &[] };
+            assert_eq!(
+                new_in(&svc, list, &page.issues).await,
+                expected,
+                "{when}: {list}"
+            );
+        }
+        let mut created = live_issue_json();
+        created["id"] = json!("90000");
+        created["key"] = json!("ARCH-900");
+        created["fields"]["created"] = json!(jira_time(Utc::now() + chrono::Duration::minutes(1)));
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            // Jira sends only the fields that are asked for.
+            .and(wiremock::matchers::body_string_contains("\"created\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [live_issue_json(), created],
+                "isLast": true
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+}
