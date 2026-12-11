@@ -7012,36 +7012,27 @@ fn a_read_dropped_after_it_finished_does_not_interrupt_the_next_read_on_its_conn
         // Three readers are busy, so both reads below use the fourth.
         let others: Vec<HeldRead> = (0..READERS - 1).map(|_| hold_read(&storage)).collect();
 
-        let (ran, mut has_run) = tokio::sync::mpsc::unbounded_channel();
-        let finished = tokio::spawn({
-            let storage = storage.clone();
-            async move {
-                storage
-                    .read(move |conn| {
-                        let _ = ran.send(());
-                        count_sites(conn)
-                    })
-                    .await
-            }
-        });
-        tokio::time::timeout(HANG_GUARD, has_run.recv())
-            .await
-            .expect("the first read runs")
-            .expect("ran");
-        // From here this thread is held until the first read's future is dropped, so the
-        // future never sees that its read has finished.
+        // The first read waits until its future has been polled, and the future is not polled
+        // again before it is dropped, so it never sees that its read has finished.
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut finished = Box::pin(storage.read(move |conn| {
+            let _ = started.send(());
+            let _ = released.recv();
+            count_sites(conn)
+        }));
+        assert!(poll_once(&mut finished).await.is_pending());
+        has_started
+            .recv_timeout(HANG_GUARD)
+            .expect("the first read runs");
+        release.send(()).expect("the first read is waiting");
         assert!(
             wait_for_pool(&storage, |s| s.idle.len() == 1),
             "the first read's connection goes back to the pool"
         );
-        // Started on another thread's runtime, since this one is held.
         let next = in_background(&storage, |s| async move { s.read(held_query).await });
         gate.wait_for_arrivals(1);
-        finished.abort();
-        assert!(
-            finished.await.is_err_and(|e| e.is_cancelled()),
-            "the first read's future was dropped without seeing its result"
-        );
+        drop(finished);
         gate.open();
 
         let next = next
