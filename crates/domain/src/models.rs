@@ -514,7 +514,11 @@ pub struct Comment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
+    /// The changed field's name as Jira's changelog shows it, such as `Fix Version`.
     pub field: String,
+    /// The changed field's ID, such as `fixVersions`, when Jira gives one.
+    #[serde(default)]
+    pub field_id: Option<String>,
     pub from_string: Option<String>,
     pub to_string: Option<String>,
     /// The old value as Jira identifies it, such as an account ID for the assignee.
@@ -540,6 +544,20 @@ pub struct IssueHistory {
     pub entries: Vec<HistoryEntry>,
     /// False when reading stopped before Jira's last page, so the newest entries are missing.
     pub complete: bool,
+}
+
+/// An issue's newest changelog entries and comments, for telling what others did to it lately.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueActivity {
+    pub issue: IssueId,
+    /// The issue's `updated_at` when this was read.
+    pub updated_at: DateTime<Utc>,
+    pub history: Vec<HistoryEntry>,
+    /// False when `history` may lack older entries.
+    pub history_complete: bool,
+    pub comments: Vec<Comment>,
+    /// False when `comments` may lack older ones.
+    pub comments_complete: bool,
 }
 
 /// An issue type a project's issues can be created with, from Jira's create metadata.

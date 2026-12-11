@@ -167,11 +167,15 @@ Settings › Layout changes how the panes and columns behave:
 
 Long lists shade every other row, so that a row is easier to follow across: the issue list in every view, the releases and a release's issues, the Hierarchy tree, and content search results. Stripes go by a row's place in the list, so they still alternate after filtering, sorting or loading more, and a selected row keeps its own colour. Settings › Appearance › **Zebra stripes in long lists** turns them *Off*, or makes them *Subtle* (the default) or *Strong*. The choice is saved for each site and account.
 
-### New issues
+### New and updated issues
 
-An issue created since you first viewed a list stands out there, with a light blue-green row and a **NEW** marker beside its summary, until you open it. Each project's list, My Work, Favourites and each saved view keep their own time, so the first time you view a list nothing in it is new. Opening an issue from anywhere, such as quick lookup or a notification, clears it in every list. An issue the app shows by itself, such as the first one in the list when no tab is open, stays highlighted until you open it yourself. **Mark all as seen**, above the list while anything in it is new and in the View menu, clears the list shown and leaves the others as they are. A typed JQL query highlights nothing.
+An issue created since you first viewed a list stands out there, with a light blue-green row and a **NEW** marker beside its summary, until you open it. Each project's list, My Work, Favourites and each saved view keep their own time, so the first time you view a list nothing in it is new. An issue you have opened stands out again, with a light amber row and an **UPDATED** marker, once someone else changes its status, assignee, priority, summary, description, resolution, fix versions or due date, or comments on it. Your own changes do not count, nor do others, such as to its rank, labels or logged work.
 
-Settings › Appearance turns the highlighting off, shows it as a *Tint and marker* (the default), *Marker only* or *Tint only*, and can also clear it 7 or 30 days after the issue was created. The settings, and what you have seen, are kept for each site and account and removed when you sign out. Under the `Disabled` cache policy what you have seen is kept only until you close the app or change site.
+Opening an issue from anywhere, such as quick lookup or a notification, clears it in every list. An issue the app shows by itself, such as the first one in the list when no tab is open, stays highlighted until you open it yourself. **Mark all as seen**, above the list while anything in it is highlighted and in the View menu, clears the list shown and leaves the others as they are. A typed JQL query highlights nothing.
+
+Jira's lists do not say who changed an issue, or how. So once a list is shown, Rusty Jira asks Jira for the latest changes and comments of the issues in it that you have opened and that changed since: one request for up to 50 issues, and one more for each with many comments. Until Jira answers, an issue is not marked. Offline, only what was found before is shown.
+
+Settings › Appearance turns the highlighting of new and of updated issues off separately, shows it as a *Tint and marker* (the default), *Marker only* or *Tint only*, and can also clear it 7 or 30 days after the issue was created or changed. The settings, and what you have seen, are kept for each site and account and removed when you sign out. Under the `Disabled` cache policy what you have seen is kept only until you close the app or change site.
 
 ### Filtering by assignee
 
@@ -227,7 +231,7 @@ Rusty Jira checks Jira in the background, every minute by default; Settings › 
 
 New activity can also raise a **desktop notification**, which opens the issue when clicked. They are off until you turn them on: the first time a Jira site loads, a bar under the title bar asks once, and Settings › Notifications changes the answer. Settings also chooses:
 
-- **Notify me about:** assigned (and unassigned), mentions, comments, status changes and other updates. The panel lists every kind either way.
+- **Notify me about:** assigned (and unassigned), mentions, comments, status changes and other updates. The panel lists every kind either way. An update is a change to the issue's assignee, priority, summary, description, resolution, fix versions or due date; other changes, such as to its rank, labels or logged work, are not reported.
 - **Show in notifications:** the issue key only, the key and summary (the default), or also who made the change. Desktop notifications can appear on a locked screen, so this is a privacy choice. A notification that also covers a kind you left out shows neither the detail nor who made the change.
 - **Pause notifications:** for an hour, until 08:00, or until resumed. While paused, Rusty Jira does not check Jira or show desktop notifications, and the bell is struck through. Resuming catches up on up to 24 hours.
 

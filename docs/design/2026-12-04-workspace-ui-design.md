@@ -30,6 +30,8 @@ The design is dark first, with a dense native layout like an editor. One rust ac
 | `bg.list.alt` | subtle `#111316` / strong `#0C0D10` | every other row of a long list (zebra stripes) |
 | `bg.new` | `#0A1E20` | a row new to its list |
 | `new.text` | `#5CC8D0` | the NEW marker's text and outline |
+| `bg.updated` | `#221C0A` | a row others changed since it was opened |
+| `updated.text` | `#E0BC4C` | the UPDATED marker's text and outline |
 | `bg.inspector` | `#131417` | right pane |
 | `bg.graph` | `#111214` | graph canvas (20 px dot grid in `#23262B`) |
 | `bg.raised` | `#16181B` | field cards, linked-issue rows |
@@ -52,7 +54,9 @@ The selection treatment is `bg.selected` plus an inset 2 px left bar in `accent`
 
 Zebra stripes alternate `bg.list` and `bg.list.alt` by a row's position, in the issue list, the releases and a release's issues, the Hierarchy tree and content search results. Settings › Appearance offers *Off*, *Subtle* (default) and *Strong*; with stripes off, each list keeps its own background. A release's issues are cards on `bg.inspector`, which a stripe can nearly match, so stripes also give them a 1 px `border.row` outline (`#1E2125` dark, `#E7EAEF` light). `bg.selected` always wins over a stripe. The dark stripes are darker than `bg.list`, because `bg.hover` and `bg.selected` are lighter and leave little room between.
 
-A row of the issue list that is new to it is drawn on `bg.new`, with a `NEW` marker (9.5 px, 600, outlined) before the summary, and its accessible label reads `{KEY}, new: {summary}`. The marker is not in the KEY column, which has no room for it beside a key at its default 74 px and can be collapsed. The order is selected, then new, then stripe: a selected new row is drawn on `bg.selected` and keeps its marker. `bg.new` is a blue to teal, away from the accent, and is at least 6 apart in CIELAB from the list, both stripes, hover, selection and the status pills drawn on it. `Mark all as seen` shows in the chip row while the list holds anything new.
+A row of the issue list that is new to it is drawn on `bg.new`, with a `NEW` marker (9.5 px, 600, outlined) before the summary, and its accessible label reads `{KEY}, new: {summary}`. The marker is not in the KEY column, which has no room for it beside a key at its default 74 px and can be collapsed. The order is selected, then new, then stripe: a selected new row is drawn on `bg.selected` and keeps its marker. `bg.new` is a blue to teal, away from the accent, and is at least 6 apart in CIELAB from the list, both stripes, hover, selection, `warning.bg` and the status pills drawn on it. `Mark all as seen` shows in the chip row while anything in the list is highlighted.
+
+A row someone else changed since the user opened it is drawn the same way on `bg.updated`, an amber, with an `UPDATED` marker and the label `{KEY}, updated: {summary}`. An issue is never both, as only one that has been opened can be updated. `bg.updated` keeps the same distances, and also from `bg.new`.
 
 ### 1.2 Colour tokens (light theme)
 
@@ -66,6 +70,8 @@ The light theme has the same tokens and roles as §1.1. The surfaces are cool gr
 | `bg.list.alt` | subtle `#FAFBFC` / strong `#F5F7F9` | every other row of a long list (zebra stripes) |
 | `bg.new` | `#E2F8FC` | a row new to its list |
 | `new.text` | `#0B6670` | the NEW marker's text and outline |
+| `bg.updated` | `#FEFAD9` | a row others changed since it was opened |
+| `updated.text` | `#6F5500` | the UPDATED marker's text and outline |
 | `bg.inspector` | `#FAFAFB` | right pane |
 | `bg.graph` | `#F4F5F7` | graph canvas (20 px dot grid in `#D4D8DF`) |
 | `bg.raised` | `#F2F4F7` | field cards, linked-issue rows |

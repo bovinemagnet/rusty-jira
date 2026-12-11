@@ -1,9 +1,10 @@
-//! Highlighting the issues new to a list (#33): what is drawn, what clears it, and the
+//! Highlighting the issues new to a list, or updated since they were opened (#33): what is drawn, what clears it, and the
 //! Settings › Appearance options.
 
 use super::*;
 use gpui::Hsla;
-use rusty_jira_domain::{HighlightSettings, HighlightStyle};
+use rusty_jira_domain::{Highlight, HighlightSettings, HighlightStyle, OpenedIssue};
+use std::collections::HashMap;
 
 /// The demo site's lists that a test views.
 const LISTS: [&str; 2] = ["project:ARCH", "my_work"];
@@ -47,6 +48,62 @@ fn open_with_new_issues(
     wait_for_workspace_loaded(&mut demo);
     list_arch(&mut demo);
     demo
+}
+
+/// The demo workspace showing ARCH, every issue of which was opened four days ago. Since then
+/// someone else changed ARCH-124, and no one changed ARCH-131.
+fn open_with_opened_issues(
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(&mut HighlightSettings),
+) -> DemoWorkspace {
+    let runtime = DemoWorkspace::runtime(cx);
+    let storage = cache_seen_long_ago(&runtime);
+    runtime.block_on(async {
+        let sites = storage.list_account_sites().await.expect("sites");
+        let site = &sites[0];
+        let cached = storage
+            .list_issues(
+                site.tenant_key(),
+                Some(ProjectKey::new("ARCH")),
+                None,
+                500,
+                0,
+            )
+            .await
+            .expect("cached");
+        assert!(cached.len() > 5);
+        for issue in cached {
+            storage
+                .mark_issue_seen(
+                    site.tenant_key(),
+                    site.cache_config.policy,
+                    issue.id,
+                    Utc::now() - chrono::Duration::days(4),
+                )
+                .await
+                .expect("opened");
+        }
+    });
+    let credentials = Arc::new(InMemoryCredentialStore::new());
+    let mut demo = DemoWorkspace::open_on(cx, runtime, storage, credentials, |prefs| {
+        edit(&mut prefs.highlights);
+    });
+    wait_for_workspace_loaded(&mut demo);
+    list_arch(&mut demo);
+    demo
+}
+
+/// Waits until the changes to the issues listed have been looked at, and `key` is marked.
+fn wait_until_updated(demo: &mut DemoWorkspace, key: &IssueKey) {
+    demo.run_until("the updates to be found", |view| {
+        let issue = view.issues.iter().find(|issue| &issue.key == key);
+        issue.is_some_and(|issue| view.highlighted(issue, Utc::now()) == Some(Highlight::Updated))
+    });
+    demo.cx.run_until_parked();
+}
+
+fn marked_updated(demo: &mut DemoWorkspace, key: &IssueKey) -> bool {
+    drawn(demo, format!("row-updated-{key}"))
 }
 
 /// Lists ARCH's issues and waits until they are shown.
@@ -163,7 +220,7 @@ fn wait_until_stored(demo: &mut DemoWorkspace, key: &IssueKey) {
     let id = id.expect("the issue is shown");
     wait_for_store(
         demo,
-        |seen| seen.opened.contains(&id),
+        |seen| seen.opened.contains_key(&id),
         std::slice::from_ref(&id),
     );
 }
@@ -357,6 +414,10 @@ fn each_highlight_setting_changes_the_rows_and_is_stored(cx: &mut TestAppContext
         new_issues: false,
         ..default
     };
+    let updates_off = HighlightSettings {
+        updated_issues: false,
+        ..default
+    };
     let steps = [
         (
             "set-highlight-marker",
@@ -371,6 +432,8 @@ fn each_highlight_setting_changes_the_rows_and_is_stored(cx: &mut TestAppContext
         ("set-highlight-both", (true, true), default),
         ("set-highlight-new", (false, false), off),
         ("set-highlight-new", (true, true), default),
+        ("set-highlight-updated", (true, true), updates_off),
+        ("set-highlight-updated", (true, true), default),
         // The demo's issues are older than a week, and newer than a month.
         ("set-highlight-clear-7", (false, false), week),
         ("set-highlight-clear-opened", (true, true), default),
@@ -405,14 +468,22 @@ fn a_stored_setting_applies_at_start_up(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_new_rows_label_says_so(cx: &mut TestAppContext) {
+fn a_highlighted_rows_label_says_why(cx: &mut TestAppContext) {
     let mut demo = DemoWorkspace::open(cx);
     wait_for_workspace_loaded(&mut demo);
     let mut issue = demo.read(|view| view.issues[0].clone());
     issue.key = IssueKey::new("ARCH-7");
     issue.summary = "Synthetic summary".into();
-    assert_eq!(row_label(&issue, false), "ARCH-7: Synthetic summary");
-    assert_eq!(row_label(&issue, true), "ARCH-7, new: Synthetic summary");
+    let label = |highlight| row_label(&issue, highlight);
+    assert_eq!(label(None), "ARCH-7: Synthetic summary");
+    assert_eq!(
+        label(Some(Highlight::New)),
+        "ARCH-7, new: Synthetic summary"
+    );
+    assert_eq!(
+        label(Some(Highlight::Updated)),
+        "ARCH-7, updated: Synthetic summary"
+    );
 }
 
 /// The first issue of a list, which the app opened by itself, is reopened as a tab on the next
@@ -490,6 +561,94 @@ fn leaving_a_site_forgets_what_was_seen_there(cx: &mut TestAppContext) {
     open_row(&mut demo, &key);
     assert!(!demo.read(|view| view.list_seen.opened.is_empty()));
     demo.update_in(|view, window, cx| view.leave_site(window, cx));
+    assert_eq!(
+        demo.read(|view| view.list_seen.clone()),
+        ListSeen::default()
+    );
+}
+
+#[gpui::test]
+fn an_issue_others_changed_is_highlighted_until_it_is_opened_again(cx: &mut TestAppContext) {
+    let mut demo = open_with_opened_issues(cx, |_| {});
+    let (changed, not) = (IssueKey::new("ARCH-124"), IssueKey::new("ARCH-131"));
+    wait_until_updated(&mut demo, &changed);
+    let tint = Some(Hsla::from(Palette::dark().bg_updated));
+    open_row(&mut demo, &not);
+    assert_eq!(row_colour(&mut demo, &changed), tint);
+    assert!(marked_updated(&mut demo, &changed));
+    assert!(!marked_updated(&mut demo, &not));
+    for key in listed(&mut demo) {
+        assert!(!marked(&mut demo, &key), "{key} was opened, so is not new");
+    }
+
+    // Kept when the list is read again, and cleared everywhere once it is opened.
+    show(&mut demo, ActiveView::MyWork);
+    list_arch(&mut demo);
+    assert!(marked_updated(&mut demo, &changed));
+    open_row(&mut demo, &changed);
+    assert!(!marked_updated(&mut demo, &changed));
+    open_row(&mut demo, &not);
+    assert_ne!(row_colour(&mut demo, &changed), tint);
+    list_arch(&mut demo);
+    assert!(!marked_updated(&mut demo, &changed));
+}
+
+#[gpui::test]
+fn mark_all_as_seen_clears_updated_issues_too(cx: &mut TestAppContext) {
+    let mut demo = open_with_opened_issues(cx, |_| {});
+    let changed = IssueKey::new("ARCH-124");
+    wait_until_updated(&mut demo, &changed);
+    click(&mut demo, "mark-all-seen".into());
+    assert!(!marked_updated(&mut demo, &changed));
+    assert!(!drawn(&mut demo, "mark-all-seen".into()), "nothing is left");
+    show(&mut demo, ActiveView::MyWork);
+    let mine = listed(&mut demo);
+    assert!(
+        mine.iter().any(|key| marked_updated(&mut demo, key)),
+        "My Work was not marked: {mine:?}"
+    );
+}
+
+/// Nothing is asked of Jira for a highlight that is off, or for a list that shows none.
+#[gpui::test]
+fn updates_are_looked_for_only_where_they_would_show(cx: &mut TestAppContext) {
+    let mut demo = open_with_opened_issues(cx, |highlights| highlights.updated_issues = false);
+    let changed = IssueKey::new("ARCH-124");
+    assert!(demo.read(|view| view.updates_task.is_none()), "turned off");
+    assert!(!marked_updated(&mut demo, &changed));
+
+    show(&mut demo, ActiveView::CustomJql("project = ARCH".into()));
+    demo.update_in(|view, window, cx| view.open_settings(window, cx));
+    demo.cx.simulate_resize(size(px(1440.0), px(2400.0)));
+    demo.cx.run_until_parked();
+    click(&mut demo, "set-highlight-updated".into());
+    demo.press("escape");
+    assert!(demo.read(|view| view.updates_task.is_none()), "typed query");
+
+    // Turning it on looks at the list shown, without reading the list again.
+    demo.update(|view| view.highlights.updated_issues = false);
+    list_arch(&mut demo);
+    assert!(demo.read(|view| view.updates_task.is_none()));
+    demo.update_in(|view, window, cx| view.open_settings(window, cx));
+    demo.cx.run_until_parked();
+    click(&mut demo, "set-highlight-updated".into());
+    demo.press("escape");
+    wait_until_updated(&mut demo, &changed);
+    assert!(marked_updated(&mut demo, &changed));
+}
+
+/// What was found on one site says nothing of the next, whose issues may have the same IDs.
+#[gpui::test]
+fn updates_found_for_a_site_since_left_are_dropped(cx: &mut TestAppContext) {
+    let mut demo = open_with_opened_issues(cx, |_| {});
+    let issues = demo.read(|view| view.issues.clone());
+    demo.update_in(|view, window, cx| {
+        let before = view.session_generation;
+        view.leave_site(window, cx);
+        assert!(view.updates_task.is_none());
+        let late = HashMap::from([(issues[0].id.clone(), OpenedIssue::new(Utc::now()))]);
+        view.take_updates(before, late, cx);
+    });
     assert_eq!(
         demo.read(|view| view.list_seen.clone()),
         ListSeen::default()

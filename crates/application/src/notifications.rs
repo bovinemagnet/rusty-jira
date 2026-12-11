@@ -6,8 +6,8 @@
 use chrono::{DateTime, Duration, Utc};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::{
-    Comment, HistoryEntry, Issue, IssueNotification, NotificationCheckpoint, NotificationKind,
-    UserAccountId, UserRef,
+    Comment, HistoryEntry, HistoryItem, Issue, IssueActivity, IssueNotification,
+    NotificationCheckpoint, NotificationKind, OpenedIssue, UNKNOWN_TIME, UserAccountId, UserRef,
 };
 use std::collections::BTreeSet;
 
@@ -46,6 +46,63 @@ pub fn cutoff(
     existing.map_or(from_checkpoint, |n| n.changed_at.max(from_checkpoint))
 }
 
+/// The fields whose change counts as an update worth telling the user of, by Jira's field ID:
+/// for a notification (#32), and for highlighting an issue in a list (#33). A new comment
+/// counts too. Any other change, such as to its rank, labels or logged work, does not.
+pub const UPDATE_FIELDS: [&str; 8] = [
+    "status",
+    "assignee",
+    "priority",
+    "summary",
+    "description",
+    "resolution",
+    "fixVersions",
+    "duedate",
+];
+
+/// Which of [`UPDATE_FIELDS`] `item` changed, if any. One without an ID goes by its name.
+fn update_field(item: &HistoryItem) -> Option<&'static str> {
+    let changed = item.field_id.as_ref().unwrap_or(&item.field);
+    UPDATE_FIELDS.into_iter().find(|field| field == changed)
+}
+
+/// What is known of an issue opened as `known` says, once `activity` has been looked at for
+/// updates by anyone but `me`. `None` when nothing was found but `activity` does not reach
+/// back far enough to rule it out.
+pub fn look_for_update(
+    known: OpenedIssue,
+    activity: &IssueActivity,
+    me: &UserAccountId,
+) -> Option<OpenedIssue> {
+    let someone_else = |user: Option<&UserRef>| user.is_none_or(|u| &u.account_id != me);
+    let updates = activity
+        .history
+        .iter()
+        .filter(|entry| someone_else(entry.author.as_ref()))
+        .filter(|entry| entry.items.iter().any(|item| update_field(item).is_some()))
+        .map(|entry| entry.created_at);
+    let comments = activity
+        .comments
+        .iter()
+        .filter(|comment| someone_else(Some(&comment.author)))
+        .map(|comment| comment.created_at);
+    let since = known.checked_through.max(Some(known.seen_through));
+    let changed_at = updates.chain(comments).filter(|at| Some(*at) > since).max();
+
+    let seen_before = |at: DateTime<Utc>| at != UNKNOWN_TIME && Some(at) <= since;
+    let history_settled =
+        activity.history_complete || activity.history.iter().any(|e| seen_before(e.created_at));
+    let comments_settled =
+        activity.comments_complete || activity.comments.iter().any(|c| seen_before(c.created_at));
+    (history_settled && comments_settled || changed_at.is_some()).then(|| {
+        known.merged(OpenedIssue {
+            checked_through: Some(activity.updated_at),
+            changed_at,
+            ..known
+        })
+    })
+}
+
 /// What someone else did to an issue after a cutoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detected {
@@ -81,9 +138,17 @@ pub fn detect(
         if entry.created_at <= after || by_me(entry.author.as_ref()) {
             continue;
         }
-        for item in &entry.items {
+        let updates: Vec<_> = entry
+            .items
+            .iter()
+            .filter_map(|item| Some((update_field(item)?, item)))
+            .collect();
+        if updates.is_empty() {
+            continue;
+        }
+        for (field, item) in updates {
             let is_me = |id: &Option<String>| id.as_deref() == Some(me.as_str());
-            match item.field.as_str() {
+            match field {
                 "assignee" if is_me(&item.to) => {
                     kinds.insert(NotificationKind::Assigned);
                 }
@@ -102,7 +167,7 @@ pub fn detect(
                         status = Some((entry.created_at, detail));
                     }
                 }
-                field => {
+                _ => {
                     if field == "description"
                         && mentions_in_text(item.to_string.as_deref(), me)
                         && !mentions_in_text(item.from_string.as_deref(), me)
@@ -110,7 +175,7 @@ pub fn detect(
                         kinds.insert(NotificationKind::Mentioned);
                     }
                     kinds.insert(NotificationKind::Updated);
-                    fields.insert(field.to_owned());
+                    fields.insert(item.field.clone());
                 }
             }
         }
@@ -276,6 +341,7 @@ mod tests {
             created_at: at(minute),
             items: vec![HistoryItem {
                 field: field.into(),
+                field_id: Some(field.into()),
                 from_string: from.map(|v| format!("{v} text")),
                 to_string: to.map(|v| format!("{v} text")),
                 from: from.map(str::to_owned),
@@ -480,7 +546,7 @@ mod tests {
     fn the_newest_change_names_the_actor_and_time() {
         let found = detect(
             &issue(-100),
-            &[change(5, "cy", "labels", None, Some("x"))],
+            &[change(5, "cy", "duedate", None, Some("x"))],
             &[comment(2, "bo", &[])],
             &me(),
             at(0),
@@ -491,6 +557,152 @@ mod tests {
             Some(UserAccountId::new("cy"))
         );
         assert_eq!(found.changed_at, at(5));
+    }
+
+    /// The changes agreed to count (#33), and some of those that do not, as Jira names them.
+    #[test]
+    fn only_changes_that_count_as_updates_are_reported() {
+        let found = |field: &str| {
+            let history = [change(1, "bo", field, Some("a"), Some("b"))];
+            detect(&issue(-100), &history, &[], &me(), at(0))
+        };
+        for field in [
+            "status",
+            "assignee",
+            "priority",
+            "summary",
+            "description",
+            "resolution",
+            "fixVersions",
+            "duedate",
+        ] {
+            assert!(found(field).is_some(), "{field}");
+        }
+        for field in [
+            "customfield_10019",
+            "watches",
+            "labels",
+            "components",
+            "worklogId",
+            "timespent",
+            "timeestimate",
+        ] {
+            assert_eq!(found(field), None, "{field}");
+        }
+    }
+
+    /// A change that does not count neither names the notification's actor and time, nor hides
+    /// one that does in the same entry. Fields go by their ID, as their names differ from it.
+    #[test]
+    fn a_change_that_does_not_count_is_left_out_of_the_notification() {
+        let mut release = change(1, "bo", "Fix Version", None, Some("1"));
+        release.items[0].field_id = Some("fixVersions".into());
+        release
+            .items
+            .extend(change(1, "bo", "labels", None, Some("x")).items);
+        let rank = change(3, "cy", "Rank", None, None);
+        let found = detect(&issue(-100), &[release, rank], &[], &me(), at(0)).expect("activity");
+        assert_eq!(found.detail.as_deref(), Some("Changed Fix Version"));
+        assert_eq!(found.changed_at, at(1));
+        assert_eq!(
+            found.actor.map(|a| a.account_id),
+            Some(UserAccountId::new("bo"))
+        );
+    }
+
+    /// An entry without a field ID, as in a cache from before it was kept, goes by its name.
+    #[test]
+    fn a_field_without_an_id_goes_by_its_name() {
+        let mut unnamed = change(1, "bo", "status", None, Some("Done"));
+        unnamed.items[0].field_id = None;
+        assert!(detect(&issue(-100), &[unnamed], &[], &me(), at(0)).is_some());
+    }
+
+    /// All there is of an issue's activity, last changed at minute 50.
+    fn activity(history: Vec<HistoryEntry>, comments: Vec<Comment>) -> IssueActivity {
+        IssueActivity {
+            issue: IssueId::new("10001"),
+            updated_at: at(50),
+            history,
+            history_complete: true,
+            comments,
+            comments_complete: true,
+        }
+    }
+
+    fn known(seen: i64, checked: Option<i64>, changed: Option<i64>) -> OpenedIssue {
+        OpenedIssue {
+            seen_through: at(seen),
+            checked_through: checked.map(at),
+            changed_at: changed.map(at),
+        }
+    }
+
+    #[test]
+    fn the_newest_update_by_someone_else_is_found() {
+        let look = |history, comments| {
+            look_for_update(known(10, None, None), &activity(history, comments), &me())
+        };
+        let status = |minute, by| change(minute, by, "status", None, Some("Done"));
+        let labels = |minute, by| change(minute, by, "labels", None, Some("x"));
+        let none = Some(known(10, Some(50), None));
+        let found = |minute| Some(known(10, Some(50), Some(minute)));
+
+        assert_eq!(look(vec![], vec![]), none);
+        assert_eq!(
+            look(vec![status(20, "me")], vec![comment(30, "me", &[])]),
+            none
+        );
+        assert_eq!(look(vec![labels(20, "bo")], vec![]), none);
+        assert_eq!(
+            look(vec![status(10, "bo")], vec![comment(9, "bo", &[])]),
+            none
+        );
+        // In either order, as Jira sends the newest first in some answers and last in others.
+        let history = vec![status(40, "me"), status(30, "bo"), status(20, "bo")];
+        assert_eq!(look(history, vec![comment(25, "bo", &[])]), found(30));
+        let history = vec![status(20, "bo"), status(30, "bo"), labels(45, "bo")];
+        assert_eq!(look(history, vec![comment(35, "bo", &[])]), found(35));
+    }
+
+    /// Where older entries may be missing, finding nothing settles it only if those read go
+    /// back to what has been seen, or looked at, already.
+    #[test]
+    fn nothing_found_settles_nothing_unless_all_since_was_read() {
+        let labels = |minute| change(minute, "bo", "labels", None, Some("x"));
+        let look = |known, cut_history: bool, oldest_change, oldest_comment| {
+            let mut activity = activity(
+                vec![labels(40), labels(oldest_change)],
+                vec![comment(40, "me", &[]), comment(oldest_comment, "me", &[])],
+            );
+            activity.history_complete = !cut_history;
+            activity.comments_complete = cut_history;
+            look_for_update(known, &activity, &me())
+        };
+        let (opened, none) = (known(10, None, None), Some(known(10, Some(50), None)));
+        for cut_history in [true, false] {
+            assert_eq!(look(opened, cut_history, 11, 11), None, "{cut_history}");
+        }
+        assert_eq!(look(opened, true, 10, 11), none);
+        assert_eq!(look(opened, false, 11, 10), none);
+        let looked_at = known(10, Some(20), None);
+        assert_eq!(look(looked_at, true, 20, 21), none);
+        assert_eq!(look(looked_at, true, 21, 21), None);
+
+        // A comment whose time Jira sent unreadable says nothing of how far back they go.
+        let mut undated = activity(vec![], vec![comment(40, "me", &[])]);
+        undated.comments[0].created_at = UNKNOWN_TIME;
+        undated.comments_complete = false;
+        assert_eq!(look_for_update(opened, &undated, &me()), None);
+
+        // Something found is enough, however little was read.
+        let mut found = activity(vec![change(30, "bo", "status", None, None)], vec![]);
+        found.history_complete = false;
+        found.comments_complete = false;
+        assert_eq!(
+            look_for_update(opened, &found, &me()),
+            Some(known(10, Some(50), Some(30)))
+        );
     }
 
     fn detected(minute: i64, list: &[NotificationKind]) -> Detected {

@@ -1069,6 +1069,7 @@ impl DemoJiraGateway {
                     created_at: now - Duration::days(3),
                     items: vec![HistoryItem {
                         field: "status".into(),
+                        field_id: Some("status".into()),
                         from_string: Some("To Do".into()),
                         to_string: Some("In Progress".into()),
                         from: None,
@@ -1081,6 +1082,7 @@ impl DemoJiraGateway {
                     created_at: now - Duration::days(1),
                     items: vec![HistoryItem {
                         field: "priority".into(),
+                        field_id: Some("priority".into()),
                         from_string: Some("Medium".into()),
                         to_string: Some("High".into()),
                         from: None,
@@ -1368,6 +1370,7 @@ impl JiraGateway for DemoJiraGateway {
             }
             history_items.push(HistoryItem {
                 field: "summary".into(),
+                field_id: Some("summary".into()),
                 from_string: Some(issue.summary.clone()),
                 to_string: Some(summary.clone()),
                 from: None,
@@ -1379,6 +1382,7 @@ impl JiraGateway for DemoJiraGateway {
             issue.description_adf = Some(desc);
             history_items.push(HistoryItem {
                 field: "description".into(),
+                field_id: Some("description".into()),
                 from_string: None,
                 to_string: Some("Updated description".into()),
                 from: None,
@@ -1394,6 +1398,7 @@ impl JiraGateway for DemoJiraGateway {
             });
             history_items.push(HistoryItem {
                 field: "priority".into(),
+                field_id: Some("priority".into()),
                 from_string: old,
                 to_string: Some(prio),
                 from: None,
@@ -1409,6 +1414,7 @@ impl JiraGateway for DemoJiraGateway {
                 .and_then(|aid| users_clone.iter().find(|u| u.account_id == aid).cloned());
             history_items.push(HistoryItem {
                 field: "assignee".into(),
+                field_id: Some("assignee".into()),
                 from_string: old,
                 to_string: issue.assignee.as_ref().map(|a| a.display_name.clone()),
                 from: None,
@@ -1600,6 +1606,7 @@ impl JiraGateway for DemoJiraGateway {
                 created_at: now,
                 items: vec![HistoryItem {
                     field: "status".into(),
+                    field_id: Some("status".into()),
                     from_string: Some(old_status),
                     to_string: Some(target.to_status.name),
                     from: None,

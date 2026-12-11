@@ -128,6 +128,7 @@ impl WorkspaceService {
         }
 
         let mut found = Vec::new();
+        let mut read = Vec::new();
         let mut seen_through: DateTime<Utc> = checkpoint.seen_through;
         let mut failure = None;
         for issue in &issues {
@@ -154,6 +155,15 @@ impl WorkspaceService {
                                 kinds,
                             });
                         }
+                        read.push(IssueActivity {
+                            issue: issue.id.clone(),
+                            updated_at: issue.updated_at,
+                            history,
+                            // The gateway gives only the newest, and does not say if that is all.
+                            history_complete: false,
+                            comments_complete: comments.len() < COMMENTS_PER_ISSUE as usize,
+                            comments,
+                        });
                     }
                     // An issue the user can no longer see is skipped, not retried forever.
                     Err(JiraError::Forbidden(_) | JiraError::NotFound(_)) => {}
@@ -175,6 +185,10 @@ impl WorkspaceService {
             found.iter().map(|a| a.notification.clone()).collect();
         if self.keep_check(&parts, &notifications, next).await? {
             *kept = found;
+        }
+        // The lists highlight the same changes (#33), which need not be read again for them.
+        if let Err(error) = self.look_for_updates(parts.session, &parts.me, &read).await {
+            warn!(%error, "what a notification check read was not kept for the lists");
         }
         match failure {
             Some(error) => Err(error),
