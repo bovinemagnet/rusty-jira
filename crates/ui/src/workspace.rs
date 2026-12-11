@@ -22489,6 +22489,8 @@ mod tests {
     #[gpui::test]
     fn dragging_the_issue_panel_divider_resizes_it_and_saves_on_release(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The stored widths, which start-up loads, would replace the dragged one.
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
         demo.cx.run_until_parked();
 
@@ -22757,6 +22759,8 @@ mod tests {
     #[gpui::test]
     fn dragging_the_sidebar_divider_stops_at_its_widest(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The stored widths, which start-up loads, would replace the dragged one.
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
         demo.cx.run_until_parked();
 
