@@ -88,6 +88,13 @@ fn project(n: usize) -> Project {
     }
 }
 
+/// The requests a [`FakeJira`] can leave unanswered.
+#[derive(PartialEq)]
+enum Unanswered {
+    Comments,
+    MembershipScan,
+}
+
 /// Scripted Jira double: serves explicit issue pages and paginated comments, and can
 /// fail or cancel at a chosen page to simulate interrupted traversals.
 #[derive(Default)]
@@ -99,6 +106,8 @@ struct FakeJira {
     cancel_at_issue_page: Option<(usize, CancellationToken)>,
     /// Cancels the token when the first page of this issue's comments is requested.
     cancel_at_comments_of: Option<(String, CancellationToken)>,
+    /// Cancels the token when the first request of this kind arrives, and never answers it.
+    unanswered: Option<(Unanswered, CancellationToken)>,
     comments: HashMap<String, Vec<Comment>>,
     comment_page_size: usize,
     fail_comment_page: HashMap<String, usize>,
@@ -121,6 +130,16 @@ struct FakeJira {
 }
 
 impl FakeJira {
+    /// Cancels the sync and never returns, if `kind` is to be left unanswered.
+    async fn leave_unanswered(&self, kind: Unanswered) {
+        if let Some((unanswered, token)) = &self.unanswered
+            && *unanswered == kind
+        {
+            token.cancel();
+            std::future::pending::<()>().await;
+        }
+    }
+
     fn with_pages(pages: Vec<Vec<Issue>>) -> Self {
         Self {
             issue_pages: pages,
@@ -263,6 +282,9 @@ impl JiraGateway for FakeJira {
             return Ok(page);
         }
         self.searches.lock().expect("lock").push(query);
+        if membership {
+            self.leave_unanswered(Unanswered::MembershipScan).await;
+        }
         let (pages, fail_at) = match (&self.membership_pages, membership) {
             (Some(pages), true) => (pages, self.fail_membership_page),
             _ => (&self.issue_pages, self.fail_issue_page),
@@ -310,6 +332,7 @@ impl JiraGateway for FakeJira {
             .lock()
             .expect("lock")
             .push((id_or_key.to_owned(), page.start_at));
+        self.leave_unanswered(Unanswered::Comments).await;
         if let Some((key, token)) = &self.cancel_at_comments_of
             && key == id_or_key
             && page.start_at == 0
@@ -1964,6 +1987,32 @@ async fn a_backfill_cancelled_between_issues_leaves_the_watermark_where_it_was()
 async fn a_backfill_cancelled_within_an_issue_leaves_the_watermark_where_it_was() {
     // ARCH-1 has a second page, so its own fetch stops with `Cancelled`.
     assert_cancelled_backfill_keeps_the_checkpoint(2).await;
+}
+
+/// A cancelled sync stops waiting for a request already sent, whichever part of the sync sent
+/// it, and leaves the checkpoint as it was (#169).
+#[tokio::test]
+async fn a_sync_cancelled_while_jira_has_not_answered_stops_at_once() {
+    for (kind, options) in [
+        (Unanswered::Comments, COMPLETE),
+        (Unanswered::MembershipScan, INCREMENTAL),
+    ] {
+        let h = harness().await;
+        let cancel = CancellationToken::new();
+        let mut fake = Arc::into_inner(deleted_on_server(&h, None).await).expect("one handle");
+        fake.unanswered = Some((kind, cancel.clone()));
+        let prior = h.state().await;
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            h.sync(&Arc::new(fake), options, &cancel),
+        )
+        .await
+        .expect("the sync does not wait for an answer");
+
+        assert!(matches!(result, Err(JiraError::Cancelled)), "{result:?}");
+        assert_eq!(h.state().await, prior);
+    }
 }
 
 // -----------------------------------------------------------------------------

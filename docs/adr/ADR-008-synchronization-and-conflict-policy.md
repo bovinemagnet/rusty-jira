@@ -34,6 +34,15 @@ These rules refine "advance checkpoints only after committed traversal" for a pr
 - **Eviction.** A truncated traversal still evicts nothing.
 - **Limit.** If more issues than one sync can read were updated within the 5-minute overlap before the watermark, as after a bulk import, a run cannot get past them. A full reconcile ignores the watermark, as before, so it does not resume.
 
+## Decision update: a sync ends with its session (2026-12-11)
+
+A sync used to carry on after the user signed out or changed site, sending requests with the sign-in they had left ([#169](https://github.com/bovinemagnet/rusty-jira/issues/169)):
+
+- **Cancelling.** Each session has a cancel token. Every change of site cancels it: connecting, opening the demo, restoring the saved site and signing out. The session's syncs and project listings stop at once, dropping a request in progress or a wait to send one again. Only reads are dropped this way, never a write to Jira or to the cache.
+- **The right site.** A project sync names the session its project was listed under, and is refused if that session has ended, so a project's key is never sent to another site.
+- **What is kept.** A cancelled sync keeps the pages it has stored, where the purge of a sign-out does not remove them, and leaves its checkpoint as it was. It is not shown as an error.
+- **The demo.** Filling the demo workspace is not cancelled: it asks nothing of Jira.
+
 ## Consequences
 
 - Reconcile ambiguous writes against Jira and show an unknown outcome when confirmation remains unavailable. Expose sync freshness and coverage.

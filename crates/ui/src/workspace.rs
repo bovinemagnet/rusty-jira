@@ -2002,6 +2002,11 @@ impl WorkspaceView {
                 else {
                     return;
                 };
+                // The service has left this site, and the screen loads the next one shortly.
+                if matches!(projects, Err(JiraError::Cancelled)) {
+                    this.drop_stale_read();
+                    return;
+                }
                 this.settings_cache_policy = conn.site.cache_config.policy;
                 this.settings_allow_offline = conn.site.cache_config.allow_offline_reads;
                 // A connection being typed in Settings is left as it is.
@@ -3942,6 +3947,7 @@ impl WorkspaceView {
             self.syncs_started += 1;
         }
         let svc = self.service.clone();
+        let service_session = self.service_session;
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
         // Away from a project's screens the key synced is a stand-in, the first one listed;
@@ -3966,7 +3972,9 @@ impl WorkspaceView {
                         if !projects.iter().any(|p| Some(&p.key) == pk.as_ref())
                 );
             let report = match &pk {
-                Some(pk) if !project_gone => Some(svc.sync_project_now(pk, full).await),
+                Some(pk) if !project_gone => {
+                    Some(svc.sync_project_now(service_session, pk, full).await)
+                }
                 _ => None,
             };
             let evicted = project_gone || matches!(&report, Some(Ok(r)) if r.issues_evicted > 0);
@@ -3999,6 +4007,14 @@ impl WorkspaceView {
                     return;
                 };
                 this.busy_label = None;
+                // The service has left the site this ran for, and the screen is about to.
+                if matches!(report, Some(Err(JiraError::Cancelled)))
+                    || matches!(listing, Some(Err(JiraError::Cancelled)))
+                {
+                    this.drop_stale_read();
+                    cx.notify();
+                    return;
+                }
                 this.coverage = cov;
                 if let Some(favourites) = favourites {
                     this.favourite_keys = favourites;
@@ -21036,8 +21052,13 @@ mod tests {
                 .as_deref()
                 .is_some_and(|t| t.starts_with("Cache policy"))
         });
-        // Leaving the site, here for the demo, ends what the pick applied to.
+        // Leaving the site, here for the demo, ends what the pick applied to. The demo is
+        // already open, so the switch itself has to be waited for.
+        let session = demo.read(|view| view.session_generation);
         demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        demo.run_until("the switch to the demo to be applied", |view| {
+            view.session_generation != session
+        });
         wait_for_demo_loaded(&mut demo);
 
         connect_from_settings(&mut demo, &server);
@@ -26253,6 +26274,84 @@ mod tests {
         demo.run_until("the second sync to end", |view| {
             view.sync_session.is_none() && view.busy_label.is_none()
         });
+    }
+
+    /// Signing out stops a running sync before the screen has left the site, as its purge takes
+    /// longer (#169). The user chose to leave, so the stopped sync is not shown as an error.
+    #[gpui::test]
+    fn a_sync_stopped_by_leaving_its_site_is_not_reported_as_an_error(cx: &mut TestAppContext) {
+        for full in [false, true] {
+            let mut demo = DemoWorkspace::open(cx);
+            wait_for_workspace_loaded(&mut demo);
+            let service = demo.read(|view| view.service.clone());
+            demo.runtime
+                .block_on(service.switch_to_demo())
+                .expect("the service changes site");
+            demo.update(|view| view.toast_banner = None);
+
+            demo.update_in(|view, window, cx| view.run_sync(full, window, cx));
+            demo.run_until("the sync to stop", |view| view.sync_session.is_none());
+
+            demo.read(|view| {
+                assert_eq!(view.error_banner, None, "full: {full}");
+                assert_eq!(view.toast_banner, None, "full: {full}");
+                assert_eq!(view.busy_label, None, "full: {full}");
+            });
+        }
+    }
+
+    /// Leaving a site while its projects are still being listed stops the listing before the
+    /// screen has left (#169). Neither the first load nor a resync with no project listed
+    /// shows that as an error.
+    #[gpui::test]
+    fn a_project_list_stopped_by_leaving_its_site_is_not_reported_as_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        for first_load in [true, false] {
+            let mut demo = DemoWorkspace::open(cx);
+            wait_for_workspace_loaded(&mut demo);
+            let server = mock_live_site(&demo, LiveSite::default());
+            connect_from_settings(&mut demo, &server);
+            demo.runtime.block_on(
+                Mock::given(path("/rest/api/3/project/search"))
+                    .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+                    .with_priority(1)
+                    .mount(&server),
+            );
+            let asked = requests_naming(&demo, &server, "project/search");
+            let dropped = demo.read(|view| view.stale_reads_dropped);
+            demo.update_in(|view, window, cx| {
+                view.error_banner = None;
+                view.toast_banner = None;
+                if first_load {
+                    view.bootstrap_load(None, window, cx);
+                } else {
+                    view.projects.clear();
+                    view.show_my_work(window, cx);
+                    view.run_sync(true, window, cx);
+                }
+            });
+            let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+            while requests_naming(&demo, &server, "project/search") == asked {
+                assert!(Instant::now() < deadline, "the projects were not asked for");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let service = demo.read(|view| view.service.clone());
+            demo.runtime
+                .block_on(service.switch_to_demo())
+                .expect("the service changes site");
+            demo.run_until("the listing to stop", |view| {
+                view.stale_reads_dropped > dropped || view.error_banner.is_some()
+            });
+
+            demo.read(|view| {
+                assert_eq!(view.error_banner, None, "first load: {first_load}");
+                assert_eq!(view.toast_banner, None, "first load: {first_load}");
+            });
+        }
     }
 
     #[gpui::test]

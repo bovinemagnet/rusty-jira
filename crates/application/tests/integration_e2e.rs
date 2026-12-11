@@ -131,7 +131,11 @@ async fn wiremock_e2e_connect_sync_search_and_purge() {
     );
 
     let report = svc
-        .sync_project_now(&ProjectKey::new("ARCH"), true)
+        .sync_project_now(
+            svc.connection_snapshot().await.session,
+            &ProjectKey::new("ARCH"),
+            true,
+        )
         .await
         .expect("sync ok");
     assert_eq!(report.issues_synced, 1);
