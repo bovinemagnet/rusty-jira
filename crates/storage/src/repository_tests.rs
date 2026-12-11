@@ -4008,6 +4008,7 @@ async fn preferences_default_until_saved() {
     );
     let prefs = WorkspacePreferences {
         density: ListDensity::Comfortable,
+        zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
         theme: ThemePreference::Light,
         sidebar_collapsed: true,
         open_tab_keys: vec![IssueKey::new("ARCH-1")],

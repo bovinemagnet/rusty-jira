@@ -421,6 +421,7 @@ pub struct WorkspaceView {
     stored_last_view: Option<LastView>,
     expanded_projects: HashSet<ProjectKey>,
     density: ListDensity,
+    zebra_stripes: ZebraStripes,
     /// The stored theme preference; the theme shown is read from gpui-component's global theme.
     theme_preference: ThemePreference,
     busy_label: Option<String>,
@@ -941,6 +942,7 @@ impl WorkspaceView {
             stored_last_view: None,
             expanded_projects: HashSet::new(),
             density: ListDensity::Compact,
+            zebra_stripes: ZebraStripes::default(),
             theme_preference: ThemePreference::default(),
             busy_label: Some("Loading workspace…".into()),
             connecting_to: None,
@@ -2041,6 +2043,7 @@ impl WorkspaceView {
                 this.favourite_keys = favs;
                 this.coverage = coverage;
                 this.density = prefs.density;
+                this.zebra_stripes = prefs.zebra_stripes;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
                 this.layout = prefs.layout;
                 this.list_sort_settings = prefs.list_sort;
@@ -5407,6 +5410,33 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Sets Settings › Appearance › Zebra stripes and stores it.
+    fn set_zebra_stripes(
+        &mut self,
+        stripes: ZebraStripes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.zebra_stripes = stripes;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            svc.update_preferences(move |prefs| prefs.zebra_stripes = stripes)
+                .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let joined = handle.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(Err(error)) = this.task_output(joined) {
+                    tracing::warn!(%error, "zebra stripes preference was not saved");
+                    this.record_error("The zebra stripes setting could not be saved.".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn on_refresh(&mut self, _: &RefreshWorkspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open() {
             return;
@@ -6872,11 +6902,13 @@ impl WorkspaceView {
                             .gap(px(12.0))
                             .border_b_1()
                             .border_color(pal_copy.border_row)
-                            .bg(if is_selected {
-                                pal_copy.bg_selected
-                            } else {
-                                pal_copy.bg_list
-                            })
+                            .bg(row_background(
+                                idx,
+                                is_selected,
+                                pal_copy.bg_list,
+                                this.zebra_stripes,
+                                &pal_copy,
+                            ))
                             .when(is_selected, |el| {
                                 el.border_l_2().border_color(pal_copy.accent)
                             })
@@ -9587,47 +9619,68 @@ impl WorkspaceView {
                             .child("No local matches. Try Live Jira (JQL) for server-wide search."),
                     );
                 } else {
-                    for hit in &resp.hits {
+                    for (position, hit) in resp.hits.iter().enumerate() {
                         let sc = status_pill_colors(hit.status_category, dark);
-                        let mut grp = div().flex().flex_col().gap(px(2.0)).child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_size(px(12.0))
-                                        .text_color(pal.accent)
-                                        .child(hit.issue_key.as_str().to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(13.0))
-                                        .text_color(pal.text_primary)
-                                        .child(hit.summary.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_size(px(11.5))
-                                        .text_color(sc.text)
-                                        .child(
-                                            div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(sc.dot),
-                                        )
-                                        .child(hit.status_name.clone()),
-                                ),
-                        );
+                        // An issue found is one row, striped whole with its excerpts.
+                        let background = |selected| {
+                            row_background(
+                                position,
+                                selected,
+                                pal.bg_input,
+                                self.zebra_stripes,
+                                pal,
+                            )
+                        };
+                        let mut grp = div()
+                            .debug_selector(|| format!("cs-hit-{}", hit.issue_key))
+                            .rounded(px(7.0))
+                            .bg(background(false))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(12.0))
+                                            .text_color(pal.accent)
+                                            .child(hit.issue_key.as_str().to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(13.0))
+                                            .text_color(pal.text_primary)
+                                            .child(hit.summary.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(11.5))
+                                            .text_color(sc.text)
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(sc.dot),
+                                            )
+                                            .child(hit.status_name.clone()),
+                                    ),
+                            );
 
                         for (ex_idx, ex) in hit.excerpts.iter().enumerate() {
                             let is_sel =
@@ -9657,16 +9710,13 @@ impl WorkspaceView {
                                         "cs-ex-{}-{ex_idx}",
                                         hit.issue_key
                                     )))
+                                    .debug_selector(|| format!("cs-ex-{}-{ex_idx}", hit.issue_key))
                                     .pl(px(22.0))
                                     .pr(px(10.0))
                                     .py(px(8.0))
                                     .rounded(px(7.0))
                                     .cursor_pointer()
-                                    .bg(if is_sel {
-                                        pal.bg_selected
-                                    } else {
-                                        pal.bg_input
-                                    })
+                                    .bg(background(is_sel))
                                     .when(is_sel, |el| el.border_l_2().border_color(pal.accent))
                                     .flex()
                                     .flex_col()
@@ -9919,12 +9969,20 @@ impl WorkspaceView {
                         .child(msg.clone()),
                 );
             }
-            for issue in &self.live_search_issues {
+            for (position, issue) in self.live_search_issues.iter().enumerate() {
                 let k = issue.key.clone();
                 let s = issue.summary.clone();
                 live_col = live_col.child(
                     div()
                         .id(SharedString::from(format!("cs-live-{}", issue.key)))
+                        .debug_selector(|| format!("cs-live-{}", issue.key))
+                        .bg(row_background(
+                            position,
+                            false,
+                            pal.bg_input,
+                            self.zebra_stripes,
+                            pal,
+                        ))
                         .h(px(38.0))
                         .px(px(10.0))
                         .rounded(px(7.0))
@@ -10396,6 +10454,7 @@ impl WorkspaceView {
                                 ),
                             ),
                     )
+                    .child(self.render_zebra_stripes_setting(pal, cx))
                     .child(caption_label("LAYOUT", pal))
                     .child(self.render_layout_settings(pal, cx))
                     .child(caption_label("ISSUE LIST", pal))
@@ -10981,6 +11040,47 @@ impl WorkspaceView {
                     .child(filters)
                     .child(list),
             )
+            .into_any_element()
+    }
+
+    /// The Settings › Appearance › Zebra stripes choice, applied and stored as soon as it is
+    /// clicked. Each option shows its state in an inner selector ending `-on` or `-off`, for
+    /// the tests.
+    fn render_zebra_stripes_setting(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let options = [
+            ("set-stripes-off", "Off", ZebraStripes::Off),
+            ("set-stripes-subtle", "Subtle", ZebraStripes::Subtle),
+            ("set-stripes-strong", "Strong", ZebraStripes::Strong),
+        ];
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.text_secondary)
+                    .child("Zebra stripes in long lists:"),
+            )
+            .children(options.map(|(selector, label, stripes)| {
+                let on = self.zebra_stripes == stripes;
+                let state = if on { "on" } else { "off" };
+                div().debug_selector(move || selector.to_owned()).child(
+                    div()
+                        .debug_selector(move || format!("{selector}-{state}"))
+                        .child(filter_chip(
+                            selector,
+                            label,
+                            on,
+                            pal,
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_zebra_stripes(stripes, window, cx);
+                            }),
+                        )),
+                )
+            }))
             .into_any_element()
     }
 
@@ -11619,6 +11719,7 @@ impl Render for WorkspaceView {
                 self.jira_closed_reason(),
                 &pal,
                 dark,
+                self.zebra_stripes,
                 cx,
                 |archived, this, _, cx| {
                     this.releases_state.show_archived = archived;
@@ -11658,6 +11759,7 @@ impl Render for WorkspaceView {
                     self.links_focus_handle.is_focused(window),
                     &pal,
                     dark,
+                    self.zebra_stripes,
                     cx,
                     |epic_key, this, _, cx| {
                         this.hierarchy_state.selected_epic_key = Some(epic_key.clone());
@@ -12561,6 +12663,8 @@ mod tests {
     mod jira_links_tests;
     mod tab_menu_tests;
     mod tabs_tests;
+    // Zebra stripes on the long lists (#34).
+    mod zebra_stripes_tests;
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
     use gpui_component::{Root, Theme, ThemeMode};

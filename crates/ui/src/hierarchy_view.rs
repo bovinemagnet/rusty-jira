@@ -5,14 +5,14 @@
 use crate::appearance::mono_font;
 use crate::icons::{StrokeIcon, issue_type_icon, stroke_icon};
 use crate::tokens::{
-    Palette, format_relative_age, incomplete_snapshot_note, status_pill_colors, user_avatar_bg,
-    user_initials,
+    Palette, format_relative_age, incomplete_snapshot_note, row_background, status_pill_colors,
+    user_avatar_bg, user_initials,
 };
 use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Pixels, Point, ScrollHandle, SharedString,
+    ParentElement, PathBuilder, Pixels, Point, Rgba, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, px, size,
 };
 use gpui_component::Sizable;
@@ -1500,6 +1500,7 @@ pub fn render_hierarchy_panes<V: 'static>(
     links_focused: bool,
     pal: &Palette,
     dark: bool,
+    stripes: ZebraStripes,
     cx: &mut Context<V>,
     on_select_epic: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_toggle_epic: impl Fn(IssueKey, &mut V, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -1552,6 +1553,7 @@ pub fn render_hierarchy_panes<V: 'static>(
         if scroll_pending && row_key.is_some_and(is_selected) {
             state.tree_scroll.scroll_to_item(row_ix);
         }
+        let background = |selected| row_background(row_ix, selected, pal.bg_list, stripes, pal);
         tree_rows = tree_rows.child(match row {
             TreeRow::Epic { issue: epic, open } => {
                 let ek = epic.key.clone();
@@ -1562,6 +1564,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     1,
                     epic,
                     is_selected(&epic.key),
+                    background(is_selected(&epic.key)),
                     Some(open),
                     state.row_note(&epic.key),
                     pal,
@@ -1586,6 +1589,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     2,
                     kid,
                     is_selected(&kid.key),
+                    background(is_selected(&kid.key)),
                     open,
                     state.row_note(&kid.key),
                     pal,
@@ -1608,6 +1612,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     3,
                     sub,
                     is_selected(&sub.key),
+                    background(is_selected(&sub.key)),
                     None,
                     state.row_note(&sub.key),
                     pal,
@@ -1641,6 +1646,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     2,
                     issue,
                     is_selected(&issue.key),
+                    background(is_selected(&issue.key)),
                     None,
                     note,
                     pal,
@@ -1677,6 +1683,7 @@ pub fn render_hierarchy_panes<V: 'static>(
                     2,
                     issue,
                     is_selected(&issue.key),
+                    background(is_selected(&issue.key)),
                     None,
                     note,
                     pal,
@@ -3247,6 +3254,7 @@ fn tree_row(
     level: u8,
     issue: &Issue,
     selected: bool,
+    background: Rgba,
     expanded: Option<bool>,
     note: Option<String>,
     pal: &Palette,
@@ -3270,11 +3278,7 @@ fn tree_row(
         .pr(px(10.0))
         .rounded(px(6.0))
         .cursor_pointer()
-        .bg(if selected {
-            pal.bg_selected
-        } else {
-            pal.bg_list
-        })
+        .bg(background)
         .when(selected, |el| el.border_l_2().border_color(pal.accent))
         .flex()
         .flex_row()

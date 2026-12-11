@@ -9,6 +9,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Zebra stripes in long lists** ([#34](https://github.com/bovinemagnet/rusty-jira/issues/34)):
+  every other row of the issue list, the releases and a release's issues, the Hierarchy tree and
+  content search results is now lightly shaded. The stripes stay even after filtering, sorting
+  and loading more, and a selected row keeps its own colour. Settings › Appearance turns them
+  off or makes them stronger.
 - **Open in Jira from tabs, issue rows and the keyboard**
   ([#29](https://github.com/bovinemagnet/rusty-jira/issues/29)): `Ctrl/Cmd+Shift+O`, Go › Open in
   Jira, and `Ctrl/Cmd`+click on a row, a tab or the issue panel's key open the issue in your
