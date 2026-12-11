@@ -223,7 +223,7 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
                 "When either light turns amber or red, a bar under the title bar says why, \
                  once; it goes when the light is back to normal. If Jira rejected the \
                  sign-in, its Sign in again button opens the connection form. Settings › \
-                 Appearance can also show a desktop alert for rate limits and connection \
+                 Notifications can also show a desktop alert for rate limits and connection \
                  problems; it is off at first.",
             ),
             HelpLine::Text(

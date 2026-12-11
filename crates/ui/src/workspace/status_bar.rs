@@ -235,7 +235,7 @@ impl WorkspaceView {
         )
     }
 
-    /// The Settings › Appearance option for desktop alerts about the lights, where desktop
+    /// The Settings › Notifications option for desktop alerts about the lights, where desktop
     /// alerts can be shown.
     pub(super) fn render_status_alert_setting(
         &self,
