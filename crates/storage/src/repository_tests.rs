@@ -166,20 +166,73 @@ async fn issue_by_id(
         .await
 }
 
-/// Verifies the external-content FTS5 index exactly matches `search_documents`. Its
+/// Verifies that each tenant's FTS5 index exactly matches its rows of `search_documents`, that
+/// every tenant with rows there has an index, and that no other index is left. FTS5's
 /// `integrity-check` command is a write, so it runs on the writer.
 async fn assert_fts_consistent(storage: &SqliteStorage) {
-    storage
-        .write(|tx| {
-            tx.execute(
-                "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
-                [],
-            )
-            .map_err(|e| JiraError::Storage(e.to_string()))
-        })
-        .await
-        .expect("FTS5 index must match search_documents");
+    on_writer(storage, |conn| {
+        let indexes = strings(
+            conn,
+            "SELECT index_id FROM search_indexes ORDER BY index_id",
+        );
+        for id in &indexes {
+            check_index(conn, id).expect("the FTS5 index must match search_documents");
+        }
+        let unindexed = strings(
+            conn,
+            "SELECT DISTINCT account_id || ' ' || site_id FROM search_documents d
+             WHERE NOT EXISTS (SELECT 1 FROM search_indexes x
+                               WHERE x.account_id = d.account_id AND x.site_id = d.site_id)",
+        );
+        assert!(unindexed.is_empty(), "no index for {unindexed:?}");
+        let expected: Vec<String> = indexes
+            .iter()
+            .map(|id| format!("search_fts_{id}"))
+            .collect();
+        assert_eq!(fts_tables(conn), expected);
+    })
+    .await;
 }
+
+/// Runs FTS5's check of the index `id` against its tenant's rows of `search_documents`.
+fn check_index(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!("INSERT INTO search_fts_{id}(search_fts_{id}, rank) VALUES('integrity-check', 1)"),
+        [],
+    )
+}
+
+/// The database's FTS5 tables, without the tables FTS5 keeps for each.
+fn fts_tables(conn: &Connection) -> Vec<String> {
+    strings(
+        conn,
+        "SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY rowid",
+    )
+}
+
+/// The first column of each row `sql` returns, as text.
+fn strings(conn: &Connection, sql: &str) -> Vec<String> {
+    conn.prepare(sql)
+        .expect("prepare")
+        .query_map([], |r| {
+            r.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Text(t) => t,
+                other => panic!("unexpected value {other:?}"),
+            })
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// The one search index every tenant shared before migration 0003 (#92).
+const SHARED_INDEX: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    extracted_text,
+    content='search_documents',
+    content_rowid='doc_id',
+    tokenize='unicode61 tokenchars ''._-'''
+);";
 
 async fn count(storage: &SqliteStorage, sql: &str, t: &TenantKey) -> i64 {
     let (sql, t) = (sql.to_owned(), t.clone());
@@ -275,7 +328,7 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
         (versions, mode, fk)
     })
     .await;
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
     assert_eq!(mode.to_ascii_lowercase(), "wal");
     assert_eq!(fk, 1);
 }
@@ -317,6 +370,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
         // Version 1 of the schema, as earlier versions of the app made and filled it.
         let old = Connection::open(&path).expect("connection");
         old.execute_batch(MIGRATION_0001).expect("version 1 schema");
+        old.execute_batch(SHARED_INDEX).expect("shared index");
         let config = serde_json::to_string(&site("acc", "site").cache_config).expect("config");
         old.execute_batch("INSERT INTO schema_migrations VALUES (1, '2026-01-01T00:00:00Z')")
             .expect("version");
@@ -416,7 +470,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
             .expect("rows")
     })
     .await;
-    assert_eq!(versions, [1, 2]);
+    assert_eq!(versions, [1, 2, 3]);
 }
 
 #[tokio::test]
@@ -2211,6 +2265,219 @@ async fn malformed_fts_expression_is_an_error_and_storage_stays_usable() {
         Err(JiraError::Storage(_))
     ));
     assert_eq!(hit_keys(&storage, &t, "\"healthy\"").await, vec!["ARCH-1"]);
+}
+
+/// One tenant's search results keep their order and scores whatever another caches (#92).
+/// BM25 weighs a term by how many documents of its index hold it, so when the tenants shared
+/// an index, another tenant's use of a term could flatten the scores of this one's matches.
+#[tokio::test]
+async fn another_tenants_documents_do_not_change_search_ranking() {
+    let storage = SqliteStorage::open_in_memory().expect("open");
+    let a = tenant(&storage, "acc-a", "site-1").await;
+    let b = tenant(&storage, "acc-b", "site-1").await;
+    // ARCH-2 is the better match. With equal scores ARCH-1 would come first, by its ID.
+    let mut issues = vec![
+        issue(
+            "1",
+            "ARCH-1",
+            "ARCH",
+            "Review the notes on timeouts, retries, caching and latency from the last workshop",
+            None,
+        ),
+        issue("2", "ARCH-2", "ARCH", "Latency", None),
+    ];
+    issues.extend((3..20).map(|n| {
+        issue(
+            &n.to_string(),
+            &format!("ARCH-{n}"),
+            "ARCH",
+            "Unrelated work",
+            None,
+        )
+    }));
+    upsert(&storage, &b, &issues).await;
+    let before = scores(&storage, &b, "\"latency\"").await;
+    let keys: Vec<&str> = before.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["ARCH-2", "ARCH-1"]);
+
+    // The other tenant, whose documents nearly all hold the term.
+    let flood: Vec<Issue> = (1..=100)
+        .map(|n| {
+            issue(
+                &n.to_string(),
+                &format!("OPS-{n}"),
+                "OPS",
+                "Latency alert",
+                Some("High latency"),
+            )
+        })
+        .collect();
+    upsert(&storage, &a, &flood).await;
+
+    assert_eq!(scores(&storage, &b, "\"latency\"").await, before);
+}
+
+/// The tenant's matches for `expr`, with their scores, best first.
+async fn scores(storage: &SqliteStorage, t: &TenantKey, expr: &str) -> Vec<(String, f64)> {
+    hits(storage, t, expr)
+        .await
+        .into_iter()
+        .map(|m| (m.issue_key.as_str().to_owned(), m.score))
+        .collect()
+}
+
+/// A tenant's index goes whole when it is purged (#92), and the other tenant's searches are
+/// left as they were. A tenant without an index finds nothing, and gets a new one as soon as
+/// something is cached for it.
+#[tokio::test]
+async fn purging_a_tenant_drops_only_its_own_search_index() {
+    for remove_account_record in [false, true] {
+        let storage = SqliteStorage::open_in_memory().expect("open");
+        // Jira's account IDs hold punctuation, and nothing in an ID may reach the SQL.
+        let a = tenant(&storage, "557058:o'neil\"; --", "site-1").await;
+        let b = tenant(&storage, "acc-b", "site-1").await;
+        assert!(hits(&storage, &a, "\"latency\"").await.is_empty());
+        upsert(&storage, &a, &[issue("1", "OPS-1", "OPS", "Latency", None)]).await;
+        upsert(
+            &storage,
+            &b,
+            &[issue("1", "ARCH-1", "ARCH", "Latency", None)],
+        )
+        .await;
+        assert_eq!(hit_keys(&storage, &a, "\"latency\"").await, ["OPS-1"]);
+        let before = scores(&storage, &b, "\"latency\"").await;
+        assert_eq!(on_writer(&storage, fts_tables).await.len(), 2);
+
+        storage
+            .purge_tenant(a.clone(), remove_account_record)
+            .await
+            .expect("purge");
+
+        assert_eq!(on_writer(&storage, fts_tables).await.len(), 1);
+        let views = on_writer(&storage, |conn| {
+            strings(conn, "SELECT name FROM sqlite_master WHERE type = 'view'")
+        })
+        .await;
+        assert_eq!(views.len(), 1);
+        assert!(hits(&storage, &a, "\"latency\"").await.is_empty());
+        assert_eq!(scores(&storage, &b, "\"latency\"").await, before);
+        assert_fts_consistent(&storage).await;
+
+        let a = tenant(&storage, a.account_id.as_str(), "site-1").await;
+        upsert(&storage, &a, &[issue("2", "OPS-2", "OPS", "Latency", None)]).await;
+        assert_eq!(hit_keys(&storage, &a, "\"latency\"").await, ["OPS-2"]);
+        assert_fts_consistent(&storage).await;
+    }
+}
+
+/// Caches an issue with a comment for each of two tenants in a new file database.
+async fn two_tenant_cache(path: &Path) -> (TenantKey, TenantKey) {
+    let storage = SqliteStorage::open_file(path).expect("open");
+    let a = tenant(&storage, "557058:o'neil", "site-1").await;
+    let b = tenant(&storage, "acc-b", "site-1").await;
+    for (t, key, project) in [(&a, "OPS-1", "OPS"), (&b, "ARCH-1", "ARCH")] {
+        let i = issue("1", key, project, "Latency alert", Some("Slow queries"));
+        upsert(&storage, t, std::slice::from_ref(&i)).await;
+        storage
+            .upsert_comment(
+                t.clone(),
+                FULL,
+                i.key.clone(),
+                i.project_key.clone(),
+                comment(
+                    "c1",
+                    "1",
+                    "Restart the proxy",
+                    "Alice",
+                    "2026-02-02T00:00:00Z",
+                ),
+            )
+            .await
+            .expect("comment");
+    }
+    (a, b)
+}
+
+/// A cache from before migration 0003 keeps every tenant's search results: each gets an index
+/// of its own, and the shared one goes and does not come back (#92).
+#[tokio::test]
+async fn opening_a_cache_with_a_shared_index_gives_each_tenant_its_own() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let (a, b) = two_tenant_cache(&path).await;
+    {
+        let old = Connection::open(&path).expect("connection");
+        for name in fts_tables(&old) {
+            old.execute_batch(&format!("DROP TABLE {name}"))
+                .expect("drop index");
+        }
+        for name in strings(&old, "SELECT name FROM sqlite_master WHERE type = 'view'") {
+            old.execute_batch(&format!("DROP VIEW {name}"))
+                .expect("drop view");
+        }
+        old.execute_batch(&format!(
+            "DROP TABLE IF EXISTS search_indexes;
+             DELETE FROM schema_migrations WHERE version = 3;
+             {SHARED_INDEX}
+             INSERT INTO search_fts(search_fts) VALUES('rebuild');"
+        ))
+        .expect("version 2 schema");
+        assert_eq!(fts_tables(&old), ["search_fts"]);
+    }
+
+    for opening in ["upgrade", "open again"] {
+        let storage = SqliteStorage::open_file(&path).expect(opening);
+        for (t, key) in [(&a, "OPS-1"), (&b, "ARCH-1")] {
+            for term in ["\"latency\"", "\"queries\"", "\"proxy\""] {
+                assert_eq!(
+                    hit_keys(&storage, t, term).await,
+                    [key],
+                    "{opening}: {term}"
+                );
+            }
+        }
+        assert_fts_consistent(&storage).await;
+        let versions = on_writer(&storage, |conn| {
+            strings(
+                conn,
+                "SELECT version FROM schema_migrations ORDER BY version",
+            )
+        })
+        .await;
+        assert_eq!(versions, ["1", "2", "3"], "{opening}");
+    }
+}
+
+/// An older build opening an upgraded cache makes the shared index again and keeps only that
+/// one in step. The next start of this version then rebuilds the tenants' indexes, so none is
+/// left with entries whose documents have changed (#92).
+#[tokio::test]
+async fn a_cache_an_older_build_has_written_to_is_indexed_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let (a, b) = two_tenant_cache(&path).await;
+    {
+        let old = Connection::open(&path).expect("connection");
+        old.execute_batch(SHARED_INDEX).expect("shared index");
+        old.execute(
+            "UPDATE search_documents SET extracted_text = 'Renamed'
+             WHERE account_id = ?1 AND source_type = 'summary'",
+            [b.account_id.as_str()],
+        )
+        .expect("edit");
+        old.execute(
+            "DELETE FROM search_documents WHERE account_id = ?1",
+            [a.account_id.as_str()],
+        )
+        .expect("purge");
+    }
+
+    let storage = SqliteStorage::open_file(&path).expect("open");
+
+    assert!(hits(&storage, &a, "\"latency\"").await.is_empty());
+    assert!(hits(&storage, &b, "\"latency\"").await.is_empty());
+    assert_eq!(hit_keys(&storage, &b, "\"renamed\"").await, ["ARCH-1"]);
+    assert_fts_consistent(&storage).await;
 }
 
 #[tokio::test]
@@ -4099,10 +4366,8 @@ async fn fts_integrity_helper_detects_orphaned_index_rows() {
             [],
         )
         .expect("delete content row");
-        conn.execute(
-            "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1)",
-            [],
-        )
+        let index = strings(conn, "SELECT index_id FROM search_indexes").remove(0);
+        check_index(conn, &index)
     })
     .await;
     assert!(
@@ -5059,11 +5324,20 @@ async fn a_failed_fts_optimise_on_purge_is_reported() {
         )
         .await
         .expect("project");
-    // Without the index the optimise step cannot run; the tenant has no search entries,
-    // so nothing before it touches the index.
+    // The optimise step merges every tenant's index, so one that is missing makes it fail. The
+    // purged tenant has no search entries, so nothing before that step touches an index.
+    let other = tenant(&storage, "acc-b", "site").await;
+    upsert(
+        &storage,
+        &other,
+        &[issue("1", "OPS-1", "OPS", "Other", None)],
+    )
+    .await;
     on_writer(&storage, |conn| {
-        conn.execute_batch("DROP TABLE search_fts")
-            .expect("drop index");
+        for index in fts_tables(conn) {
+            conn.execute_batch(&format!("DROP TABLE {index}"))
+                .expect("drop index");
+        }
     })
     .await;
 
@@ -5871,7 +6145,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
                  applied_at TEXT NOT NULL
              );
              CREATE TRIGGER refuse_migration_record BEFORE INSERT ON schema_migrations
-             WHEN NEW.version = 2
+             WHEN NEW.version = 3
              BEGIN
                  SELECT RAISE(ABORT, 'refused');
              END;",
@@ -5881,7 +6155,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
 
     match SqliteStorage::open_file(&path) {
         Err(JiraError::Storage(message)) => assert!(
-            message.starts_with("record migration 2"),
+            message.starts_with("record migration 3"),
             "fails at the last step: {message}"
         ),
         Err(other) => panic!("expected a storage error, got {other:?}"),

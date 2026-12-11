@@ -117,15 +117,10 @@ CREATE INDEX IF NOT EXISTS idx_search_docs_tenant_issue
 CREATE INDEX IF NOT EXISTS idx_search_docs_tenant_project
     ON search_documents (account_id, site_id, project_key);
 
--- FTS5 virtual table synced transactionally with search_documents.
--- tokenchars '._-' preserves technical identifiers such as ARCH-124,
--- com.example.Service, spring.graphql, and snake_case symbols.
-CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
-    extracted_text,
-    content='search_documents',
-    content_rowid='doc_id',
-    tokenize='unicode61 tokenchars ''._-'''
-);
+-- The FTS5 index over search_documents was one table here, `search_fts`, shared by every
+-- tenant, until migration 0003 gave each tenant its own. This file runs on every open, so it
+-- must not create that table: the storage code takes it as a sign that an older build has
+-- written to the database, and indexes every tenant again.
 
 CREATE TABLE IF NOT EXISTS sync_state (
     account_id TEXT NOT NULL,
