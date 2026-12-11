@@ -2002,6 +2002,11 @@ impl WorkspaceView {
                 else {
                     return;
                 };
+                // The service has left this site, and the screen loads the next one shortly.
+                if matches!(projects, Err(JiraError::Cancelled)) {
+                    this.drop_stale_read();
+                    return;
+                }
                 this.settings_cache_policy = conn.site.cache_config.policy;
                 this.settings_allow_offline = conn.site.cache_config.allow_offline_reads;
                 // A connection being typed in Settings is left as it is.
@@ -26291,6 +26296,60 @@ mod tests {
                 assert_eq!(view.error_banner, None, "full: {full}");
                 assert_eq!(view.toast_banner, None, "full: {full}");
                 assert_eq!(view.busy_label, None, "full: {full}");
+            });
+        }
+    }
+
+    /// Leaving a site while its projects are still being listed stops the listing before the
+    /// screen has left (#169). Neither the first load nor a resync with no project listed
+    /// shows that as an error.
+    #[gpui::test]
+    fn a_project_list_stopped_by_leaving_its_site_is_not_reported_as_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        for first_load in [true, false] {
+            let mut demo = DemoWorkspace::open(cx);
+            wait_for_workspace_loaded(&mut demo);
+            let server = mock_live_site(&demo, LiveSite::default());
+            connect_from_settings(&mut demo, &server);
+            demo.runtime.block_on(
+                Mock::given(path("/rest/api/3/project/search"))
+                    .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+                    .with_priority(1)
+                    .mount(&server),
+            );
+            let asked = requests_naming(&demo, &server, "project/search");
+            let dropped = demo.read(|view| view.stale_reads_dropped);
+            demo.update_in(|view, window, cx| {
+                view.error_banner = None;
+                view.toast_banner = None;
+                if first_load {
+                    view.bootstrap_load(None, window, cx);
+                } else {
+                    view.projects.clear();
+                    view.show_my_work(window, cx);
+                    view.run_sync(true, window, cx);
+                }
+            });
+            let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+            while requests_naming(&demo, &server, "project/search") == asked {
+                assert!(Instant::now() < deadline, "the projects were not asked for");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let service = demo.read(|view| view.service.clone());
+            demo.runtime
+                .block_on(service.switch_to_demo())
+                .expect("the service changes site");
+            demo.run_until("the listing to stop", |view| {
+                view.stale_reads_dropped > dropped || view.error_banner.is_some()
+            });
+
+            demo.read(|view| {
+                assert_eq!(view.error_banner, None, "first load: {first_load}");
+                assert_eq!(view.toast_banner, None, "first load: {first_load}");
             });
         }
     }
