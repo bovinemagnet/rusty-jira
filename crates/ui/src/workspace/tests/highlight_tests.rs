@@ -50,8 +50,8 @@ fn open_with_new_issues(
     demo
 }
 
-/// The demo workspace showing ARCH, every issue of which was opened four days ago. Since then
-/// someone else changed ARCH-124, and no one changed ARCH-131.
+/// The demo workspace showing ARCH, every issue of which was last opened soon after it was
+/// created. Since then someone else changed ARCH-124, and no one changed ARCH-131.
 fn open_with_opened_issues(
     cx: &mut TestAppContext,
     edit: impl FnOnce(&mut HighlightSettings),
@@ -78,7 +78,7 @@ fn open_with_opened_issues(
                     site.tenant_key(),
                     site.cache_config.policy,
                     issue.id,
-                    Utc::now() - chrono::Duration::days(4),
+                    issue.created_at + chrono::Duration::hours(1),
                 )
                 .await
                 .expect("opened");
@@ -652,5 +652,47 @@ fn updates_found_for_a_site_since_left_are_dropped(cx: &mut TestAppContext) {
     assert_eq!(
         demo.read(|view| view.list_seen.clone()),
         ListSeen::default()
+    );
+}
+
+/// Jira's clock can be ahead of this device's, and a change found may be later than the list.
+#[gpui::test]
+fn mark_all_as_seen_covers_a_change_later_than_this_devices_clock(cx: &mut TestAppContext) {
+    let mut demo = open_with_opened_issues(cx, |_| {});
+    let changed = IssueKey::new("ARCH-124");
+    wait_until_updated(&mut demo, &changed);
+    let ahead = Utc::now() + chrono::Duration::minutes(5);
+    demo.update(|view| {
+        let issue = view.issues.iter().find(|issue| issue.key == changed);
+        let id = issue.expect("listed").id.clone();
+        let opened = view.list_seen.opened.get_mut(&id).expect("opened");
+        opened.changed_at = Some(ahead);
+    });
+    demo.cx.dispatch_action(MarkAllSeen);
+    demo.cx.run_until_parked();
+    assert!(!marked_updated(&mut demo, &changed));
+    wait_for_store(&mut demo, |seen| seen.since >= Some(ahead), &[]);
+}
+
+/// An opened issue is seen as of its last change shown, not of this device's clock, which may
+/// be ahead of Jira's.
+#[gpui::test]
+fn an_opened_issue_is_seen_as_of_the_last_change_shown(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open(cx);
+    wait_for_workspace_loaded(&mut demo);
+    list_arch(&mut demo);
+    let key = unselected(&mut demo).remove(0);
+    open_row(&mut demo, &key);
+    let (id, shown) = demo.read(|view| {
+        let detail = view.active_detail.as_ref().expect("shown");
+        (detail.issue.id.clone(), detail.seen_through())
+    });
+    assert!(shown < Utc::now());
+    let seen = demo.read(|view| view.list_seen.opened.get(&id).copied());
+    assert_eq!(seen, Some(OpenedIssue::new(shown)));
+    wait_for_store(
+        &mut demo,
+        |seen| seen.opened.get(&id) == Some(&OpenedIssue::new(shown)),
+        std::slice::from_ref(&id),
     );
 }

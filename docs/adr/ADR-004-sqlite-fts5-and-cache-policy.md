@@ -95,6 +95,6 @@ Lists also highlight the issues someone else changed since the user opened them.
 - `POST /changelog/bulkfetch` was not used. It lists whole changelogs oldest first, cannot start from a time, and leaves out comments.
 - How many comments a bulk fetch gives is not documented, and it has given the oldest and miscounted them ([JRACLOUD-95179](https://jira.atlassian.com/browse/JRACLOUD-95179), since fixed). So an issue with 20 or more, or fewer than its total, has its newest comments read on their own.
 
-**Nothing is guessed.** An update that is found is enough to highlight an issue. Finding none is recorded only if what was read goes back to what had been seen or looked at before. Otherwise the issue is left unmarked and looked at again when the list is next read.
+**Nothing is guessed.** An update that is found is enough to highlight an issue. Finding none is recorded only if what was read goes back to what had been seen or looked at before. Otherwise the issue is left unmarked and looked at again when the list is next read. There is no back-off for this: a look that fails or settles nothing is repeated each time the list is refreshed, sorted or extended, at one request each time, plus one for each issue with many comments.
 
 A notification check reads the same changes for the issues it covers, and records what it finds here too.

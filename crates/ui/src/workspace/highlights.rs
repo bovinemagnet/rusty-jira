@@ -167,7 +167,13 @@ impl WorkspaceView {
             cx.notify();
             return;
         };
-        let at = seen_as_of(Utc::now(), &self.issues);
+        // A change found since the list was read can be later than anything listed.
+        let opened = &self.list_seen.opened;
+        let changes = self
+            .issues
+            .iter()
+            .filter_map(|issue| opened.get(&issue.id)?.changed_at);
+        let at = changes.fold(seen_as_of(Utc::now(), &self.issues), DateTime::max);
         self.list_seen.since = Some(at);
         let (svc, session) = (self.service.clone(), self.service_session);
         let handle = self.run_tokio(async move { svc.mark_list_seen(session, &list, at).await });

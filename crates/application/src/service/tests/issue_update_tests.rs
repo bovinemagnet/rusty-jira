@@ -378,3 +378,28 @@ async fn an_opened_issue_is_seen_through_the_last_change_shown() {
     let before = Utc::now();
     assert!(detail.seen_through() >= before);
 }
+
+/// The demo's comments and changes are made again at every start, so they must not look later
+/// each time than an issue opened in an earlier session.
+#[tokio::test]
+async fn the_demos_issues_do_not_become_updated_as_time_passes() {
+    let (svc, _, _) = demo_service().await;
+    let page = svc
+        .load_my_work((SortField::Updated, SortDirection::Desc), None)
+        .await
+        .expect("my work");
+    let now = session(&svc).await;
+    let earlier = Utc::now() - Days::days(10);
+    for issue in &page.issues {
+        svc.mark_issue_seen(now, issue.id.clone(), earlier)
+            .await
+            .expect("opened in an earlier session");
+    }
+    let found = svc.find_updates(now, &page.issues).await.expect("found");
+    assert!(!found.is_empty(), "issues that moved");
+    let updated: Vec<_> = found
+        .values()
+        .filter_map(|known| known.changed_at)
+        .collect();
+    assert!(updated.is_empty(), "{updated:?}");
+}
