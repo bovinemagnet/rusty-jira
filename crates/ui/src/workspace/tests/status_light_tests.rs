@@ -330,6 +330,20 @@ fn a_light_turning_amber_or_red_says_why_once(cx: &mut TestAppContext) {
     assert!(alert(&mut demo).is_some());
     take(&mut demo, JiraStatus::default());
     assert_eq!(alert(&mut demo), None, "it goes once the light is normal");
+
+    // An amber light lapses when the screen is drawn; the bar goes with the next status.
+    take(&mut demo, limited(false));
+    demo.update_in(|view, _, cx| {
+        view.lights.jira = JiraStatus::default();
+        cx.notify();
+    });
+    assert!(alert(&mut demo).is_some());
+    take(&mut demo, JiraStatus::default());
+    assert_eq!(
+        alert(&mut demo),
+        None,
+        "gone though the light did not change"
+    );
     assert!(
         demo.cx.shown_system_notifications().is_empty(),
         "desktop alerts are off by default"
@@ -382,17 +396,22 @@ fn alerts_show_on_the_desktop_when_turned_on(cx: &mut TestAppContext) {
         "withdrawn"
     );
 
+    // The setting is kept for the next site.
+    take(&mut demo, limited(false));
+    assert_eq!(demo.cx.shown_system_notifications().len(), 2);
+    take(&mut demo, JiraStatus::default());
+
     demo.update(|view| {
         view.notification_settings.pause = NotificationPause::UntilResumed;
     });
     take(&mut demo, limited(false));
     assert!(alert(&mut demo).is_some());
-    assert_eq!(demo.cx.shown_system_notifications().len(), 1, "paused");
+    assert_eq!(demo.cx.shown_system_notifications().len(), 2, "paused");
     demo.update(|view| view.desktop_alerts_available = false);
     demo.update(|view| view.notification_settings.pause = NotificationPause::default());
     take(&mut demo, JiraStatus::default());
     take(&mut demo, limited(false));
-    assert_eq!(demo.cx.shown_system_notifications().len(), 1, "unavailable");
+    assert_eq!(demo.cx.shown_system_notifications().len(), 2, "unavailable");
 
     // It is read back with the other preferences.
     demo.update(|view| view.lights.desktop = false);
