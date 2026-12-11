@@ -385,6 +385,17 @@ fn a_rejected_sign_in_offers_to_sign_in_again(cx: &mut TestAppContext) {
     // Jira answers at last, to reject the sign-in.
     take(&mut demo, problem(ConnectionProblem::SignInRejected));
     assert!(alert(&mut demo).is_some());
+    // The rate limit easing is said quietly, so it does not replace this bar.
+    let both = |passed| JiraStatus {
+        problem: Some(ConnectionProblem::SignInRejected),
+        ..limited(passed)
+    };
+    take(&mut demo, JiraStatus::default());
+    take(&mut demo, limited(false));
+    take(&mut demo, both(false));
+    take(&mut demo, both(true));
+    let said = alert(&mut demo).expect("still shown");
+    assert!(said.starts_with("Jira rejected the sign-in"), "{said}");
     click(&mut demo, "status-alert-sign-in".to_owned());
     assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Settings);
     assert_eq!(alert(&mut demo), None, "answered");
