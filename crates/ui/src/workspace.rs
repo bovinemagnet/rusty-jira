@@ -21047,8 +21047,13 @@ mod tests {
                 .as_deref()
                 .is_some_and(|t| t.starts_with("Cache policy"))
         });
-        // Leaving the site, here for the demo, ends what the pick applied to.
+        // Leaving the site, here for the demo, ends what the pick applied to. The demo is
+        // already open, so the switch itself has to be waited for.
+        let session = demo.read(|view| view.session_generation);
         demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
+        demo.run_until("the switch to the demo to be applied", |view| {
+            view.session_generation != session
+        });
         wait_for_demo_loaded(&mut demo);
 
         connect_from_settings(&mut demo, &server);
