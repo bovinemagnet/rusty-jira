@@ -30,6 +30,23 @@ fn painted(demo: &mut DemoWorkspace, selector: &str) -> Option<Hsla> {
     })
 }
 
+/// Whether the element tagged `selector` has a border of `colour` on every side.
+fn outlined(demo: &mut DemoWorkspace, selector: &str, colour: gpui::Rgba) -> bool {
+    let selector: &'static str = selector.to_owned().leak();
+    let bounds = demo.cx.debug_bounds(selector).expect("drawn");
+    demo.cx.update(|window, _| {
+        let bounds = bounds.scale(window.scale_factor());
+        window.painted_quads().into_iter().any(|quad| {
+            let widths = quad.border_widths;
+            quad.bounds == bounds
+                && quad.border_color == Hsla::from(colour)
+                && [widths.top, widths.right, widths.bottom, widths.left]
+                    .iter()
+                    .all(|width| *width > gpui::ScaledPixels::default())
+        })
+    })
+}
+
 /// The rows tagged `selectors`, top to bottom, are all drawn, and alternate between the
 /// list's background and `stripe`, starting with the first at `position`.
 fn assert_striped(
@@ -196,6 +213,20 @@ fn releases_and_their_issues_alternate(cx: &mut TestAppContext) {
                 pal.bg_list_alt_strong,
                 "a release's issues",
             );
+            // Each stays a card on the pane, which a stripe can be nearly the colour of.
+            for row in &rows {
+                assert!(outlined(&mut demo, row, pal.border_row), "{row}");
+            }
+            demo.update_in(|view, _, cx| {
+                view.zebra_stripes = ZebraStripes::Off;
+                cx.notify();
+            });
+            demo.cx.run_until_parked();
+            for row in &rows {
+                assert_eq!(painted(&mut demo, row), Some(Hsla::from(pal.bg_raised)));
+                assert!(!outlined(&mut demo, row, pal.border_row), "{row}, off");
+            }
+            demo.update(|view| view.zebra_stripes = ZebraStripes::Strong);
             checked = true;
         }
     }

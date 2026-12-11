@@ -1335,6 +1335,8 @@ fn render_release_detail<V: 'static>(
                 0.0
             };
 
+            // A stripe can be nearly the pane's colour, so the border keeps each issue a card.
+            let outlined = stripes != ZebraStripes::Off;
             let mut open_col = div().flex().flex_col().gap(px(4.0)).child(
                 div()
                     .text_size(px(11.0))
@@ -1369,6 +1371,7 @@ fn render_release_detail<V: 'static>(
                             .py(px(7.0))
                             .rounded(px(6.0))
                             .bg(row_background(position, false, pal.bg_raised, stripes, pal))
+                            .when(outlined, |row| row.border_1().border_color(pal.border_row))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -1446,6 +1449,7 @@ fn render_release_detail<V: 'static>(
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .bg(row_background(position, false, pal.bg_raised, stripes, pal))
+                                .when(outlined, |row| row.border_1().border_color(pal.border_row))
                                 .cursor_pointer()
                                 .flex()
                                 .flex_row()

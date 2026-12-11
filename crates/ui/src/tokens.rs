@@ -1041,6 +1041,15 @@ pub(crate) mod tests {
                 assert!(hover >= VISIBLE, "{theme} hover: {hover}");
                 assert!(selected >= 2.0 * VISIBLE, "{theme} selected: {selected}");
             }
+            // A release's issues sit on the inspector, where a stripe can all but match the
+            // pane, so there each row is outlined.
+            let outline = apart(p.border_row, p.bg_inspector);
+            assert!(outline >= VISIBLE, "{theme} outline: {outline}");
+            // Content search results sit on a dialog, without an outline.
+            for stripe in [p.bg_list_alt_subtle, p.bg_list_alt_strong] {
+                let dialog = apart(stripe, p.bg_input);
+                assert!(dialog >= VISIBLE, "{theme} dialog: {dialog}");
+            }
         }
     }
 
