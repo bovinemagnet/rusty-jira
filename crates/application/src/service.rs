@@ -175,6 +175,18 @@ struct ActiveSession {
     /// It is also the session's generation ([`ConnectionSnapshot::session`]): a write is
     /// refused unless it was started under the current value.
     site_changes: u64,
+    /// Cancelled when the user leaves this session, which stops its syncs (#169).
+    ended: CancellationToken,
+}
+
+impl ActiveSession {
+    /// Ends this session, stopping its syncs, and starts the next one, whose generation it
+    /// returns. Called with every change of site.
+    fn start_next(&mut self) -> Generation {
+        std::mem::take(&mut self.ended).cancel();
+        self.site_changes += 1;
+        Generation(self.site_changes)
+    }
 }
 
 #[derive(Clone)]
@@ -244,6 +256,7 @@ impl WorkspaceService {
                 offline: false,
                 is_demo: true,
                 site_changes: 0,
+                ended: CancellationToken::new(),
             })),
             api_gateway: Arc::from(api_gateway),
             demo_gateway,
@@ -294,6 +307,8 @@ impl WorkspaceService {
                 s.gateway.clone(),
             )
         };
+        // Not the session's token: this asks only the built-in demo, and a seed cut short would
+        // leave the demo without its saved views.
         let cancel = CancellationToken::new();
         let projects = self
             .sync
@@ -467,13 +482,12 @@ impl WorkspaceService {
             guard.gateway = client;
             guard.offline = offline;
             guard.is_demo = false;
-            guard.site_changes += 1;
             ConnectionSnapshot {
                 site,
                 identity,
                 offline,
                 is_demo: false,
-                session: Generation(guard.site_changes),
+                session: guard.start_next(),
             }
         };
         self.mark_site_used(snapshot.site.tenant_key()).await;
@@ -612,22 +626,20 @@ impl WorkspaceService {
         }
 
         let gateway: Arc<dyn JiraGateway> = Arc::new(client);
-        let session = {
+        let (session, ended) = {
             let mut guard = self.session.write().await;
             guard.site = site.clone();
             guard.identity = identity.clone();
             guard.gateway = gateway.clone();
             guard.offline = false;
             guard.is_demo = false;
-            guard.site_changes += 1;
-            Generation(guard.site_changes)
+            (guard.start_next(), guard.ended.clone())
         };
         self.mark_site_used(tenant.clone()).await;
 
-        let cancel = CancellationToken::new();
         let _ = self
             .sync
-            .sync_projects(&tenant, site.cache_config.policy, &gateway, &cancel)
+            .sync_projects(&tenant, site.cache_config.policy, &gateway, &ended)
             .await;
 
         info!("connected to Jira Cloud");
@@ -693,8 +705,7 @@ impl WorkspaceService {
             guard.gateway = demo_gateway;
             guard.offline = false;
             guard.is_demo = true;
-            guard.site_changes += 1;
-            Generation(guard.site_changes)
+            guard.start_next()
         };
         self.seed_demo_cache().await?;
         Ok(ConnectionSnapshot {
@@ -776,7 +787,7 @@ impl WorkspaceService {
     pub async fn sign_out_and_purge(&self) -> Result<(), JiraError> {
         let (tenant, is_demo) = {
             let mut s = self.session.write().await;
-            s.site_changes += 1;
+            s.start_next();
             (s.site.tenant_key(), s.is_demo)
         };
         // Leave the site before purging it, so no new request reads or caches its data.
@@ -833,7 +844,17 @@ impl WorkspaceService {
         &self,
         evict: bool,
     ) -> Result<(Vec<Project>, DataSource), JiraError> {
-        let (tenant, policy, offline, allow_offline, gateway) = self.session_parts().await;
+        let (tenant, policy, offline, allow_offline, gateway, ended) = {
+            let s = self.session.read().await;
+            (
+                s.site.tenant_key(),
+                s.site.cache_config.policy,
+                s.offline,
+                s.site.cache_config.allow_offline_reads,
+                s.gateway.clone(),
+                s.ended.clone(),
+            )
+        };
         if offline {
             if !cached_reads_allowed(policy, allow_offline, true) {
                 return Err(JiraError::Offline {
@@ -846,14 +867,13 @@ impl WorkspaceService {
             ));
         }
 
-        let cancel = CancellationToken::new();
         let listing = if evict {
             self.sync
-                .sync_projects(&tenant, policy, &gateway, &cancel)
+                .sync_projects(&tenant, policy, &gateway, &ended)
                 .await
         } else {
             self.sync
-                .refresh_projects(&tenant, policy, &gateway, &cancel)
+                .refresh_projects(&tenant, policy, &gateway, &ended)
                 .await
         };
         match listing {
@@ -865,6 +885,8 @@ impl WorkspaceService {
                 self.live_source().await,
             )),
             Err(e) if is_rejected_access(&e) => Err(e),
+            // The user has left the site: its cached list is no answer either.
+            Err(JiraError::Cancelled) => Err(JiraError::Cancelled),
             Err(e) => {
                 if cached_reads_allowed(policy, allow_offline, true) {
                     let cached = self.storage.list_projects(tenant).await?;
@@ -1717,18 +1739,34 @@ impl WorkspaceService {
             .await
     }
 
+    /// Syncs a project of the site of `session`, the one the project was listed under
+    /// ([`ConnectionSnapshot::session`]). When the user has left that session, or leaves it
+    /// while the sync runs, the sync stops with [`JiraError::Cancelled`]: the project's key is
+    /// not sent to another site, and no more is asked of the site left (#169).
     pub async fn sync_project_now(
         &self,
+        session: Generation,
         project_key: &ProjectKey,
         full_reconcile: bool,
     ) -> Result<SyncReport, JiraError> {
-        let (tenant, policy, offline, _, gateway) = self.session_parts().await;
+        let (tenant, policy, offline, gateway, ended) = {
+            let s = self.session.read().await;
+            if Generation(s.site_changes) != session {
+                return Err(JiraError::Cancelled);
+            }
+            (
+                s.site.tenant_key(),
+                s.site.cache_config.policy,
+                s.offline,
+                s.gateway.clone(),
+                s.ended.clone(),
+            )
+        };
         if offline {
             return Err(JiraError::Offline {
                 operation: format!("sync project {}", project_key),
             });
         }
-        let cancel = CancellationToken::new();
         self.sync
             .sync_project(
                 &tenant,
@@ -1739,7 +1777,7 @@ impl WorkspaceService {
                     sync_comments: true,
                     full_reconcile,
                 },
-                &cancel,
+                &ended,
             )
             .await
     }
@@ -4773,9 +4811,12 @@ mod tests {
         let (svc, storage) = file_demo_service(&dir).await;
         let held = HeldStorage::readers(&storage).await;
 
-        let report = waits_for_held_storage(held, Box::pin(svc.sync_project_now(&arch(), false)))
-            .await
-            .expect("sync");
+        let report = waits_for_held_storage(
+            held,
+            Box::pin(svc.sync_project_now(session(&svc).await, &arch(), false)),
+        )
+        .await
+        .expect("sync");
         assert_eq!(report.scope, "project:ARCH");
     }
 
@@ -5344,6 +5385,187 @@ mod tests {
         );
     }
 
+    /// Waits until `server` has been asked for `path` `count` times.
+    async fn wait_for_requests(server: &MockServer, path: &str, count: usize) {
+        tokio::time::timeout(HANG_GUARD, async {
+            while requests_for(server, path).await < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the request arrives");
+    }
+
+    /// Connects to `server` keeping full content, starts a sync of ARCH and returns it once
+    /// `server` has been asked for `path`.
+    async fn sync_until_request(
+        server: &MockServer,
+        path: &str,
+    ) -> (
+        WorkspaceService,
+        tokio::task::JoinHandle<Result<SyncReport, JiraError>>,
+    ) {
+        let (svc, _, _, _) = connect_live_with(server, CachePolicy::FullSelectedProjects).await;
+        let syncing = svc.clone();
+        let started_in = session(&svc).await;
+        let sync =
+            tokio::spawn(async move { syncing.sync_project_now(started_in, &arch(), true).await });
+        wait_for_requests(server, path, 1).await;
+        (svc, sync)
+    }
+
+    /// Asserts that `sync` ends as cancelled without asking `server` for `path` again.
+    async fn assert_sync_stopped(
+        server: &MockServer,
+        path: &str,
+        sync: tokio::task::JoinHandle<Result<SyncReport, JiraError>>,
+    ) {
+        let result = tokio::time::timeout(HANG_GUARD, sync)
+            .await
+            .expect("the sync ends")
+            .expect("join");
+        assert_eq!(requests_for(server, path).await, 1, "{result:?}");
+        assert!(matches!(result, Err(JiraError::Cancelled)), "{result:?}");
+    }
+
+    /// Signing out stops a sync that is reading comments, so the token signed out of is not
+    /// used for the issues left (#169).
+    #[tokio::test]
+    async fn signing_out_stops_a_sync_reading_comments() {
+        let server = MockServer::start().await;
+        let issues: Vec<serde_json::Value> = (1..=3)
+            .map(|n| {
+                let mut issue = live_issue_json();
+                issue["id"] = json!(n.to_string());
+                issue["key"] = json!(format!("ARCH-{n}"));
+                issue
+            })
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "issues": issues, "isLast": true })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("/comment$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(
+                        json!({ "comments": [], "total": 0, "startAt": 0, "maxResults": 50 }),
+                    )
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, sync) = sync_until_request(&server, "/comment").await;
+
+        svc.sign_out_and_purge().await.expect("sign out");
+
+        assert_sync_stopped(&server, "/comment", sync).await;
+    }
+
+    /// Leaving a site stops its sync from asking for the pages left (#169).
+    #[tokio::test]
+    async fn switching_site_stops_a_sync_between_pages() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "issues": [live_issue_json()],
+                        "nextPageToken": "more"
+                    }))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, sync) = sync_until_request(&server, "/search/jql").await;
+
+        svc.switch_to_demo().await.expect("demo");
+
+        assert_sync_stopped(&server, "/search/jql", sync).await;
+    }
+
+    /// A sync waiting to repeat a request Jira refused as one too many stops waiting, and
+    /// never repeats it (#169).
+    #[tokio::test]
+    async fn switching_site_stops_a_sync_waiting_to_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_live_handshake(&server).await;
+        let (svc, sync) = sync_until_request(&server, "/search/jql").await;
+
+        svc.switch_to_demo().await.expect("demo");
+
+        assert_sync_stopped(&server, "/search/jql", sync).await;
+    }
+
+    /// A project list cut short by leaving its site is not answered from that site's cache, as
+    /// one Jira failed to give would be: the cached list could pass for Jira's (#169).
+    #[tokio::test]
+    async fn a_project_list_stopped_by_switching_site_is_not_read_from_the_cache() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        assert!(
+            !storage
+                .list_projects(tenant)
+                .await
+                .expect("cached")
+                .is_empty()
+        );
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let asked = requests_for(&server, "/project/search").await;
+        let listing = svc.clone();
+        let list = tokio::spawn(async move { listing.list_projects_with_source().await });
+        wait_for_requests(&server, "/project/search", asked + 1).await;
+
+        svc.switch_to_demo().await.expect("demo");
+
+        let result = list.await.expect("join");
+        assert!(matches!(result, Err(JiraError::Cancelled)), "{result:?}");
+    }
+
+    /// A sync started for a site the user has left asks nothing of the site now active (#169).
+    #[tokio::test]
+    async fn a_sync_for_a_site_left_is_not_run_on_the_next_one() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _) = demo_service().await;
+        let in_the_demo = session(&svc).await;
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            None,
+        )
+        .await
+        .expect("connect");
+
+        let result = svc.sync_project_now(in_the_demo, &arch(), true).await;
+
+        assert!(matches!(result, Err(JiraError::Cancelled)), "{result:?}");
+        assert_eq!(requests_for(&server, "/search/jql").await, 0);
+    }
+
     #[tokio::test]
     async fn a_read_answered_after_sign_out_does_not_cache_the_purged_site() {
         let server = MockServer::start().await;
@@ -5782,7 +6004,8 @@ mod tests {
             Err(JiraError::Offline { .. })
         ));
         assert!(matches!(
-            svc.sync_project_now(&ProjectKey::new("ARCH"), true).await,
+            svc.sync_project_now(session(&svc).await, &ProjectKey::new("ARCH"), true)
+                .await,
             Err(JiraError::Offline { .. })
         ));
         assert!(matches!(
@@ -6762,10 +6985,10 @@ mod tests {
             let server = MockServer::start().await;
             mount_live_handshake(&server).await;
             let (svc, _, _, _) = connect_live_with(&server, lower).await;
-            svc.sync_project_now(&arch, false)
+            svc.sync_project_now(session(&svc).await, &arch, false)
                 .await
                 .expect("first sync");
-            svc.sync_project_now(&arch, false)
+            svc.sync_project_now(session(&svc).await, &arch, false)
                 .await
                 .expect("second sync");
             if lower == CachePolicy::MetadataOnly {
@@ -6778,7 +7001,7 @@ mod tests {
             svc.update_cache_config(full_content_config())
                 .await
                 .expect("raise policy");
-            svc.sync_project_now(&arch, false)
+            svc.sync_project_now(session(&svc).await, &arch, false)
                 .await
                 .expect("sync after raise");
             assert!(
@@ -6794,7 +7017,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
-        svc.sync_project_now(&arch, false)
+        svc.sync_project_now(session(&svc).await, &arch, false)
             .await
             .expect("metadata sync");
 
@@ -6806,7 +7029,7 @@ mod tests {
         )
         .await
         .expect("reconnect with Full");
-        svc.sync_project_now(&arch, false)
+        svc.sync_project_now(session(&svc).await, &arch, false)
             .await
             .expect("sync after raise");
         assert!(last_sync_was_full(&server).await);
@@ -7579,7 +7802,7 @@ mod tests {
             .await;
         let (svc, storage, _, tenant) =
             connect_live_with(&server, CachePolicy::FullSelectedProjects).await;
-        svc.sync_project_now(&ProjectKey::new("OPS"), false)
+        svc.sync_project_now(session(&svc).await, &ProjectKey::new("OPS"), false)
             .await
             .expect("sync OPS");
         assert_eq!(

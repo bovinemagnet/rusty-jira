@@ -61,6 +61,19 @@ pub struct SyncReport {
     pub truncated: bool,
 }
 
+/// Jira's answer to `request`, or [`JiraError::Cancelled`] as soon as `cancel` is cancelled.
+/// The request is then dropped where it is, even waiting to be sent again after a rate limit,
+/// so nothing more is sent. Only for reads: a write dropped part-way may have been made.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    request: impl Future<Output = Result<T, JiraError>>,
+) -> Result<T, JiraError> {
+    cancel
+        .run_until_cancelled(request)
+        .await
+        .unwrap_or(Err(JiraError::Cancelled))
+}
+
 /// Lists every project Jira gives access to, page by page, and says whether the listing is
 /// complete: absence from it is proof of removal only when the server marked the last page
 /// and the listing holds as many projects as any total it reported. Anything less, such as
@@ -74,17 +87,13 @@ async fn list_all_projects(
     let mut reached_last_page = false;
     let mut reported_total = None;
     loop {
-        if cancel.is_cancelled() {
-            return Err(JiraError::Cancelled);
-        }
-        let page = gateway
-            .projects(PageRequest {
-                cursor: None,
-                start_at,
-                max_results: 50,
-                query: None,
-            })
-            .await?;
+        let request = gateway.projects(PageRequest {
+            cursor: None,
+            start_at,
+            max_results: 50,
+            query: None,
+        });
+        let page = unless_cancelled(cancel, request).await?;
         let count = page.projects.len() as u32;
         all.extend(page.projects);
         reported_total = page.total.or(reported_total);
@@ -215,14 +224,11 @@ impl SyncCoordinator {
 
         let traverse_result: Result<(), JiraError> = async {
             loop {
-                if cancel.is_cancelled() {
-                    return Err(JiraError::Cancelled);
-                }
                 let mut query = IssueQuery::for_jql(jql.clone());
                 query.next_page_token = next_token.clone();
                 query.max_results = 50;
 
-                let page = gateway.search(query).await?;
+                let page = unless_cancelled(cancel, gateway.search(query)).await?;
                 pages_fetched += 1;
 
                 // Deduplicate by immutable issue ID within the traversal
@@ -462,14 +468,11 @@ impl SyncCoordinator {
         let mut live_ids = HashSet::new();
         let mut next_token: Option<String> = None;
         for _ in 0..MAX_PAGES_PER_SYNC {
-            if cancel.is_cancelled() {
-                return Err(JiraError::Cancelled);
-            }
             let mut query = IssueQuery::for_jql(jql.clone());
             query.fields = vec!["id".into()];
             query.max_results = MEMBERSHIP_PAGE_SIZE;
             query.next_page_token = next_token.take();
-            let page = gateway.search(query).await?;
+            let page = unless_cancelled(cancel, gateway.search(query)).await?;
             live_ids.extend(page.issues.into_iter().map(|issue| issue.id));
             if page.is_last || page.next_page_token.is_none() {
                 return Ok(Some(live_ids));
@@ -520,20 +523,16 @@ impl SyncCoordinator {
         let mut start_at = 0u32;
 
         loop {
-            if cancel.is_cancelled() {
-                return Err(JiraError::Cancelled);
-            }
-            let page = gateway
-                .comments(
-                    issue.key.as_str(),
-                    PageRequest {
-                        cursor: None,
-                        start_at,
-                        max_results: 50,
-                        query: None,
-                    },
-                )
-                .await?;
+            let request = gateway.comments(
+                issue.key.as_str(),
+                PageRequest {
+                    cursor: None,
+                    start_at,
+                    max_results: 50,
+                    query: None,
+                },
+            );
+            let page = unless_cancelled(cancel, request).await?;
             let count = page.comments.len() as u32;
             for mut c in page.comments {
                 // Ensure comment uses immutable issue_id

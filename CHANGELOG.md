@@ -212,6 +212,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Signing out or changing site now stops a running sync**
+  ([#169](https://github.com/bovinemagnet/rusty-jira/issues/169)): it used to carry on in the
+  background, sending Jira requests with the sign-in you had just left, and could ask the next
+  site for the old one's project. What it had already stored for a site you can go back to is
+  kept, and the next sync there picks up from its last checkpoint.
 - **One site's cached issues no longer change the order of another's search results**
   ([#92](https://github.com/bovinemagnet/rusty-jira/issues/92)): each account and site, the demo
   workspace included, now has a search index of its own. They shared one, so a word common in one

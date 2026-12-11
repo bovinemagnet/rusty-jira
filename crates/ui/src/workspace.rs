@@ -3942,6 +3942,7 @@ impl WorkspaceView {
             self.syncs_started += 1;
         }
         let svc = self.service.clone();
+        let service_session = self.service_session;
         let pk = project_key.clone();
         let open_keys: Vec<IssueKey> = self.open_tabs.iter().map(|t| t.key.clone()).collect();
         // Away from a project's screens the key synced is a stand-in, the first one listed;
@@ -3966,7 +3967,9 @@ impl WorkspaceView {
                         if !projects.iter().any(|p| Some(&p.key) == pk.as_ref())
                 );
             let report = match &pk {
-                Some(pk) if !project_gone => Some(svc.sync_project_now(pk, full).await),
+                Some(pk) if !project_gone => {
+                    Some(svc.sync_project_now(service_session, pk, full).await)
+                }
                 _ => None,
             };
             let evicted = project_gone || matches!(&report, Some(Ok(r)) if r.issues_evicted > 0);
@@ -3999,6 +4002,14 @@ impl WorkspaceView {
                     return;
                 };
                 this.busy_label = None;
+                // The service has left the site this ran for, and the screen is about to.
+                if matches!(report, Some(Err(JiraError::Cancelled)))
+                    || matches!(listing, Some(Err(JiraError::Cancelled)))
+                {
+                    this.drop_stale_read();
+                    cx.notify();
+                    return;
+                }
                 this.coverage = cov;
                 if let Some(favourites) = favourites {
                     this.favourite_keys = favourites;
@@ -26253,6 +26264,30 @@ mod tests {
         demo.run_until("the second sync to end", |view| {
             view.sync_session.is_none() && view.busy_label.is_none()
         });
+    }
+
+    /// Signing out stops a running sync before the screen has left the site, as its purge takes
+    /// longer (#169). The user chose to leave, so the stopped sync is not shown as an error.
+    #[gpui::test]
+    fn a_sync_stopped_by_leaving_its_site_is_not_reported_as_an_error(cx: &mut TestAppContext) {
+        for full in [false, true] {
+            let mut demo = DemoWorkspace::open(cx);
+            wait_for_workspace_loaded(&mut demo);
+            let service = demo.read(|view| view.service.clone());
+            demo.runtime
+                .block_on(service.switch_to_demo())
+                .expect("the service changes site");
+            demo.update(|view| view.toast_banner = None);
+
+            demo.update_in(|view, window, cx| view.run_sync(full, window, cx));
+            demo.run_until("the sync to stop", |view| view.sync_session.is_none());
+
+            demo.read(|view| {
+                assert_eq!(view.error_banner, None, "full: {full}");
+                assert_eq!(view.toast_banner, None, "full: {full}");
+                assert_eq!(view.busy_label, None, "full: {full}");
+            });
+        }
     }
 
     #[gpui::test]
