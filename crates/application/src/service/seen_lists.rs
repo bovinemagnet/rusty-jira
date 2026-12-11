@@ -1,13 +1,14 @@
-//! What the user has seen of each issue list, so that issues new to it can be highlighted
-//! (#33). It is stored for the site and account, or kept in memory for the session where the
+//! What the user has seen of each issue list, so that issues new to it, or changed since they
+//! were opened, can be highlighted (#33). It is stored for the site and account, or kept in memory for the session where the
 //! cache policy is `Disabled`.
 
 use super::{ActiveSession, WorkspaceService};
 use chrono::{DateTime, Utc};
 use rusty_jira_domain::{
-    CachePolicy, Generation, Issue, IssueId, JiraError, ListSeen, TenantKey, seen_as_of,
+    CachePolicy, Generation, Issue, IssueId, JiraError, ListSeen, OpenedIssue, TenantKey,
+    seen_as_of,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tokio::sync::RwLockReadGuard;
 
 /// What has been seen in a session whose cache policy is `Disabled`, forgotten when it changes.
@@ -15,7 +16,16 @@ use tokio::sync::RwLockReadGuard;
 pub(super) struct SeenMemory {
     session: Option<Generation>,
     lists: HashMap<String, DateTime<Utc>>,
-    opened: HashSet<IssueId>,
+    opened: HashMap<IssueId, OpenedIssue>,
+}
+
+impl SeenMemory {
+    /// What is known of those of `issues` that have been opened.
+    fn opened(&self, issues: impl Iterator<Item = IssueId>) -> HashMap<IssueId, OpenedIssue> {
+        issues
+            .filter_map(|id| Some((id.clone(), *self.opened.get(&id)?)))
+            .collect()
+    }
 }
 
 /// The session a call was made for, held so that it cannot end part-way through a write.
@@ -49,7 +59,7 @@ impl WorkspaceService {
         if held.in_memory() {
             return self.with_seen_memory(session, |memory| ListSeen {
                 since: Some(*memory.lists.entry(list.to_owned()).or_insert(first_seen)),
-                opened: ids.filter(|id| memory.opened.contains(id)).collect(),
+                opened: memory.opened(ids),
             });
         }
         let mut seen = self
@@ -91,23 +101,71 @@ impl WorkspaceService {
             .await
     }
 
-    /// Records that the user opened `issue`, so no list highlights it as new. Does nothing if
+    /// Records that the user opened `issue` when its last change was at `seen_through`, so no
+    /// list highlights it as new, or as updated by changes up to then. Does nothing if
     /// `session` has ended.
     pub async fn mark_issue_seen(
         &self,
         session: Generation,
         issue: IssueId,
+        seen_through: DateTime<Utc>,
     ) -> Result<(), JiraError> {
         let Some(held) = self.hold_session(session).await else {
             return Ok(());
         };
         if held.in_memory() {
             return self.with_seen_memory(session, |memory| {
-                memory.opened.insert(issue);
+                let seen = OpenedIssue::new(seen_through);
+                memory
+                    .opened
+                    .entry(issue)
+                    .and_modify(|held| *held = held.merged(seen))
+                    .or_insert(seen);
             });
         }
         self.storage
-            .mark_issue_seen(held.tenant.clone(), held.policy, issue, Utc::now())
+            .mark_issue_seen(held.tenant.clone(), held.policy, issue, seen_through)
+            .await
+    }
+
+    /// What is known of those of `issues` the user has opened. Nothing if `session` has ended.
+    pub(super) async fn opened_issues(
+        &self,
+        session: Generation,
+        issues: Vec<IssueId>,
+    ) -> Result<HashMap<IssueId, OpenedIssue>, JiraError> {
+        let Some(held) = self.hold_session(session).await else {
+            return Ok(HashMap::new());
+        };
+        if held.in_memory() {
+            return self.with_seen_memory(session, |memory| memory.opened(issues.into_iter()));
+        }
+        self.storage
+            .opened_issues(held.tenant.clone(), issues)
+            .await
+    }
+
+    /// Adds what looking at the changes to opened issues `found`. Does nothing if `session`
+    /// has ended.
+    pub(super) async fn record_issue_checks(
+        &self,
+        session: Generation,
+        found: HashMap<IssueId, OpenedIssue>,
+    ) -> Result<(), JiraError> {
+        let Some(held) = self.hold_session(session).await else {
+            return Ok(());
+        };
+        if held.in_memory() {
+            return self.with_seen_memory(session, |memory| {
+                for (id, found) in found {
+                    if let Some(held) = memory.opened.get_mut(&id) {
+                        *held = held.merged(found);
+                    }
+                }
+            });
+        }
+        self.storage
+            .record_issue_checks(held.tenant.clone(), held.policy, found)
             .await
     }
 

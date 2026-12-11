@@ -93,6 +93,12 @@ fn authorization_value(auth: &JiraAuth) -> Result<Zeroizing<Vec<u8>>, JiraError>
 const MAX_COLLECTION_PAGES: usize = 20;
 /// Page size requested for the changelog (advanced by items actually received).
 const COLLECTION_PAGE_SIZE: u32 = 100;
+/// The newest changelog entries a bulk fetch gives for each issue, as documented.
+const BULK_CHANGELOG_LIMIT: usize = 40;
+/// The newest comments read for an issue whose bulk fetch may lack some. How many a bulk fetch
+/// gives is not documented; it has been 20 and 100, and one version gave the oldest and
+/// counted no others (JRACLOUD-95179), so as many as this are not taken for all there are.
+const RECENT_COMMENTS: u32 = 20;
 /// Page size for assignable-user search: the documented default. The window advances
 /// by the requested size, so it must not exceed what Jira honours.
 const ASSIGNABLE_USERS_PAGE_SIZE: u32 = 50;
@@ -101,6 +107,44 @@ const ASSIGNABLE_USERS_PAGE_SIZE: u32 = 50;
 const BOARDS_PAGE_SIZE: u32 = 50;
 /// The boards resource of Jira Software's Agile API. See [`JiraCloudClient::endpoint`].
 const AGILE_BOARDS: &str = "agile/1.0/board";
+
+fn map_issue_activity(dto: IssueActivityDto) -> IssueActivity {
+    let mut history_complete = false;
+    let mut history = Vec::new();
+    if let Some(changelog) = dto.changelog {
+        let received = changelog.histories.len();
+        // An entry without a readable time cannot be placed among the changes since a time.
+        history.extend(changelog.histories.into_iter().filter_map(|entry| {
+            let created_at = parse_jira_datetime(entry.created.as_deref()?)?;
+            Some(map_history_entry(entry, created_at))
+        }));
+        history_complete = history.len() < BULK_CHANGELOG_LIMIT
+            && history.len() == received
+            && changelog.total == Some(received as u64);
+    }
+    let comments = dto.fields.comment.map(|page| {
+        let received = page.comments.len();
+        let complete = received < RECENT_COMMENTS as usize && page.total as usize == received;
+        (page.comments, complete)
+    });
+    let (comments, comments_complete) = comments.unwrap_or_default();
+    IssueActivity {
+        updated_at: dto
+            .fields
+            .updated
+            .as_deref()
+            .and_then(parse_jira_datetime)
+            .unwrap_or(UNKNOWN_TIME),
+        history,
+        history_complete,
+        comments: comments
+            .into_iter()
+            .map(|comment| map_comment_dto(&dto.id, comment))
+            .collect(),
+        comments_complete,
+        issue: IssueId::new(dto.id),
+    }
+}
 
 /// Production Atlassian API gateway used for OAuth 2.0 (3LO) requests.
 pub const ATLASSIAN_API_GATEWAY: &str = "https://api.atlassian.com";
@@ -829,6 +873,38 @@ impl JiraGateway for JiraCloudClient {
             .into_iter()
             .map(|c| map_comment_dto(id_or_key, c))
             .collect())
+    }
+
+    async fn recent_activity(&self, issues: &[IssueId]) -> Result<Vec<IssueActivity>, JiraError> {
+        if issues.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload = json!({
+            "issueIdsOrKeys": issues.iter().map(IssueId::as_str).collect::<Vec<_>>(),
+            "fields": ["updated", "comment"],
+            "expand": ["changelog"],
+        });
+        let dto: IssueActivityResponseDto = self
+            .send_read(Method::POST, "issue/bulkfetch", &[], Some(&payload))
+            .await?;
+        let mut activity = Vec::with_capacity(dto.issues.len());
+        for issue in dto.issues {
+            let mut read = map_issue_activity(issue);
+            if !read.comments_complete {
+                let id = read.issue.as_str();
+                match self.recent_comments(id, RECENT_COMMENTS).await {
+                    Ok(newest) => {
+                        read.comments_complete = newest.len() < RECENT_COMMENTS as usize;
+                        read.comments = newest;
+                    }
+                    // Those the bulk fetch gave may still show something.
+                    Err(JiraError::Forbidden(_) | JiraError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            activity.push(read);
+        }
+        Ok(activity)
     }
 
     async fn assignable_users(
@@ -4541,6 +4617,196 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             .expect("comments");
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].author.account_id.as_str(), "acc-2");
+        server.verify().await;
+    }
+
+    fn at(time: &str) -> chrono::DateTime<chrono::Utc> {
+        parse_jira_datetime(time).expect("a time")
+    }
+
+    fn comment_by(id: u32, by: &str) -> Value {
+        json!({
+            "id": id.to_string(),
+            "author": { "accountId": by, "displayName": "Bo Example" },
+            "body": { "version": 1, "type": "doc", "content": [] },
+            "created": "2026-01-02T03:04:05.000+0000"
+        })
+    }
+
+    /// Issue `id` as a bulk fetch returns it with its newest changes and comments.
+    fn active_issue(id: &str, changes: u32, comments: u32, all_comments: u32) -> Value {
+        let histories: Vec<Value> = (0..changes)
+            .map(|i| changelog_entry(&i.to_string()))
+            .collect();
+        let shown: Vec<Value> = (0..comments).map(|i| comment_by(i, "bo")).collect();
+        json!({
+            "id": id,
+            "key": format!("ARCH-{id}"),
+            "fields": {
+                "updated": "2026-01-05T00:00:00.000+0000",
+                "comment": { "comments": shown, "total": all_comments, "startAt": 0 }
+            },
+            "changelog": {
+                "histories": histories, "total": changes, "startAt": 0, "maxResults": 40
+            }
+        })
+    }
+
+    async fn mount_bulk_fetch(server: &MockServer, issues: &[Value]) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/bulkfetch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "issues": issues })))
+            .mount(server)
+            .await;
+    }
+
+    fn issue_ids(ids: &[&str]) -> Vec<IssueId> {
+        ids.iter().map(|id| IssueId::new(*id)).collect()
+    }
+
+    /// One request answers for every issue asked about. An issue Jira leaves out is left out.
+    #[tokio::test]
+    async fn recent_activity_is_read_in_one_bulk_fetch() {
+        let server = MockServer::start().await;
+        let mut first = active_issue("1", 2, 1, 1);
+        first["changelog"]["histories"][0]["items"][0]["fieldId"] = json!("status");
+        mount_bulk_fetch(&server, &[first, active_issue("2", 0, 0, 0)]).await;
+
+        let client = test_client(&server.uri());
+        let read = client
+            .recent_activity(&issue_ids(&["1", "2", "3"]))
+            .await
+            .expect("activity");
+
+        let ids: Vec<&str> = read.iter().map(|a| a.issue.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+        assert_eq!(read[0].updated_at, at("2026-01-05T00:00:00Z"));
+        assert_eq!(read[0].history.len(), 2);
+        assert_eq!(read[0].history[0].created_at, at("2026-01-02T03:04:05Z"));
+        let item = &read[0].history[0].items[0];
+        assert_eq!(item.field_id.as_deref(), Some("status"));
+        assert_eq!(read[0].comments[0].author.account_id.as_str(), "bo");
+        for issue in &read {
+            assert!(
+                issue.history_complete && issue.comments_complete,
+                "{issue:?}"
+            );
+        }
+        let requests = server.received_requests().await.expect("recorded");
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("JSON");
+        assert_eq!(
+            body,
+            json!({
+                "issueIdsOrKeys": ["1", "2", "3"],
+                "fields": ["updated", "comment"],
+                "expand": ["changelog"]
+            })
+        );
+        assert!(client.recent_activity(&[]).await.expect("none").is_empty());
+        let requests = server.received_requests().await.expect("recorded");
+        assert_eq!(requests.len(), 1, "nothing to ask about");
+    }
+
+    /// Jira cuts a changelog at 40 entries, and an issue's comments at a number it does not
+    /// document, so a full or short page is not taken for all there is.
+    #[tokio::test]
+    async fn recent_activity_says_where_older_entries_may_be_missing() {
+        let server = MockServer::start().await;
+        let mut unreadable = active_issue("4", 2, 0, 0);
+        unreadable["changelog"]["histories"][0]["created"] = json!("garbage");
+        let mut without = active_issue("5", 0, 0, 0);
+        without
+            .as_object_mut()
+            .expect("an issue")
+            .remove("changelog");
+        let mut more = active_issue("6", 2, 0, 0);
+        more["changelog"]["total"] = json!(3);
+        mount_bulk_fetch(
+            &server,
+            &[
+                active_issue("1", 39, 0, 0),
+                active_issue("2", 40, 0, 0),
+                unreadable,
+                without,
+                more,
+            ],
+        )
+        .await;
+        let read = test_client(&server.uri())
+            .recent_activity(&issue_ids(&["1", "2", "4", "5", "6"]))
+            .await
+            .expect("activity");
+        let complete: Vec<_> = read
+            .iter()
+            .map(|a| (a.issue.as_str(), a.history.len(), a.history_complete))
+            .collect();
+        assert_eq!(
+            complete,
+            [
+                ("1", 39, true),
+                ("2", 40, false),
+                ("4", 1, false),
+                ("5", 0, false),
+                ("6", 2, false)
+            ]
+        );
+    }
+
+    /// Where the bulk fetch may not hold an issue's newest comments, they are asked for.
+    #[tokio::test]
+    async fn recent_activity_asks_for_the_newest_comments_it_may_lack() {
+        let server = MockServer::start().await;
+        mount_bulk_fetch(
+            &server,
+            &[
+                active_issue("1", 0, 19, 19),
+                active_issue("2", 0, 20, 20),
+                active_issue("3", 0, 5, 30),
+                active_issue("4", 0, 5, 30),
+            ],
+        )
+        .await;
+        for (id, newest) in [("2", 20), ("3", 4)] {
+            let comments: Vec<Value> = (0..newest).map(|i| comment_by(i, "cy")).collect();
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{id}/comment")))
+                .and(query_param("orderBy", "-created"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "comments": comments })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/4/comment"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let read = test_client(&server.uri())
+            .recent_activity(&issue_ids(&["1", "2", "3", "4"]))
+            .await
+            .expect("activity");
+        let comments: Vec<_> = read
+            .iter()
+            .map(|a| {
+                let by = a.comments[0].author.account_id.as_str();
+                (a.issue.as_str(), a.comments.len(), by, a.comments_complete)
+            })
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("1", 19, "bo", true),
+                ("2", 20, "cy", false),
+                ("3", 4, "cy", true),
+                // What it holds may still show an update, though not that there is none.
+                ("4", 5, "bo", false)
+            ]
+        );
         server.verify().await;
     }
 

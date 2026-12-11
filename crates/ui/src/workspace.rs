@@ -43,7 +43,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{HandleEdge, resize_handle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Disableable, InteractiveElementExt, Sizable};
-use highlights::{OpenedBy, new_marker, row_label};
+use highlights::{OpenedBy, row_label};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_application::{
     CheckReport, ConnectionSnapshot, FavouriteUnavailable, IssueDetailBundle, NewActivity,
@@ -503,6 +503,8 @@ pub struct WorkspaceView {
     sync_session: Option<Generation>,
     /// In-flight read for each generation above, aborted when a newer request supersedes it.
     list_task: Option<AbortHandle>,
+    /// Looks at what others did to the issues listed (#33).
+    updates_task: Option<AbortHandle>,
     detail_task: Option<AbortHandle>,
     search_task: Option<AbortHandle>,
     /// Whether the quick lookup or content search for the text typed has not answered yet,
@@ -993,6 +995,7 @@ impl WorkspaceView {
             session_generation: Generation::default(),
             service_session: Generation::default(),
             list_task: None,
+            updates_task: None,
             detail_task: None,
             search_task: None,
             search_pending: false,
@@ -1804,6 +1807,7 @@ impl WorkspaceView {
         self.hierarchy_generation.bump();
         for task in [
             self.list_task.take(),
+            self.updates_task.take(),
             self.detail_task.take(),
             self.search_task.take(),
             self.link_lookup_task.take(),
@@ -2762,6 +2766,7 @@ impl WorkspaceView {
                             }
                             this.reveal_listed(window, cx);
                         }
+                        this.look_for_updates(window, cx);
                     }
                     Err(e) => {
                         let msg = e.actionable_message();
@@ -2923,7 +2928,7 @@ impl WorkspaceView {
                             tab.reopened = false;
                         }
                         if opened_by == OpenedBy::User {
-                            this.mark_issue_seen(bundle.issue.id.clone());
+                            this.mark_issue_seen(&bundle);
                         }
                         this.populate_inspector_inputs(&bundle, window, cx);
                         this.active_detail = Some(bundle);
@@ -6904,9 +6909,8 @@ impl WorkspaceView {
                                 .row_menu
                                 .as_ref()
                                 .is_some_and(|menu| menu.issue_key == issue.key);
-                        let is_new = this.is_new(issue, now);
-                        let tinted = is_new && this.highlights.style.has_tint();
-                        let marked = is_new && this.highlights.style.has_marker();
+                        let highlight = this.highlighted(issue, now);
+                        let shown = this.row_highlight(&issue.key, highlight, &pal_copy);
                         let key_click = issue.key.clone();
                         let sum_click = issue.summary.clone();
                         let sc = status_pill_colors(issue.status.category, dark);
@@ -6943,7 +6947,7 @@ impl WorkspaceView {
                             .id(SharedString::from(format!("issue-row-{idx}")))
                             .debug_selector(|| format!("issue-row-{}", issue.key))
                             .role(gpui::Role::ListItem)
-                            .aria_label(row_label(issue, is_new))
+                            .aria_label(row_label(issue, highlight))
                             .h(row_h)
                             .w_full()
                             .px_4()
@@ -6956,7 +6960,7 @@ impl WorkspaceView {
                             .bg(row_background(
                                 idx,
                                 is_selected,
-                                tinted.then_some(pal_copy.bg_new),
+                                shown.tint,
                                 pal_copy.bg_list,
                                 this.zebra_stripes,
                                 &pal_copy,
@@ -7025,7 +7029,7 @@ impl WorkspaceView {
                                         pal_copy.dark,
                                     )),
                             )
-                            .when(marked, |row| row.child(new_marker(&issue.key, &pal_copy)))
+                            .children(shown.marker)
                             // Summary (truncated)
                             .child(
                                 div()
@@ -22485,6 +22489,8 @@ mod tests {
     #[gpui::test]
     fn dragging_the_issue_panel_divider_resizes_it_and_saves_on_release(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The stored widths, which start-up loads, would replace the dragged one.
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
         demo.cx.run_until_parked();
 
@@ -22753,6 +22759,8 @@ mod tests {
     #[gpui::test]
     fn dragging_the_sidebar_divider_stops_at_its_widest(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The stored widths, which start-up loads, would replace the dragged one.
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
         demo.cx.run_until_parked();
 

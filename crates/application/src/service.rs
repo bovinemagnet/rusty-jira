@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 
 mod boards;
 mod favourites;
+mod issue_updates;
 mod links;
 mod new_issues;
 mod notification_checks;
@@ -2651,6 +2652,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     mod favourites_tests;
+    mod issue_update_tests;
     mod keyed_fetch_tests;
     mod open_tabs_tests;
     mod query_list_tests;
@@ -10309,6 +10311,7 @@ mod tests {
             zebra_stripes: rusty_jira_domain::ZebraStripes::Strong,
             highlights: rusty_jira_domain::HighlightSettings {
                 new_issues: false,
+                updated_issues: false,
                 ..rusty_jira_domain::HighlightSettings::default()
             },
             theme: ThemePreference::Light,

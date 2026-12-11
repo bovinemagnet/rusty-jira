@@ -51,6 +51,12 @@ The endpoints, `nextPageToken` paging, the changelog's oldest-first order with `
 - **Availability.** gpui shows macOS notifications only for an app run from its `.app` bundle, and the release ships a bare binary. Where alerts cannot show, Rusty Jira neither asks nor posts, and Settings says why. Delivery by a real operating system has not yet been verified on any platform; only gpui's test platform, which records the alerts posted, has been exercised. A notification permission denied in the operating system cannot be detected, so turning alerts on may show nothing. The app sets its identity (`App::set_app_identity`) at start-up, which Windows needs for notifications.
 - **Pausing.** Notifications can be paused for an hour, until the next 08:00 (local time; a day later if that time does not exist), or until resumed. Every Settings › Notifications option, the pause included, is kept per site and account. While paused, the check loop sends no checks and leaves any back-off as it is, and no alerts are posted. After the pause the next check covers the time since the last complete check, so activity during a pause of up to 24 hours is caught up, and may raise several alerts at once.
 
+## Decision update: only changes that count as updates (2026-12-11)
+
+[#33](https://github.com/bovinemagnet/rusty-jira/issues/33) decided that an issue is *updated* only by a meaningful change, and that this means the same for notifications as for highlights in lists. The rule above, that any other field is *Updated*, is replaced by one list, `UPDATE_FIELDS`: status, assignee, priority, summary, description, resolution, fix versions and due date. Comments, mentions and assignments are reported as before. A change to anything else, such as rank, labels, components, watchers, logged work or a custom field, is neither reported nor taken as an issue's newest change. Fields are matched by the changelog's `fieldId`, because the names it shows differ (`Fix Version` for `fixVersions`).
+
+What a check reads about an issue the user has opened is also recorded for the lists ([ADR-004](ADR-004-sqlite-fts5-and-cache-policy.md)), which then need not read it again.
+
 ## Consequences
 
 - Notifications arrive within one interval of the change while checks succeed, not at once.

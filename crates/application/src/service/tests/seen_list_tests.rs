@@ -27,7 +27,9 @@ async fn new_in(svc: &WorkspaceService, list: &str, issues: &[Issue]) -> Vec<Str
     let settings = rusty_jira_domain::HighlightSettings::default();
     issues
         .iter()
-        .filter(|issue| seen.is_new(issue, &settings, Utc::now()))
+        .filter(|issue| {
+            seen.highlight(issue, &settings, Utc::now()) == Some(rusty_jira_domain::Highlight::New)
+        })
         .map(|issue| issue.key.as_str().to_owned())
         .collect()
 }
@@ -50,7 +52,7 @@ async fn a_new_issue_stays_new_after_a_reload_and_a_restart_until_it_is_opened()
         .expect("restart");
     assert_eq!(new_in(&svc, ARCH_LIST, &issues).await, ["ARCH-131"]);
 
-    svc.mark_issue_seen(session(&svc).await, new.id)
+    svc.mark_issue_seen(session(&svc).await, new.id, new.updated_at)
         .await
         .expect("open");
     for list in [ARCH_LIST, MY_WORK] {
@@ -101,7 +103,7 @@ async fn with_the_cache_disabled_lists_are_remembered_for_the_session_only() {
         .expect("mark as seen");
     assert!(new_in(&svc, ARCH_LIST, &issues).await.is_empty());
     assert_eq!(new_in(&svc, MY_WORK, &issues).await, ["ARCH-131"]);
-    svc.mark_issue_seen(session(&svc).await, new.id.clone())
+    svc.mark_issue_seen(session(&svc).await, new.id.clone(), new.updated_at)
         .await
         .expect("open");
     assert!(new_in(&svc, MY_WORK, &issues).await.is_empty());
@@ -165,7 +167,7 @@ async fn what_was_seen_before_the_site_changed_is_not_kept_for_the_new_one() {
     svc.mark_list_seen(before, MY_WORK, Utc::now())
         .await
         .expect("mark as seen");
-    svc.mark_issue_seen(before, issues[1].id.clone())
+    svc.mark_issue_seen(before, issues[1].id.clone(), issues[1].updated_at)
         .await
         .expect("open");
     for list in [ARCH_LIST, MY_WORK] {

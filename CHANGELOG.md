@@ -9,12 +9,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Highlight issues others have updated** ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)):
+  an issue you have opened now has a light amber row and an UPDATED marker in every list once
+  someone else changes its status, assignee, priority, summary, description, resolution, fix
+  versions or due date, or comments on it, until you open it again or mark the list as seen.
+  Settings › Appearance turns it off.
 - **Highlight new issues in lists** ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)):
   an issue created since you first viewed a list now has a light blue-green row and a NEW marker
   there until you open it, from anywhere. **Mark all as seen**, above the list and in the View
   menu, clears the list shown. Nothing is highlighted the first time you view a list. Settings ›
   Appearance turns highlighting off, shows only the tint or only the marker, or also clears it
-  after 7 or 30 days. Issues that others have changed are not highlighted yet.
+  after 7 or 30 days.
 - **Zebra stripes in long lists** ([#34](https://github.com/bovinemagnet/rusty-jira/issues/34)):
   every other row of the issue list, the releases and a release's issues, the Hierarchy tree and
   content search results is now lightly shaded. The stripes stay even after filtering, sorting
@@ -193,6 +198,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Notifications report only changes that matter** ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)): a change to an
+  issue's rank, labels, components, watchers, logged work or any custom field no longer raises a
+  notification. Changes to its status, assignee, priority, summary, description, resolution, fix
+  versions and due date still do, as do comments and mentions.
 - **The local cache is upgraded the first time this version opens it, and 0.0.1 cannot then use
   it** ([#156](https://github.com/bovinemagnet/rusty-jira/issues/156)): a column nothing used is
   dropped from the cached issues, and everything else is kept. An earlier version opened on the

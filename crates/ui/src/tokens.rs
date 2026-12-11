@@ -19,6 +19,9 @@ pub struct Palette {
     /// A row new to its list, and the marker on it.
     pub bg_new: Rgba,
     pub new_text: Rgba,
+    /// A row someone else changed since it was opened, and the marker on it.
+    pub bg_updated: Rgba,
+    pub updated_text: Rgba,
     pub bg_inspector: Rgba,
     pub bg_graph: Rgba,
     pub bg_graph_dot: Rgba,
@@ -71,6 +74,8 @@ impl Palette {
             bg_list_alt_strong: rgb(0x0C0D10),
             bg_new: rgb(0x0A1E20),
             new_text: rgb(0x5CC8D0),
+            bg_updated: rgb(0x221C0A),
+            updated_text: rgb(0xE0BC4C),
             bg_inspector: rgb(0x131417),
             bg_graph: rgb(0x111214),
             bg_graph_dot: rgb(0x23262B),
@@ -125,6 +130,8 @@ impl Palette {
             bg_list_alt_strong: rgb(0xF5F7F9),
             bg_new: rgb(0xE2F8FC),
             new_text: rgb(0x0B6670),
+            bg_updated: rgb(0xFEFAD9),
+            updated_text: rgb(0x6F5500),
             bg_inspector: rgb(0xFAFAFB),
             bg_graph: rgb(0xF4F5F7),
             bg_graph_dot: rgb(0xD4D8DF),
@@ -687,13 +694,14 @@ pub(crate) mod tests {
     }
 
     /// Surfaces that carry body text: panes, chrome, raised cards, inputs and row states.
-    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 12] {
+    fn text_surfaces(p: &Palette) -> [(&'static str, Rgba); 13] {
         [
             ("bg.chrome", p.bg_chrome),
             ("bg.list", p.bg_list),
             ("bg.list.alt.subtle", p.bg_list_alt_subtle),
             ("bg.list.alt.strong", p.bg_list_alt_strong),
             ("bg.new", p.bg_new),
+            ("bg.updated", p.bg_updated),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
             ("bg.input", p.bg_input),
@@ -705,12 +713,13 @@ pub(crate) mod tests {
     }
 
     /// Surfaces an issue-type or priority icon is drawn on (list rows, inspector, cards).
-    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 8] {
+    fn icon_surfaces(p: &Palette) -> [(&'static str, Rgba); 9] {
         [
             ("bg.list", p.bg_list),
             ("bg.list.alt.subtle", p.bg_list_alt_subtle),
             ("bg.list.alt.strong", p.bg_list_alt_strong),
             ("bg.new", p.bg_new),
+            ("bg.updated", p.bg_updated),
             ("bg.selected", p.bg_selected),
             ("bg.inspector", p.bg_inspector),
             ("bg.raised", p.bg_raised),
@@ -756,15 +765,20 @@ pub(crate) mod tests {
                 GRAPHIC,
             ));
         }
-        // The NEW marker, also on rows that are selected or not tinted.
-        for (surface, bg) in [
-            ("bg.new", p.bg_new),
-            ("bg.list", p.bg_list),
-            ("bg.list.alt.subtle", p.bg_list_alt_subtle),
-            ("bg.list.alt.strong", p.bg_list_alt_strong),
-            ("bg.selected", p.bg_selected),
+        // The NEW and UPDATED markers, also on rows that are selected or not tinted.
+        for (token, fg, tint) in [
+            ("new.text", p.new_text, p.bg_new),
+            ("updated.text", p.updated_text, p.bg_updated),
         ] {
-            pairs.push(pair(format!("new.text on {surface}"), p.new_text, bg, TEXT));
+            for (surface, bg) in [
+                ("its tint", tint),
+                ("bg.list", p.bg_list),
+                ("bg.list.alt.subtle", p.bg_list_alt_subtle),
+                ("bg.list.alt.strong", p.bg_list_alt_strong),
+                ("bg.selected", p.bg_selected),
+            ] {
+                pairs.push(pair(format!("{token} on {surface}"), fg, bg, TEXT));
+            }
         }
         pairs.push(pair("accent.on on accent", p.accent_on, p.accent, TEXT));
         pairs.push(pair(
@@ -1104,10 +1118,11 @@ pub(crate) mod tests {
         (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
     }
 
-    /// A row new to its list stands out from plain, striped, hovered and selected rows, and
-    /// hides none of the pills drawn on it (#33).
+    /// A row new to its list, or updated, stands out from the other and from plain, striped,
+    /// hovered and selected rows, and hides none of the pills drawn on it (#33). Nor does
+    /// either look like the accent or a warning.
     #[test]
-    fn the_new_tint_is_told_from_every_other_row_and_the_pills_on_it() {
+    fn each_tint_is_told_from_every_other_row_and_the_pills_on_it() {
         // Well over the 2.3 or so that is just noticeable side by side.
         const DISTINCT: f32 = 6.0;
         for p in [Palette::dark(), Palette::light()] {
@@ -1119,6 +1134,7 @@ pub(crate) mod tests {
                 ("bg.hover", p.bg_hover),
                 ("bg.selected", p.bg_selected),
                 ("accent", p.accent),
+                ("warning.bg", p.warning_bg),
             ];
             for (name, category) in [
                 ("to do pill", StatusCategory::ToDo),
@@ -1127,8 +1143,18 @@ pub(crate) mod tests {
             ] {
                 others.push((name, status_pill_colors(category, p.dark).bg));
             }
-            for (name, other) in others {
-                let apart = colour_distance(p.bg_new, other);
+            for (tint, colour) in [("new", p.bg_new), ("updated", p.bg_updated)] {
+                for (name, other) in &others {
+                    let apart = colour_distance(colour, *other);
+                    assert!(apart >= DISTINCT, "{theme} {tint}, {name}: {apart}");
+                }
+            }
+            for (name, a, b) in [
+                ("tints", p.bg_new, p.bg_updated),
+                ("markers", p.new_text, p.updated_text),
+                ("updated marker and accent", p.updated_text, p.accent),
+            ] {
+                let apart = colour_distance(a, b);
                 assert!(apart >= DISTINCT, "{theme} {name}: {apart}");
             }
         }

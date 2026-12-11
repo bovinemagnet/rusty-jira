@@ -13,7 +13,7 @@ use rusqlite::{
 };
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -26,6 +26,7 @@ const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql"
 const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_capabilities.sql");
 const MIGRATION_0003: &str = include_str!("../../../migrations/0003_search_index_per_tenant.sql");
 const MIGRATION_0004: &str = include_str!("../../../migrations/0004_seen_issues.sql");
+const MIGRATION_0005: &str = include_str!("../../../migrations/0005_updated_issues.sql");
 
 /// The file, beside the cache database, whose lock one running copy of Rusty Jira holds for as
 /// long as its storage lives (ADR-010). It is never deleted, and its contents are not used.
@@ -3540,7 +3541,7 @@ fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
 }
 
 /// Brings the schema up to date in one transaction (ADR-011): migration 0001, run idempotently
-/// on every open, the columns added since, then migrations 0002 to 0004, each run once, with a
+/// on every open, the columns added since, then migrations 0002 to 0005, each run once, with a
 /// record of each, and last the tenants' search indexes (see
 /// [`split_shared_search_index`]). If any step fails, none is kept.
 fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
@@ -3569,6 +3570,7 @@ fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
         (2, MIGRATION_0002),
         (3, MIGRATION_0003),
         (4, MIGRATION_0004),
+        (5, MIGRATION_0005),
     ] {
         let applied: bool = tx
             .query_row(

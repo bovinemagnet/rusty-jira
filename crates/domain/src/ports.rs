@@ -4,6 +4,10 @@ use crate::jira_pages::Board;
 use crate::models::*;
 use async_trait::async_trait;
 
+/// The most issues one [`JiraGateway::recent_activity`] asks about: Jira's limit for a bulk
+/// fetch with changelogs or comments is 100, and a page of an issue list holds 50.
+pub const MAX_ACTIVITY_ISSUES: usize = 50;
+
 /// Authoritative remote Jira REST v3 gateway port (PRD Section 10).
 #[async_trait]
 pub trait JiraGateway: Send + Sync {
@@ -58,6 +62,29 @@ pub trait JiraGateway: Send + Sync {
         comments.sort_by_key(|c| std::cmp::Reverse(c.created_at));
         comments.truncate(max as usize);
         Ok(comments)
+    }
+    /// The newest changes and comments of `issues`, at most [`MAX_ACTIVITY_ISSUES`]. An issue
+    /// Jira does not have or show is left out. By default, read issue by issue.
+    async fn recent_activity(&self, issues: &[IssueId]) -> Result<Vec<IssueActivity>, JiraError> {
+        let mut activity = Vec::new();
+        for id in issues {
+            let updated_at = match self.issue(id.as_str()).await {
+                Ok(issue) => issue.updated_at,
+                Err(JiraError::Forbidden(_) | JiraError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let history = self.changelog(id.as_str()).await?;
+            let comments = self.comments(id.as_str(), PageRequest::default()).await?;
+            activity.push(IssueActivity {
+                issue: id.clone(),
+                updated_at,
+                history: history.entries,
+                history_complete: history.complete,
+                comments: comments.comments,
+                comments_complete: comments.is_last,
+            });
+        }
+        Ok(activity)
     }
     async fn assignable_users(
         &self,

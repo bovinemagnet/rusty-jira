@@ -263,6 +263,35 @@ pub struct BulkFetchResponseDto {
     pub issue_errors: Vec<Value>,
 }
 
+/// `POST /issue/bulkfetch` response when asked for `updated`, `comment` and the changelog.
+#[derive(Debug, Deserialize)]
+pub struct IssueActivityResponseDto {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub issues: Vec<IssueActivityDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IssueActivityDto {
+    pub id: String,
+    pub fields: IssueActivityFieldsDto,
+    #[serde(default, deserialize_with = "lenient")]
+    pub changelog: Option<RecentChangelogDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IssueActivityFieldsDto {
+    pub updated: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub comment: Option<CommentsPageDto>,
+}
+
+/// An issue's newest changelog entries, as `expand: changelog` gives them.
+#[derive(Debug, Deserialize)]
+pub struct RecentChangelogDto {
+    pub histories: Vec<ChangelogEntryDto>,
+    pub total: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDto {
@@ -534,6 +563,8 @@ pub struct ChangelogEntryDto {
 #[serde(rename_all = "camelCase")]
 pub struct ChangelogItemDto {
     pub field: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub field_id: Option<String>,
     pub from_string: Option<String>,
     pub to_string: Option<String>,
     /// The old value's ID, such as the previous assignee's account ID.
@@ -807,6 +838,7 @@ pub fn map_history_entry(
             .into_iter()
             .map(|i| HistoryItem {
                 field: i.field,
+                field_id: i.field_id,
                 from_string: i.from_string,
                 to_string: i.to_string,
                 from: i.from,

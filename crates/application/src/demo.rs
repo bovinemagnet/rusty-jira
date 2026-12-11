@@ -27,7 +27,8 @@ pub struct DemoJiraGateway {
 }
 
 /// When the seeded issues were created. It does not move with the clock: they are made again at
-/// every start, and would otherwise become new to lists seen in an earlier session (#33).
+/// every start, and would otherwise become new to lists seen in an earlier session (#33). Their
+/// comments and changes are dated from it too, or issues opened then would become updated.
 fn issues_created() -> DateTime<Utc> {
     NaiveDate::from_ymd_opt(2026, 11, 1)
         .and_then(|day| day.and_hms_opt(8, 0, 0))
@@ -983,6 +984,7 @@ impl DemoJiraGateway {
             ),
         ];
 
+        let active = issues_created() + Duration::days(7);
         let mut comments = BTreeMap::new();
         comments.insert(
             "10124".to_owned(),
@@ -995,8 +997,8 @@ impl DemoJiraGateway {
                         "Benchmarked SKIP LOCKED on staging: eliminated lock wait spikes completely under 4,000 events/sec.",
                     )
                     .into_value(),
-                    created_at: now - Duration::days(2),
-                    updated_at: now - Duration::days(2),
+                    created_at: active - Duration::days(2),
+                    updated_at: active - Duration::days(2),
                     fetched_at: now,
                 },
                 Comment {
@@ -1007,8 +1009,8 @@ impl DemoJiraGateway {
                         "Confirmed dead-letter topic alerts are wired to PagerDuty. Ready for final sign-off once INT-42 merges.",
                     )
                     .into_value(),
-                    created_at: now - Duration::hours(4),
-                    updated_at: now - Duration::hours(4),
+                    created_at: active - Duration::hours(4),
+                    updated_at: active - Duration::hours(4),
                     fetched_at: now,
                 },
             ],
@@ -1023,8 +1025,8 @@ impl DemoJiraGateway {
                     "Captured pg_locks during the soak test. The relay and the cleanup job take row locks in opposite order, a classic deadlock once both run in the same second. Ordering the cleanup by id should fix it; I will pair with Tom tomorrow.",
                 )
                 .into_value(),
-                created_at: now - Duration::days(1),
-                updated_at: now - Duration::days(1),
+                created_at: active - Duration::days(1),
+                updated_at: active - Duration::days(1),
                 fetched_at: now,
             }],
         );
@@ -1038,8 +1040,8 @@ impl DemoJiraGateway {
                     "Root cause was out-of-order row locking between order_items and inventory_ledger causing PostgreSQL deadlock 40P01.",
                 )
                 .into_value(),
-                created_at: now - Duration::hours(8),
-                updated_at: now - Duration::hours(8),
+                created_at: active - Duration::hours(8),
+                updated_at: active - Duration::hours(8),
                 fetched_at: now,
             }],
         );
@@ -1053,8 +1055,8 @@ impl DemoJiraGateway {
                     "Looked again: this is not a deadlock — the pool never returns connections after the primary flips, so callers queue until timeout.",
                 )
                 .into_value(),
-                created_at: now - Duration::days(5),
-                updated_at: now - Duration::days(5),
+                created_at: active - Duration::days(5),
+                updated_at: active - Duration::days(5),
                 fetched_at: now,
             }],
         );
@@ -1066,9 +1068,10 @@ impl DemoJiraGateway {
                 HistoryEntry {
                     id: "h-1".into(),
                     author: Some(mei.clone()),
-                    created_at: now - Duration::days(3),
+                    created_at: active - Duration::days(3),
                     items: vec![HistoryItem {
                         field: "status".into(),
+                        field_id: Some("status".into()),
                         from_string: Some("To Do".into()),
                         to_string: Some("In Progress".into()),
                         from: None,
@@ -1078,9 +1081,10 @@ impl DemoJiraGateway {
                 HistoryEntry {
                     id: "h-2".into(),
                     author: Some(priya.clone()),
-                    created_at: now - Duration::days(1),
+                    created_at: active - Duration::days(1),
                     items: vec![HistoryItem {
                         field: "priority".into(),
+                        field_id: Some("priority".into()),
                         from_string: Some("Medium".into()),
                         to_string: Some("High".into()),
                         from: None,
@@ -1368,6 +1372,7 @@ impl JiraGateway for DemoJiraGateway {
             }
             history_items.push(HistoryItem {
                 field: "summary".into(),
+                field_id: Some("summary".into()),
                 from_string: Some(issue.summary.clone()),
                 to_string: Some(summary.clone()),
                 from: None,
@@ -1379,6 +1384,7 @@ impl JiraGateway for DemoJiraGateway {
             issue.description_adf = Some(desc);
             history_items.push(HistoryItem {
                 field: "description".into(),
+                field_id: Some("description".into()),
                 from_string: None,
                 to_string: Some("Updated description".into()),
                 from: None,
@@ -1394,6 +1400,7 @@ impl JiraGateway for DemoJiraGateway {
             });
             history_items.push(HistoryItem {
                 field: "priority".into(),
+                field_id: Some("priority".into()),
                 from_string: old,
                 to_string: Some(prio),
                 from: None,
@@ -1409,6 +1416,7 @@ impl JiraGateway for DemoJiraGateway {
                 .and_then(|aid| users_clone.iter().find(|u| u.account_id == aid).cloned());
             history_items.push(HistoryItem {
                 field: "assignee".into(),
+                field_id: Some("assignee".into()),
                 from_string: old,
                 to_string: issue.assignee.as_ref().map(|a| a.display_name.clone()),
                 from: None,
@@ -1600,6 +1608,7 @@ impl JiraGateway for DemoJiraGateway {
                 created_at: now,
                 items: vec![HistoryItem {
                     field: "status".into(),
+                    field_id: Some("status".into()),
                     from_string: Some(old_status),
                     to_string: Some(target.to_status.name),
                     from: None,

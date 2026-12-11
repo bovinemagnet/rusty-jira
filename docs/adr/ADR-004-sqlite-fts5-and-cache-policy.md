@@ -77,3 +77,24 @@ Lists highlight the issues created since the user first viewed them ([#33](https
 Both hold times, an issue ID or a list's name, and no issue content, so `MetadataOnly` keeps them. A purge removes them. Under `Disabled` they are kept in memory for the session.
 
 Issue creation times come from Jira's clock and the list's time from this device's. So that nothing is new at first view, a list's time is never earlier than the newest issue read with it. If this device's clock is ahead of Jira's, an issue created within that difference after the list was viewed is not highlighted.
+
+### Issues others have updated
+
+Lists also highlight the issues someone else changed since the user opened them. `updated_at` says that an issue changed, but not who changed it or how, so its changelog and comments have to be read. Migration 0005 adds two times to `seen_issues`, so that each change is read about once:
+
+- `checked_through` is the issue's `updated_at` when its changes were last looked at.
+- `changed_at` is when someone else last made a change that counts. An issue is highlighted while this is later than both `seen_at` and the list's own time.
+
+`seen_at` now holds the time of the last change shown when the issue was opened, not when it was opened. All three times are Jira's, so this device's clock does not matter, and an issue read offline from an old copy does not hide later changes. Each only moves forward, so an answer that arrives late undoes nothing. No changelog or comment text is stored.
+
+**What counts** is one list, `UPDATE_FIELDS`, shared with notifications ([ADR-012](ADR-012-notifications-by-polling.md)), and a new comment.
+
+**What is asked.** After a list is shown, only the issues in it that were opened and whose `updated_at` is past both `seen_at` and `checked_through` are asked about, at most 50 at a time, the most recently changed first. Nothing is asked offline, for a typed query, or with the setting off, and leaving the site stops the read.
+
+- `POST /issue/bulkfetch` with `expand: changelog` and the `comment` field answers for all of them at once. It gives each issue's newest 40 changelog entries.
+- `POST /changelog/bulkfetch` was not used. It lists whole changelogs oldest first, cannot start from a time, and leaves out comments.
+- How many comments a bulk fetch gives is not documented, and it has given the oldest and miscounted them ([JRACLOUD-95179](https://jira.atlassian.com/browse/JRACLOUD-95179), since fixed). So an issue with 20 or more, or fewer than its total, has its newest comments read on their own.
+
+**Nothing is guessed.** An update that is found is enough to highlight an issue. Finding none is recorded only if what was read goes back to what had been seen or looked at before. Otherwise the issue is left unmarked and looked at again when the list is next read. There is no back-off for this: a look that fails or settles nothing is repeated each time the list is refreshed, sorted or extended, at one request each time, plus one for each issue with many comments.
+
+A notification check reads the same changes for the issues it covers, and records what it finds here too.

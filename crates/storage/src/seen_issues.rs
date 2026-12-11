@@ -1,5 +1,6 @@
 //! What the user has seen of each issue list (#33): when a list was first viewed or last
-//! marked as seen, and which cached issues they have opened.
+//! marked as seen, which cached issues they have opened, and which of those others have
+//! changed since.
 
 use super::*;
 
@@ -49,17 +50,57 @@ impl SqliteStorage {
         .await
     }
 
-    /// Records that the tenant opened `issue` at `at`. Under `Disabled`, or if the issue is
-    /// not cached, nothing is recorded.
+    /// What is known of those of `issues` the tenant has opened.
+    pub async fn opened_issues(
+        &self,
+        tenant: TenantKey,
+        issues: Vec<IssueId>,
+    ) -> Result<HashMap<IssueId, OpenedIssue>, JiraError> {
+        self.read(move |conn| read_opened_issues(conn, &tenant, &issues))
+            .await
+    }
+
+    /// Records that the tenant opened `issue` when its last change was at `seen_through`.
+    /// Under `Disabled`, or if the issue is not cached, nothing is recorded.
     pub async fn mark_issue_seen(
         &self,
         tenant: TenantKey,
         policy: CachePolicy,
         issue: IssueId,
-        at: DateTime<Utc>,
+        seen_through: DateTime<Utc>,
     ) -> Result<(), JiraError> {
-        self.write(move |tx| write_seen_issue(tx, &tenant, policy, &issue, at))
-            .await
+        self.write(move |tx| {
+            if policy_in_force(tx, &tenant, policy)? == CachePolicy::Disabled {
+                return Ok(());
+            }
+            let held = read_opened_issue(tx, &tenant, &issue)?;
+            let seen = OpenedIssue::new(seen_through);
+            let known = held.map_or(seen, |held| held.merged(seen));
+            write_opened_issue(tx, &tenant, &issue, known)
+        })
+        .await
+    }
+
+    /// Adds what looking at the changes to issues the tenant has opened `found`. Under
+    /// `Disabled`, and for an issue no longer recorded as opened, nothing is recorded.
+    pub async fn record_issue_checks(
+        &self,
+        tenant: TenantKey,
+        policy: CachePolicy,
+        found: HashMap<IssueId, OpenedIssue>,
+    ) -> Result<(), JiraError> {
+        self.write(move |tx| {
+            if policy_in_force(tx, &tenant, policy)? == CachePolicy::Disabled {
+                return Ok(());
+            }
+            for (issue, found) in &found {
+                if let Some(held) = read_opened_issue(tx, &tenant, issue)? {
+                    write_opened_issue(tx, &tenant, issue, held.merged(*found))?;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -81,26 +122,42 @@ fn read_opened_issues(
     conn: &Connection,
     tenant: &TenantKey,
     issues: &[IssueId],
-) -> Result<HashSet<IssueId>, JiraError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT 1 FROM seen_issues WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
-        )
-        .map_err(read_err)?;
-    let mut opened = HashSet::new();
+) -> Result<HashMap<IssueId, OpenedIssue>, JiraError> {
+    let mut opened = HashMap::new();
     for issue in issues {
-        let seen = stmt
-            .exists(params![
-                tenant.account_id.as_str(),
-                tenant.site_id.as_str(),
-                issue.as_str()
-            ])
-            .map_err(read_err)?;
-        if seen {
-            opened.insert(issue.clone());
+        if let Some(known) = read_opened_issue(conn, tenant, issue)? {
+            opened.insert(issue.clone(), known);
         }
     }
     Ok(opened)
+}
+
+fn read_opened_issue(
+    conn: &Connection,
+    tenant: &TenantKey,
+    issue: &IssueId,
+) -> Result<Option<OpenedIssue>, JiraError> {
+    conn.prepare_cached(
+        "SELECT seen_at, checked_through, changed_at FROM seen_issues
+         WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3",
+    )
+    .map_err(read_err)?
+    .query_row(
+        params![
+            tenant.account_id.as_str(),
+            tenant.site_id.as_str(),
+            issue.as_str()
+        ],
+        |row| {
+            Ok(OpenedIssue {
+                seen_through: time_at(row, 0)?,
+                checked_through: opt_time_at(row, 1)?,
+                changed_at: opt_time_at(row, 2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(read_err)
 }
 
 /// Stores when `list` was seen; `on_conflict` says what to do if it has a time already.
@@ -132,27 +189,29 @@ fn write_list_view(
     .map_err(|e| JiraError::Storage(format!("record a list as seen: {e}")))
 }
 
-fn write_seen_issue(
+fn write_opened_issue(
     conn: &Connection,
     tenant: &TenantKey,
-    policy: CachePolicy,
     issue: &IssueId,
-    at: DateTime<Utc>,
+    known: OpenedIssue,
 ) -> Result<(), JiraError> {
-    if policy_in_force(conn, tenant, policy)? == CachePolicy::Disabled {
-        return Ok(());
-    }
     // Selected from the cached issues, so one evicted meanwhile is left out, not an error.
     conn.execute(
-        "INSERT INTO seen_issues (account_id, site_id, issue_id, seen_at)
-         SELECT account_id, site_id, issue_id, ?4 FROM issues
+        "INSERT INTO seen_issues
+             (account_id, site_id, issue_id, seen_at, checked_through, changed_at)
+         SELECT account_id, site_id, issue_id, ?4, ?5, ?6 FROM issues
          WHERE account_id = ?1 AND site_id = ?2 AND issue_id = ?3
-         ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET seen_at = excluded.seen_at",
+         ON CONFLICT(account_id, site_id, issue_id) DO UPDATE SET
+             seen_at = excluded.seen_at,
+             checked_through = excluded.checked_through,
+             changed_at = excluded.changed_at",
         params![
             tenant.account_id.as_str(),
             tenant.site_id.as_str(),
             issue.as_str(),
-            at.to_rfc3339()
+            known.seen_through.to_rfc3339(),
+            known.checked_through.map(|at| at.to_rfc3339()),
+            known.changed_at.map(|at| at.to_rfc3339())
         ],
     )
     .map(|_| ())
