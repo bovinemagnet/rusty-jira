@@ -414,3 +414,84 @@ fn a_new_rows_label_says_so(cx: &mut TestAppContext) {
     assert_eq!(row_label(&issue, false), "ARCH-7: Synthetic summary");
     assert_eq!(row_label(&issue, true), "ARCH-7, new: Synthetic summary");
 }
+
+/// The first issue of a list, which the app opened by itself, is reopened as a tab on the next
+/// start. The user still has not opened it.
+#[gpui::test]
+fn an_issue_only_the_app_opened_is_still_new_after_a_restart(cx: &mut TestAppContext) {
+    let mut demo = open_with_new_issues(cx, |_| {});
+    let first = demo
+        .read(|view| view.active_tab_key.clone())
+        .expect("an issue is open");
+    let service = demo.read(|view| view.service.clone());
+    let deadline = Instant::now() + DemoWorkspace::WAIT_LIMIT;
+    loop {
+        let prefs = demo.runtime.block_on(service.load_preferences());
+        if prefs.expect("preferences").active_tab_key.as_ref() == Some(&first) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the tab was not stored");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    demo.update_in(|_, window, _| window.remove_window());
+    let DemoWorkspace {
+        runtime, storage, ..
+    } = demo;
+
+    let credentials = Arc::new(InMemoryCredentialStore::new());
+    let mut demo = DemoWorkspace::open_on(cx, runtime, storage, credentials, |_| {});
+    wait_for_workspace_loaded(&mut demo);
+    wait_for_detail(&mut demo, &first);
+    list_arch(&mut demo);
+    assert!(marked(&mut demo, &first));
+}
+
+/// A refresh that read what was seen before the list was marked does not bring its highlights
+/// back, but another list has a time of its own.
+#[gpui::test]
+fn a_refresh_read_before_the_list_was_marked_does_not_undo_it(cx: &mut TestAppContext) {
+    let mut demo = open_with_new_issues(cx, |_| {});
+    let before = demo.read(|view| view.list_seen.clone());
+    demo.cx.dispatch_action(MarkAllSeen);
+    demo.cx.run_until_parked();
+    let marked_at = demo.read(|view| view.list_seen.since);
+    assert!(marked_at > before.since);
+    demo.update(|view| {
+        let shown = view.active_view.clone();
+        view.apply_list_seen(before.clone(), &shown);
+        assert_eq!(view.list_seen.since, marked_at, "the same list");
+        view.apply_list_seen(before.clone(), &ActiveView::MyWork);
+        assert_eq!(view.list_seen.since, before.since, "another list");
+    });
+}
+
+#[gpui::test]
+fn mark_all_as_seen_leaves_a_list_that_is_not_on_screen_alone(cx: &mut TestAppContext) {
+    let mut demo = open_with_new_issues(cx, |_| {});
+    let before = demo.read(|view| view.list_seen.since);
+    demo.update(|view| view.active_view = ActiveView::Releases(ProjectKey::new("ARCH")));
+    demo.cx.dispatch_action(MarkAllSeen);
+    demo.cx.run_until_parked();
+    assert_eq!(demo.read(|view| view.list_seen.since), before, "Releases");
+
+    demo.update(|view| {
+        view.active_view = view.listed_request.as_ref().expect("listed").view.clone();
+    });
+    demo.update_in(|view, window, cx| view.open_settings(window, cx));
+    demo.update_in(|view, window, cx| view.on_mark_all_seen(&MarkAllSeen, window, cx));
+    assert_eq!(demo.read(|view| view.list_seen.since), before, "Settings");
+}
+
+/// Issue IDs are only unique within a site, so what was opened on one says nothing of another.
+#[gpui::test]
+fn leaving_a_site_forgets_what_was_seen_there(cx: &mut TestAppContext) {
+    let mut demo = open_with_new_issues(cx, |_| {});
+    let key = unselected(&mut demo).remove(0);
+    open_row(&mut demo, &key);
+    assert!(!demo.read(|view| view.list_seen.opened.is_empty()));
+    demo.update_in(|view, window, cx| view.leave_site(window, cx));
+    assert_eq!(
+        demo.read(|view| view.list_seen.clone()),
+        ListSeen::default()
+    );
+}
