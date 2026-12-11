@@ -195,7 +195,8 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
   - a `Comments {n}` / `History` tab pair sits beside a freshness label (section 3);
   - the comment composer has a visible label, the hint `Kept while this tab is open, until you submit`, `Ctrl Enter` and a `Comment` button.
 - **Status bar:**
-  - connection dot and label;
+  - activity light and label: `Idle`, `Fetching` (`success`, blinking every 400 ms), `Near limit` (`warning`, blinking while fetching) or `Rate limited` (`danger`, steady); hovering shows the details. Off, and the dim half of a blink, is `border.control`;
+  - connection light and label: `success` when connected or in the demo, `warning` offline, `danger` with the problem as its label, and off while loading or connecting;
   - `Last sync {age} ago`;
   - per-project index state (section 3);
   - the busy label while sync runs;

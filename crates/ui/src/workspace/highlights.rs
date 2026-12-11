@@ -187,7 +187,7 @@ impl WorkspaceView {
     }
 
     /// Shows `message` if the write `handle` is running fails.
-    fn report_unsaved(
+    pub(super) fn report_unsaved(
         &mut self,
         handle: tokio::task::JoinHandle<Result<(), JiraError>>,
         message: &'static str,

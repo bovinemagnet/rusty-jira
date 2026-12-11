@@ -70,11 +70,13 @@ mod list_columns;
 mod list_headings;
 mod new_issue_dialog;
 mod sidebar_projects;
+mod status_bar;
 mod tabs;
 use command_palette_dialog::PaletteState;
 use hierarchy_menu::HierarchyMenu;
 use link_issue_dialog::LinkIssueForm;
 use new_issue_dialog::{NewIssueForm, ProjectMenu};
+use status_bar::StatusLights;
 
 /// How long the assignee picker, quick lookup and content search wait after a keystroke
 /// before searching, so typing a word sends one search rather than one a letter (#120).
@@ -379,6 +381,8 @@ pub struct WorkspaceView {
 
     // Global state
     connection: Option<ConnectionSnapshot>,
+    /// The status bar's activity and connection lights (#46).
+    lights: StatusLights,
     coverage: Option<IndexCoverage>,
     /// Whether the sidebar panel beside the icon rail is hidden. Only the user changes it
     /// (Ctrl+B, the rail's chevron or View › Toggle sidebar); it is stored in the preferences.
@@ -926,6 +930,7 @@ impl WorkspaceView {
             links_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             connection: None,
+            lights: StatusLights::default(),
             coverage: None,
             sidebar_collapsed: false,
             pane_widths: PaneWidths::default(),
@@ -1819,6 +1824,7 @@ impl WorkspaceView {
         {
             task.abort();
         }
+        self.lights.leave_site();
         // Writes are left to finish; their results are dropped by the session check.
         self.writes_in_flight.clear();
         self.busy_label = None;
@@ -1992,6 +1998,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_jira_status(cx);
         let session = self.session_generation;
         let svc = self.service.clone();
         let handle = self.run_tokio(async move {
@@ -2058,6 +2065,7 @@ impl WorkspaceView {
                 this.density = prefs.density;
                 this.zebra_stripes = prefs.zebra_stripes;
                 this.highlights = prefs.highlights;
+                this.lights.animate = prefs.animate_activity_light;
                 this.sidebar_collapsed = prefs.sidebar_collapsed;
                 this.layout = prefs.layout;
                 this.list_sort_settings = prefs.list_sort;
@@ -6087,40 +6095,13 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// The status bar's connection state: the saved site being connected to at startup, else
-    /// loading until the start-up load delivers, else whether the active site is offline, the
-    /// demo, or connected.
-    fn connection_label(&self) -> String {
-        if let Some(site) = &self.connecting_to {
-            return format!("Connecting to {site}…");
-        }
-        if self.connection.is_none() {
-            return "Loading…".into();
-        }
-        let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
-        let is_demo = self.connection.as_ref().is_some_and(|c| c.is_demo);
-        if is_offline {
-            "Offline".into()
-        } else if is_demo {
-            "Connected (Demo)".into()
-        } else {
-            "Connected".into()
-        }
-    }
-
-    fn render_status_bar(&self, pal: &Palette, mono: &SharedString) -> AnyElement {
+    fn render_status_bar(
+        &self,
+        pal: &Palette,
+        mono: &SharedString,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let now = Utc::now();
-        let is_offline = self.connection.as_ref().is_some_and(|c| c.offline);
-        let conn_label = self.connection_label();
-        let (dot_color, conn_text_color) =
-            if self.connecting_to.is_some() || self.connection.is_none() {
-                (pal.info, pal.info_text)
-            } else if is_offline {
-                (pal.warning, pal.warning_text)
-            } else {
-                (pal.success, pal.success_text)
-            };
-
         let last_sync = self
             .coverage
             .as_ref()
@@ -6172,16 +6153,7 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_color(conn_text_color)
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(dot_color))
-                            .child(conn_label),
-                    )
+                    .child(self.render_status_lights(now, pal, cx))
                     .child(last_sync)
                     .child(format!("Index: {proj_states}"))
                     .when_some(self.busy_label.clone(), |el, busy| {
@@ -10516,6 +10488,7 @@ impl WorkspaceView {
                     )
                     .child(self.render_zebra_stripes_setting(pal, cx))
                     .child(self.render_highlight_settings(pal, cx))
+                    .child(self.render_activity_light_setting(pal, cx))
                     .child(caption_label("LAYOUT", pal))
                     .child(self.render_layout_settings(pal, cx))
                     .child(caption_label("ISSUE LIST", pal))
@@ -12010,7 +11983,7 @@ impl Render for WorkspaceView {
                     .child(mid_pane)
                     .child(right_pane),
             )
-            .child(self.render_status_bar(&pal, &mono_font(cx)));
+            .child(self.render_status_bar(&pal, &mono_font(cx), cx));
 
         if let Some(row_menu) = &self.row_menu {
             root = root.child(
@@ -12426,7 +12399,7 @@ fn pause_label(pause: NotificationPause, now: DateTime<Utc>) -> Option<String> {
 }
 
 /// A wait in words, for the panel: seconds under two minutes, then minutes.
-fn format_wait(wait: Duration) -> String {
+pub(crate) fn format_wait(wait: Duration) -> String {
     let secs = wait.as_secs();
     if secs < 120 {
         format!("{secs} s")
@@ -12725,6 +12698,8 @@ mod tests {
     mod highlight_tests;
     // Opening Jira's pages in the browser (#29).
     mod jira_links_tests;
+    // The status bar's activity and connection lights (#46).
+    mod status_light_tests;
     mod tab_menu_tests;
     mod tabs_tests;
     // Zebra stripes on the long lists (#34).

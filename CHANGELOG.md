@@ -9,6 +9,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **See when Rusty Jira is talking to Jira** ([#46](https://github.com/bovinemagnet/rusty-jira/issues/46)):
+  a new light at the left of the status bar blinks green while requests are sent, background
+  checks and syncs included. It turns amber when a rate limit is near or was reached in the last
+  few minutes, and red while Jira is refusing requests because of one. Hovering over it shows the
+  requests under way, what Jira has reported about its limits and what the app has counted this
+  hour. Settings › Appearance stops the blinking.
+- **The connection light shows problems** ([#46](https://github.com/bovinemagnet/rusty-jira/issues/46)):
+  it turns red, and says why, when Jira rejects the sign-in, cannot be reached or is unavailable,
+  until a request succeeds. Before, it stayed green. It is off while the workspace loads or
+  connects.
 - **Highlight issues others have updated** ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)):
   an issue you have opened now has a light amber row and an UPDATED marker in every list once
   someone else changes its status, assignee, priority, summary, description, resolution, fix
