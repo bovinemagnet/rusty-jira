@@ -46,6 +46,8 @@ pub enum RequestOutcome {
     Refused(u16),
     /// Jira answered with a 5xx status.
     ServerError(u16),
+    /// The answer was not what Jira sends.
+    Unreadable,
     /// No answer, or only part of one, arrived.
     NoAnswer,
 }
@@ -58,6 +60,9 @@ pub enum ConnectionProblem {
     Unreachable,
     /// A secure (TLS) connection could not be set up.
     NotSecure,
+    /// Something answered, but not as Jira does: with a redirect or a page, as a network's
+    /// sign-in page or a proxy may (#145).
+    NotJira,
     /// Jira, or a gateway before it, answered that it is unavailable (HTTP 502, 503 or 504),
     /// and retrying did not help.
     Unavailable(u16),

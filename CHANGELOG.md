@@ -17,7 +17,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hour. Settings › Appearance stops the blinking.
 - **The connection light shows problems** ([#46](https://github.com/bovinemagnet/rusty-jira/issues/46)):
   it turns red, and says why, when Jira rejects the sign-in, cannot be reached or is unavailable,
-  until a request succeeds. Before, it stayed green. It is off while the workspace loads or
+  or something else answers for it, until a request succeeds. Before, it stayed green. It is off while the workspace loads or
   connects.
 - **Highlight issues others have updated** ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)):
   an issue you have opened now has a light amber row and an UPDATED marker in every list once

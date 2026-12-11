@@ -45,6 +45,17 @@ impl StatusTracker {
         }
     }
 
+    /// Records that the answer just counted as a success was not what Jira sends (#145).
+    pub(crate) fn not_jira(&self) {
+        self.status.send_modify(|status| {
+            status.last_request = Some(LastRequest {
+                at: Utc::now(),
+                outcome: RequestOutcome::Unreadable,
+            });
+            status.problem = Some(ConnectionProblem::NotJira);
+        });
+    }
+
     /// Counts a read about to be sent again.
     pub(crate) fn retrying(&self) {
         self.status.send_modify(|status| {
@@ -117,6 +128,7 @@ impl TrackedRequest<'_> {
                     });
                     status.hour = status.hour.at(now);
                     status.hour.rate_limited += 1;
+                    jira_is_there(status);
                 }
                 RequestOutcome::SignInRejected => {
                     status.problem = Some(ConnectionProblem::SignInRejected);
@@ -126,15 +138,13 @@ impl TrackedRequest<'_> {
                         status.problem = Some(ConnectionProblem::Unavailable(code));
                     }
                 }
+                RequestOutcome::Refused(300..=399) => {
+                    status.problem = Some(ConnectionProblem::NotJira);
+                }
                 RequestOutcome::Refused(_)
                 | RequestOutcome::ServerError(_)
-                | RequestOutcome::NoAnswer => {}
-            }
-            // Any other answer shows Jira is there, though not that it accepts the sign-in.
-            if !matches!(outcome, RequestOutcome::ServerError(502..=504))
-                && status.problem != Some(ConnectionProblem::SignInRejected)
-            {
-                status.problem = None;
+                | RequestOutcome::Unreadable
+                | RequestOutcome::NoAnswer => jira_is_there(status),
             }
             take_limits(status, said, now);
         });
@@ -162,6 +172,14 @@ impl Drop for TrackedRequest<'_> {
                 status.queued -= 1;
             }
         });
+    }
+}
+
+/// Forgets a problem that any answer from Jira disproves. One may not show that Jira accepts
+/// the sign-in.
+fn jira_is_there(status: &mut JiraStatus) {
+    if status.problem != Some(ConnectionProblem::SignInRejected) {
+        status.problem = None;
     }
 }
 
@@ -306,7 +324,6 @@ mod tests {
         let reached = status(&client).limit_reached.expect("reached");
         assert_eq!(reached.reason, Some(RateLimitReason::Burst));
         assert_eq!(reached.retry_at, Some(reached.at + TimeDelta::hours(1)));
-        assert_eq!(outcome(&client), Some(RequestOutcome::RateLimited));
         assert_eq!(status(&client).problem, None, "Jira did answer");
 
         earlier.await.expect("joined").expect("answered");
@@ -361,6 +378,7 @@ mod tests {
         write(&client, "issue").await.expect_err("limited");
         let reached = status(&client).limit_reached.expect("reached");
         assert_eq!(reached.reason, Some(RateLimitReason::IssueWrites));
+        assert_eq!(outcome(&client), Some(RequestOutcome::RateLimited));
         assert_eq!(
             reached.retry_at.map(|at| at.to_rfc3339()),
             Some("2030-01-01T01:01:01+00:00".to_owned())
@@ -468,12 +486,22 @@ mod tests {
         let server = MockServer::start().await;
         answer(&server, "slow", ok().set_delay(LONG)).await;
         answer(&server, "missing", ResponseTemplate::new(404)).await;
-        let client = client_with(&server.uri(), |cfg| {
+        // Long enough for the answers that do come, on a busy machine.
+        let client = Arc::new(client_with(&server.uri(), |cfg| {
             cfg.max_read_retries = 1;
-            cfg.request_timeout = Duration::from_millis(300);
-        });
+            cfg.request_timeout = Duration::from_secs(1);
+        }));
         let unreachable = Some(ConnectionProblem::Unreachable);
-        read(&client, "slow").await.expect_err("timed out");
+        let given_up = tokio::spawn({
+            let client = client.clone();
+            async move { read(&client, "slow").await }
+        });
+        until(&client, "a retry", |status| {
+            assert_eq!(status.problem, None, "still trying");
+            status.hour.retries == 1
+        })
+        .await;
+        given_up.await.expect("joined").expect_err("timed out");
         assert_eq!(status(&client).problem, unreachable);
         assert_eq!(outcome(&client), Some(RequestOutcome::NoAnswer));
         assert_eq!(status(&client).hour.retries, 1);
@@ -487,6 +515,33 @@ mod tests {
             .await;
         write(&client, "issue").await.expect_err("timed out");
         assert_eq!(status(&client).problem, unreachable);
+    }
+
+    /// As from a network's sign-in page: the read fails, so the connection is not shown to work.
+    #[tokio::test]
+    async fn an_answer_not_from_jira_is_a_problem() {
+        let server = MockServer::start().await;
+        let page = ResponseTemplate::new(200).set_body_string("<html>Sign in</html>");
+        answer(&server, "page", page).await;
+        let moved = ResponseTemplate::new(302).insert_header("Location", "https://example.com/");
+        answer(&server, "moved", moved).await;
+        answer(&server, "quick", ok()).await;
+        let client = client_with(&server.uri(), |_| {});
+        for (name, ended) in [
+            ("page", RequestOutcome::Unreadable),
+            ("moved", RequestOutcome::Refused(302)),
+        ] {
+            read(&client, name).await.expect_err("not Jira");
+            let problem = status(&client).problem;
+            assert_eq!(problem, Some(ConnectionProblem::NotJira), "{name}");
+            assert_eq!(outcome(&client), Some(ended));
+            read(&client, "quick").await.expect("answered");
+            assert_eq!(status(&client).problem, None);
+        }
+        // JSON of an unexpected shape is a fault in one answer, not in the connection.
+        let wrong = client.send_read::<(), Vec<u8>>(Method::GET, "quick", &[], None);
+        wrong.await.expect_err("not a list");
+        assert_eq!(status(&client).problem, None);
     }
 
     #[tokio::test]

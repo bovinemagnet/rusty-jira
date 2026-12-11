@@ -336,8 +336,13 @@ impl JiraCloudClient {
                 // request is likely to get the same answer. A body that will not decode is not
                 // a network failure either: something answered, if not as Jira does (#145).
                 Ok(Ok(bytes)) => {
-                    return serde_json::from_slice::<R>(&bytes)
-                        .map_err(|e| JiraError::UnreadableResponse(decode_failure(&e)));
+                    return serde_json::from_slice::<R>(&bytes).map_err(|e| {
+                        // JSON of an unexpected shape is a fault in this one answer.
+                        if !e.is_data() {
+                            self.status.not_jira();
+                        }
+                        JiraError::UnreadableResponse(decode_failure(&e))
+                    });
                 }
                 Ok(Err(BodyError::TooLarge)) => return Err(response_too_large()),
                 Ok(Err(BodyError::Transport(message))) => {

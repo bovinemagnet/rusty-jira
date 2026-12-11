@@ -74,6 +74,7 @@ pub fn problem_label(problem: ConnectionProblem) -> &'static str {
         ConnectionProblem::SignInRejected => "Sign in again",
         ConnectionProblem::Unreachable => "Can't reach Jira",
         ConnectionProblem::NotSecure => "Can't connect to Jira securely",
+        ConnectionProblem::NotJira => "Something other than Jira is answering",
         ConnectionProblem::Unavailable(_) => "Jira is unavailable",
     }
 }
@@ -152,6 +153,7 @@ fn outcome_text(outcome: RequestOutcome) -> String {
         RequestOutcome::SignInRejected => "sign-in rejected".to_owned(),
         RequestOutcome::Refused(code) => format!("refused (HTTP {code})"),
         RequestOutcome::ServerError(code) => format!("Jira failed (HTTP {code})"),
+        RequestOutcome::Unreadable => "not an answer from Jira".to_owned(),
         RequestOutcome::NoAnswer => "no answer".to_owned(),
     }
 }
@@ -361,6 +363,7 @@ mod tests {
                 "Counted by this app this hour: 12 requests, 1 rate limited, 1 retry",
             ]
         );
+        assert!(!lines(&status, after(600)).contains(&"Jira says a rate limit is near".to_owned()));
         let next_hour = lines(&status, after(3_600));
         assert_eq!(
             next_hour.last().map(String::as_str),

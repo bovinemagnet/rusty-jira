@@ -132,8 +132,11 @@ impl WorkspaceView {
                     if !busy {
                         this.lights.blink = None;
                     }
-                    this.lights.dim = busy && this.lights.animate && !this.lights.dim;
-                    cx.notify();
+                    let dim = busy && this.lights.animate && !this.lights.dim;
+                    if !busy || dim != this.lights.dim {
+                        this.lights.dim = dim;
+                        cx.notify();
+                    }
                     busy
                 }) else {
                     return;
@@ -225,7 +228,7 @@ impl WorkspaceView {
                     .aria_label(format!("Jira activity: {}", activity.label()))
                     .tooltip(move |window, cx| {
                         let view = view.clone();
-                        // Read each time it is drawn, so it keeps up while it is open.
+                        // Read each time it is drawn, so it changes with the lights.
                         Tooltip::element(move |_, cx| {
                             let lines =
                                 view.read_with(cx, |this, _| this.activity_details(Utc::now()));

@@ -184,14 +184,19 @@ fn the_connection_light_names_the_problem(cx: &mut TestAppContext) {
         connection(&mut demo, "Offline"),
         Some(Hsla::from(pal.warning))
     );
+    // The demo is shown while the saved site is being opened.
+    let off = Some(Hsla::from(pal.border_control));
     demo.update_in(|view, _, cx| {
+        view.connecting_to = Some("acme".into());
+        cx.notify();
+    });
+    assert_eq!(connection(&mut demo, "Connecting to acme…"), off);
+    demo.update_in(|view, _, cx| {
+        view.connecting_to = None;
         view.connection = None;
         cx.notify();
     });
-    assert_eq!(
-        connection(&mut demo, "Loading…"),
-        Some(Hsla::from(pal.border_control))
-    );
+    assert_eq!(connection(&mut demo, "Loading…"), off);
 }
 
 #[gpui::test]
