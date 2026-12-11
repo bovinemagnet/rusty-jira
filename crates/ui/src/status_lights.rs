@@ -237,27 +237,32 @@ pub struct StatusAlert {
     pub serious: bool,
     /// Whether to offer to sign in again.
     pub sign_in: bool,
+    /// Whether this is news, to show and post, rather than a quiet rewrite of the alert on
+    /// show as its light eases.
+    pub new: bool,
 }
 
-/// Which lights have been alerted about, so each alerts once until it is back to normal.
+/// What each light last alerted about, until it is back to normal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StatusAlerts {
-    rate_limit: bool,
-    connection: bool,
+    /// Amber or red.
+    rate_limit: Option<ActivityLight>,
+    connection: Option<ConnectionProblem>,
 }
 
 impl StatusAlerts {
-    /// The alerts for lights that have just turned amber or red, given `status` behind them.
-    /// A light that has alerted does not alert again, even if it turns from amber to red,
-    /// until it has been back to normal.
     /// Whether the light `about` has alerted and is not back to normal.
     pub fn raised(&self, about: AlertAbout) -> bool {
         match about {
-            AlertAbout::RateLimit => self.rate_limit,
-            AlertAbout::Connection => self.connection,
+            AlertAbout::RateLimit => self.rate_limit.is_some(),
+            AlertAbout::Connection => self.connection.is_some(),
         }
     }
 
+    /// What to say of lights that have changed, given `status` behind them. A light that
+    /// turns amber or red, or from amber to red, alerts; one that eases from red to amber has
+    /// its alert rewritten quietly. A connection problem alerts when it starts and when Jira
+    /// rejects the sign-in, and is rewritten quietly when it changes otherwise.
     pub fn update(
         &mut self,
         activity: ActivityLight,
@@ -265,11 +270,9 @@ impl StatusAlerts {
         status: &JiraStatus,
     ) -> Vec<StatusAlert> {
         let mut found = Vec::new();
-        let limited = matches!(
-            activity,
-            ActivityLight::NearLimit | ActivityLight::RateLimited
-        );
-        if limited && !self.rate_limit {
+        let limited = Some(activity)
+            .filter(|light| matches!(light, ActivityLight::NearLimit | ActivityLight::RateLimited));
+        if limited.is_some() && limited != self.rate_limit {
             let serious = activity == ActivityLight::RateLimited;
             let message = if serious {
                 let reason = reason_text(status.limit_reached.and_then(|r| r.reason));
@@ -285,6 +288,7 @@ impl StatusAlerts {
                 message,
                 serious,
                 sign_in: false,
+                new: serious || self.rate_limit.is_none(),
             });
         }
         self.rate_limit = limited;
@@ -294,16 +298,18 @@ impl StatusAlerts {
             _ => None,
         };
         if let Some(problem) = problem
-            && !self.connection
+            && Some(problem) != self.connection
         {
+            let sign_in = problem == ConnectionProblem::SignInRejected;
             found.push(StatusAlert {
                 about: AlertAbout::Connection,
                 message: problem_message(problem),
                 serious: true,
-                sign_in: problem == ConnectionProblem::SignInRejected,
+                sign_in,
+                new: sign_in || self.connection.is_none(),
             });
         }
-        self.connection = problem.is_some();
+        self.connection = problem;
         found
     }
 }
@@ -539,21 +545,23 @@ mod tests {
         }
     }
 
+    /// What `update` gives: which light, whether red, whether it offers to sign in again, and
+    /// whether it is a new alert rather than a quiet rewrite of the one on show.
     fn alerts(
         alerts: &mut StatusAlerts,
         activity: ActivityLight,
         connection: ConnectionLight,
         status: &JiraStatus,
-    ) -> Vec<(AlertAbout, bool, bool)> {
+    ) -> Vec<(AlertAbout, bool, bool, bool)> {
         let found = alerts.update(activity, connection, status);
         found
             .iter()
-            .map(|a| (a.about, a.serious, a.sign_in))
+            .map(|a| (a.about, a.serious, a.sign_in, a.new))
             .collect()
     }
 
     #[test]
-    fn each_light_alerts_once_until_it_is_back_to_normal() {
+    fn a_light_alerts_when_it_worsens_and_is_rewritten_when_it_eases() {
         use ActivityLight::*;
         use AlertAbout::*;
         use ConnectionLight::*;
@@ -561,25 +569,60 @@ mod tests {
         let mut sent = StatusAlerts::default();
         let mut step = |activity, connection| alerts(&mut sent, activity, connection, &status);
         assert_eq!(step(Fetching, Connected), []);
-        assert_eq!(step(NearLimit, Connected), [(RateLimit, false, false)]);
+        assert_eq!(
+            step(NearLimit, Connected),
+            [(RateLimit, false, false, true)]
+        );
         assert_eq!(step(NearLimit, Connected), []);
-        assert_eq!(step(RateLimited, Connected), [], "already alerted");
+        assert_eq!(
+            step(RateLimited, Connected),
+            [(RateLimit, true, false, true)]
+        );
+        assert_eq!(step(RateLimited, Connected), []);
+        // A request succeeds after a 429: amber, said quietly.
+        assert_eq!(
+            step(NearLimit, Connected),
+            [(RateLimit, false, false, false)]
+        );
         assert_eq!(step(Idle, Connected), []);
-        assert_eq!(step(RateLimited, Connected), [(RateLimit, true, false)]);
+        assert_eq!(
+            step(RateLimited, Connected),
+            [(RateLimit, true, false, true)]
+        );
 
         let rejected = Problem(ConnectionProblem::SignInRejected);
         let unreachable = Problem(ConnectionProblem::Unreachable);
-        assert_eq!(step(Fetching, rejected), [(Connection, true, true)]);
-        assert_eq!(step(Fetching, unreachable), []);
+        let unavailable = Problem(ConnectionProblem::Unavailable(503));
+        assert_eq!(
+            step(Fetching, unreachable),
+            [(Connection, true, false, true)]
+        );
+        assert_eq!(
+            step(Fetching, unavailable),
+            [(Connection, true, false, false)]
+        );
+        assert_eq!(step(Fetching, unavailable), []);
+        // Being asked to sign in again is always news.
+        assert_eq!(step(Fetching, rejected), [(Connection, true, true, true)]);
+        assert_eq!(
+            step(Fetching, unreachable),
+            [(Connection, true, false, false)]
+        );
         assert_eq!(step(Fetching, Connected), []);
-        assert_eq!(step(Fetching, unreachable), [(Connection, true, false)]);
+        assert_eq!(
+            step(Fetching, unreachable),
+            [(Connection, true, false, true)]
+        );
         // Going offline, or loading another site, is not a problem.
         assert_eq!(step(Idle, Offline), []);
-        assert_eq!(step(Idle, unreachable), [(Connection, true, false)]);
+        assert_eq!(step(Idle, unreachable), [(Connection, true, false, true)]);
         assert_eq!(step(Idle, Off), []);
         assert_eq!(
             step(RateLimited, rejected),
-            [(RateLimit, true, false), (Connection, true, true)]
+            [
+                (RateLimit, true, false, true),
+                (Connection, true, true, true)
+            ]
         );
     }
 

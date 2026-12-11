@@ -322,6 +322,15 @@ fn a_light_turning_amber_or_red_says_why_once(cx: &mut TestAppContext) {
     assert_eq!(alert(&mut demo), None);
     take(&mut demo, limited(false));
     assert_eq!(alert(&mut demo), None, "said once");
+    // Easing to amber is not news, so the closed bar stays closed; red again is.
+    take(&mut demo, limited(true));
+    assert_eq!(alert(&mut demo), None);
+    take(&mut demo, limited(false));
+    assert!(alert(&mut demo).is_some());
+    // A request succeeds after the 429: the bar now says amber's text.
+    take(&mut demo, limited(true));
+    let said = alert(&mut demo).expect("still shown");
+    assert!(said.starts_with("Close to a Jira rate limit"), "{said}");
 
     // Back to normal, the light alerts again when it next turns.
     take(&mut demo, limited(false));
@@ -331,13 +340,15 @@ fn a_light_turning_amber_or_red_says_why_once(cx: &mut TestAppContext) {
     take(&mut demo, JiraStatus::default());
     assert_eq!(alert(&mut demo), None, "it goes once the light is normal");
 
-    // An amber light lapses when the screen is drawn; the bar goes with the next status.
+    // An amber light lapses when the screen is drawn, and the bar is not drawn with it.
     take(&mut demo, limited(false));
     demo.update_in(|view, _, cx| {
         view.lights.jira = JiraStatus::default();
         cx.notify();
     });
-    assert!(alert(&mut demo).is_some());
+    demo.cx.run_until_parked();
+    assert!(demo.read(|view| view.lights.alert.is_some()));
+    assert!(demo.cx.debug_bounds("status-alert").is_none());
     take(&mut demo, JiraStatus::default());
     assert_eq!(
         alert(&mut demo),
@@ -360,7 +371,18 @@ fn a_rejected_sign_in_offers_to_sign_in_again(cx: &mut TestAppContext) {
         Some("Can't reach Jira. Check your network connection.")
     );
     assert!(demo.cx.debug_bounds("status-alert-sign-in").is_none());
-    take(&mut demo, JiraStatus::default());
+    // Offline, the bar is not drawn: the light is amber, not red.
+    demo.update_in(|view, _, cx| {
+        view.connection.as_mut().expect("loaded").offline = true;
+        cx.notify();
+    });
+    demo.cx.run_until_parked();
+    assert!(demo.cx.debug_bounds("status-alert").is_none());
+    demo.update_in(|view, _, cx| {
+        view.connection.as_mut().expect("loaded").offline = false;
+        cx.notify();
+    });
+    // Jira answers at last, to reject the sign-in.
     take(&mut demo, problem(ConnectionProblem::SignInRejected));
     assert!(alert(&mut demo).is_some());
     click(&mut demo, "status-alert-sign-in".to_owned());
@@ -387,6 +409,8 @@ fn alerts_show_on_the_desktop_when_turned_on(cx: &mut TestAppContext) {
         shown[0].body.as_ref(),
         "Jira rejected the sign-in. Sign in again with a new API token."
     );
+    take(&mut demo, problem(ConnectionProblem::Unreachable));
+    assert_eq!(demo.cx.shown_system_notifications().len(), 1, "not news");
     // Already on the demo, so it is left and opened again.
     demo.update_in(|view, window, cx| view.switch_to_demo(window, cx));
     demo.run_until("the site to be left", |view| view.lights.alert.is_none());

@@ -134,19 +134,25 @@ impl WorkspaceView {
             .lights
             .alerts
             .update(after.0, after.1, &self.lights.jira);
-        let shown = self.lights.alert.as_ref().map(|alert| alert.about);
+        let shown = self.lights.alert.clone();
         // An alert goes once its light is back to normal.
-        if let Some(about) = shown
+        if let Some(about) = shown.as_ref().map(|alert| alert.about)
             && !self.lights.alerts.raised(about)
         {
             self.lights.alert = None;
         }
         for alert in raised {
-            self.post_status_alert(&alert, cx);
-            self.lights.alert = Some(alert);
+            if alert.new {
+                self.post_status_alert(&alert, cx);
+                self.lights.alert = Some(alert);
+            } else if let Some(held) = &mut self.lights.alert
+                && held.about == alert.about
+            {
+                // Said quietly: only an alert on show is rewritten.
+                *held = alert;
+            }
         }
-        let now_shown = self.lights.alert.as_ref().map(|alert| alert.about);
-        if before != after || shown != now_shown {
+        if before != after || shown != self.lights.alert {
             cx.notify();
         }
     }
@@ -170,14 +176,27 @@ impl WorkspaceView {
         });
     }
 
-    /// The bar saying why a light turned amber or red. It is not a dialog, and it goes once
-    /// the light is back to normal.
+    /// The bar saying why a light turned amber or red. It is not a dialog, and it is not drawn
+    /// once the light is back to normal.
     pub(super) fn render_status_alert(
         &self,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let alert = self.lights.alert.as_ref()?;
+        // Its light may have lapsed, or the site gone offline, since the last status.
+        let lit = match alert.about {
+            AlertAbout::RateLimit => matches!(
+                self.lights.activity(Utc::now()),
+                ActivityLight::NearLimit | ActivityLight::RateLimited
+            ),
+            AlertAbout::Connection => {
+                matches!(self.connection_light(), ConnectionLight::Problem(_))
+            }
+        };
+        if !lit {
+            return None;
+        }
         let text = if alert.serious {
             pal.danger
         } else {
