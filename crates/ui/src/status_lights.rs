@@ -382,10 +382,12 @@ mod tests {
             "Rate limited at 08:00:00: too many requests a second. Jira said to try again at \
              08:00:09, in 7 s"
         );
-        assert_eq!(
-            lines(&limited, after(10))[2],
-            "Rate limited at 08:00:00: too many requests a second. It can be tried again now"
-        );
+        for over in [9, 10] {
+            assert_eq!(
+                lines(&limited, after(over))[2],
+                "Rate limited at 08:00:00: too many requests a second. It can be tried again now"
+            );
+        }
         let passed = JiraStatus {
             limit_reached: reached(true),
             ..JiraStatus::default()

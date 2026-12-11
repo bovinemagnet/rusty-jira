@@ -238,6 +238,11 @@ mod tests {
             read_all(&[("ratelimit", r#""global-app-quota";t=18446744073709551615"#)]).quotas,
             [quota(QuotaKind::Global, None, None, None)]
         );
+        // A separator inside quotes separates nothing.
+        assert_eq!(
+            read_all(&[("ratelimit", r#""global-app-quota";note="a,b;r=1";r=9"#)]).quotas,
+            [quota(QuotaKind::Global, None, Some(9), None)]
+        );
         for text in ["", r#"""#, "global-app-quota;r=1", r#""global-app-quota"#] {
             assert_eq!(
                 read_all(&[("ratelimit", text)]),
