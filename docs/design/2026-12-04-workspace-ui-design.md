@@ -197,6 +197,7 @@ Project initial tiles and user avatars use one of four tints, chosen from a hash
 - **Status bar:**
   - activity light and label: `Idle`, `Fetching` (`success`, blinking every 400 ms), `Near limit` (`warning`, blinking while fetching) or `Rate limited` (`danger`, steady); hovering shows the details. Off, and the dim half of a blink, is `border.control`;
   - connection light and label: `success` when connected or in the demo, `warning` offline, `danger` with the problem as its label, and off while loading or connecting;
+  - when either light turns amber or red, a bar under the title bar (`warning.bg`, text in `warning.text` or `danger`) says why when the light turns or worsens, with **Sign in again** for a rejected sign-in and × to close; its text follows the light as it eases, and it is not drawn once the light is back to normal;
   - `Last sync {age} ago`;
   - per-project index state (section 3);
   - the busy label while sync runs;

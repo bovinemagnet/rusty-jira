@@ -2,7 +2,10 @@
 //! for them. What each shows is decided in [`crate::status_lights`].
 
 use super::*;
-use crate::status_lights::{ActivityLight, ConnectionLight, activity_details, problem_label};
+use crate::status_lights::{
+    ActivityLight, AlertAbout, ConnectionLight, StatusAlert, StatusAlerts, activity_details,
+    problem_label,
+};
 use rusty_jira_domain::JiraStatus;
 
 /// How long the activity light stays lit, and then dim, while it blinks. It also stays on this
@@ -21,6 +24,12 @@ pub(super) struct StatusLights {
     blink: Option<gpui::Task<()>>,
     /// Whether a blink is in its dim half.
     dim: bool,
+    /// Which lights have alerted.
+    alerts: StatusAlerts,
+    /// The alert on show, until closed or its light is back to normal.
+    pub(super) alert: Option<StatusAlert>,
+    /// Whether alerts also show on the desktop.
+    pub(super) desktop: bool,
 }
 
 impl Default for StatusLights {
@@ -31,6 +40,9 @@ impl Default for StatusLights {
             follow: None,
             blink: None,
             dim: false,
+            alerts: StatusAlerts::default(),
+            alert: None,
+            desktop: false,
         }
     }
 }
@@ -40,6 +52,7 @@ impl StatusLights {
     pub(super) fn leave_site(&mut self) {
         *self = Self {
             animate: self.animate,
+            desktop: self.desktop,
             ..Self::default()
         };
     }
@@ -116,9 +129,186 @@ impl WorkspaceView {
         if active && self.lights.blink.is_none() {
             self.start_blinking(cx);
         }
-        if before != (self.lights.activity(now), self.connection_light()) {
+        let after = (self.lights.activity(now), self.connection_light());
+        let raised = self
+            .lights
+            .alerts
+            .update(after.0, after.1, &self.lights.jira);
+        let shown = self.lights.alert.clone();
+        // An alert goes once its light is back to normal.
+        if let Some(about) = shown.as_ref().map(|alert| alert.about)
+            && !self.lights.alerts.raised(about)
+        {
+            self.lights.alert = None;
+        }
+        for alert in raised {
+            if alert.new {
+                self.post_status_alert(&alert, cx);
+                self.lights.alert = Some(alert);
+            } else if let Some(held) = &mut self.lights.alert
+                && held.about == alert.about
+            {
+                // Said quietly: only an alert on show is rewritten.
+                *held = alert;
+            }
+        }
+        if before != after || shown != self.lights.alert {
             cx.notify();
         }
+    }
+
+    /// Shows `alert` on the desktop too, if that is turned on and notifications are not
+    /// paused. Leaving the site withdraws it.
+    fn post_status_alert(&mut self, alert: &StatusAlert, cx: &mut App) {
+        if !self.lights.desktop || !self.desktop_alerts_available || self.notifications_paused() {
+            return;
+        }
+        let tag = match alert.about {
+            AlertAbout::RateLimit => "jira-status-rate-limit",
+            AlertAbout::Connection => "jira-status-connection",
+        };
+        self.alerted_tags.insert(tag.to_owned());
+        cx.show_system_notification(gpui::SystemNotification {
+            tag: tag.into(),
+            title: "Rusty Jira".into(),
+            body: alert.message.clone().into(),
+            actions: Vec::new(),
+        });
+    }
+
+    /// The bar saying why a light turned amber or red. It is not a dialog, and it is not drawn
+    /// once the light is back to normal.
+    pub(super) fn render_status_alert(
+        &self,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let alert = self.lights.alert.as_ref()?;
+        // Its light may have lapsed, or the site gone offline, since the last status.
+        let lit = match alert.about {
+            AlertAbout::RateLimit => matches!(
+                self.lights.activity(Utc::now()),
+                ActivityLight::NearLimit | ActivityLight::RateLimited
+            ),
+            AlertAbout::Connection => {
+                matches!(self.connection_light(), ConnectionLight::Problem(_))
+            }
+        };
+        if !lit {
+            return None;
+        }
+        let text = if alert.serious {
+            pal.danger
+        } else {
+            pal.warning_text
+        };
+        let bar = div()
+            .debug_selector(|| "status-alert".to_owned())
+            .id("status-alert")
+            .role(gpui::Role::Alert)
+            .w_full()
+            .flex_none()
+            .px_3()
+            .py(px(6.0))
+            .bg(pal.warning_bg)
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(12.5))
+                    .text_color(text)
+                    .child(alert.message.clone()),
+            );
+        let bar = bar.when(alert.sign_in, |bar| {
+            bar.child(
+                Button::new("status-alert-sign-in")
+                    .debug_selector(|| "status-alert-sign-in".to_owned())
+                    .small()
+                    .primary()
+                    .label("Sign in again")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.lights.alert = None;
+                        this.open_settings_at_connection_form(window, cx);
+                    })),
+            )
+        });
+        Some(
+            bar.child(
+                Button::new("status-alert-close")
+                    .debug_selector(|| "status-alert-close".to_owned())
+                    .small()
+                    .ghost()
+                    .label("×")
+                    .tooltip("Close")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lights.alert = None;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// The Settings › Notifications option for desktop alerts about the lights, where desktop
+    /// alerts can be shown.
+    pub(super) fn render_status_alert_setting(
+        &self,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.desktop_alerts_available {
+            return None;
+        }
+        let on = self.lights.desktop;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.text_secondary)
+                        .child("Desktop alert for rate limits and connection problems:"),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "set-status-desktop-alerts".to_owned())
+                        .child(filter_chip(
+                            "set-status-desktop-alerts",
+                            if on { "On" } else { "Off" },
+                            on,
+                            pal,
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_status_desktop_alerts(!on, window, cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn set_status_desktop_alerts(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.lights.desktop = on;
+        let svc = self.service.clone();
+        let handle = self.run_tokio(async move {
+            svc.update_preferences(move |prefs| prefs.status_desktop_alerts = on)
+                .await
+        });
+        self.report_unsaved(
+            handle,
+            "The desktop alert setting could not be saved.",
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     /// Lights the activity light, and keeps its rhythm until no request is being sent.
