@@ -4,7 +4,7 @@ A fast, keyboard-first native Rust desktop Jira Cloud client built with Zed's **
 
 ## Installing
 
-- **macOS with Homebrew** (Apple silicon, macOS 13 or later; from the first release after 0.0.1, which brings the DMG the cask needs, [#176](https://github.com/bovinemagnet/rusty-jira/issues/176)): `brew install --cask bovinemagnet/tap/rusty-jira` installs `Rusty Jira.app` into `/Applications` from the release's DMG, using [the tap](https://github.com/bovinemagnet/homebrew-tap). `brew upgrade --cask rusty-jira` updates it once the tap has the new release, and `brew uninstall --cask rusty-jira` removes it; adding `--zap` also removes the local cache, but not the API token, which stays in the keychain until you sign out.
+- **macOS with Homebrew** (Apple silicon, macOS 13 or later; from release 0.1.0, the first with the DMG the cask needs, [#176](https://github.com/bovinemagnet/rusty-jira/issues/176)): `brew install --cask bovinemagnet/tap/rusty-jira` installs `Rusty Jira.app` into `/Applications` from the release's DMG, using [the tap](https://github.com/bovinemagnet/homebrew-tap). `brew upgrade --cask rusty-jira` updates it once the tap has the new release, and `brew uninstall --cask rusty-jira` removes it; adding `--zap` also removes the local cache, but not the API token, which stays in the keychain until you sign out.
 - **Any platform**: download the package for your platform from [the releases](https://github.com/bovinemagnet/rusty-jira/releases); see [Releasing](#releasing) for what each holds.
 
 ## Architecture
