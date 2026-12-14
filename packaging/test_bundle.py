@@ -75,10 +75,21 @@ class Bundle(unittest.TestCase):
         )
         self.assertEqual(verify.returncode, 0, verify.stderr)
 
-    def test_the_dmg_is_a_disk_image(self):
-        self.assertTrue(self.dmg.is_file())
-        info = subprocess.run(["hdiutil", "imageinfo", str(self.dmg)], capture_output=True, text=True)
-        self.assertEqual(info.returncode, 0, info.stderr)
+    def test_the_dmg_holds_the_app_at_its_root(self):
+        """The cask's `app "Rusty Jira.app"` stanza looks for the app at the volume's root."""
+        mount = self.work / "mount"
+        mount.mkdir()
+        attach = subprocess.run(
+            ["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(self.dmg)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(attach.returncode, 0, attach.stderr)
+        try:
+            app = mount / "Rusty Jira.app"
+            self.assertTrue((app / "Contents" / "MacOS" / "rusty-jira").is_file())
+        finally:
+            subprocess.run(["hdiutil", "detach", str(mount)], capture_output=True)
 
 
 if __name__ == "__main__":
