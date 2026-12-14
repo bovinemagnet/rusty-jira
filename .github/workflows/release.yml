@@ -153,6 +153,9 @@ jobs:
           fi
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
           security list-keychains -d user -s "$keychain" "${searched[@]}"
+          # The identities codesign can use. The log masks a name equal to
+          # APPLE_SIGNING_IDENTITY as ***, so a name shown in clear means that secret differs.
+          security find-identity -v -p codesigning "$keychain"
       # The app bundle in a DMG, which the Homebrew cask installs. The identity is passed only
       # when its certificate was imported: bundle.sh signs with whatever identity it is given,
       # and an identity without its certificate fails the build.
