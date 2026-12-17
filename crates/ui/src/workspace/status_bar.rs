@@ -6,6 +6,7 @@ use crate::status_lights::{
     ActivityLight, AlertAbout, ConnectionLight, StatusAlert, StatusAlerts, activity_details,
     problem_label,
 };
+use rusty_jira_application::{NotSavingReason, Persistence};
 use rusty_jira_domain::JiraStatus;
 
 /// How long the activity light stays lit, and then dim, while it blinks. It also stays on this
@@ -440,6 +441,29 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The status bar's "Not saving to disk" indicator, shown only while the cache is kept in
+    /// memory because the credential store gave no cache key (#35). Built here so its elements
+    /// are not held in the status bar's frame (#151).
+    pub(super) fn render_not_saving(&self, pal: &Palette) -> Option<AnyElement> {
+        let Persistence::NotSaving(reason) = *self.service.persistence() else {
+            return None;
+        };
+        let details = not_saving_details(reason);
+        Some(
+            light(
+                "not-saving",
+                pal.warning,
+                "Not saving to disk",
+                pal.warning_text,
+            )
+            .id("not-saving")
+            .role(gpui::Role::Status)
+            .aria_label(format!("Not saving to disk. {details}"))
+            .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx))
+            .into_any_element(),
+        )
+    }
+
     /// The Settings › Appearance option for the activity light, applied and stored when clicked.
     pub(super) fn render_activity_light_setting(
         &self,
@@ -495,4 +519,9 @@ impl WorkspaceView {
         );
         cx.notify();
     }
+}
+
+/// What hovering over the "Not saving to disk" indicator says: why, and what it means (#35).
+pub(super) fn not_saving_details(reason: NotSavingReason) -> String {
+    format!("{} Nothing is kept after you quit.", reason.describe())
 }

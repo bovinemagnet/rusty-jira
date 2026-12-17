@@ -6155,6 +6155,7 @@ impl WorkspaceView {
                     .items_center()
                     .gap_4()
                     .child(self.render_status_lights(now, pal, cx))
+                    .children(self.render_not_saving(pal))
                     .child(last_sync)
                     .child(format!("Index: {proj_states}"))
                     .when_some(self.busy_label.clone(), |el, busy| {
@@ -12710,7 +12711,7 @@ mod tests {
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
     use gpui_component::{Root, Theme, ThemeMode};
-    use rusty_jira_application::NotificationCheck;
+    use rusty_jira_application::{NotSavingReason, NotificationCheck, Persistence};
     use rusty_jira_credentials::InMemoryCredentialStore;
     use rusty_jira_storage::SqliteStorage;
     use std::time::Duration;
@@ -12830,6 +12831,15 @@ mod tests {
                 .expect("tokio runtime")
         }
 
+        /// Like [`DemoWorkspace::open`], but with the cache kept as `persistence` says, as
+        /// start-up decides when the credential store does or does not give the cache key (#35).
+        fn open_with_persistence(cx: &mut TestAppContext, persistence: Persistence) -> Self {
+            let runtime = Self::runtime(cx);
+            let storage = SqliteStorage::open_in_memory().expect("in-memory storage");
+            let credentials = Arc::new(InMemoryCredentialStore::new());
+            Self::open_kept(cx, runtime, storage, credentials, |_| {}, persistence)
+        }
+
         /// Like [`DemoWorkspace::open_with`], on `runtime` and with `storage` as the local cache,
         /// as a restart finds them.
         fn open_on(
@@ -12839,10 +12849,30 @@ mod tests {
             credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
             edit: impl FnOnce(&mut WorkspacePreferences),
         ) -> Self {
+            Self::open_kept(
+                cx,
+                runtime,
+                storage,
+                credentials,
+                edit,
+                Persistence::default(),
+            )
+        }
+
+        /// Like [`DemoWorkspace::open_on`], with the cache kept as `persistence` says.
+        fn open_kept(
+            cx: &mut TestAppContext,
+            runtime: tokio::runtime::Runtime,
+            storage: SqliteStorage,
+            credentials: Arc<dyn rusty_jira_credentials::CredentialStore>,
+            edit: impl FnOnce(&mut WorkspacePreferences),
+            persistence: Persistence,
+        ) -> Self {
             let service = Arc::new(
                 runtime
                     .block_on(WorkspaceService::bootstrap(storage.clone(), credentials))
-                    .expect("bootstrap demo workspace"),
+                    .expect("bootstrap demo workspace")
+                    .with_persistence(persistence),
             );
             runtime
                 .block_on(async {
@@ -14123,6 +14153,53 @@ mod tests {
                 && view.busy_label.is_none()
                 && view.active_view == ActiveView::Hierarchy(ProjectKey::new("ARCH"))
         });
+    }
+
+    /// When the credential store gave no cache key, the status bar says in words that nothing
+    /// is saved to disk, with the reason on hover; with an encrypted cache it says nothing (#35).
+    #[gpui::test]
+    fn the_status_bar_says_when_nothing_is_saved_to_disk(cx: &mut TestAppContext) {
+        let shown = "not-saving-label-Not saving to disk";
+        let reason = NotSavingReason::CredentialStoreUnavailable;
+        let mut demo = DemoWorkspace::open_with_persistence(cx, Persistence::NotSaving(reason));
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            demo.cx.debug_bounds(shown).is_some(),
+            "{shown} is not drawn"
+        );
+        assert_eq!(
+            status_bar::not_saving_details(reason),
+            "The system's credential store could not be reached. Nothing is kept after you quit."
+        );
+
+        let mut demo = DemoWorkspace::open_with_persistence(cx, Persistence::Encrypted);
+        wait_for_workspace_loaded(&mut demo);
+        assert!(demo.cx.debug_bounds(shown).is_none(), "{shown} is drawn");
+    }
+
+    /// Signing in while nothing is saved to disk is refused, and the status bar says why (#35).
+    #[gpui::test]
+    fn signing_in_while_not_saving_shows_why(cx: &mut TestAppContext) {
+        let reason = NotSavingReason::CredentialStoreUnavailable;
+        let mut demo = DemoWorkspace::open_with_persistence(cx, Persistence::NotSaving(reason));
+        wait_for_workspace_loaded(&mut demo);
+
+        fill_connection_form(
+            &mut demo,
+            "https://example.atlassian.net",
+            "dev@example.com",
+            MOCK_TOKEN,
+        );
+        demo.update_in(|view, window, cx| view.connect_jira_from_settings(window, cx));
+        demo.run_until("the sign-in refused", |view| {
+            view.busy_label.is_none() && view.error_banner.is_some()
+        });
+
+        let banner = demo
+            .read(|view| view.error_banner.clone())
+            .unwrap_or_default();
+        assert!(banner.contains("not saving to disk"), "{banner}");
+        assert!(demo.read(|view| view.connection.as_ref().is_some_and(|c| c.is_demo)));
     }
 
     /// A last view whose project is no longer listed falls back to the first project with no
