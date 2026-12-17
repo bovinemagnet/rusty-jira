@@ -21,9 +21,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
+mod cache_file;
 mod database_key;
 mod seen_issues;
 
+pub use cache_file::{
+    CacheFileState, convert_plaintext_cache, inspect_cache_file, plaintext_saved_tenants,
+    remove_cache_files,
+};
 pub use database_key::DatabaseKey;
 #[cfg(any(test, feature = "test-support"))]
 pub use database_key::test_database_key;
@@ -759,9 +764,10 @@ struct StorageInner {
     readers: Arc<ReadPool>,
     /// Where the database lives, so another connection to it can be opened.
     location: DatabaseLocation,
-    /// The instance lock of a file database, released when the storage is dropped. Declared
-    /// after the connections, so they close before the lock is released.
-    _instance_lock: Option<InstanceLock>,
+    /// The data-directory lock the storage holds, if any: a file database's, or the one an
+    /// in-memory database was given. Released when the storage is dropped. Declared after the
+    /// connections, so they close before the lock is released.
+    _instance_lock: Option<DataDirLock>,
 }
 
 impl SqliteStorage {
@@ -778,26 +784,28 @@ impl SqliteStorage {
     /// directory, and fails with [`JiraError::AlreadyRunning`] if another holds that lock. The
     /// lock lasts until the last clone of the storage is dropped, or the process ends.
     pub fn open_file(path: impl AsRef<Path>, key: &DatabaseKey) -> Result<Self, JiraError> {
-        Self::open_path(path.as_ref(), Some(key.clone()))
+        let path = path.as_ref();
+        Self::open_locked(path, key, lock_dir_of(path)?)
     }
 
-    /// Opens the file database at `path` with no key, as plain SQLite, for the tests that look
-    /// for purged content in the raw bytes of the files, which encryption would hide.
-    #[cfg(test)]
-    fn open_file_without_key(path: impl AsRef<Path>) -> Result<Self, JiraError> {
-        Self::open_path(path.as_ref(), None)
+    /// [`Self::open_file`] for a caller that already holds `lock`, the lock on the directory
+    /// that holds `path`, such as one that has just converted the cache there. The storage
+    /// keeps the lock until the last clone of it is dropped; if the open fails, the lock is
+    /// released.
+    pub fn open_locked(
+        path: &Path,
+        key: &DatabaseKey,
+        lock: DataDirLock,
+    ) -> Result<Self, JiraError> {
+        Self::open_path(path, Some(key.clone()), lock)
     }
 
-    /// [`Self::open_file`], with `key` applied to every connection when there is one.
-    fn open_path(path: &Path, key: Option<DatabaseKey>) -> Result<Self, JiraError> {
-        let data_dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => {
-                create_private_dir(parent)?;
-                parent
-            }
-            None => Path::new("."),
-        };
-        let instance_lock = lock_data_dir(data_dir)?;
+    /// [`Self::open_locked`], with `key` applied to every connection when there is one.
+    fn open_path(
+        path: &Path,
+        key: Option<DatabaseKey>,
+        instance_lock: DataDirLock,
+    ) -> Result<Self, JiraError> {
         // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
         create_private_file(path)?;
         let storage = Self::initialize(
@@ -821,9 +829,16 @@ impl SqliteStorage {
         Self::initialize(DatabaseLocation::new_memory(), None)
     }
 
+    /// [`Self::open_in_memory`], holding `lock` until the last clone of the storage is
+    /// dropped, so that a second copy of the app still stops while this one keeps its cache
+    /// only in memory.
+    pub fn open_in_memory_holding(lock: DataDirLock) -> Result<Self, JiraError> {
+        Self::initialize(DatabaseLocation::new_memory(), Some(lock))
+    }
+
     fn initialize(
         location: DatabaseLocation,
-        instance_lock: Option<InstanceLock>,
+        instance_lock: Option<DataDirLock>,
     ) -> Result<Self, JiraError> {
         let mut conn = location.open_connection()?;
         migrate(&mut conn)?;
@@ -3777,10 +3792,23 @@ fn create_private_file(path: &Path) -> Result<(), JiraError> {
     restrict_existing_file(path)
 }
 
-/// A data directory's locked [`INSTANCE_LOCK_FILE`]. Dropping it releases the lock.
-struct InstanceLock(std::fs::File);
+/// A data directory's locked `instance.lock` file, which only one running copy of the app
+/// holds (ADR-010). Dropping it releases the lock.
+#[derive(Debug)]
+pub struct DataDirLock(std::fs::File);
 
-impl Drop for InstanceLock {
+impl DataDirLock {
+    /// Creates `data_dir` and any missing parents, on Unix readable only by the user (0700),
+    /// then locks it for this process. Another holder, in this process or another, is
+    /// [`JiraError::AlreadyRunning`]; any other failure is a storage error, and nothing is
+    /// locked.
+    pub fn acquire(data_dir: &Path) -> Result<Self, JiraError> {
+        create_private_dir(data_dir)?;
+        lock_data_dir(data_dir)
+    }
+}
+
+impl Drop for DataDirLock {
     /// Unlocks the file rather than only closing it. On Unix a child process shares the open
     /// file from when it is created until it starts its own program, and closing one side of a
     /// shared file leaves it locked.
@@ -3797,7 +3825,7 @@ impl Drop for InstanceLock {
 /// the process ends, even after a crash, so a lock is never left behind. Another holder, in
 /// this process or another, is [`JiraError::AlreadyRunning`]. Any other failure is a storage
 /// error that names the directory: the database is then not opened unlocked.
-fn lock_data_dir(data_dir: &Path) -> Result<InstanceLock, JiraError> {
+fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, JiraError> {
     let lock_path = data_dir.join(INSTANCE_LOCK_FILE);
     let unavailable = |e: std::io::Error| {
         JiraError::Storage(format!(
@@ -3819,12 +3847,31 @@ fn lock_data_dir(data_dir: &Path) -> Result<InstanceLock, JiraError> {
         ))
     })?;
     match file.try_lock() {
-        Ok(()) => Ok(InstanceLock(file)),
+        Ok(()) => Ok(DataDirLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(JiraError::AlreadyRunning {
             data_dir: data_dir.display().to_string(),
         }),
         Err(std::fs::TryLockError::Error(e)) => Err(unavailable(e)),
     }
+}
+
+/// Locks the directory that holds `path`, creating it as [`DataDirLock::acquire`] does. A
+/// bare file name is in the current directory, which is locked but left as it is.
+fn lock_dir_of(path: &Path) -> Result<DataDirLock, JiraError> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => DataDirLock::acquire(parent),
+        None => lock_data_dir(Path::new(".")),
+    }
+}
+
+/// Opens (creating if needed) the cache database at `path` with no key, as plain SQLite, the
+/// way releases before the cache was encrypted did (#35). It locks the directory that holds
+/// it, as [`SqliteStorage::open_file`] does. Only for tests: those of converting a plaintext
+/// cache, and those that look for purged content in the raw bytes of the files, which
+/// encryption would hide.
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_plaintext_file_for_tests(path: &Path) -> Result<SqliteStorage, JiraError> {
+    SqliteStorage::open_path(path, None, lock_dir_of(path)?)
 }
 
 /// On Unix, makes `path` readable and writable only by the user (0600) if it exists.

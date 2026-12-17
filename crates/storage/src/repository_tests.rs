@@ -27,7 +27,7 @@ fn site(acc: &str, site_id: &str) -> AccountSite {
     }
 }
 
-async fn tenant(storage: &SqliteStorage, acc: &str, site_id: &str) -> TenantKey {
+pub(super) async fn tenant(storage: &SqliteStorage, acc: &str, site_id: &str) -> TenantKey {
     let s = site(acc, site_id);
     storage
         .upsert_account_site(s.clone())
@@ -560,12 +560,12 @@ async fn issues_require_a_registered_tenant() {
 // Tenant isolation
 // -----------------------------------------------------------------------------
 
-struct Seeded {
-    tenant: TenantKey,
+pub(super) struct Seeded {
+    pub(super) tenant: TenantKey,
     word: &'static str,
 }
 
-async fn seed_tenant(
+pub(super) async fn seed_tenant(
     storage: &SqliteStorage,
     acc: &str,
     site_id: &str,
@@ -694,7 +694,11 @@ async fn seed_tenant(
     Seeded { tenant: t, word }
 }
 
-async fn assert_sees_only_own_data(storage: &SqliteStorage, s: &Seeded, others: &[&str]) {
+pub(super) async fn assert_sees_only_own_data(
+    storage: &SqliteStorage,
+    s: &Seeded,
+    others: &[&str],
+) {
     let t = &s.tenant;
     let key = IssueKey::new("ARCH-1");
     let id = IssueId::new("100");
@@ -4521,7 +4525,7 @@ fn file_contains_sentinel(path: &Path) -> bool {
 /// entries, and checks that the sentinel reached the files on disk.
 async fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::PathBuf; 2]) {
     let path = dir.join("cache.db");
-    let storage = SqliteStorage::open_file_without_key(&path).expect("file db");
+    let storage = open_plaintext_file_for_tests(&path).expect("file db");
     let t = tenant(&storage, "acc", "site").await;
     let i = issue(
         "1",
@@ -5046,7 +5050,7 @@ fn an_async_purge_runs_after_the_writes_queued_before_it() {
         current_thread_runtime(READERS + 1).block_on(async {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("cache.db");
-            let storage = SqliteStorage::open_file_without_key(&path).expect("open");
+            let storage = open_plaintext_file_for_tests(&path).expect("open");
             let t = tenant(&storage, "acc", "site").await;
             let gate = Gate::new();
             let held_gate = Arc::clone(&gate);
@@ -8030,7 +8034,7 @@ fn an_open_that_fails_for_another_reason_is_not_unreadable() {
 async fn a_plaintext_cache_is_unreadable_with_a_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
-    let plaintext = SqliteStorage::open_file_without_key(&path).expect("plaintext");
+    let plaintext = open_plaintext_file_for_tests(&path).expect("plaintext");
     tenant(&plaintext, "acc", "site").await;
     drop(plaintext);
 

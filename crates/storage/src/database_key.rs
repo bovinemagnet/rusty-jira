@@ -63,6 +63,18 @@ impl DatabaseKey {
         pragma.push_str("'\";");
         pragma
     }
+
+    /// The key as SQLCipher reads a raw key, `x'<64 hex digits>'`, for binding as the value of
+    /// an `ATTACH … KEY` statement. It holds the key, so it must never reach an error message
+    /// or a log.
+    pub(crate) fn raw_key_value(&self) -> Zeroizing<String> {
+        let hex = self.to_hex();
+        let mut value = Zeroizing::new(String::with_capacity(KEY_BYTES * 2 + 3));
+        value.push_str("x'");
+        value.push_str(&hex);
+        value.push('\'');
+        value
+    }
 }
 
 impl fmt::Debug for DatabaseKey {
