@@ -64,24 +64,24 @@ Each target selects its build with a target-specific dependency in `crates/stora
 * *Conversion steps:* `convert_plaintext_cache` checkpoints the plaintext WAL, then `sqlcipher_export` writes the encrypted copy to `cache.db.encrypting` (mode `0600`, replacing any left by an interrupted attempt).
   The copy must pass `PRAGMA integrity_check` and hold the same row count in every table, the per-tenant `search_fts_<n>` tables included.
   Only then is the plaintext shredded, the copy renamed to `cache.db`, and the directory synced.
-  Before the conversion sets `PRAGMA encrypted.cipher_compatibility = 4` on the attached copy, and the converter refuses anything that is not a plaintext cache without deleting anything.
+  Before exporting, the conversion sets `PRAGMA encrypted.cipher_compatibility = 4` on the attached copy. The converter refuses anything that is not a plaintext cache, deleting nothing.
   It returns `ConversionError` (`PlaintextBad`, `Environmental` or `CopyIsOnlyGood`).
   Only `PlaintextBad` allows a reset: SQLite reported `SQLITE_CORRUPT` or `SQLITE_NOTADB` while opening, checkpointing or counting the plaintext, or the finished copy failed the integrity check or the row counts.
-  A failure of the export step is always `Environmental`, because SQLCipher reports it as a generic error.
+  A failure of the export step is always `Environmental`: the export both reads the plaintext and writes the copy, so its error cannot show which of the two failed.
   A full disk, an I/O or permission error, a busy file, a data path that is not valid UTF-8 and a failed sync are `Environmental` too.
   `recover_interrupted_conversion` finishes or discards a conversion a crash interrupted.
   `lock_dir_of` in storage is public, and `open_cache` uses it.
-* *Shredding:* `remove_cache_files` overwrites `cache.db`, and any `-wal` or `-shm` file still present, with zeros, the first 16 bytes (SQLite's header, which fits in one disk sector) first and synced, then the rest, synced, then removes them.
+* *Shredding:* the conversion (`replace_plaintext`) and the resets (`remove_cache_files`) overwrite `cache.db`, and any `-wal` or `-shm` file still present, with zeros, the first 16 bytes (SQLite's header, which fits in one disk sector) first and synced, then the rest, synced, then remove them.
   Before any byte is overwritten, the encrypted copy and its folder entry are synced and the plaintext is opened for writing, so a failure up to that point leaves both files.
   A folder sync the file system does not support (`EINVAL` or `ENOTSUP`) counts as done, as in SQLite.
   After the WAL checkpoint SQLite normally removes the `-wal` and `-shm` files itself, so usually only `cache.db` is left to overwrite.
   The overwrite is best effort on SSDs and copy-on-write file systems.
-* *Recovery guard:* at start-up a leftover `cache.db.encrypting` is put in place as the cache only when `cache.db` is missing or its first 16 bytes are all zero, which is the state the first overwrite pass leaves.
+* *Recovery guard:* at start-up a leftover `cache.db.encrypting` is put in place as the cache only when `cache.db` is missing or its first 16 bytes are zeroed, which is the state the first overwrite pass leaves. A pass torn by a power cut counts too: each of the 16 bytes either zero or still the plaintext header's, and not the whole header intact. An encrypted cache starts with a random salt, which this cannot mistake.
   Beside a plaintext `cache.db`, the copy is removed and the plaintext converted again.
   Beside any other `cache.db`, such as an encrypted cache restored from a backup with a stale copy, the copy is removed and `cache.db` is left untouched.
   If putting the verified copy in place fails, its error stops start-up and nothing is reset.
 * *Reset (ruling R22):* a plaintext cache that fails to convert is reset only when `PlaintextBad`.
-  The saved sites are first read from it where they can still be read, then the cache files and any partial copy are overwritten and removed, and only then are the credentials of the sites that were read removed, so a cache that cannot be removed never leaves its sites without tokens.
+  The saved sites are first read from it where they can still be read. Then any encrypted copy is removed (it is encrypted, so it is not overwritten), the cache files are overwritten and removed, and only then are the credentials of the sites that were read removed. The copy goes first, so a reset that stops part-way never leaves an unverified copy beside a missing cache, and a cache that cannot be removed never leaves its sites without tokens.
   A new encrypted cache is then created.
   Tokens are removed only in this reset: replacing an encrypted cache that cannot be read with the stored key removes none.
   For any other failure the files and tokens are untouched, and the next start tries again.
