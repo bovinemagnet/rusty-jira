@@ -3273,13 +3273,20 @@ mod tests {
 
     /// An `https://` origin whose listener answers in plaintext, so the TLS handshake fails.
     fn plaintext_tls_origin() -> String {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
+                // Read the client's greeting before answering and drain until it hangs up: a
+                // socket closed with unread data is reset, and Windows then drops the reply
+                // before the client reads it, so the client sees a reset, not a failed handshake.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
             }
         });
         format!("https://{addr}")
