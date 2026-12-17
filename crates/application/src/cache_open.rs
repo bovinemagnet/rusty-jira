@@ -1,0 +1,886 @@
+//! Opening the cache at start-up (#35): reading the database key from the credential store,
+//! then creating, converting, or opening the encrypted cache with it, or keeping the cache in
+//! memory only when there is no key to use.
+//!
+//! [`open_cache`] runs before the window opens. It needs no GPUI, so it is tested headlessly.
+
+use crate::RESTORE_TIME_LIMIT;
+use rusty_jira_credentials::{CredentialStore, SecretToken};
+use rusty_jira_domain::JiraError;
+use rusty_jira_storage::{
+    CacheFileState, DataDirLock, DatabaseKey, SqliteStorage, convert_plaintext_cache,
+    inspect_cache_file, plaintext_saved_tenants, recover_interrupted_conversion,
+    remove_cache_files,
+};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// How long start-up waits for the credential store to hand over the cache key, long enough
+/// to answer a keyring unlock prompt. It covers the whole exchange: reading the key and, when
+/// there is none, generating, storing and reading it back.
+pub const CACHE_KEY_TIME_LIMIT: Duration = RESTORE_TIME_LIMIT;
+
+/// Whether this session keeps the cache on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Persistence {
+    /// The cache is on disk, encrypted with the key held in the credential store.
+    #[default]
+    Encrypted,
+    /// The cache is in memory only, and nothing is kept after quitting.
+    NotSaving(NotSavingReason),
+}
+
+/// Why the cache is kept in memory only this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSavingReason {
+    /// The credential store failed when asked for the cache key.
+    CredentialStoreUnavailable,
+    /// The credential store did not hand over the cache key within the time limit.
+    CredentialStoreTimedOut,
+    /// No cache key was stored, and a new one could not be stored and read back.
+    KeyNotStored,
+}
+
+impl NotSavingReason {
+    /// A plain sentence for the UI saying what went wrong.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::CredentialStoreUnavailable => {
+                "The system's credential store could not be reached."
+            }
+            Self::CredentialStoreTimedOut => {
+                "The system's credential store did not answer in time."
+            }
+            Self::KeyNotStored => {
+                "The cache key could not be saved in the system's credential store."
+            }
+        }
+    }
+}
+
+/// The cache start-up opened, and whether it is kept on disk.
+pub struct OpenedCache {
+    /// The cache: encrypted on disk, or in memory when [`Self::persistence`] says so. Either
+    /// way it holds the data-directory lock until its last clone is dropped.
+    pub storage: SqliteStorage,
+    /// Whether the cache is kept on disk.
+    pub persistence: Persistence,
+}
+
+/// Opens the cache at `db_path` for this run of the app (#35).
+///
+/// It first locks the directory that holds `db_path`, so a second copy of the app stops with
+/// [`JiraError::AlreadyRunning`] before it asks the credential store for anything. It then
+/// reads the cache key from `credentials`, generating and storing one if none (or a malformed
+/// one) is stored, all within `time_limit`. Without a key it touches no file, a plaintext
+/// cache included, and opens an in-memory cache, saying why in [`OpenedCache::persistence`].
+///
+/// With a key, it finishes a conversion an earlier run left unfinished, then:
+/// - creates an encrypted cache where there is none;
+/// - converts a plaintext cache, left by a release before the cache was encrypted, to an
+///   encrypted one. If that fails, the plaintext's saved sites have their credentials
+///   purged, and the plaintext is overwritten and removed, before a new cache is created;
+/// - opens an encrypted cache, replacing it with a new one only if it cannot be read with
+///   the key ([`JiraError::CacheUnreadable`]).
+///
+/// Any other failure is returned, and nothing is removed.
+pub async fn open_cache(
+    db_path: &Path,
+    credentials: Arc<dyn CredentialStore>,
+    time_limit: Duration,
+) -> Result<OpenedCache, JiraError> {
+    open_cache_with(db_path, credentials, time_limit, convert_plaintext_cache).await
+}
+
+/// [`open_cache`], with `convert` converting a plaintext cache, so that tests can make the
+/// conversion fail.
+async fn open_cache_with(
+    db_path: &Path,
+    credentials: Arc<dyn CredentialStore>,
+    time_limit: Duration,
+    convert: fn(&Path, &DatabaseKey) -> Result<(), JiraError>,
+) -> Result<OpenedCache, JiraError> {
+    let lock = lock_dir_of(db_path)?;
+    let key = match exchange_key_within(Arc::clone(&credentials), time_limit).await? {
+        Ok(key) => key,
+        Err(reason) => {
+            info!(?reason, "keeping the cache in memory only for this session");
+            return Ok(OpenedCache {
+                storage: SqliteStorage::open_in_memory_holding(&lock)?,
+                persistence: Persistence::NotSaving(reason),
+            });
+        }
+    };
+    let path = db_path.to_path_buf();
+    let storage = tokio::task::spawn_blocking(move || {
+        open_with_key(&path, &key, &lock, credentials.as_ref(), convert)
+    })
+    .await
+    // The join error is not shown: a panic message could carry anything.
+    .unwrap_or_else(|_| {
+        Err(JiraError::Storage(
+            "opening the cache stopped before it finished".to_owned(),
+        ))
+    })?;
+    Ok(OpenedCache {
+        storage,
+        persistence: Persistence::Encrypted,
+    })
+}
+
+/// Locks the directory that holds `db_path`, creating it if needed.
+fn lock_dir_of(db_path: &Path) -> Result<DataDirLock, JiraError> {
+    match db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => DataDirLock::acquire(dir),
+        None => DataDirLock::acquire(Path::new(".")),
+    }
+}
+
+/// Runs [`exchange_key`] on the blocking pool, giving up after `time_limit`. A call that has
+/// started is not cancelled: if it finishes later, its result is dropped.
+///
+/// The outer `Err` is a failure to generate a key; the inner one why there is no key to use.
+async fn exchange_key_within(
+    credentials: Arc<dyn CredentialStore>,
+    time_limit: Duration,
+) -> Result<Result<DatabaseKey, NotSavingReason>, JiraError> {
+    let exchange = tokio::task::spawn_blocking(move || exchange_key(credentials.as_ref()));
+    match tokio::time::timeout(time_limit, exchange).await {
+        Err(_) => Ok(Err(NotSavingReason::CredentialStoreTimedOut)),
+        // Fail closed when the call panicked. The join error is not shown: a panic message
+        // could carry anything.
+        Ok(Err(_)) => Ok(Err(NotSavingReason::CredentialStoreUnavailable)),
+        Ok(Ok(outcome)) => outcome,
+    }
+}
+
+/// Reads the cache key from `credentials`. When none, or a malformed one, is stored, it
+/// generates a key, stores it and reads it back to check that it was kept.
+fn exchange_key(
+    credentials: &dyn CredentialStore,
+) -> Result<Result<DatabaseKey, NotSavingReason>, JiraError> {
+    let Ok(stored) = credentials.load_cache_key() else {
+        return Ok(Err(NotSavingReason::CredentialStoreUnavailable));
+    };
+    if let Some(key) = stored.and_then(|hex| DatabaseKey::from_hex(hex.expose())) {
+        return Ok(Ok(key));
+    }
+    let key = DatabaseKey::generate()?;
+    let hex = key.to_hex();
+    if credentials
+        .store_cache_key(&SecretToken::new(hex.as_str()))
+        .is_err()
+    {
+        return Ok(Err(NotSavingReason::KeyNotStored));
+    }
+    Ok(match credentials.load_cache_key() {
+        Ok(Some(read_back)) if read_back.expose() == hex.as_str() => Ok(key),
+        _ => Err(NotSavingReason::KeyNotStored),
+    })
+}
+
+/// Opens the cache at `path` with `key`, as [`open_cache`] describes, while `lock` is held.
+fn open_with_key(
+    path: &Path,
+    key: &DatabaseKey,
+    lock: &DataDirLock,
+    credentials: &dyn CredentialStore,
+    convert: fn(&Path, &DatabaseKey) -> Result<(), JiraError>,
+) -> Result<SqliteStorage, JiraError> {
+    if recover_interrupted_conversion(path)? {
+        warn!("finished converting the cache to an encrypted one after an interruption");
+    }
+    match inspect_cache_file(path)? {
+        CacheFileState::Missing => SqliteStorage::open_locked(path, key, lock),
+        CacheFileState::Plaintext => {
+            match convert(path, key) {
+                Ok(()) => info!("converted the plaintext cache to an encrypted one"),
+                // The verified copy was kept after the plaintext was touched: it is now the
+                // only good copy. A failure to put it in place is returned, so the copy is
+                // kept for the next start, rather than reset.
+                Err(e) if recover_interrupted_conversion(path)? => warn!(
+                    error = %e,
+                    "finished converting the cache to an encrypted one after a failed step"
+                ),
+                Err(e) => {
+                    warn!(error = %e, "the plaintext cache could not be converted");
+                    reset_unconvertible_cache(path, credentials)?;
+                }
+            }
+            SqliteStorage::open_locked(path, key, lock)
+        }
+        CacheFileState::Other => match SqliteStorage::open_locked(path, key, lock) {
+            Err(JiraError::CacheUnreadable) => {
+                remove_unreadable_cache(path)?;
+                SqliteStorage::open_locked(path, key, lock)
+            }
+            opened => opened,
+        },
+    }
+}
+
+/// Purges the credentials of the saved sites of the plaintext cache at `path`, so none is left
+/// behind, then overwrites and removes the plaintext and any encrypted copy beside it.
+fn reset_unconvertible_cache(
+    path: &Path,
+    credentials: &dyn CredentialStore,
+) -> Result<(), JiraError> {
+    match plaintext_saved_tenants(path) {
+        Ok(tenants) => {
+            for tenant in tenants {
+                if credentials.purge_tenant(&tenant).is_err() {
+                    warn!("a saved site's stored credentials could not be removed");
+                }
+            }
+        }
+        Err(_) => warn!("the saved sites' stored credentials could not all be found to remove"),
+    }
+    remove_cache_files(path)?;
+    remove_encrypted_copy(path)?;
+    warn!("reset the cache: it was replaced with a new, empty encrypted one");
+    Ok(())
+}
+
+/// Removes the cache at `path`, which cannot be read with the key, and any encrypted copy
+/// beside it, so a new cache can be created there.
+fn remove_unreadable_cache(path: &Path) -> Result<(), JiraError> {
+    remove_cache_files(path)?;
+    remove_encrypted_copy(path)?;
+    warn!(
+        "the cache could not be read with its key, so it was replaced with a new, empty encrypted one"
+    );
+    Ok(())
+}
+
+/// Removes the encrypted copy a conversion writes beside the cache at `path`, and any journal
+/// SQLite left beside that, so that a later start cannot put a stale copy in place of the new
+/// cache. They are encrypted, so they are not overwritten first.
+fn remove_encrypted_copy(path: &Path) -> Result<(), JiraError> {
+    for suffix in [
+        ".encrypting",
+        ".encrypting-journal",
+        ".encrypting-wal",
+        ".encrypting-shm",
+    ] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::remove_file(PathBuf::from(name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(JiraError::Storage(format!(
+                    "remove an unfinished encrypted cache: {e}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use rusty_jira_credentials::{CredentialPurpose, InMemoryCredentialStore, SecretToken};
+    use rusty_jira_domain::{
+        AccountId, AccountSite, AuthMode, CacheConfig, Draft, DraftId, DraftKind, IssueId,
+        IssueKey, SiteId, TenantKey,
+    };
+    use rusty_jira_storage::{
+        CacheFileState, DataDirLock, convert_plaintext_cache, inspect_cache_file,
+        open_plaintext_file_for_tests,
+    };
+
+    const LIMIT: Duration = Duration::from_millis(200);
+
+    fn site() -> AccountSite {
+        AccountSite {
+            account_id: AccountId::new("acc-1"),
+            site_id: SiteId::new("example.atlassian.net"),
+            display_name: "Example".into(),
+            base_url: "https://example.atlassian.net".into(),
+            cloud_id: None,
+            auth_mode: AuthMode::PersonalApiToken {
+                email: "dev@example.com".into(),
+            },
+            cache_config: CacheConfig::default(),
+            created_at: Utc::now(),
+        }
+    }
+
+    fn tenant() -> TenantKey {
+        site().tenant_key()
+    }
+
+    fn draft() -> Draft {
+        Draft {
+            id: DraftId::new("comment:10001"),
+            issue_id: IssueId::new("10001"),
+            issue_key: IssueKey::new("DEMO-1"),
+            kind: DraftKind::Comment,
+            payload_json: r#"{"text":"a kept draft"}"#.into(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Writes a plaintext cache at `path`, as 0.1.0 did, holding [`site`] and [`draft`].
+    async fn plaintext_cache_with_site_and_draft(path: &Path) {
+        let storage = open_plaintext_file_for_tests(path).expect("a plaintext cache");
+        storage
+            .upsert_account_site(site())
+            .await
+            .expect("save the site");
+        storage
+            .save_draft(tenant(), CacheConfig::default().policy, draft())
+            .await
+            .expect("save the draft");
+        assert_eq!(
+            storage
+                .list_drafts_for_issue(tenant(), IssueId::new("10001"))
+                .await
+                .expect("drafts")
+                .len(),
+            1,
+            "the plaintext cache holds the draft"
+        );
+    }
+
+    async fn saved_sites(storage: &SqliteStorage) -> Vec<TenantKey> {
+        storage
+            .list_account_sites()
+            .await
+            .expect("sites")
+            .iter()
+            .map(AccountSite::tenant_key)
+            .collect()
+    }
+
+    fn stored_key(store: &dyn CredentialStore) -> Option<String> {
+        store
+            .load_cache_key()
+            .expect("load the cache key")
+            .map(|key| key.expose().to_owned())
+    }
+
+    fn is_key_hex(hex: &str) -> bool {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn encrypting(dir: &Path) -> PathBuf {
+        dir.join("cache.db.encrypting")
+    }
+
+    /// Every call fails as an unreachable credential store does.
+    struct FailingStore;
+
+    fn unreachable_store() -> JiraError {
+        JiraError::Credential("the credential store is unreachable".into())
+    }
+
+    impl CredentialStore for FailingStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            Err(unreachable_store())
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+        fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+            Err(unreachable_store())
+        }
+        fn store_cache_key(&self, _: &SecretToken) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+    }
+
+    /// Reading the cache key takes far longer than [`LIMIT`], as a keyring waiting to be
+    /// unlocked does, then finds none; storing one fails.
+    struct SlowStore;
+
+    impl CredentialStore for SlowStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            Err(unreachable_store())
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+        fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(None)
+        }
+        fn store_cache_key(&self, _: &SecretToken) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+    }
+
+    /// Holds no cache key, and cannot store one.
+    struct NoStoreStore;
+
+    impl CredentialStore for NoStoreStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            Err(unreachable_store())
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            Ok(None)
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            Ok(())
+        }
+        fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+            Ok(None)
+        }
+        fn store_cache_key(&self, _: &SecretToken) -> Result<(), JiraError> {
+            Err(JiraError::Credential("the key could not be saved".into()))
+        }
+    }
+
+    /// Any call panics: the test fails if the credential store is asked anything.
+    struct PanickingStore;
+
+    impl CredentialStore for PanickingStore {
+        fn store(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+            _: &SecretToken,
+        ) -> Result<(), JiraError> {
+            panic!("the credential store was asked to store a token")
+        }
+        fn load(
+            &self,
+            _: &TenantKey,
+            _: CredentialPurpose,
+        ) -> Result<Option<SecretToken>, JiraError> {
+            panic!("the credential store was asked for a token")
+        }
+        fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
+            panic!("the credential store was asked to delete a token")
+        }
+        fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+            panic!("the credential store was asked for the cache key")
+        }
+        fn store_cache_key(&self, _: &SecretToken) -> Result<(), JiraError> {
+            panic!("the credential store was asked to store the cache key")
+        }
+    }
+
+    /// A conversion that fails before touching the plaintext, leaving a partial encrypted
+    /// copy beside it.
+    fn conversion_failing_early(path: &Path, _: &DatabaseKey) -> Result<(), JiraError> {
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(".encrypting");
+        std::fs::write(PathBuf::from(copy), b"half an encrypted copy").expect("a partial copy");
+        Err(JiraError::Storage("simulated conversion failure".into()))
+    }
+
+    /// A conversion that fails after its copy was verified and the plaintext removed, so the
+    /// verified copy is the only one left.
+    fn conversion_failing_after_shredding(path: &Path, key: &DatabaseKey) -> Result<(), JiraError> {
+        convert_plaintext_cache(path, key).expect("convert");
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(".encrypting");
+        std::fs::rename(path, PathBuf::from(copy)).expect("move the copy back");
+        Err(JiraError::Storage("simulated failure to rename".into()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_start_creates_a_key_and_an_encrypted_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        let store = Arc::new(InMemoryCredentialStore::new());
+
+        let opened = open_cache(&path, store.clone(), LIMIT).await.expect("open");
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        drop(opened);
+
+        let key = stored_key(store.as_ref()).expect("a key is stored");
+        assert!(
+            is_key_hex(&key),
+            "the stored key is 64 lower-case hex digits"
+        );
+        assert_eq!(
+            inspect_cache_file(&path).expect("inspect"),
+            CacheFileState::Other
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_start_reuses_the_stored_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        let store = Arc::new(InMemoryCredentialStore::new());
+
+        let first = open_cache(&path, store.clone(), LIMIT).await.expect("open");
+        first
+            .storage
+            .upsert_account_site(site())
+            .await
+            .expect("save the site");
+        drop(first);
+        let key = stored_key(store.as_ref());
+
+        let second = open_cache(&path, store.clone(), LIMIT)
+            .await
+            .expect("open again");
+        assert_eq!(second.persistence, Persistence::Encrypted);
+        assert_eq!(saved_sites(&second.storage).await, vec![tenant()]);
+        assert_eq!(stored_key(store.as_ref()), key, "the key is not replaced");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unavailable_credential_store_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+
+        let opened = open_cache(&path, Arc::new(FailingStore), LIMIT)
+            .await
+            .expect("open");
+
+        assert_eq!(
+            opened.persistence,
+            Persistence::NotSaving(NotSavingReason::CredentialStoreUnavailable)
+        );
+        assert!(!path.exists(), "no cache file is written");
+        // The cache still works, in memory.
+        opened
+            .storage
+            .upsert_account_site(site())
+            .await
+            .expect("save the site in memory");
+        assert!(!path.exists(), "no cache file is written");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_credential_store_times_out_and_leaves_a_plaintext_cache_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        let before = std::fs::read(&path).expect("plaintext bytes");
+
+        let opened = open_cache(&path, Arc::new(SlowStore), LIMIT)
+            .await
+            .expect("open");
+
+        assert_eq!(
+            opened.persistence,
+            Persistence::NotSaving(NotSavingReason::CredentialStoreTimedOut)
+        );
+        assert!(saved_sites(&opened.storage).await.is_empty());
+        drop(opened);
+        assert_eq!(
+            std::fs::read(&path).expect("plaintext bytes"),
+            before,
+            "the plaintext cache is left as it was"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plaintext_cache_is_converted_on_the_first_encrypted_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+
+        let opened = open_cache(&path, Arc::new(InMemoryCredentialStore::new()), LIMIT)
+            .await
+            .expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert_eq!(saved_sites(&opened.storage).await, vec![tenant()]);
+        let drafts = opened
+            .storage
+            .list_drafts_for_issue(tenant(), IssueId::new("10001"))
+            .await
+            .expect("drafts");
+        assert_eq!(
+            drafts.iter().map(|d| &d.payload_json).collect::<Vec<_>>(),
+            vec![&draft().payload_json],
+            "the draft is kept"
+        );
+        drop(opened);
+        assert_eq!(
+            inspect_cache_file(&path).expect("inspect"),
+            CacheFileState::Other,
+            "no plaintext is left"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_conversion_resets_the_cache_and_purges_its_sites_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        let store = Arc::new(InMemoryCredentialStore::new());
+        store
+            .store(
+                &tenant(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("a-jira-token"),
+            )
+            .expect("store the token");
+
+        let opened = open_cache_with(&path, store.clone(), LIMIT, conversion_failing_early)
+            .await
+            .expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert!(
+            saved_sites(&opened.storage).await.is_empty(),
+            "the new cache is empty"
+        );
+        drop(opened);
+        assert_eq!(
+            inspect_cache_file(&path).expect("inspect"),
+            CacheFileState::Other,
+            "no plaintext is left"
+        );
+        assert!(!encrypting(dir.path()).exists(), "no partial copy is left");
+        assert!(
+            store
+                .load(&tenant(), CredentialPurpose::JiraApiToken)
+                .expect("load the token")
+                .is_none(),
+            "the old cache's site's token is purged"
+        );
+        assert!(
+            stored_key(store.as_ref()).is_some_and(|key| is_key_hex(&key)),
+            "the cache key is kept"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversion_that_fails_after_its_copy_is_verified_keeps_the_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        let store = Arc::new(InMemoryCredentialStore::new());
+        store
+            .store(
+                &tenant(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("a-jira-token"),
+            )
+            .expect("store the token");
+
+        let opened = open_cache_with(
+            &path,
+            store.clone(),
+            LIMIT,
+            conversion_failing_after_shredding,
+        )
+        .await
+        .expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert_eq!(saved_sites(&opened.storage).await, vec![tenant()]);
+        drop(opened);
+        assert!(
+            !encrypting(dir.path()).exists(),
+            "the copy was put in place"
+        );
+        assert!(
+            store
+                .load(&tenant(), CredentialPurpose::JiraApiToken)
+                .expect("load the token")
+                .is_some(),
+            "the site's token is kept"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversion_interrupted_after_its_copy_is_verified_is_finished_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        let store = Arc::new(InMemoryCredentialStore::new());
+        let key = DatabaseKey::generate().expect("a key");
+        store
+            .store_cache_key(&SecretToken::new(key.to_hex().as_str()))
+            .expect("store the key");
+        {
+            let _lock = DataDirLock::acquire(dir.path()).expect("lock");
+            // As a crash after the plaintext was removed would leave it.
+            let _ = conversion_failing_after_shredding(&path, &key);
+        }
+
+        let opened = open_cache(&path, store, LIMIT).await.expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert_eq!(saved_sites(&opened.storage).await, vec![tenant()]);
+        drop(opened);
+        assert!(
+            !encrypting(dir.path()).exists(),
+            "the copy was put in place"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cache_written_with_another_key_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        let key_a = DatabaseKey::generate().expect("key A");
+        {
+            let storage = SqliteStorage::open_file(&path, &key_a).expect("an encrypted cache");
+            storage
+                .upsert_account_site(site())
+                .await
+                .expect("save the site");
+        }
+        let key_b = DatabaseKey::generate().expect("key B");
+        let store = Arc::new(InMemoryCredentialStore::new());
+        store
+            .store_cache_key(&SecretToken::new(key_b.to_hex().as_str()))
+            .expect("store key B");
+
+        let opened = open_cache(&path, store, LIMIT).await.expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert!(
+            saved_sites(&opened.storage).await.is_empty(),
+            "the new cache is empty"
+        );
+        drop(opened);
+        let reopened = SqliteStorage::open_file(&path, &key_b).expect("opens with key B");
+        assert!(saved_sites(&reopened).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_malformed_stored_key_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        let store = Arc::new(InMemoryCredentialStore::new());
+        store
+            .store_cache_key(&SecretToken::new("not-a-key"))
+            .expect("store a malformed key");
+
+        let opened = open_cache(&path, store.clone(), LIMIT).await.expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        let key = stored_key(store.as_ref()).expect("a key is stored");
+        assert!(is_key_hex(&key), "a valid key replaced the malformed one");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_stored_key_and_storing_fails_leaves_an_encrypted_cache_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        drop(
+            SqliteStorage::open_file(&path, &DatabaseKey::generate().expect("a key"))
+                .expect("an encrypted cache"),
+        );
+        let before = std::fs::read(&path).expect("encrypted bytes");
+
+        let opened = open_cache(&path, Arc::new(NoStoreStore), LIMIT)
+            .await
+            .expect("open");
+
+        assert_eq!(
+            opened.persistence,
+            Persistence::NotSaving(NotSavingReason::KeyNotStored)
+        );
+        drop(opened);
+        assert_eq!(
+            std::fs::read(&path).expect("encrypted bytes"),
+            before,
+            "the encrypted cache is left as it was"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_copy_stops_before_asking_for_the_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        let _first_copy = DataDirLock::acquire(dir.path()).expect("lock");
+
+        let opened = open_cache(&path, Arc::new(PanickingStore), LIMIT).await;
+
+        assert!(matches!(opened, Err(JiraError::AlreadyRunning { .. })));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_failing_for_another_reason_removes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        std::fs::create_dir(&path).expect("a directory where the cache should be");
+        std::fs::write(path.join("kept"), b"kept").expect("a file inside it");
+
+        let opened = open_cache(&path, Arc::new(InMemoryCredentialStore::new()), LIMIT).await;
+
+        assert!(matches!(opened, Err(JiraError::Storage(_))));
+        assert!(path.join("kept").exists(), "nothing is removed");
+    }
+
+    #[test]
+    fn a_failed_conversion_reset_removes_a_leftover_encrypted_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        std::fs::write(&path, b"SQLite format 3\0 but damaged").expect("a damaged plaintext");
+        std::fs::write(encrypting(dir.path()), b"a stale copy").expect("a stale copy");
+
+        reset_unconvertible_cache(&path, &InMemoryCredentialStore::new()).expect("reset");
+
+        assert!(!path.exists());
+        assert!(!encrypting(dir.path()).exists(), "no stale copy is left");
+    }
+
+    #[test]
+    fn replacing_an_unreadable_cache_removes_a_leftover_encrypted_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        std::fs::write(&path, b"not a database with this key").expect("an unreadable cache");
+        std::fs::write(encrypting(dir.path()), b"a stale copy").expect("a stale copy");
+
+        remove_unreadable_cache(&path).expect("remove");
+
+        assert!(!path.exists());
+        assert!(!encrypting(dir.path()).exists(), "no stale copy is left");
+    }
+
+    #[test]
+    fn every_reason_describes_itself() {
+        for reason in [
+            NotSavingReason::CredentialStoreUnavailable,
+            NotSavingReason::CredentialStoreTimedOut,
+            NotSavingReason::KeyNotStored,
+        ] {
+            let text = reason.describe();
+            assert!(text.ends_with('.'), "{text}");
+            assert!(text.contains("credential store"), "{text}");
+        }
+        assert_eq!(Persistence::default(), Persistence::Encrypted);
+        assert_eq!(CACHE_KEY_TIME_LIMIT, RESTORE_TIME_LIMIT);
+    }
+}
