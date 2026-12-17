@@ -33,9 +33,7 @@ jobs:
         include:
           - runner: ubuntu-24.04
           - runner: macos-15
-          # The UI tests do not yet pass on Windows (#181); every other crate's do.
           - runner: windows-2025
-            skip: --exclude rusty-jira-ui
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,7 +51,7 @@ jobs:
           sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
       - name: Test
-        run: cargo test --workspace --locked --no-fail-fast ${{ matrix.skip }}
+        run: cargo test --workspace --locked --no-fail-fast
 
   # Formatting, lints, dependency policy and the packaging tests do not depend on the platform,
   # so they run once.

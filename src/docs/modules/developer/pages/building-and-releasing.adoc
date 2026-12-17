@@ -48,7 +48,7 @@ The cache is encrypted with SQLCipher, which `rusqlite` builds from source, so e
 `.github/workflows/ci.yml` runs on every pull request and on pushes to `main`.
 A newer push to a branch cancels the run it replaces, and the workflow has `contents: read` permission only.
 
-* *`test` job:* runs `cargo test --workspace --locked --no-fail-fast` on `ubuntu-24.04`, `macos-15` and `windows-2025`, so each platform's SQLCipher and crypto backend is tested before a release. `--no-fail-fast` runs every crate's tests even after one fails. On Windows the `rusty-jira-ui` tests are left out (`--exclude rusty-jira-ui`) until they pass there; https://github.com/bovinemagnet/rusty-jira/issues/181[#181] tracks them.
+* *`test` job:* runs `cargo test --workspace --locked --no-fail-fast` on `ubuntu-24.04`, `macos-15` and `windows-2025`, so each platform's SQLCipher and crypto backend is tested before a release. `--no-fail-fast` runs every crate's tests even after one fails.
   The Ubuntu run installs the same system libraries as the Debian and Ubuntu list above.
 * *`checks` job (Ubuntu, once):* `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo check --workspace --all-features --locked`, `cargo deny check` and the packaging tests.
 

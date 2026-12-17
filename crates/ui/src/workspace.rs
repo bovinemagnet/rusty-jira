@@ -12711,7 +12711,9 @@ mod tests {
     use crate::timeline_zoom::{DateRange, TimelineZoom};
     use gpui::{TestAppContext, VisualTestContext, size};
     use gpui_component::{Root, Theme, ThemeMode};
-    use rusty_jira_application::{NotSavingReason, NotificationCheck, Persistence};
+    use rusty_jira_application::{
+        NotSavingReason, NotificationCheck, Persistence, RESTORE_TIME_LIMIT,
+    };
     use rusty_jira_credentials::InMemoryCredentialStore;
     use rusty_jira_storage::SqliteStorage;
     use std::time::Duration;
@@ -12898,6 +12900,17 @@ mod tests {
             self.cx.run_until_parked();
         }
 
+        /// Quits with Cmd/Ctrl-Q where Quit has that key. Windows quits with Alt-F4 and gives
+        /// Quit no key, so there it sends the action, as the menu does (#181).
+        fn quit(&mut self) {
+            if cfg!(target_os = "windows") {
+                self.cx.dispatch_action(Quit);
+                self.cx.run_until_parked();
+            } else {
+                self.press("secondary-q");
+            }
+        }
+
         /// Reads a value from the workspace view.
         fn read<R>(&mut self, f: impl FnOnce(&WorkspaceView) -> R) -> R {
             let view = self.view.clone();
@@ -12927,7 +12940,17 @@ mod tests {
         /// deliver their results. Panics with `waiting_for` if it does not hold within
         /// [`DemoWorkspace::WAIT_LIMIT`].
         fn run_until(&mut self, waiting_for: &str, condition: impl Fn(&WorkspaceView) -> bool) {
-            let deadline = Instant::now() + Self::WAIT_LIMIT;
+            self.run_until_within(Self::WAIT_LIMIT, waiting_for, condition);
+        }
+
+        /// [`DemoWorkspace::run_until`], waiting up to `limit` instead.
+        fn run_until_within(
+            &mut self,
+            limit: Duration,
+            waiting_for: &str,
+            condition: impl Fn(&WorkspaceView) -> bool,
+        ) {
+            let deadline = Instant::now() + limit;
             loop {
                 self.cx.run_until_parked();
                 if self.read(&condition) {
@@ -13223,6 +13246,8 @@ mod tests {
     #[gpui::test]
     fn quick_lookup_reopens_without_a_key_after_clicking_a_project(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The projects it lists arrive with the first load, which runs on Tokio (#181).
+        wait_for_workspace_loaded(&mut demo);
         open_quick_lookup_with_hits(&mut demo);
 
         click(&mut demo, "ql-proj-PLAT".to_owned());
@@ -13884,7 +13909,7 @@ mod tests {
         let mut found = Vec::new();
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            let production = crate::source_scan::production_source(&text);
             for (n, line) in production.lines().enumerate() {
                 if line.contains(&needle) {
                     found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
@@ -15315,7 +15340,7 @@ mod tests {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_workspace_loaded(&mut demo);
 
-        demo.press("secondary-q");
+        demo.quit();
 
         assert!(!demo.cx.has_pending_prompt(), "nothing should be asked");
         assert!(!window_open(&demo), "Quit should close the window");
@@ -15327,7 +15352,7 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         open_dirty_tab(&mut demo);
 
-        demo.press("secondary-q");
+        demo.quit();
         assert!(
             demo.cx.has_pending_prompt(),
             "quitting with unsaved edits should ask first"
@@ -15338,7 +15363,7 @@ mod tests {
         );
 
         // A second Quit while asking does not ask again.
-        demo.press("secondary-q");
+        demo.quit();
         demo.cx.simulate_prompt_answer("Cancel");
         demo.cx.run_until_parked();
         assert!(
@@ -15364,7 +15389,7 @@ mod tests {
         });
         demo.cx.run_until_parked();
 
-        demo.press("secondary-q");
+        demo.quit();
 
         assert!(
             demo.cx.has_pending_prompt(),
@@ -15382,7 +15407,7 @@ mod tests {
         wait_for_workspace_loaded(&mut demo);
         open_dirty_tab(&mut demo);
 
-        demo.press("secondary-q");
+        demo.quit();
         let (message, _) = demo.cx.pending_prompt().expect("quitting should ask first");
         assert!(
             message.contains("Quit"),
@@ -18433,6 +18458,9 @@ mod tests {
     #[gpui::test]
     fn theme_commands_switch_and_follow_the_system(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The first load, which runs on Tokio, applies the stored theme: arriving after a
+        // command here, it would undo it (#181).
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.dispatch_action(UseLightTheme);
         demo.cx.run_until_parked();
         assert_eq!(
@@ -19427,7 +19455,7 @@ mod tests {
         });
         demo.cx.run_until_parked();
 
-        demo.press("secondary-q");
+        demo.quit();
 
         assert!(
             demo.cx.has_pending_prompt(),
@@ -21722,13 +21750,21 @@ mod tests {
         let (mut demo, _) =
             restart_with_saved_site(cx, None, Arc::new(InMemoryCredentialStore::new()));
 
-        demo.run_until("the saved site to open offline", |view| {
-            view.connection
-                .as_ref()
-                .is_some_and(|c| !c.is_demo && c.offline)
-                && view.connecting_to.is_none()
-                && view.busy_label.is_none()
-        });
+        // Windows refuses a connection to a closed port only after retrying for about two
+        // seconds, and a read is tried four times, so this can take longer than the usual
+        // wait there. The restore's own limit bounds it; the margin lets a restore that
+        // timed out be reported by the checks below rather than by this wait (#181).
+        demo.run_until_within(
+            RESTORE_TIME_LIMIT + Duration::from_secs(5),
+            "the saved site to open offline",
+            |view| {
+                view.connection
+                    .as_ref()
+                    .is_some_and(|c| !c.is_demo && c.offline)
+                    && view.connecting_to.is_none()
+                    && view.busy_label.is_none()
+            },
+        );
 
         assert_eq!(demo.read(|view| view.connection_label()), "Offline");
         let banner = demo
@@ -22684,7 +22720,9 @@ mod tests {
             prefs.pane_widths.issue_panel = 700;
         });
         demo.cx.simulate_resize(size(px(1600.0), px(900.0)));
-        demo.cx.run_until_parked();
+        // The stored widths arrive with the first load, which runs on Tokio: a double-click
+        // before it would be overwritten by the stored 700 (#181).
+        wait_for_workspace_loaded(&mut demo);
 
         double_click_divider(&mut demo, "divider-side");
         assert_eq!(drawn_width(&mut demo, "pane-side"), 560.0);
