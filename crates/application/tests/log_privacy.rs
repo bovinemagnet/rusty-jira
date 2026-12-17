@@ -171,3 +171,79 @@ async fn a_transport_error_is_logged_without_the_site_url() {
     );
     assert!(!text.contains("rest/api"), "request URL logged: {text}");
 }
+
+thread_local! {
+    /// Keeps the capturing subscriber installed on a runtime thread until the thread ends.
+    static RUNTIME_THREAD_GUARD: std::cell::RefCell<Option<DefaultGuard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Opening the cache runs on Tokio's blocking threads, which a thread-local subscriber on
+/// the test thread does not see, so every thread of a private runtime records into `logs`.
+#[allow(clippy::expect_used)] // a test helper: a runtime that cannot start fails the test
+fn runtime_capturing(logs: &CapturedLogs, filter: &str) -> tokio::runtime::Runtime {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_env_filter(EnvFilter::new(filter))
+        .with_ansi(false)
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .on_thread_start(move || {
+            let guard = tracing::dispatcher::set_default(&dispatch);
+            RUNTIME_THREAD_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+        })
+        .build()
+        .expect("a runtime")
+}
+
+/// Starting for the first time and converting a plaintext cache log what happened, never the
+/// key.
+#[test]
+fn opening_the_cache_never_logs_its_key() {
+    use rusty_jira_application::{CACHE_KEY_TIME_LIMIT, open_cache};
+    use rusty_jira_storage::open_plaintext_file_for_tests;
+
+    let logs = CapturedLogs::default();
+    let runtime = runtime_capturing(&logs, "trace");
+    let credentials = Arc::new(InMemoryCredentialStore::default());
+    let directory = tempfile::tempdir().expect("a temporary directory");
+
+    // A first start makes the key and an encrypted cache.
+    let first = directory.path().join("first").join("cache.db");
+    let opened = runtime
+        .block_on(open_cache(
+            &first,
+            credentials.clone(),
+            CACHE_KEY_TIME_LIMIT,
+        ))
+        .expect("a first start");
+    drop(opened);
+
+    // A plaintext cache from 0.1.0 is converted with the stored key.
+    let old = directory.path().join("old").join("cache.db");
+    open_plaintext_file_for_tests(&old).expect("a plaintext cache");
+    let opened = runtime
+        .block_on(open_cache(&old, credentials.clone(), CACHE_KEY_TIME_LIMIT))
+        .expect("a conversion");
+    drop(opened);
+
+    let key = credentials
+        .load_cache_key()
+        .expect("the store answers")
+        .expect("a stored key");
+    let hex = key.expose().to_owned();
+    assert_eq!(hex.len(), 64);
+    let text = logs.text();
+    assert!(
+        text.contains("converted the plaintext cache to an encrypted one"),
+        "capture should see the blocking threads: {text}"
+    );
+    assert!(!text.contains(&hex), "the key's hex was logged");
+    assert!(
+        !text.contains(&hex.to_uppercase()),
+        "the key's hex was logged"
+    );
+}
