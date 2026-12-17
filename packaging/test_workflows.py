@@ -171,6 +171,64 @@ class DocsWorkflow(unittest.TestCase):
             self.assertTrue((ui / "img" / image).is_file(), image)
 
 
+class CiWorkflow(unittest.TestCase):
+    """ci.yml builds, tests and lints every pull request, so each platform is tested before merge."""
+
+    @staticmethod
+    def ci():
+        return (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+
+    def test_every_pull_request_and_push_to_main_runs_it(self):
+        triggers = self.ci().split("\njobs:\n", 1)[0]
+        self.assertRegex(triggers, r"(?m)^  pull_request:\s*$")
+        self.assertNotIn("paths:", triggers)
+        self.assertRegex(triggers, r"(?m)^  push:\n    branches: \[main\]")
+
+    def test_it_builds_and_tests_on_linux_macos_and_windows(self):
+        test = "\n".join(jobs(self.ci())["test"])
+        runners = re.findall(r"runner: (\S+)", test)
+        self.assertEqual(sorted(runners), ["macos-15", "ubuntu-24.04", "windows-2025"])
+        self.assertIn("runs-on: ${{ matrix.runner }}", test)
+        self.assertIn("fail-fast: false", test)
+        self.assertIn("run: cargo test --workspace --locked", test)
+
+    def test_lints_and_policy_checks_run_once_on_linux(self):
+        checks = "\n".join(jobs(self.ci())["checks"])
+        self.assertIn("runs-on: ubuntu-24.04", checks)
+        for command in (
+            "cargo fmt --all -- --check",
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "python3 -m unittest discover -s packaging -p 'test_*.py'",
+        ):
+            self.assertIn(command, checks)
+        # `cargo deny check` runs through the action, which installs cargo-deny.
+        self.assertIn("uses: EmbarkStudios/cargo-deny-action@", checks)
+        self.assertRegex(checks, r"command: check\n")
+
+    def test_every_action_is_pinned_to_a_commit(self):
+        uses = re.findall(r"(?m)^\s*(?:- )?uses: .*$", self.ci())
+        self.assertTrue(uses)
+        for line in uses:
+            self.assertRegex(line, r"@[0-9a-f]{40} # v", line)
+
+    def test_it_can_only_read_the_repository(self):
+        ci = self.ci()
+        self.assertRegex(ci, r"(?m)^permissions:\n  contents: read$")
+        checkouts = re.findall(r"uses: actions/checkout@", ci)
+        self.assertTrue(checkouts)
+        self.assertEqual(
+            len(re.findall(r"uses: actions/checkout@.*\n\s+with:\n\s+persist-credentials: false", ci)),
+            len(checkouts),
+            "every checkout sets persist-credentials: false",
+        )
+
+    def test_a_newer_push_cancels_the_run_it_supersedes(self):
+        self.assertRegex(
+            self.ci(),
+            r"(?m)^concurrency:\n  group: .*github\.ref.*\n  cancel-in-progress: true$",
+        )
+
+
 class DocsStructure(unittest.TestCase):
     """Every workspace crate is documented, every nav entry resolves, and every Mermaid diagram exists."""
 

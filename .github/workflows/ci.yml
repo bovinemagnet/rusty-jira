@@ -1,0 +1,83 @@
+name: CI
+
+# Every pull request, and every push to main, builds and tests the workspace on each supported
+# platform and runs the lints and policy checks, so a change that breaks one platform, such as
+# the SQLCipher build behind the encrypted cache, is caught before it merges.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# The workflow only reads the repository.
+permissions:
+  contents: read
+
+# A newer push to a branch cancels the run it supersedes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Runs are not rebuilt in place, so incremental artefacts only cost time.
+  CARGO_INCREMENTAL: 0
+
+# Every job's toolchain, components included, is rust-toolchain.toml's: `rustup toolchain
+# install` with no name reads it.
+jobs:
+  test:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          - runner: macos-15
+          - runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        shell: bash
+        run: rustup toolchain install --profile minimal
+      # GPUI's windowing, rendering and font libraries, and D-Bus for the Secret Service
+      # credential store, which libdbus-sys finds through pkg-config.
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
+      - name: Test
+        run: cargo test --workspace --locked
+
+  # Formatting, lints, dependency policy and the packaging tests do not depend on the platform,
+  # so they run once.
+  checks:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install --profile minimal
+          rustup component add rustfmt clippy
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Licences and advisories
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+      - name: Packaging tests
+        run: python3 -m unittest discover -s packaging -p 'test_*.py'
