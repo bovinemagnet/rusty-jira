@@ -89,7 +89,7 @@ All five slices are done (see "the synchronous API removed").
 - One long read no longer stalls other reads. Storage and keyring calls no longer occupy Tokio workers, and a superseded read stops running.
 - Readers see only committed data. Code that writes and then reads must wait for the write to complete before it reads.
 - A sign-out can wait for the longest running read before it scrubs.
-- Five connections use more memory and file handles than one. An encrypted SQLite build ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)) must open every connection with the key.
+- Five connections use more memory and file handles than one. The cache is encrypted with SQLCipher ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)), so every connection must open with the key.
 - Slice 5 touches most `WorkspaceService`, `SyncCoordinator` and `SearchService` methods.
 
 ## Acceptance tests

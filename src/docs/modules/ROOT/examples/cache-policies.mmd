@@ -2,7 +2,7 @@ flowchart LR
     subgraph policies["Cache policies (per site and account)"]
         disabled["Disabled<br/>Nothing persisted on disk.<br/>Lists, seen state, drafts and<br/>notifications stay in memory only."]
         meta["MetadataOnly (default)<br/>Projects, saved views, preferences,<br/>summaries, status, assignee,<br/>seen state and notifications."]
-        full["FullSelectedProjects<br/>Everything in MetadataOnly plus<br/>ADF descriptions, comments and<br/>per-tenant FTS5 search index<br/>(unencrypted on disk)."]
+        full["FullSelectedProjects<br/>Everything in MetadataOnly plus<br/>ADF descriptions, comments and<br/>per-tenant FTS5 search index<br/>(encrypted on disk)."]
     end
     disabled -->|"Raise policy"| reset["Reset sync checkpoints<br/>for a full rescan"]
     meta -->|"Raise policy"| reset

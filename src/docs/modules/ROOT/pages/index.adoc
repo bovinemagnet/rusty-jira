@@ -21,7 +21,6 @@ It does not try to rebuild Jira's web interface, boards or administration screen
 
 == What is not implemented yet
 
-* *Cache encryption at rest* (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]): the default cache policy is `MetadataOnly` for this reason. Choosing `FullSelectedProjects` keeps descriptions, comments and the search index on disk unencrypted.
 * *Signing in with Atlassian (OAuth 2.0 3LO):* today Rusty Jira uses an email address and a personal API token, kept in your operating system's credential store. Personal tokens are for personal or internal use where your organisation allows them.
 * *Atlassian Rovo MCP:* the trust boundary exists behind an optional Cargo feature (`--features mcp`), disabled by default, and live OAuth 2.1 connection is not finished yet.
 * *Jira Data Center, agile boards and bulk editing:* Jira Cloud is the initial target.

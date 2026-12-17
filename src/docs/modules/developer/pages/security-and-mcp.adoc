@@ -34,8 +34,8 @@ Rusty Jira handles corporate issue data and personal Jira credentials, so securi
   ** Data folder is created with Unix mode `0700` and `cache.db`, `-wal`, `-shm` and `instance.lock` with `0600`.
   ** SQLite runs with `secure_delete = ON`, `temp_store = MEMORY`, per-tenant FTS5 tables (`search_fts_<n>`), and full FTS5 `optimize` + `VACUUM` + WAL truncate scrubs on purge, policy downgrade and eviction.
   ** Desktop notifications never log content and let users restrict lock-screen text to keys only.
-* *Not implemented yet -- encryption at rest (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]):* `FullSelectedProjects` stores descriptions, comments and the FTS5 index unencrypted on disk today.
-  Enabling SQLite encryption will require opening all five connections (writer + 4 readers) with the key and deciding between a single database key and per-tenant keys.
+* *Encryption at rest (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]):* `cache.db`, its `-wal` file and the FTS5 index are encrypted with SQLCipher, using one database key kept in the system's credential store and applied to all five connections (writer + 4 readers).
+  See xref:storage-and-search.adoc[Storage and search].
 
 == Optional Atlassian Rovo MCP trust boundary
 
