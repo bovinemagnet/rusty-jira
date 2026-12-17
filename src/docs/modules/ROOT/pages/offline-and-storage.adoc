@@ -70,19 +70,32 @@ Version 0.1.0 stored the cache unencrypted.
 On the first start with a working credential store, Rusty Jira converts that cache to an encrypted one, keeping everything in it: saved sites, drafts, saved views, favourites, preferences and the rest.
 It then overwrites the old file with zeros and removes it.
 On SSDs and copy-on-write file systems the overwrite is best effort, because the drive may keep the old blocks.
-If the conversion fails after the old file was touched, Rusty Jira finishes it from the checked encrypted copy.
-If it fails and there is no checked copy to finish from, Rusty Jira removes the old cache, removes the stored tokens of its saved sites, and starts with a new, empty encrypted cache, so you sign in again.
+If the conversion is interrupted after the old file was touched, Rusty Jira finishes it from the checked encrypted copy at the next start.
+Rusty Jira never deletes the old cache unless it is proven damaged, which means one of two things:
+
+* SQLite reported the old file as corrupt or as not a database while Rusty Jira opened, checked or counted it;
+* the encrypted copy was fully written, but failed SQLite's integrity check or did not hold the same number of rows in every table.
+
+Any other failure leaves the old cache, its saved sites and their Jira tokens exactly as they were, for example a full disk, a permission error, a busy or locked file, or a failure to sync files to disk.
+Rusty Jira then runs in the mode described in <<Not saving to disk>> and tries the conversion again at the next start.
+
+If the old cache is proven damaged, Rusty Jira reads its saved sites where they can still be read, overwrites and removes the cache files, and only then removes the stored tokens of those sites.
+It then starts with a new, empty encrypted cache, so you sign in again.
+If the list of saved sites cannot be read from the damaged cache, their tokens stay in your credential store.
 
 === A cache that cannot be read
 
 If `cache.db` cannot be read with the stored key, for example because the key has gone from your credential store or the file is damaged, Rusty Jira replaces it with an empty encrypted cache.
+Replacing an unreadable encrypted cache removes no stored tokens.
 Other problems, such as a full disk or a permissions error, never cause the cache to be replaced.
 
 === Not saving to disk
 
-If the credential store cannot be reached, does not answer within 30 seconds, or will not keep a new key, Rusty Jira cannot use an encrypted cache.
+Rusty Jira cannot use an encrypted cache if the credential store cannot be reached, does not answer within 30 seconds, or will not keep a new key.
+It also cannot use one if the cache from 0.1.0 could not be converted, and was not proven damaged.
 It then writes nothing to disk, and the status bar shows *Not saving to disk*.
 Hover over it to see which of these happened.
+For the failed conversion the reason reads "The cache from an earlier version could not be converted to an encrypted one."
 While it shows:
 
 * nothing is kept after you quit;
@@ -91,7 +104,10 @@ While it shows:
 * the Demo workspace still works.
 
 Rusty Jira leaves an existing cache, including an unencrypted one from 0.1.0, exactly as it was.
+The refusal message reads "Rusty Jira is not saving to disk this session, so it cannot sign in. The status bar shows why."
 To get back to normal, unlock or start your credential store and restart Rusty Jira.
+After a failed conversion, restart once the cause is fixed: the conversion is tried again at every start.
+If the cause never clears, such as a permanently full disk, the old unencrypted cache stays on disk and Rusty Jira keeps starting without saving.
 
 On Linux and macOS, Rusty Jira creates its data folder with mode `0700` and its database, `-wal`, `-shm` and `instance.lock` files with mode `0600` so other local accounts cannot read them.
 SQLite runs with `secure_delete = ON` (deleted pages are overwritten) and `temp_store = MEMORY`.

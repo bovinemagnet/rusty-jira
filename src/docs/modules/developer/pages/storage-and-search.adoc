@@ -48,28 +48,45 @@ Each target selects its build with a target-specific dependency in `crates/stora
   It is stored hex-encoded in one app-wide credential-store slot, which signing out or purging a tenant does not touch.
 * *Applying the key:* `SqliteStorage::open_file(path, &key)` runs `PRAGMA key = "x'<64 hex digits>'"` as the first statement on every file connection, the writer and all four readers.
   A raw key skips SQLCipher's key derivation, which would otherwise run on each connection.
+  It then checks that `PRAGMA cipher_version` answers, and sets `PRAGMA cipher_compatibility = 4` (4096-byte pages, HMAC-SHA512 and PBKDF2-HMAC-SHA512) before anything is read, so files keep SQLCipher 4's settings even if a later SQLCipher changes its defaults.
+  If `cipher_version` returns no row the library is not SQLCipher (plain SQLite would ignore the key), and opening fails with a storage error that removes nothing.
   The connection then reads `sqlite_master`, so a wrong key, or a plaintext file, fails there with `JiraError::CacheUnreadable` (SQLite's "not a database" result).
   `open_in_memory()` takes no key.
 * *Start-up order:* `open_cache` in `crates/application/src/cache_open.rs` runs before the window opens.
   It takes the data-directory lock, then exchanges the key with the credential store under a 30-second time limit (reading it, or generating, storing and reading back a new one), then calls `recover_interrupted_conversion` and `inspect_cache_file`.
   The file is then handled by its state:
   ** *missing:* create an encrypted cache;
-  ** *plaintext* (starts with the header `SQLite format 3`): `convert_plaintext_cache`, then open it encrypted;
+  ** *plaintext* (starts with the header `SQLite format 3`): `convert_plaintext_cache`, then open it encrypted; if the conversion fails without proof that the plaintext is damaged, run with `Persistence::NotSaving(NotSavingReason::CacheNotConverted)` and leave every file as it was;
   ** *anything else:* open it encrypted, and only if that fails with `CacheUnreadable`, remove its files and create a new encrypted cache.
 * *No key:* if the credential store fails, times out, or will not keep a new key, `open_cache` touches no file, a plaintext cache included, and returns an in-memory cache with `Persistence::NotSaving(reason)`.
   The data-directory lock is still held, so a second copy still stops.
-  `WorkspaceService` refuses `connect_personal_token` while not saving.
+  `WorkspaceService` refuses `connect_personal_token` while not saving, with `JiraError::NotSavingToDisk`.
 * *Conversion steps:* `convert_plaintext_cache` checkpoints the plaintext WAL, then `sqlcipher_export` writes the encrypted copy to `cache.db.encrypting` (mode `0600`, replacing any left by an interrupted attempt).
   The copy must pass `PRAGMA integrity_check` and hold the same row count in every table, the per-tenant `search_fts_<n>` tables included.
   Only then is the plaintext shredded, the copy renamed to `cache.db`, and the directory synced.
+  Before the conversion sets `PRAGMA encrypted.cipher_compatibility = 4` on the attached copy, and the converter refuses anything that is not a plaintext cache without deleting anything.
+  It returns `ConversionError` (`PlaintextBad`, `Environmental` or `CopyIsOnlyGood`).
+  Only `PlaintextBad` allows a reset: SQLite reported `SQLITE_CORRUPT` or `SQLITE_NOTADB` while opening, checkpointing or counting the plaintext, or the finished copy failed the integrity check or the row counts.
+  A failure of the export step is always `Environmental`, because SQLCipher reports it as a generic error.
+  A full disk, an I/O or permission error, a busy file, a data path that is not valid UTF-8 and a failed sync are `Environmental` too.
   `recover_interrupted_conversion` finishes or discards a conversion a crash interrupted.
-* *Shredding:* `remove_cache_files` overwrites `cache.db`, and any `-wal` or `-shm` file still present, with zeros, the first 4096 bytes before the rest, syncing after each part, then removes them.
+  `lock_dir_of` in storage is public, and `open_cache` uses it.
+* *Shredding:* `remove_cache_files` overwrites `cache.db`, and any `-wal` or `-shm` file still present, with zeros, the first 16 bytes (SQLite's header, which fits in one disk sector) first and synced, then the rest, synced, then removes them.
+  Before any byte is overwritten, the encrypted copy and its folder entry are synced and the plaintext is opened for writing, so a failure up to that point leaves both files.
+  A folder sync the file system does not support (`EINVAL` or `ENOTSUP`) counts as done, as in SQLite.
   After the WAL checkpoint SQLite normally removes the `-wal` and `-shm` files itself, so usually only `cache.db` is left to overwrite.
   The overwrite is best effort on SSDs and copy-on-write file systems.
-* *Failed conversion:* if the plaintext was already touched, `recover_interrupted_conversion` puts the verified copy in place, and if that fails its error stops start-up and nothing is reset.
-  Otherwise the partial copy is removed, the credentials of the saved sites read from the plaintext file are purged, the plaintext is shredded, and a new encrypted cache is created.
+* *Recovery guard:* at start-up a leftover `cache.db.encrypting` is put in place as the cache only when `cache.db` is missing or its first 16 bytes are all zero, which is the state the first overwrite pass leaves.
+  Beside a plaintext `cache.db`, the copy is removed and the plaintext converted again.
+  Beside any other `cache.db`, such as an encrypted cache restored from a backup with a stale copy, the copy is removed and `cache.db` is left untouched.
+  If putting the verified copy in place fails, its error stops start-up and nothing is reset.
+* *Reset (ruling R22):* a plaintext cache that fails to convert is reset only when `PlaintextBad`.
+  The saved sites are first read from it where they can still be read, then the cache files and any partial copy are overwritten and removed, and only then are the credentials of the sites that were read removed, so a cache that cannot be removed never leaves its sites without tokens.
+  A new encrypted cache is then created.
+  Tokens are removed only in this reset: replacing an encrypted cache that cannot be read with the stored key removes none.
+  For any other failure the files and tokens are untouched, and the next start tries again.
 * *Accepted gap:* a cache that cannot be read with the stored key cannot be read for its site list either, so any Jira tokens it pointed to stay in the credential store.
-  That happens only when the key itself has gone or the file is damaged.
+  That happens only when the key itself has gone or the file is damaged, and a damaged plaintext whose site list cannot be read leaves its tokens behind in the same way.
   The overwrite is also best effort on SSDs and copy-on-write file systems.
   Both are recorded in ADR-004.
 * *Tests:* `test_database_key()` returns a fixed key, so a test can reopen the same encrypted file.

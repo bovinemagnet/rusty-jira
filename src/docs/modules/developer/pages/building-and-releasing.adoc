@@ -50,7 +50,7 @@ A newer push to a branch cancels the run it replaces, and the workflow has `cont
 
 * *`test` job:* runs `cargo test --workspace --locked` on `ubuntu-24.04`, `macos-15` and `windows-2025`, so each platform's SQLCipher and crypto backend is tested before a release.
   The Ubuntu run installs the same system libraries as the Debian and Ubuntu list above.
-* *`checks` job (Ubuntu, once):* `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` and the packaging tests.
+* *`checks` job (Ubuntu, once):* `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo check --workspace --all-features --locked`, `cargo deny check` and the packaging tests.
 
 == Packaging and icons
 
