@@ -427,11 +427,19 @@ fn apply_key(conn: &Connection, key: &DatabaseKey) -> Result<(), JiraError> {
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
         r.get::<_, i64>(0)
     })
-    .map_err(|e| match e.sqlite_error_code() {
+    .map_err(keyed_schema_error)?;
+    Ok(())
+}
+
+/// The error for a failed read of the schema just after the key was applied: only
+/// `SQLITE_NOTADB` is [`JiraError::CacheUnreadable`], and any other failure, such as a busy or
+/// damaged file, is a storage error. A cache is removed only when it is unreadable, so nothing
+/// else may map to it.
+fn keyed_schema_error(e: rusqlite::Error) -> JiraError {
+    match e.sqlite_error_code() {
         Some(ErrorCode::NotADatabase) => JiraError::CacheUnreadable,
         _ => JiraError::Storage(format!("read the cache schema: {e}")),
-    })?;
-    Ok(())
+    }
 }
 
 /// How many read-only connections a storage keeps for its reads (ADR-011).

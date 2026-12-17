@@ -8040,3 +8040,24 @@ async fn a_plaintext_cache_is_unreadable_with_a_key() {
         Ok(_) => panic!("a plaintext cache must not open as an encrypted one"),
     }
 }
+
+/// Only SQLite's "not a database" result, when the schema is read after the key is applied,
+/// marks the cache unreadable: any other failure, such as a busy or damaged file, is a storage
+/// error, so it can never lead to the cache being removed.
+#[test]
+fn only_not_a_database_marks_the_cache_unreadable() {
+    let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+    assert!(matches!(
+        keyed_schema_error(failure(rusqlite::ffi::SQLITE_NOTADB)),
+        JiraError::CacheUnreadable
+    ));
+    for code in [
+        rusqlite::ffi::SQLITE_BUSY,
+        rusqlite::ffi::SQLITE_CORRUPT,
+        rusqlite::ffi::SQLITE_IOERR,
+        rusqlite::ffi::SQLITE_CANTOPEN,
+    ] {
+        let err = keyed_schema_error(failure(code));
+        assert!(matches!(err, JiraError::Storage(_)), "{code}: {err:?}");
+    }
+}
