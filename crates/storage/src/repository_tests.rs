@@ -8025,3 +8025,18 @@ fn an_open_that_fails_for_another_reason_is_not_unreadable() {
         Ok(_) => panic!("a directory is not a database"),
     }
 }
+
+#[tokio::test]
+async fn a_plaintext_cache_is_unreadable_with_a_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let plaintext = SqliteStorage::open_file_without_key(&path).expect("plaintext");
+    tenant(&plaintext, "acc", "site").await;
+    drop(plaintext);
+
+    match SqliteStorage::open_file(&path, &test_database_key()) {
+        Err(JiraError::CacheUnreadable) => {}
+        Err(other) => panic!("expected CacheUnreadable, got {other:?}"),
+        Ok(_) => panic!("a plaintext cache must not open as an encrypted one"),
+    }
+}
