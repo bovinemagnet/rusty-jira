@@ -3896,9 +3896,10 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, JiraError> {
     }
 }
 
-/// Locks the directory that holds `path`, creating it as [`DataDirLock::acquire`] does. A
-/// bare file name is in the current directory, which is locked but left as it is.
-fn lock_dir_of(path: &Path) -> Result<DataDirLock, JiraError> {
+/// Locks the directory that holds the cache file at `path`, creating it as
+/// [`DataDirLock::acquire`] does. A bare file name is in the current directory, which is
+/// locked but left as it is: its permissions are not changed.
+pub fn lock_dir_of(path: &Path) -> Result<DataDirLock, JiraError> {
     match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => DataDirLock::acquire(parent),
         None => lock_data_dir(Path::new(".")),

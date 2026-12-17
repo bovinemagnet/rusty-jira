@@ -9,7 +9,7 @@ use rusty_jira_credentials::{CredentialStore, SecretToken};
 use rusty_jira_domain::JiraError;
 use rusty_jira_storage::{
     CacheFileState, ConversionError, DataDirLock, DatabaseKey, SqliteStorage,
-    convert_plaintext_cache, inspect_cache_file, plaintext_saved_tenants,
+    convert_plaintext_cache, inspect_cache_file, lock_dir_of, plaintext_saved_tenants,
     recover_interrupted_conversion, remove_cache_files,
 };
 use std::io::ErrorKind;
@@ -146,14 +146,6 @@ fn encrypted(path: &Path, key: &DatabaseKey, lock: &DataDirLock) -> Result<Opene
         storage: SqliteStorage::open_locked(path, key, lock)?,
         persistence: Persistence::Encrypted,
     })
-}
-
-/// Locks the directory that holds `db_path`, creating it if needed.
-fn lock_dir_of(db_path: &Path) -> Result<DataDirLock, JiraError> {
-    match db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => DataDirLock::acquire(dir),
-        None => DataDirLock::acquire(Path::new(".")),
-    }
 }
 
 /// Runs [`exchange_key`] on the blocking pool, giving up after `time_limit`. A call that has
