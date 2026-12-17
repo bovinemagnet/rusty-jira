@@ -10,6 +10,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use rusty_jira_domain::{AccountId, JiraError, SiteId, TenantKey};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// The first 16 bytes of every plain SQLite database file.
@@ -93,10 +94,40 @@ fn convert_with(
 
 /// Overwrites and removes the plaintext cache at `path` and its companions, then renames the
 /// verified copy at `encrypting` to `path`.
+///
+/// The copy and its directory entry are synced to disk before the plaintext is touched, so
+/// that after a power cut the copy is there whenever any of the plaintext is gone.
 fn replace_plaintext(path: &Path, encrypting: &Path) -> Result<(), JiraError> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(encrypting)
+        .and_then(|copy| copy.sync_all())
+        .map_err(|e| JiraError::Storage(format!("sync the encrypted cache: {e}")))?;
+    sync_dir_of(path)?;
     remove_cache_files(path)?;
     std::fs::rename(encrypting, path)
-        .map_err(|e| JiraError::Storage(format!("replace the plaintext cache: {e}")))
+        .map_err(|e| JiraError::Storage(format!("replace the plaintext cache: {e}")))?;
+    sync_dir_of(path)
+}
+
+/// Syncs the directory that holds `path`, so that files created, renamed or removed in it
+/// stay that way after a power cut.
+fn sync_dir_of(path: &Path) -> Result<(), JiraError> {
+    // Windows cannot open a directory as a `File`, and NTFS journals its directory changes,
+    // so there is nothing to sync there.
+    #[cfg(unix)]
+    {
+        let dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent,
+            None => Path::new("."),
+        };
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| JiraError::Storage(format!("sync the cache directory: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Finishes or discards a conversion that [`convert_plaintext_cache`] did not complete, as
@@ -239,7 +270,21 @@ pub fn remove_cache_files(path: &Path) -> Result<(), JiraError> {
     Ok(())
 }
 
-/// Overwrites the file at `path` with zeros, syncs it, and removes it, if it exists.
+/// How many bytes at the start of a file are overwritten and synced before the rest: the
+/// first page of a database, which holds its header.
+const FIRST_PASS_BYTES: u64 = 4096;
+
+/// The two parts of a file of `len` bytes that [`overwrite_and_remove`] overwrites and syncs
+/// in turn: the start, holding SQLite's header, then the rest. A power cut part-way through
+/// can then never leave a plaintext header in front of overwritten data, which
+/// [`recover_interrupted_conversion`] would take for an intact plaintext cache.
+fn zeroing_passes(len: u64) -> [Range<u64>; 2] {
+    let first = len.min(FIRST_PASS_BYTES);
+    [0..first, first..len]
+}
+
+/// Overwrites the file at `path` with zeros, its start first (see [`zeroing_passes`]),
+/// syncing after each part, and removes it, if it exists.
 fn overwrite_and_remove(path: &Path) -> Result<(), JiraError> {
     let failed = |e: std::io::Error| JiraError::Storage(format!("remove a cache file: {e}"));
     let mut file = match std::fs::OpenOptions::new().write(true).open(path) {
@@ -248,13 +293,17 @@ fn overwrite_and_remove(path: &Path) -> Result<(), JiraError> {
         Err(e) => return Err(failed(e)),
     };
     let zeros = [0_u8; 64 * 1024];
-    let mut left = file.metadata().map_err(failed)?.len();
-    while left > 0 {
-        let chunk = usize::try_from(left).map_or(zeros.len(), |left| left.min(zeros.len()));
-        file.write_all(&zeros[..chunk]).map_err(failed)?;
-        left -= chunk as u64;
+    let len = file.metadata().map_err(failed)?.len();
+    // The passes are contiguous from the start, so each continues where the last stopped.
+    for pass in zeroing_passes(len) {
+        let mut left = pass.end - pass.start;
+        while left > 0 {
+            let chunk = usize::try_from(left).map_or(zeros.len(), |left| left.min(zeros.len()));
+            file.write_all(&zeros[..chunk]).map_err(failed)?;
+            left -= chunk as u64;
+        }
+        file.sync_all().map_err(failed)?;
     }
-    file.sync_all().map_err(failed)?;
     drop(file);
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(failed(e)),
@@ -689,5 +738,19 @@ mod tests {
         ));
         drop(lock);
         DataDirLock::acquire(dir.path()).expect("released by its last holder");
+    }
+
+    #[test]
+    fn the_header_is_zeroed_and_synced_before_the_rest() {
+        for len in [0_u64, 10, 16, 4095, 4096, 4097, 1_000_000] {
+            let [first, rest] = zeroing_passes(len);
+            assert_eq!(first.start, 0, "{len}");
+            assert!(
+                first.end >= len.min(PLAINTEXT_HEADER.len() as u64),
+                "the first pass covers the header: {len}"
+            );
+            assert_eq!(first.end, rest.start, "{len}");
+            assert_eq!(rest.end, len, "together they cover the file: {len}");
+        }
     }
 }
