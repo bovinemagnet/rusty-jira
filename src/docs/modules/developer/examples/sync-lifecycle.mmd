@@ -1,0 +1,22 @@
+flowchart TD
+    start(["sync_project(project_key)"]) --> policy{"Cache policy"}
+    policy -->|"Disabled"| skip["Return empty report;<br/>read or write no checkpoint"]
+    policy -->|"MetadataOnly / FullSelectedProjects"| mode{"Checkpoint exists<br/>and not full_reconcile?"}
+    mode -->|"No"| full["Full scan<br/>ORDER BY updated ASC, key ASC"]
+    mode -->|"Yes"| inc["Incremental scan<br/>updated &gt;= watermark - 5m<br/>ORDER BY updated ASC, key ASC"]
+    full --> pages["Fetch pages via POST /search/jql<br/>(up to 200 pages, check CancellationToken)"]
+    inc --> pages
+    pages -->|"Cancelled"| cancelled["Keep committed pages;<br/>leave checkpoint unchanged"]
+    pages -->|"Error"| err["Record last_error;<br/>do not advance watermark"]
+    pages -->|"Page cap hit"| trunc["Advance watermark to newest<br/>committed updated_at;<br/>mark truncated = true"]
+    pages -->|"Complete"| comments{"FullSelectedProjects?"}
+    comments -->|"Yes"| backfill["Fetch comments for synced issues<br/>(and backfill if comments_complete was false)"]
+    comments -->|"No"| reconcile
+    backfill --> reconcile{"Full scan or<br/>&ge; 7 days since reconcile?"}
+    reconcile -->|"Full scan"| evict["Evict cached issues absent from seen_ids;<br/>scrub DB on eviction"]
+    reconcile -->|"Incremental &ge; 7d"| member["Run ID-only membership scan<br/>(ORDER BY key ASC, 1000/page)"]
+    member -->|"Complete"| evict
+    member -->|"Failed or capped"| keep["Skip eviction;<br/>keep existing rows"]
+    reconcile -->|"Recent"| done["Commit checkpoint and<br/>last_reconciled_at"]
+    evict --> done
+    keep --> done

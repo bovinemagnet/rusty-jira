@@ -1,0 +1,80 @@
+= Hierarchy and Releases
+Paul Snow
+:revnumber: 0.0.0
+:description: Exploring epic trees, issue connection graphs, cross-project parents and children, and the zoomable Releases timeline.
+
+Alongside the main issue list, every project has two dedicated views in the sidebar and icon rail: *Hierarchy* and *Releases*.
+
+== Hierarchy
+
+Hierarchy splits the workspace into a three-level tree on the left and a visual graph pane on the right.
+It groups a project's issues under their epics, child issues (stories, tasks, bugs) and sub-tasks, plus two fallback groups for issues whose parent is outside the project (*Parent in another project*) or missing (*No epic*).
+
+=== Navigating the tree and graph
+
+* Use kbd:[Up] and kbd:[Down] to move through rows, kbd:[Left] to collapse a branch, kbd:[Right] to expand it, and kbd:[Enter] to open the selected issue in a tab.
+* The tree header includes a local filter box; it also matches parent keys listed under *Parent in another project* and *No epic*.
+* Press kbd:[Tab] to move keyboard focus from the tree into the graph pane, and kbd:[Shift+Tab] to return to the tree.
+* Right-click a tree row or graph card (or press kbd:[Shift+F10] / the Menu key) for its node menu: *New child issue…* (on an epic), *Add sub-issue…* (on a standard issue), *Open*, *Link issue…*, or *Open in Jira*.
+* To jump straight from an open issue into its place in the hierarchy, use *Go › Open in Hierarchy*, or choose *Open in Hierarchy* on any issue row or tab menu.
+
+=== Epic graph and issue connection graph
+
+What the right-hand pane draws depends on the selected node:
+
+* *When an epic is selected:* the graph draws the epic and its hierarchy structure, with linked issues listed as navigable rows underneath.
+  When focus is in the links list (kbd:[Tab]), kbd:[Up] / kbd:[Down] (or kbd:[Left] / kbd:[Right]) step through the links and kbd:[Enter] opens the linked issue in a tab.
+* *When a non-epic issue is selected:* the graph places the selected issue in the centre, its known parent chain above it, its children (and their children) below it, and its links grouped by relation on the sides (blockers on the left, issues it blocks on the right, labelled in Jira's words).
+  Arrow keys move between cards by position, kbd:[Enter] or a click opens a card's issue in a tab, and kbd:[Shift+F10] opens its node menu.
+  Each relation shows up to 5 cards (15 across all relations); any overflow collapses into an *N more* card that opens the issue tab so you can inspect the full link list.
+
+=== Parents and children in other projects
+
+When you open a project's Hierarchy online, Rusty Jira also runs bounded lookups to fetch:
+
+* parents in other projects referenced by this project's issues (plus the epic above such a parent if the parent is a story or task);
+* children in other projects belonging to this project's epics.
+
+Cross-project epics and children appear directly in the tree, explicitly marked *other project*, and counted in the header.
+If a cross-project parent cannot be loaded -- because it was deleted, you lack permission, the lookup hit its cap or timed out, or you are offline -- the tree still renders and places the issue under *Parent in another project* with the reason why.
+Cross-project relatives are fetched with tree-only fields and are never written over your local cache.
+
+== Releases
+
+The Releases screen shows a project's fix versions beside an interactive timeline, with the selected release's issues and statistics in the *Release Detail* pane on the right.
+
+=== Zooming and panning the timeline
+
+The timeline opens fitted to show every release with dates.
+Controls in the timeline header, the *View* menu and keyboard shortcuts let you adjust the window:
+
+[cols="2,3"]
+|===
+|Action |Keyboard or mouse
+
+|Zoom in / out (Year, Quarter, Month)
+|kbd:[Cmd+=] / kbd:[Cmd+-] (macOS), kbd:[Ctrl+=] / kbd:[Ctrl+-] (Linux/Windows), or kbd:[Cmd] / kbd:[Ctrl] + scroll wheel around the pointer
+
+|Fit all releases
+|kbd:[Cmd+0] / kbd:[Ctrl+0] or *Fit all*
+
+|Zoom to the selected release
+|kbd:[Cmd+9] / kbd:[Ctrl+9], double-click a release bar, or right-click a bar or row and choose *Zoom to release*
+
+|Centre on today
+|*Today* button or *View › Show today on timeline*
+
+|Pan earlier or later
+|kbd:[Left] / kbd:[Right], horizontal scroll, or dragging the timeline
+
+|Focus timeline (hide Release Detail)
+|kbd:[Cmd+Shift+T] / kbd:[Ctrl+Shift+T] or *Focus timeline*
+|===
+
+While zoomed in, the releases list filters itself to versions whose dates fall in view and notes how many versions are outside the current window.
+Each project remembers its timeline zoom until you quit.
+
+=== Release Detail and release notes
+
+Selecting a release displays its progress summary and issue list in the *Release Detail* pane.
+You can toggle whether completed issues are shown, open any issue directly in a tab, open the release in Jira, or copy formatted Markdown release notes for that version to the clipboard.

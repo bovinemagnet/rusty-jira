@@ -1,0 +1,11 @@
+.Developer guide
+* xref:developer:index.adoc[Developer overview]
+** xref:developer:architecture.adoc[Architecture]
+** xref:developer:async-and-ui.adoc[Async runtime and UI handoff]
+** xref:developer:jira-rest-and-sync.adoc[Jira REST API and synchronisation]
+** xref:developer:storage-and-search.adoc[Storage and search]
+** xref:developer:adf-and-editing.adoc[ADF and editing]
+** xref:developer:security-and-mcp.adoc[Security, privacy and MCP]
+** xref:developer:testing.adoc[Testing]
+** xref:developer:building-and-releasing.adoc[Building and releasing]
+** xref:developer:documentation-site.adoc[This documentation site]

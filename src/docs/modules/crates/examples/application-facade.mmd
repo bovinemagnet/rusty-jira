@@ -1,0 +1,8 @@
+flowchart TD
+    ui["rusty-jira-ui (WorkspaceView)"] --> ws["WorkspaceService<br/>(session RwLock, site_changes Generation,<br/>per-session CancellationToken)"]
+    ws --> storage["SqliteStorage<br/>(cache, drafts, preferences, seen state)"]
+    ws --> gateway["Active JiraGateway<br/>(JiraCloudClient or DemoJiraGateway)"]
+    ws --> keyring["KeyringCalls<br/>(1-permit Semaphore + spawn_blocking)"]
+    ws --> search["SearchService<br/>(quick lookup, FTS5, JQL)"]
+    ws --> sync["SyncCoordinator<br/>(project sync, backfill, eviction)"]
+    ws --> mcp["RovoMcpAdapter<br/>(optional, disabled by default)"]

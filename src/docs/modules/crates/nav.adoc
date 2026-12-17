@@ -1,0 +1,17 @@
+.Crates
+* xref:crates:index.adoc[Crates overview]
+** Core
+*** xref:crates:rusty-jira-domain.adoc[rusty-jira-domain]
+*** xref:crates:rusty-jira-adf.adoc[rusty-jira-adf]
+*** xref:crates:rusty-jira-credentials.adoc[rusty-jira-credentials]
+** Data and integration
+*** xref:crates:rusty-jira-storage.adoc[rusty-jira-storage]
+*** xref:crates:rusty-jira-search.adoc[rusty-jira-search]
+*** xref:crates:rusty-jira-jira-cloud.adoc[rusty-jira-jira-cloud]
+*** xref:crates:rusty-jira-sync.adoc[rusty-jira-sync]
+*** xref:crates:rusty-jira-mcp-client.adoc[rusty-jira-mcp-client]
+** Application
+*** xref:crates:rusty-jira-application.adoc[rusty-jira-application]
+** Presentation
+*** xref:crates:rusty-jira-ui.adoc[rusty-jira-ui]
+*** xref:crates:rusty-jira-desktop.adoc[rusty-jira-desktop]

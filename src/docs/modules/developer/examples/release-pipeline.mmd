@@ -1,0 +1,11 @@
+flowchart LR
+    tag["Push tag vX.Y.Z<br/>(or PR changing release.yml)"] --> ver["version job<br/>check Cargo.toml &amp; CHANGELOG.md"]
+    ver --> linux["build: linux-x86_64<br/>tar.gz + desktop/metainfo/icons"]
+    ver --> macos["build: macos-aarch64<br/>packaging tests + bundle.sh DMG<br/>(sign &amp; notarise if secrets set)"]
+    ver --> win["build: windows-x86_64<br/>zip with embedded .ico"]
+    linux --> pub{"Tag ref?"}
+    macos --> pub
+    win --> pub
+    pub -->|"PR"| done_pr["Artefacts kept on run;<br/>nothing published"]
+    pub -->|"v* tag"| release["publish job<br/>changelog notes + SHA256SUMS +<br/>GitHub release"]
+    release --> brew["Manual: update<br/>bovinemagnet/homebrew-tap"]

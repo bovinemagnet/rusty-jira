@@ -1,0 +1,253 @@
+= Keyboard shortcuts
+Paul Snow
+:revnumber: 0.0.0
+:description: Every default key binding in Rusty Jira, the command palette and menu commands without default keys.
+
+Rusty Jira is built to be driven from the keyboard.
+Every binding comes from a single table (`default_bindings()` in `crates/ui/src/actions.rs`) that feeds the keymap, the application menus, the command palette and the in-app *Help › Keyboard shortcuts* overlay.
+
+In the tables below, the primary modifier is kbd:[Cmd] on macOS and kbd:[Ctrl] on Linux and Windows.
+
+== Command palette
+
+Press kbd:[Cmd+Shift+P] / kbd:[Ctrl+Shift+P] (or *View › Command palette…*) to open the command palette.
+It lists every command from *File*, *Edit*, *View*, *Go* and *Help* along with its platform shortcut.
+Type any words from a menu or command name (such as `new issue` or `sort priority`), choose with kbd:[Up] / kbd:[Down], and press kbd:[Enter] to run it from the element that had focus before the palette opened.
+
+== Global workspace shortcuts
+
+[cols="3,2,2"]
+|===
+|Action |macOS |Linux and Windows
+
+|Command palette
+|kbd:[Cmd+Shift+P]
+|kbd:[Ctrl+Shift+P]
+
+|Quick lookup
+|kbd:[Cmd+K]
+|kbd:[Ctrl+K]
+
+|Content search (FTS5 & Live JQL)
+|kbd:[Cmd+Shift+F]
+|kbd:[Ctrl+Shift+F]
+
+|Filter loaded issue list
+|kbd:[Cmd+F]
+|kbd:[Ctrl+F]
+
+|New issue in active project
+|kbd:[Cmd+N]
+|kbd:[Ctrl+N]
+
+|Notifications panel
+|kbd:[Cmd+Shift+N]
+|kbd:[Ctrl+Shift+N]
+
+|Focus sidebar's projects
+|kbd:[Cmd+Shift+E]
+|kbd:[Ctrl+Shift+E]
+
+|Select next / previous issue
+|kbd:[Down] / kbd:[Up]
+|kbd:[Down] / kbd:[Up]
+
+|Open selected issue
+|kbd:[Enter]
+|kbd:[Enter]
+
+|New tab (opens quick lookup)
+|kbd:[Cmd+T]
+|kbd:[Ctrl+T]
+
+|Close active tab
+|kbd:[Cmd+W]
+|kbd:[Ctrl+W]
+
+|Close all issue tabs
+|kbd:[Cmd+Shift+W]
+|kbd:[Ctrl+Shift+W]
+
+|Save active issue edit
+|kbd:[Cmd+S]
+|kbd:[Ctrl+S]
+
+|Submit comment
+|kbd:[Cmd+Enter]
+|kbd:[Ctrl+Enter]
+
+|Add or remove favourite issue
+|kbd:[Cmd+D]
+|kbd:[Ctrl+D]
+
+|Copy open issue's link
+|kbd:[Cmd+Shift+C]
+|kbd:[Ctrl+Shift+C]
+
+|Open issue in Jira (browser)
+|kbd:[Cmd+Shift+O]
+|kbd:[Ctrl+Shift+O]
+
+|Open issue in Jira (pointer)
+|kbd:[Cmd]+click row, tab or key
+|kbd:[Ctrl]+click row, tab or key
+
+|Show or hide sidebar
+|kbd:[Cmd+B]
+|kbd:[Ctrl+B]
+
+|Widen / narrow side pane
+|kbd:[Cmd+Alt+=] / kbd:[Cmd+Alt+-]
+|kbd:[Ctrl+Alt+=] / kbd:[Ctrl+Alt+-]
+
+|Refresh / sync active project
+|kbd:[Cmd+R]
+|kbd:[Ctrl+R]
+
+|Full resync of active project
+|kbd:[Cmd+Shift+R]
+|kbd:[Ctrl+Shift+R]
+
+|Open Settings
+|kbd:[Cmd+,]
+|kbd:[Ctrl+,]
+
+|Help (Connecting to Jira & shortcuts)
+|kbd:[F1] or kbd:[Cmd+/]
+|kbd:[F1] or kbd:[Ctrl+/]
+
+|Open context menu (selected row, node, project or tab)
+|kbd:[Shift+F10] or Menu
+|kbd:[Shift+F10] or Menu
+
+|Dismiss open panel, menu or message
+|kbd:[Esc]
+|kbd:[Esc]
+
+|Quit
+|kbd:[Cmd+Q]
+|kbd:[Ctrl+Q] (Linux); kbd:[Alt+F4] (Windows)
+|===
+
+== Context-specific shortcuts
+
+=== Hierarchy
+
+[cols="3,2,2"]
+|===
+|Action |macOS |Linux and Windows
+
+|Collapse / expand selected tree row
+|kbd:[Left] / kbd:[Right]
+|kbd:[Left] / kbd:[Right]
+
+|Move focus from tree to graph (or epic's links)
+|kbd:[Tab]
+|kbd:[Tab]
+
+|Move focus from graph back to tree
+|kbd:[Shift+Tab]
+|kbd:[Shift+Tab]
+
+|Move between graph cards or epic links
+|kbd:[Left] / kbd:[Right] / kbd:[Up] / kbd:[Down]
+|kbd:[Left] / kbd:[Right] / kbd:[Up] / kbd:[Down]
+|===
+
+=== Releases timeline
+
+[cols="3,2,2"]
+|===
+|Action |macOS |Linux and Windows
+
+|Zoom timeline in / out
+|kbd:[Cmd+=] / kbd:[Cmd+-]
+|kbd:[Ctrl+=] / kbd:[Ctrl+-]
+
+|Fit timeline to every release
+|kbd:[Cmd+0]
+|kbd:[Ctrl+0]
+
+|Zoom timeline to selected release
+|kbd:[Cmd+9]
+|kbd:[Ctrl+9]
+
+|Pan earlier / later on a zoomed timeline
+|kbd:[Left] / kbd:[Right]
+|kbd:[Left] / kbd:[Right]
+
+|Focus timeline (toggle Release Detail pane)
+|kbd:[Cmd+Shift+T]
+|kbd:[Ctrl+Shift+T]
+|===
+
+=== New Issue form
+
+[cols="3,2,2"]
+|===
+|Action |macOS |Linux and Windows
+
+|Move to next / previous field
+|kbd:[Tab] / kbd:[Shift+Tab]
+|kbd:[Tab] / kbd:[Shift+Tab]
+
+|Next / previous issue type
+|kbd:[Cmd+Alt+Down] / kbd:[Cmd+Alt+Up]
+|kbd:[Ctrl+Alt+Down] / kbd:[Ctrl+Alt+Up]
+
+|Next / previous priority
+|kbd:[Cmd+Alt+Right] / kbd:[Cmd+Alt+Left]
+|kbd:[Ctrl+Alt+Right] / kbd:[Ctrl+Alt+Left]
+
+|Next / previous value in a choice field
+|kbd:[Right] / kbd:[Left]
+|kbd:[Right] / kbd:[Left]
+
+|Create the issue
+|kbd:[Cmd+Enter]
+|kbd:[Ctrl+Enter]
+|===
+
+=== Link Issue dialog
+
+[cols="3,2,2"]
+|===
+|Action |macOS |Linux and Windows
+
+|Next / previous link relation
+|kbd:[Cmd+Alt+Down] / kbd:[Cmd+Alt+Up]
+|kbd:[Ctrl+Alt+Down] / kbd:[Ctrl+Alt+Up]
+
+|Create the link
+|kbd:[Cmd+Enter]
+|kbd:[Ctrl+Enter]
+|===
+
+=== Notifications panel
+
+[cols="3,2,2"]
+|===
+|Action |macOS |Linux and Windows
+
+|Select next / previous notification
+|kbd:[Down] / kbd:[Up]
+|kbd:[Down] / kbd:[Up]
+
+|Open selected notification's issue
+|kbd:[Enter]
+|kbd:[Enter]
+
+|Mark selected notification read or unread
+|kbd:[R]
+|kbd:[R]
+|===
+
+== Menu commands without default keys
+
+These commands are available in the application menus and by name in the command palette (kbd:[Cmd+Shift+P] / kbd:[Ctrl+Shift+P]):
+
+* *File:* *Connect to Jira…*, *Verify connection*, *Use Demo Workspace*, *Sign out…*.
+* *Edit:* *Remove favourites Jira no longer has*.
+* *View:* *Widen sidebar*, *Narrow sidebar*, *Widen/Narrow key column*, *Widen/Narrow status column*, *Widen/Narrow updated column*, *Reset layout*, *Light theme*, *Dark theme*, *Follow system appearance*, *Sort by key / type / summary / status / priority / assignee / updated*, *Sort by own order*, *Assigned to me*, *Unassigned issues*, *Mark all as seen*, *Show today on timeline*.
+* *Go:* *Tabs*, *Mark all notifications read*, *Open in Hierarchy*.
+* *Help:* *Keyboard shortcuts*.

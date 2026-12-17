@@ -1,0 +1,11 @@
+.User guide
+* xref:index.adoc[Home]
+* xref:getting-started.adoc[Getting started]
+* xref:workspace.adoc[The workspace]
+** xref:searching.adoc[Searching and filtering]
+** xref:editing-issues.adoc[Creating, editing and linking issues]
+** xref:hierarchy-and-releases.adoc[Hierarchy and Releases]
+** xref:notifications-and-status.adoc[Notifications and status lights]
+** xref:offline-and-storage.adoc[Local cache, sync and working offline]
+** xref:settings.adoc[Settings]
+** xref:keyboard-shortcuts.adoc[Keyboard shortcuts]

@@ -1,0 +1,58 @@
+= rusty-jira-jira-cloud
+Paul Snow
+:revnumber: 0.0.0
+:description: Jira Cloud REST API v3 client with strict HTTPS, redirect refusal, rate-limit tracking, read retries and defensive DTO mapping.
+
+`rusty-jira-jira-cloud` (`crates/jira-cloud`) is the concrete `JiraGateway` adapter for Jira Cloud REST API v3 (ADR-002).
+
+.Request pipeline inside JiraCloudClient
+[mermaid]
+----
+include::example$jira-cloud-pipeline.mmd[]
+----
+
+== Modules
+
+[cols="2,4"]
+|===
+|Module |Responsibility
+
+|`src/lib.rs`
+|`JiraCloudClient`, `JiraCloudConfig` (`max_concurrency: 6`, `max_read_retries: 3`, `request_timeout: 20s`), `JiraAuth::{PersonalBasic, OAuthBearer}` (using `Zeroizing<Vec<u8>>` and `set_sensitive(true)`), `JiraGateway` implementation, `my_permissions()` and `visible_project_count()`.
+
+|`src/dto.rs`
+|Lenient wire DTOs (`null_as_default`, `null_as_true`) and mappers (`map_issue_dto`, `map_status_dto`, `map_comment_dto`, `map_history_entry`, `map_user_records`, `parse_jira_datetime`, `MAPPED_ISSUE_FIELDS`). Preserves non-null `customfield_*` values and maps missing/invalid dates to `UNKNOWN_TIME`.
+
+|`src/rate_limits.rs`
+|Parses `X-RateLimit-*`, `RateLimit-*` and `Beta-RateLimit-*` response headers into structured burst and quota reports.
+
+|`src/status.rs`
+|`StatusTracker` and RAII `TrackedRequest` publishing `domain::JiraStatus` over `tokio::sync::watch::Sender` for the UI status bar lights.
+|===
+
+== Safety and resilience guarantees
+
+* Enforces `https://` in release builds (the `test-loopback-http` feature works only when `cfg!(debug_assertions)` and is verified by `tests/release_config.rs`).
+* Disables redirects (`redirect::Policy::none()`) so credentials are never forwarded across origins.
+* Validates and RFC 3986 percent-encodes dynamic path segments, rejecting empty, `.` and `..`.
+* Caps response bodies at 32 MiB (post-decompression) and error bodies at 64 KiB (redacted via `redact_sensitive_text()`).
+* Retries idempotent reads up to 3 times with `Retry-After` (capped at 30 s) + jitter or exponential backoff; never retries mutations (ambiguous post-connect failures return `JiraError::AmbiguousMutation`).
+
+== Where it sits
+
+Depends on `rusty-jira-domain` and `rusty-jira-credentials`.
+Used by `rusty-jira-application` (and as a `test-loopback-http` dev-dependency in `rusty-jira-application` and `rusty-jira-ui`).
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-jira-cloud
+----
+
+150 tests (`wiremock`, `flate2` gzip/size-cap tests, plaintext TCP TLS tests, rate-limit header tests, status tracker tests and `tests/release_config.rs`).
+
+== Related
+
+* xref:developer:jira-rest-and-sync.adoc[Jira REST API and synchronisation]
+* xref:rusty-jira-application.adoc[`rusty-jira-application`]

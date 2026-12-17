@@ -1,0 +1,58 @@
+flowchart TD
+    subgraph presentation["Presentation"]
+        desktop["rusty-jira-desktop<br/>(binary entry point, Tokio + GPUI)"]
+        ui["rusty-jira-ui<br/>(GPUI views, actions, themes)"]
+    end
+    subgraph app["Application"]
+        application["rusty-jira-application<br/>(WorkspaceService, use cases, demo)"]
+    end
+    subgraph data["Data and integration"]
+        sync["rusty-jira-sync<br/>(incremental sync, reconciliation)"]
+        search["rusty-jira-search<br/>(FTS5 sanitisation, JQL builder)"]
+        storage["rusty-jira-storage<br/>(SQLite writer + 4-reader pool)"]
+        jiracloud["rusty-jira-jira-cloud<br/>(REST v3, retries, rate limits)"]
+        mcp["rusty-jira-mcp-client<br/>(optional Rovo MCP boundary)"]
+    end
+    subgraph core["Core"]
+        credentials["rusty-jira-credentials<br/>(OS keyring, redaction)"]
+        adf["rusty-jira-adf<br/>(lossless ADF, render model)"]
+        domain["rusty-jira-domain<br/>(types, errors, ports)"]
+    end
+
+    desktop --> ui
+    desktop --> application
+    desktop --> storage
+    desktop --> credentials
+    desktop --> mcp
+    desktop --> domain
+
+    ui --> application
+    ui --> search
+    ui --> adf
+    ui --> credentials
+    ui --> domain
+
+    application --> sync
+    application --> search
+    application --> storage
+    application --> jiracloud
+    application --> mcp
+    application --> credentials
+    application --> adf
+    application --> domain
+
+    sync --> search
+    sync --> storage
+    sync --> domain
+
+    search --> storage
+    search --> domain
+
+    storage --> adf
+    storage --> domain
+
+    jiracloud --> credentials
+    jiracloud --> domain
+
+    mcp --> domain
+    credentials --> domain

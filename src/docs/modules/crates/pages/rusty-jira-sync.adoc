@@ -1,0 +1,42 @@
+= rusty-jira-sync
+Paul Snow
+:revnumber: 0.0.0
+:description: Background project and issue synchronisation with overlap windows, truncation resume, comment backfill and 7-day reconciliation eviction.
+
+`rusty-jira-sync` (`crates/sync`) drives background cache updates and reconciliation between `JiraGateway` and `SqliteStorage` (ADR-008).
+
+.Project synchronisation and reconciliation lifecycle
+[mermaid]
+----
+include::developer:example$sync-lifecycle.mmd[]
+----
+
+== Key public items (`crates/sync/src/lib.rs`)
+
+* `RECONCILE_INTERVAL_DAYS` (`7`): days between automatic ID-only membership scans during incremental sync.
+* `SyncOptions { sync_comments, full_reconcile }`: controls whether comments are synced and whether to force a complete project scan instead of an incremental window.
+* `SyncReport`: reports `scope`, `projects_synced`, `issues_synced`, `comments_synced`, `issues_evicted`, `completed_at` and `truncated`.
+* `SyncCoordinator`:
+  ** `sync_projects()`: paginates `gateway.projects()` (50/page) and evicts missing projects only when `is_last == true` and distinct project count matches Jira's `total`.
+  ** `refresh_projects()`: updates project names, new projects and Jira stars without evicting.
+  ** `sync_project()`: runs full or 5-minute-overlap incremental scans ordered `ORDER BY updated ASC, key ASC` (capped at `MAX_PAGES_PER_SYNC = 200`), checks `CancellationToken` between pages, advances the watermark only on committed prefixes, backfills comments under `FullSelectedProjects` if `comments_complete` was false, and runs `scan_membership()` (1000 IDs/page) when 7 days have elapsed since `last_reconciled_at`.
+  ** `sync_issue_comments()`: fetches paginated comments for a single issue.
+
+== Where it sits
+
+Depends on `rusty-jira-domain`, `rusty-jira-search` and `rusty-jira-storage`.
+Used by `rusty-jira-application`.
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-sync
+----
+
+48 async tests in `crates/sync/src/coordinator_tests.rs` exercise pagination, overlap windows, clock skew, page-cap truncation and resume, `CancellationToken` abort, membership eviction, comment backfill stickiness and all three cache policies.
+
+== Related
+
+* xref:developer:jira-rest-and-sync.adoc[Jira REST API and synchronisation]
+* xref:rusty-jira-storage.adoc[`rusty-jira-storage`]

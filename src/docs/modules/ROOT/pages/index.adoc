@@ -1,0 +1,40 @@
+= Rusty Jira
+Paul Snow
+:revnumber: 0.0.0
+:description: A native, keyboard-first desktop client for Jira Cloud built in Rust with GPUI.
+
+Rusty Jira is a native desktop client for Jira Cloud, written in Rust for Linux, macOS and Windows.
+It is built with Zed's GPUI toolkit rather than Electron or a web view, and talks directly to Jira Cloud's REST API v3.
+
+The focus is everyday work in Jira: moving between projects, reading and editing issues without losing your place, searching summaries, descriptions and comments quickly, and doing as much as possible from the keyboard.
+It does not try to rebuild Jira's web interface, boards or administration screens.
+
+== What it does today
+
+* *Three-pane workspace with tabs:* an icon rail, a resizable projects sidebar, a virtualised issue list with resizable and sortable columns, and a multi-tab issue inspector.
+* *Local and live search:* quick lookup (kbd:[Cmd+K] or kbd:[Ctrl+K]) with exact-key server fallback, local SQLite FTS5 content search (kbd:[Cmd+Shift+F] or kbd:[Ctrl+Shift+F]), an inline list filter (kbd:[Cmd+F] or kbd:[Ctrl+F]), and JQL queries with saved views.
+* *Issue reading, creation and editing:* inline editing of summary, priority, assignee, labels and plain-text descriptions (preserving untouched Atlassian Document Format blocks), dynamic workflow transitions, comments, issue links, and a New Issue form driven by Jira's create metadata.
+* *Hierarchy and Releases:* a three-level Hierarchy tree with an interactive epic and connection graph (including parents and children in other projects), and a Releases timeline you can zoom and pan.
+* *Notifications and status lights:* background polling for changes others make on issues you are assigned to, reported or watch, optional desktop alerts, and status bar lights for request activity, rate limits and connection health.
+* *Policy-controlled local cache:* per-account, per-site SQLite storage with `Disabled`, `MetadataOnly` (the default) and `FullSelectedProjects` modes, plus offline reading from cached data.
+* *Demo workspace:* opens straight away with synthetic data so you can try the interface before connecting a Jira Cloud site.
+
+== What is not implemented yet
+
+* *Cache encryption at rest* (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]): the default cache policy is `MetadataOnly` for this reason. Choosing `FullSelectedProjects` keeps descriptions, comments and the search index on disk unencrypted.
+* *Signing in with Atlassian (OAuth 2.0 3LO):* today Rusty Jira uses an email address and a personal API token, kept in your operating system's credential store. Personal tokens are for personal or internal use where your organisation allows them.
+* *Atlassian Rovo MCP:* the trust boundary exists behind an optional Cargo feature (`--features mcp`), disabled by default, and live OAuth 2.1 connection is not finished yet.
+* *Jira Data Center, agile boards and bulk editing:* Jira Cloud is the initial target.
+
+== Where to go next
+
+* xref:getting-started.adoc[Getting started] -- install a package or build from source, then connect to Jira Cloud.
+* xref:workspace.adoc[The workspace] -- panes, columns, tabs, favourites, themes and highlights.
+* xref:searching.adoc[Searching and filtering] -- quick lookup, local FTS5 search, live JQL, sorting and chips.
+* xref:editing-issues.adoc[Creating, editing and linking issues] -- the New Issue form, inline edits, conflicts, transitions and ADF descriptions.
+* xref:hierarchy-and-releases.adoc[Hierarchy and Releases] -- the hierarchy tree, connection graph and release timeline.
+* xref:notifications-and-status.adoc[Notifications and status lights] -- background checks, desktop alerts, rate limits and connection warnings.
+* xref:offline-and-storage.adoc[Local cache, sync and working offline] -- cache policies, syncing, full resync and signing out.
+* xref:settings.adoc[Settings] -- every option in the Settings dialog.
+* xref:keyboard-shortcuts.adoc[Keyboard shortcuts] -- every default binding and the command palette.
+* xref:developer:index.adoc[Developer guide] -- architecture, async handoff, storage, testing and releasing.

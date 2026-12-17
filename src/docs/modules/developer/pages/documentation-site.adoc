@@ -1,0 +1,94 @@
+= This documentation site
+Paul Snow
+:revnumber: 0.0.0
+:description: How the Antora documentation site is laid out, configured, built with Gradle and published to GitHub Pages.
+
+This site is built with Antora from AsciiDoc sources in `src/docs`.
+Nothing in the documentation toolchain is needed to build or run the Rusty Jira Rust workspace.
+
+== Layout
+
+The site is a single unversioned Antora component, `rusty-jira`, showing the target release in `display_version` (`src/docs/antora.yml`).
+
+[source,text]
+----
+src/docs/
+├── antora.yml
+├── supplemental-ui/
+│   ├── img/              rusty-jira-64.png and favicon.ico
+│   └── partials/         head-icons.hbs and header-content.hbs
+└── modules/
+    ├── ROOT/
+    │   ├── nav.adoc
+    │   ├── pages/        user guide
+    │   └── examples/     Mermaid diagrams for the user guide
+    ├── developer/
+    │   ├── nav.adoc
+    │   ├── pages/        developer guide
+    │   └── examples/     Mermaid diagrams for the developer guide
+    └── crates/
+        ├── nav.adoc
+        ├── pages/        one reference page per workspace crate
+        └── examples/     Mermaid diagrams for the crates reference
+----
+
+Every page begins with a level-0 title, the author line, `:revnumber:` and `:description:`.
+Cross-module links name their module, such as `+xref:developer:architecture.adoc[]+`, `+xref:crates:rusty-jira-storage.adoc[]+` and `+xref:ROOT:settings.adoc[]+`.
+
+== Playbook and UI bundle
+
+`antora-playbook.yml` at the repository root reads `src/docs` from the current repository's `HEAD` branch, sets `runtime.log.failure_level: warn` (so broken `xref:` links or missing includes fail the build), and writes the generated HTML to `build/site`.
+
+* *UI bundle:* uses a pinned release of https://github.com/bovinemagnet/snowed-under-antora-ui-bundle[`snowed-under-antora-ui-bundle`] (`v0.2.0`), never a moving snapshot.
+* *Header icon and favicon:* `ui.supplemental_files` points to `./src/docs/supplemental-ui`, which supplies `rusty-jira-64.png` (resized from `packaging/icons/rusty-jira-256.png`), `favicon.ico` (16, 32 and 48 px), `partials/head-icons.hbs` and `partials/header-content.hbs`.
+  Each partial records the bundle release (`v0.2.0`) it was copied from; `DocsWorkflow.test_the_ui_overrides_follow_the_pinned_bundle` in `packaging/test_workflows.py` fails if the playbook bumps the bundle release without reviewing the partials.
+* *AsciiDoc attributes:* enables `source-highlighter: highlight.js`, `icons: font`, `sectanchors`, `sectlinks` and `experimental` (which turns on the `kbd:[]` macro for keyboard shortcuts).
+
+== Extensions
+
+`antora-playbook.yml` enables two extensions, both pinned in `build.gradle`:
+
+* `@antora/lunr-extension` builds the client-side full-text search index for the header search box.
+* `@sntke/antora-mermaid-extension` renders `[mermaid]` blocks in the browser using a pinned Mermaid release (`10.9.8`).
+
+== Building locally with Gradle
+
+`build.gradle` applies the `org.antora` Gradle plugin and pins Antora (`3.2.2`), Node.js (`26.13.1`) and both extensions so local builds match GitHub Actions.
+You only need JDK 21 installed; the Gradle plugin downloads Node.js and the Antora packages itself.
+
+[source,sh]
+----
+./gradlew antora
+----
+
+The built site is written to `build/site`.
+Any broken `xref:` or missing diagram include fails the build immediately.
+
+== Diagrams
+
+Mermaid diagrams live as `.mmd` files in each module's `examples/` folder rather than inline inside `.adoc` pages, and are included beneath a block title:
+
+[source,asciidoc]
+------
+.Diagram title
+[mermaid]
+----
+\include::example$name.mmd[]
+----
+------
+
+The block style must be `[mermaid]` (not `[source,mermaid]`, which displays raw source text instead of rendering a diagram).
+
+== Automated checks and GitHub Pages publishing
+
+`.github/workflows/docs.yml` builds the site on pull requests and pushes to `main` touching `src/docs/**`, `antora-playbook.yml`, `build.gradle`, `settings.gradle`, `gradle/**`, `gradlew` or the workflow itself, as well as on manual dispatch (`workflow_dispatch`).
+
+* The `build` job validates the Gradle wrapper, sets up Temurin JDK 21, runs `./gradlew antora` and uploads `build/site` as a Pages artefact.
+* The `deploy` job runs only on `main` (never on pull requests), using `pages: write` and `id-token: write` in the `github-pages` environment, publishing to https://bovinemagnet.github.io/rusty-jira[bovinemagnet.github.io/rusty-jira].
+
+To enable publishing on GitHub, set *Settings › Pages › Source* to *GitHub Actions* in the repository settings.
+
+`packaging/test_workflows.py` checks the documentation setup automatically:
+
+* `DocsWorkflow` verifies that pull requests never deploy, that Antora, Node.js, both extensions, the UI bundle and Mermaid are pinned to exact versions, and that `supplemental-ui` partials match the pinned bundle release.
+* `DocsStructure` verifies that every workspace crate in `Cargo.toml` has a page in `src/docs/modules/crates/pages/` and a `nav.adoc` entry, that every `nav.adoc` `xref:` resolves, and that every included `.mmd` diagram exists.

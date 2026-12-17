@@ -1,0 +1,62 @@
+= ADF and editing
+Paul Snow
+:revnumber: 0.0.0
+:description: Lossless Atlassian Document Format handling, conflict detection, drafts, creating issues and linking issues.
+
+Jira Cloud stores rich descriptions and comments in Atlassian Document Format (ADF).
+Converting ADF to Markdown and back silently destroys Jira macros, panels, tables, mentions and custom attributes.
+Rusty Jira avoids that by separating lossless storage, safe rendering and read-only text extraction (ADR-005).
+
+== Three-layer ADF pipeline (`crates/adf`)
+
+.The lossless ADF pipeline
+[mermaid]
+----
+include::example$adf-pipeline.mmd[]
+----
+
+* *Lossless AST (`AdfDocument`):* a transparent wrapper around raw `serde_json::Value`.
+  Every unknown node type, mark, attribute and root field is preserved verbatim without deserialising into a lossy struct.
+* *Safe render projection (`to_render_blocks()`):* produces `RenderBlock` (`Paragraph`, `Heading`, `CodeBlock`, `Blockquote`, `BulletList`, `OrderedList`, `Table`, `Rule`, `Panel`, `Placeholder`) and `RenderInline` (`Text`, `Mention`, `InlineCard`, `Emoji`, `HardBreak`, `UnsupportedInline`).
+  Every link passes through `sanitize_url()`, which allows only `https`, `http` and `mailto` and blocks `javascript:`, `data:`, `file:` and relative URLs.
+  `mediaSingle`, `mediaGroup`, `media`, `extension`, `bodiedExtension`, `inlineExtension` and any unknown block type render as explicit placeholders while their JSON remains intact.
+* *Plain-text extraction (`extract_plain_text()`):* read-only traversal used for FTS5 indexing and search excerpts, separating blocks with `\n` and table cells with `\t`.
+  `mentioned_account_ids()` extracts ADF `mention.attrs.id` values for notification detection.
+
+=== Lossless plain-text editing
+
+`AdfDocument::replace_plain_text_lossless()` lets users edit plain paragraphs in an ADF document without disturbing rich blocks elsewhere:
+
+. If the trimmed text is unchanged, it returns the document untouched (byte-for-byte identical).
+. Trailing additions call `append_paragraph()`, leaving existing blocks untouched.
+. Line-by-line edits map onto top-level blocks and rewrite only blocks whose text actually changed.
+  A block is plain-editable only if it is a `paragraph` containing unmarked, unattributed `text` and `hardBreak` nodes.
+  Attempting to rewrite a block with marks, tables, media or extensions returns `AdfError::UnsupportedNodesForFullEdit` or `AdfError::UnmappableEdit` rather than dropping data.
+
+`fixtures/adf/rich_architecture_ticket.json` exercises this pipeline with tables, panels, code blocks, mentions, media and extensions.
+
+== Editing, conflicts and drafts
+
+`WorkspaceService::save_issue_patch()` (`crates/application/src/service.rs`) orchestrates every edit:
+
+. Rejects writes offline or when the active site does not match the issue's site (`WrongSite`).
+. Validates custom field keys (`customfield_<digits>`) and checks patched fields against `editmeta` (assignee-only patches route to `+PUT /issue/{key}/assignee+` directly).
+. Unless `force_overwrite` is explicitly requested after a conflict prompt, re-fetches `gateway.issue()` and compares every patched field against the caller's loaded baseline.
+  If Jira's current value differs from the baseline, it returns `JiraError::Conflict { fields }` and saves the unsent edit in `drafts` (`DraftKind::IssueEdit`, key `+edit:{issue_id}+`).
+. On any write error, validation error or offline attempt, the draft is preserved (when `CachePolicy != Disabled`).
+  Once Jira confirms the save, the draft is deleted and the updated issue is refreshed into the cache.
+
+Comments (`add_comment()`) follow the same discipline: the text is written to `drafts` (`DraftKind::Comment`, key `+comment:{issue_id}+`) before `POST /comment` and removed only on confirmation.
+Transitions (`execute_transition()`) re-fetch `transitions?expand=transitions.fields` before posting; `crates/ui/src/transition_prompt.rs` inspects required fields and chooses `TransitionPlan::Direct`, `Prompt` or `Blocked`.
+
+== Creating and linking issues (ADR-013)
+
+* *Dynamic create metadata:* `create_issue_types()` and `create_fields()` read `+GET /issue/createmeta/{project}/issuetypes[/{id}]+` (up to 20 pages, treating `hasDefaultValue` fields as optional), and `can_create_issues()` caches `GET /mypermissions?projectKey=...&permissions=CREATE_ISSUES` per session.
+  `CreateIssueRequest::check_fields()` prevents extra fields from overriding the seven core fields (`project`, `issuetype`, `parent`, `summary`, `description`, `priority`, `labels`).
+* *Child and sub-issues:* Hierarchy filters allowed types to `parent_level - 1` (standard types under an epic, sub-tasks under a standard issue) and sends `"parent": {"key": ...}`.
+  Newly created children are pinned into the visible Hierarchy tree for up to 15 minutes while Jira's search index catches up.
+* *Drafts and ambiguous creates:* drafts live in `drafts` (`DraftKind::NewIssue`, key `+new-issue:{project}+` or `+new-issue:{project}:{parent}+`).
+  On `JiraError::AmbiguousMutation`, `create_issue()` never resubmits `POST /issue`.
+  Instead it runs `project = "..." AND creator = currentUser() AND created >= -15m ORDER BY created DESC` (max 20 issues) and looks for an exact match on summary, issue type, parent and `created >= send_time - 2m`.
+* *Linking issues (`service/links.rs`):* fetches `GET /issueLinkType` (404 means linking is disabled on the site), checks `LINK_ISSUES`, rejects self-links, posts `POST /issueLink`, and re-reads both issues.
+  On `AmbiguousMutation`, it reads the source issue back to check whether the link landed instead of retrying `POST /issueLink`.

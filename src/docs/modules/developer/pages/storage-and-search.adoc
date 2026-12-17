@@ -1,0 +1,95 @@
+= Storage and search
+Paul Snow
+:revnumber: 0.0.0
+:description: SQLite concurrency, migrations, tenant isolation, per-tenant FTS5 indexes, cache policy enforcement and query sanitisation.
+
+Local persistence lives in `crates/storage` (`rusty-jira-storage`) over bundled `rusqlite` with FTS5, and search orchestration lives in `crates/search` (`rusty-jira-search`).
+
+== SQLite concurrency and single-instance locking
+
+Under ADR-010 and ADR-011, `SqliteStorage` enforces strict concurrency boundaries:
+
+.Writer thread, 4-reader pool and scrub coordination
+[mermaid]
+----
+include::crates:example$storage-concurrency.mmd[]
+----
+
+* *Single-instance lock:* `SqliteStorage::open_file()` creates `<data_dir>/instance.lock` with Unix mode `0600` and acquires an exclusive non-blocking lock via `std::fs::File::try_lock` before opening SQLite.
+  If another process holds the lock, it returns `JiraError::AlreadyRunning { data_dir }` without touching `cache.db`.
+  The lock stays held for the lifetime of `SqliteStorage` and is explicitly unlocked on drop.
+* *File permissions and PRAGMAs:* data directories are created with mode `0700` and database files (`cache.db`, `-wal`, `-shm`) with `0600` on Unix.
+  Every connection sets `foreign_keys = ON`, `busy_timeout = 5000`, `secure_delete = ON`, `temp_store = MEMORY`, and registers the custom `rj_casefold` SQL function for Unicode case-insensitive matching.
+  File databases enable `journal_mode = WAL` and `synchronous = NORMAL`.
+* *Dedicated writer thread:* all mutations go over a bounded `mpsc` channel (capacity 64) to `rusty-jira-db-writer`, which runs each job inside one `BEGIN IMMEDIATE` transaction in FIFO order and replies on a `oneshot`.
+  Once queued, writes are never cancelled.
+* *Pooled read-only connections:* four `PRAGMA query_only = ON` connections sit behind a 4-permit `tokio::sync::Semaphore` and execute on `spawn_blocking` inside deferred read transactions.
+  Each checked-out reader registers a `rusqlite::InterruptHandle` wrapped in `InterruptOnDrop`, so dropping a cancelled search future calls `sqlite3_interrupt()` (mapped to `JiraError::Cancelled`) with lock-guarded disarm before the connection returns to the pool.
+* *In-memory test databases:* `SqliteStorage::open_in_memory()` uses a unique named URI (`file:/rusty-jira-<pid>-<n>?vfs=memdb`) so the writer thread and the four reader connections share the same in-memory database.
+  Tests that exercise overlapping WAL reads and writes use a temporary file instead.
+
+== Schema and migrations
+
+Migrations live in `migrations/` and are embedded via `include_str!` in `crates/storage/src/lib.rs`, tracked in `schema_migrations`:
+
+[cols="1,4"]
+|===
+|Migration |Changes
+
+|`0001_initial.sql`
+|Creates core tenant-partitioned tables: `schema_migrations`, `accounts_sites`, `projects`, `issues`, `comments`, `search_documents`, `sync_state`, `saved_views`, `drafts`, `preferences`, `mcp_settings`, `favourite_issues`, `recent_issues`, `notifications`, `notification_checkpoints`.
+Re-runs idempotently (`CREATE TABLE IF NOT EXISTS`) on every open.
+
+|`0002_drop_issue_capabilities.sql`
+|Drops unused `capabilities_json` from `issues`.
+
+|`0003_search_index_per_tenant.sql`
+|Creates `search_indexes (index_id INTEGER PRIMARY KEY AUTOINCREMENT, account_id, site_id, UNIQUE(account_id, site_id))` so each tenant owns an isolated FTS5 table `search_fts_<index_id>` backed by a per-tenant view `search_documents_<index_id>`.
+Start-up also checks for a legacy shared `search_fts` table (in case an older binary reopened the DB) and splits/reindexes it.
+
+|`0004_seen_issues.sql`
+|Creates `seen_issues` and `list_views` to track *NEW* issue highlights per list and opened issues per tenant.
+
+|`0005_updated_issues.sql`
+|Adds `checked_through` and `changed_at` columns to `seen_issues` for tracking *UPDATED* issues changed by others.
+|===
+
+WARNING: Because `0001_initial.sql` runs on every open, never remove a table in a later migration without also removing its `CREATE TABLE IF NOT EXISTS` from `0001_initial.sql`, or the next start-up would recreate it.
+
+== Tenant isolation and cache policy enforcement
+
+Every table is keyed by `(account_id, site_id)` (`TenantKey`) with `ON DELETE CASCADE` foreign keys.
+
+* *Per-tenant FTS5 tables (ADR-004, #92):* earlier builds shared one `search_fts` table across sites, allowing term frequency in one site to skew BM25 scores in another.
+  Each tenant now gets its own `search_fts_<index_id>` with a monotonic, never-reused numeric ID (no account or site identifiers ever appear in SQL identifiers).
+  The table is created lazily on the first indexed document and dropped whole on sign-out.
+* *Policy enforcement inside transactions:* every policy-sensitive write computes `policy_in_force = min(caller_policy, stored_site_policy)` inside the writer transaction itself.
+  Lowering a site's policy stores the new policy first and then queues a scrub, so in-flight syncs or notification checks started under the previous policy cannot put purged descriptions or comments back on disk.
+* *Atomic scrub (`write_and_scrub`):* sign-out, policy downgrades and issue eviction drain the read pool via `ReadPool::hold_all()` (deadlock-free because readers never wait on the writer), run FTS5 `optimize` across tenant indexes, and on file databases run `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, and a second `PRAGMA wal_checkpoint(TRUNCATE)`.
+
+== FTS5 indexing, ranking and query sanitisation
+
+`crates/storage` configures each per-tenant FTS5 table with:
+
+[source,sql]
+----
+tokenize = 'unicode61 tokenchars ''._-'''
+----
+
+Keeping `.`, `_` and `-` as token characters ensures issue keys (`ARCH-124`), qualified class names (`com.example.AuthService`) and `snake_case` identifiers stay intact.
+
+When searching locally, `SearchService` (`crates/search`):
+
+. Bounds queries to `MAX_QUERY_CHARS` (256) and `MAX_FTS_TERMS` (16, flagging `shortened = true` if truncated).
+. Splits on non-token characters, wraps every term in double quotes (so `-` never becomes an FTS5 `NOT` operator), appends a `*` prefix wildcard for terms of length ≥ 2 without `.`, and joins terms with `AND`.
+. Ranks hits in SQL by `max(-fts.rank, 0.1)` multiplied by a field boost:
+   ** Exact issue key match: `100.0` (and hoisted first in `ORDER BY`)
+   ** Other key match: `20.0`
+   ** `summary`: `8.0`
+   ** `description`: `2.5`
+   ** `comment`: `1.5`
+. Caps excerpts at `MAX_EXCERPTS_PER_ISSUE` (10) via `ROW_NUMBER()`.
+. Falls back to `TextMatch::Literal` when `literal_substring` is requested, when `build_fts_query` produces no terms, or when an FTS search returns zero hits for a query containing `.`, `:` or `/`.
+. Reports `IndexCoverage` (cached project count, whether `comments_complete` holds across cached projects, and whether the oldest synced project exceeds `cache_config.max_age_hours`).
+
+For remote queries, `JqlBuilder` escapes string literals (`escape_jql_string`) and `replace_order_by()` locates a trailing `ORDER BY` outside string quotes and parentheses before `WorkspaceService` validates the rewritten query with Jira's `POST /jql/parse`.

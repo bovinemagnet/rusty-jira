@@ -1,0 +1,86 @@
+= Notifications and status lights
+Paul Snow
+:revnumber: 0.0.0
+:description: Tracking updates on your issues, configuring desktop alerts and reading the activity and connection lights.
+
+Rusty Jira keeps you informed about changes to your issues without forcing you to keep a browser tab open, and surfaces request activity, rate limits and connection problems in the status bar.
+
+== Notifications
+
+The bell icon in the icon rail shows the count of unread notifications (up to `99+`).
+Click it, choose *Go › Notifications*, or press kbd:[Cmd+Shift+N] / kbd:[Ctrl+Shift+N] to open the notifications panel.
+
+Inside the panel:
+
+* Notifications are listed newest first, one entry per issue.
+  Unread items are marked *New*, or *Updated* if new activity arrived after you had already read them.
+* Filter chips narrow the list by kind: *Assigned*, *Unassigned*, *Mentioned*, *Commented*, *Status changed* and *Updated*.
+* Press kbd:[Up] and kbd:[Down] to move through items, kbd:[Enter] to open the issue and mark it read, and kbd:[R] to toggle read/unread.
+* *Mark all as read* (or *Go › Mark all notifications read*) clears the badge.
+
+=== How background polling works
+
+Rusty Jira polls Jira Cloud in the background for changes made by other people on issues where you are the assignee, reporter or a watcher.
+Your own edits and comments are ignored.
+
+* The default polling interval is *1 minute* (configurable from *30 seconds* to *5 minutes* in xref:settings.adoc[Settings › Notifications]).
+* On a quiet site, each check costs a single JQL search; when issues have changed, Rusty Jira fetches their recent changelog and comments to see what happened.
+* Only substantive field changes raise an *Updated* notification: status, assignee, priority, summary, description, resolution, fix versions and due date, plus comments and mentions.
+  Changes to rank, labels, components, watchers, logged work or custom fields do not trigger notifications.
+* The very first check on a site only records a starting checkpoint so you are not flooded with historical activity.
+  If your computer has been asleep or offline for more than 24 hours, polling catches up on at most the last 24 hours.
+* On network errors or rate limits, checks back off exponentially (up to 15 minutes, respecting Jira's `Retry-After`) and the panel says so.
+* Polling stops when you are offline.
+  In the Demo workspace, a few synthetic notifications are provided instead and no requests are sent.
+
+Up to 200 notifications are kept per site and account (stored without comment or description bodies; kept in memory only under the `Disabled` cache policy).
+
+=== Desktop notifications and pausing
+
+Desktop notifications are off by default.
+The first time a live Jira site loads, a bar below the title bar asks once whether you want to enable them.
+You can change that and tune the details at any time in *Settings › Notifications*:
+
+* *Notify me about:* pick which event kinds (*Assigned*, *Mentions*, *Comments*, *Status changes*, *Other updates*) raise an OS notification.
+  The in-app panel always records every kind regardless of this filter.
+* *Show in notifications:* choose *Issue key only*, *Key and summary* (default) or *Key, summary and who*.
+  Because desktop alerts can appear on a locked screen, this lets you limit how much issue text is shown.
+* *Pause notifications:* pause for *1 hour*, *Until 08:00* (local time) or *Until resumed*.
+  While paused, the bell icon is struck through, background polling stops and no desktop alerts are shown.
+  Resuming catches up on up to 24 hours.
+
+Clicking a desktop notification opens that issue in Rusty Jira.
+On macOS, desktop notifications work only when running `Rusty Jira.app` (from the DMG or Homebrew cask); a bare `cargo run` binary cannot deliver them, and Settings notes this.
+
+== Activity and connection lights
+
+Two indicator lights at the left end of the status bar show how Rusty Jira is communicating with Jira.
+
+=== Activity light
+
+* *Off:* idle (and always off in the Demo workspace, which sends no requests).
+* *Blinking green (Fetching):* at least one request to Jira is currently in flight, including background notification checks and syncs.
+  You can stop the blinking and keep it steady green via *Settings › Appearance › Animate activity light*.
+* *Amber (Near limit):* Jira reported that an hourly quota is running low (below 20% remaining), or a rate limit was hit within the last five minutes.
+* *Red (Rate limited):* Jira refused a request with HTTP 429 and no subsequent request has succeeded yet.
+
+Hover over the activity light to see a tooltip listing requests currently in flight, the outcome of the last request, any rate limit hit and how long Jira asked to wait, any limit headers Jira returned, and Rusty Jira's own request count for the current hour.
+
+NOTE: Atlassian's API only reports remaining hourly quota when it is nearly exhausted and does not report request cost.
+Personal API tokens are generally governed by per-second burst limits rather than hourly quotas, so with a personal token, amber usually means a short burst limit was reached within the last five minutes.
+
+=== Connection light
+
+* *Off:* connecting or loading at start-up.
+* *Green:* connected to your Jira site (or running in the Demo workspace).
+* *Amber:* offline mode.
+* *Red:* a connection problem, paired with the reason -- for example *Sign in again* (HTTP 401), unreachable host, server unavailable after retries, TLS error, or an unexpected response from a proxy or sign-in portal.
+  It returns to green as soon as a request succeeds.
+
+=== Status alert bar and desktop alerts
+
+Whenever either light turns amber or red, a banner appears below the title bar explaining why.
+It stays quiet unless the situation worsens (for instance, amber turning to red, or Jira rejecting your sign-in), updates its text if a red state eases to amber, and clears itself once the light returns to normal (you can also close it early with *×*).
+When Jira rejects your sign-in, the banner includes a *Sign in again* button that jumps straight to the connection form in Settings.
+
+If you also want OS alerts for rate limits and connection problems, turn on *Settings › Notifications › Desktop alert for rate limits and connection problems* (off by default, and paused alongside other notifications).

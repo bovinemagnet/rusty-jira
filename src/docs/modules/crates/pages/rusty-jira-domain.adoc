@@ -1,0 +1,53 @@
+= rusty-jira-domain
+Paul Snow
+:revnumber: 0.0.0
+:description: Explicit domain identifiers, typed errors, core models, highlight logic, Jira URL checks, status state and async ports.
+
+`rusty-jira-domain` (`crates/domain`) sits at the base of the workspace.
+It has no internal workspace dependencies and never imports GPUI, HTTP or SQLite.
+Its one async runtime dependency is `tokio`, used strictly for `tokio::sync::watch::Receiver<JiraStatus>` on `JiraGateway::status()` (ADR-006).
+
+== Modules
+
+[cols="2,4"]
+|===
+|Module |Key public items
+
+|`ids.rs`
+|Transparent string ID newtypes (`AccountId`, `SiteId`, `ProjectId`, `ProjectKey`, `IssueId`, `IssueKey` with `project_key()`, `CommentId`, `StatusId`, `TransitionId`, `UserAccountId`, `SavedViewId`, `DraftId`), `TenantKey { account_id, site_id }`, `is_valid_issue_key()`, and wrapping `Generation(u64)`.
+
+|`error.rs`
+|`JiraError` (20 typed variants including `Unauthorized`, `Forbidden`, `NotFound`, `Validation`, `RateLimited`, `Conflict`, `Transient`, `ClientError`, `Tls`, `ResponseTooLarge`, `UnreadableResponse`, `AmbiguousMutation`, `Offline`, `AlreadyRunning`, `Cancelled`, `WrongSite`, `WrongSiteForNewIssue`) with `actionable_message()` and `is_retryable_read()`.
+
+|`models.rs`
+|`UNKNOWN_TIME`, `AuthMode`, `CachePolicy` (default `MetadataOnly`), `CacheConfig`, `AccountSite`, `UserIdentity`, `Project`, `Issue`, `IssuePatch` (with `check_custom_field_keys()` and `diff()`), `EditMeta`, `Transition`, `Comment`, `HistoryEntry`, `CreateIssueRequest` (with `check_fields()`), `IssueLink`, `IssueQuery`, `SearchResponse`, `SavedView`, `Draft`, `WorkspacePreferences` (pane/column widths, layout, list sort, last view, notification settings) and `IssueNotification`.
+
+|`highlights.rs`
+|`HighlightSettings`, `HighlightStyle`, `Highlight::{New, Updated}`, `OpenedIssue`, `ListSeen` and `seen_as_of()` -- pure rules for *NEW* and *UPDATED* list highlights.
+
+|`jira_pages.rs`
+|`Board`, `JiraPage::{Issue, Parent, Project, Board}` and `check_opens_on_site()` enforcing HTTPS, same origin and no userinfo before opening browser links.
+
+|`jira_status.rs`
+|`JiraStatus`, `LastRequest`, `RequestOutcome`, `ConnectionProblem`, `LimitReached`, `RateLimitReason`, `BurstReport`, `QuotaReport`, `HourCounts` and `NEAR_LIMIT_MEMORY` (5 minutes; `< 20%` remaining quota marks `near_limit`).
+
+|`ports.rs`
+|Async traits `JiraGateway` (25 methods + `status()`) and `SemanticSearchPort`, plus `MAX_ACTIVITY_ISSUES` (`50`).
+|===
+
+All public items are re-exported from `crates/domain/src/lib.rs`.
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-domain
+----
+
+The crate holds 81 synchronous unit tests covering ID parsing, error classification, highlight transitions, URL validation, rate-limit status logic and patch diffing.
+
+== Related
+
+* xref:developer:architecture.adoc[Architecture]
+* xref:rusty-jira-application.adoc[`rusty-jira-application`]
+* xref:rusty-jira-jira-cloud.adoc[`rusty-jira-jira-cloud`]

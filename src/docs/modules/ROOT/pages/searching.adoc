@@ -1,0 +1,92 @@
+= Searching and filtering
+Paul Snow
+:revnumber: 0.0.0
+:description: Finding issues with local filter, quick lookup, local FTS5 content search, live JQL, sorting and filter chips.
+
+Rusty Jira separates fast local filtering, exact-key lookup, local full-text search and live JQL so you always know whether results come from your local cache or directly from Jira.
+
+.Choosing the right search mode
+[mermaid]
+----
+include::example$search-modes.mmd[]
+----
+
+== Local filter (`Ctrl/Cmd+F`)
+
+Press kbd:[Cmd+F] / kbd:[Ctrl+F] (or *Go › Local filter*) to focus the filter box above the issue list.
+It narrows the rows already loaded on screen without sending any network request.
+
+== Quick lookup (`Ctrl/Cmd+K`)
+
+Press kbd:[Cmd+K] / kbd:[Ctrl+K] (or click the search bar in the toolbar) to jump straight to an issue by key or words from its summary.
+
+* Typing waits 250 ms for a pause before searching so each keystroke does not trigger a separate search; pressing kbd:[Enter] runs immediately and opens the match for what you typed rather than an older result.
+* Results from your local cache appear under *ISSUES · CACHED*.
+* If you type a valid issue key (such as `ARCH-124`) that is not in the cache and you are online, Rusty Jira fetches it from Jira and lists it under *NOT CACHED*.
+
+== Content search (`Ctrl/Cmd+Shift+F`)
+
+Press kbd:[Cmd+Shift+F] / kbd:[Ctrl+Shift+F] to search across summaries, descriptions and comments with match snippets and a preview pane.
+Content search has two modes:
+
+=== Local FTS5 search
+
+Searches the local SQLite FTS5 index for the active site and account.
+Each site and account has its own FTS5 index so words common in one site never skew relevance ranking in another.
+
+* Matches are ranked with BM25 and field boosts: an exact issue key always ranks first, followed by partial keys, summaries, descriptions and comments.
+* Technical identifiers such as `ARCH-124`, `com.example.AuthService` and `snake_case_name` are kept intact as tokens rather than split apart on hyphens, dots or underscores.
+  Queries containing punctuation like `.`, `:` or `/` automatically fall back to a literal substring match if the FTS index returns no hits.
+* Queries are safely bounded (up to 256 characters and 16 terms) and special characters are quoted so malformed input never crashes search.
+* Filter chips let you narrow by *Projects*, *Fields* (*All*, *Summary*, *Description*, *Comments*) and *Status*.
+* The header reports cache coverage and freshness -- for example, whether only metadata is cached (`MetadataOnly`), whether comments have finished syncing, and whether the cache is stale -- so local search never implies it covers the whole Jira server.
+
+NOTE: Under the default `MetadataOnly` cache policy, descriptions and comments are not stored on disk, so local content search matches keys and summaries only.
+Switch to `FullSelectedProjects` in Settings if you want descriptions and comments indexed locally.
+
+=== Live JQL search
+
+Switch Content search to *Live JQL* to query Jira Cloud directly through `POST /search/jql` across every issue your account can see, whether cached or not.
+Like quick lookup, typing pauses 250 ms before sending a request, and kbd:[Enter] searches at once.
+
+== The JQL bar and saved views
+
+Above every issue list sits a JQL bar showing the query currently loaded.
+You can edit the JQL directly and press kbd:[Enter] to run it against Jira, or save it as a *Saved View* in the sidebar so you can come back to it in one click.
+Saved views are stored locally per site and account.
+
+== Filter chips on project lists
+
+Project lists (*All issues*, *In progress* and *Open bugs*) offer three filter chips beside the JQL bar:
+
+* *Status* and *Type*: filter the project list by status or issue type; both update the query shown in the JQL bar.
+  Selecting the active project view again in the sidebar clears both chips.
+* *Assignee*: cycles through *Assignee* (anyone), *Assignee: Me* (assigned to you) and *Assignee: Unassigned* (no assignee).
+  From the keyboard, *View › Assigned to me* and *View › Unassigned issues* toggle each one.
+  The assignee filter works alongside the other chips and the active sort, includes resolved issues, stays active when you switch to another project (until turned off or you quit), and filters cached issues when offline.
+  It applies only to project lists -- *My Work*, saved views and typed JQL keep their own queries.
+
+== Sorting the issue list
+
+Click any column heading to sort a project list or *My Work* by that column; click it again to reverse the direction.
+The active heading shows ▲ or ▼, and hovering over a heading explains how it sorts.
+
+* *KEY*, *SUMMARY*, type (*T*), *STATUS* and assignee (*A*) start ascending.
+* Priority (*P*) and updated (*UPD.*) start descending (highest priority and newest first).
+* Ties are broken by issue key.
+* From the keyboard, use *View › Sort by key / type / summary / status / priority / assignee / updated*.
+  The *Sort* button on a project list cycles through *Updated*, *Priority* and *Key* and stays in sync with the column headings.
+
+When online, Rusty Jira re-reads the list from Jira in the requested order so *Status*, *Priority* and *Type* follow your Jira site's configured order rather than alphabetical names, and later pages continue in that order.
+Offline, the local cache does not hold Jira's site ordering for status, priority or type, so those three headings are unavailable; a list previously sorted by one of them falls back to *Updated* (newest first) with a note, and assignees sort by display name with unassigned issues last.
+
+=== Sorting saved views, typed JQL, Recent and Favourites
+
+Saved views and typed JQL queries open in their own `ORDER BY` order.
+Clicking a column heading rewrites a trailing `ORDER BY` (outside quotes and parentheses) and updates the JQL bar without modifying the saved view unless you save it again.
+If the `ORDER BY` cannot be located safely or Jira rejects the rewritten query, Rusty Jira keeps the query's own order and explains why.
+
+*Recent* and *Favourites* are stored locally and can be sorted by key, summary, assignee or updated.
+Run *View › Sort by own order* to return a saved view, typed query, *Recent* or *Favourites* to its original order.
+
+In xref:settings.adoc[Settings › Issue list] you can choose whether list sort is remembered *Per view* (default), as *One sort for all lists*, or *Don't remember*, and whether column headings may replace a saved view's `ORDER BY` or leave it untouched.

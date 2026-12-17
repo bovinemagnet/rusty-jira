@@ -1,0 +1,45 @@
+= rusty-jira-adf
+Paul Snow
+:revnumber: 0.0.0
+:description: Three-layer lossless Atlassian Document Format parser, safe render projection and read-only plain-text extractor.
+
+`rusty-jira-adf` (`crates/adf`) implements ADR-005: lossless Atlassian Document Format handling with zero internal workspace dependencies.
+It never round-trips ADF through Markdown.
+
+.The lossless ADF pipeline
+[mermaid]
+----
+include::developer:example$adf-pipeline.mmd[]
+----
+
+== Public API
+
+All types live in `crates/adf/src/lib.rs`:
+
+* `AdfDocument`: transparent wrapper over raw `serde_json::Value` constructed with `from_value()`, `from_json_str()` or `from_plain_text()`.
+  Preserves every unknown node, mark, attribute and top-level field verbatim.
+* `is_plain_editable()` and `unsupported_editable_nodes()`: inspect whether a document consists solely of unmarked, unattributed `paragraph` / `text` / `hardBreak` nodes.
+* `append_paragraph()` and `replace_plain_text_lossless()`: apply plain-text edits without modifying untouched blocks; return `AdfError::UnsupportedNodesForFullEdit` or `AdfError::UnmappableEdit` rather than silently discarding rich content.
+* `to_render_blocks()`: projects an `AdfDocument` into `RenderBlock` (`Paragraph`, `Heading`, `CodeBlock`, `Blockquote`, `BulletList`, `OrderedList`, `Table`, `Rule`, `Panel`, `Placeholder`) and `RenderInline` (`Text`, `Mention`, `InlineCard`, `Emoji`, `HardBreak`, `UnsupportedInline`).
+* `sanitize_url()`: permits only `https`, `http` and `mailto` schemes; blocks `javascript:`, `data:`, `file:` and relative URLs.
+* `extract_plain_text()`: read-only plain-text extraction for FTS5 indexing and snippets (blocks separated by `\n`, table cells by `\t`).
+* `mentioned_account_ids()`: collects `mention.attrs.id` values for notification detection.
+
+== Where it sits
+
+`rusty-jira-adf` has no internal dependencies.
+It is used by `rusty-jira-storage` (plain-text indexing), `rusty-jira-application` (lossless edits and mention extraction) and `rusty-jira-ui` (`adf_view.rs`).
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-adf
+----
+
+The crate runs 40 unit and `proptest` property tests, including round-trip checks against `fixtures/adf/rich_architecture_ticket.json` and fuzz-like tests verifying panic-freedom on arbitrary recursive JSON and byte-identical preservation on unchanged text.
+
+== Related
+
+* xref:developer:adf-and-editing.adoc[ADF and editing]
+* xref:rusty-jira-ui.adoc[`rusty-jira-ui`]

@@ -1,0 +1,67 @@
+= rusty-jira-application
+Paul Snow
+:revnumber: 0.0.0
+:description: WorkspaceService facade orchestrating sessions, edits, conflict detection, drafts, creating and linking issues, notifications and the demo workspace.
+
+`rusty-jira-application` (`crates/application`) is the single use-case facade that `rusty-jira-ui` calls.
+It keeps HTTP, SQLite, sync, search, keyring and MCP coordination behind typed async methods on `WorkspaceService`.
+
+.WorkspaceService orchestrating the lower crates
+[mermaid]
+----
+include::example$application-facade.mmd[]
+----
+
+== Modules
+
+[cols="2,4"]
+|===
+|Module |Responsibility
+
+|`service.rs`
+|`WorkspaceService` lifecycle (`bootstrap`, `restore_saved_site`, `connect_personal_token`, `verify_personal_token`, `use_demo_workspace`, `sign_out_and_purge`), session `RwLock` with `Generation` (`site_changes`) and per-session `CancellationToken`, conflict-checked `save_issue_patch()`, `add_comment()`, `execute_transition()` and draft management.
+
+|`service/new_issues.rs`
+|Create metadata (`create_issue_types`, `create_fields`), `can_create_issues`, per-project/parent `DraftKind::NewIssue`, and ambiguous-create reconciliation via 15-minute creator JQL.
+
+|`service/links.rs`
+|Link types, `LINK_ISSUES` check, self-link refusal, `link_issue()` and ambiguous-link read-back reconciliation.
+
+|`service/relatives.rs`
+|`load_project_hierarchy_with_relatives()`: bounded cross-project parent/epic/child lookups (max 100 parents, 200 children, 8 searches, 20 s timeout) with batch bisection on HTTP 400 and no cache pollution.
+
+|`service/notification_checks.rs` & `notifications.rs`
+|Pure notification detection (`UPDATE_FIELDS`, ADF and `[~accountid:...]` mentions, self-action filtering) and overlap-guarded polling (`check_notifications`, `notifications`, mark read).
+
+|`service/favourites.rs`, `open_tabs.rs`, `query_lists.rs`, `boards.rs`, `seen_lists.rs`, `issue_updates.rs`
+|Keyed `bulkfetch` for favourites and reopened tabs, `parse_jql`-validated column sorting on saved views, lazy Agile board lookup, *NEW* list timestamps and batched *UPDATED* activity checks (up to 50 issues).
+
+|`keyring_calls.rs`
+|`KeyringCalls`: serialises all `CredentialStore` operations onto `spawn_blocking` behind a 1-permit `Semaphore` (ADR-011).
+
+|`connection_check.rs`
+|`RequiredPermission` (6 core Jira permissions), `PermissionReport` and `ConnectionCheck` returned by *Verify*.
+
+|`demo.rs`
+|`DemoJiraGateway`: full in-memory seeded `JiraGateway` (`ARCH`, `PLAT`, `INT`, versions, rich ADF issues, comments, history and sample notifications).
+|===
+
+== Where it sits
+
+Depends on all eight core and data/integration crates (`domain`, `adf`, `credentials`, `storage`, `search`, `jira-cloud`, `sync`, `mcp-client`).
+Used by `rusty-jira-ui` and `rusty-jira-desktop`.
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-application
+----
+
+305 tests total: 209 in `service.rs`, 49 across `src/service/tests/`, 25 in `demo.rs`, 14 in `notifications.rs`, 3 in `keyring_calls.rs`, plus integration suites `tests/integration_e2e.rs` (WireMock end-to-end and large-corpus FTS5 latency) and `tests/log_privacy.rs` (asserting no display names, site hosts or URLs leak into `tracing`).
+
+== Related
+
+* xref:developer:architecture.adoc[Architecture]
+* xref:developer:adf-and-editing.adoc[ADF and editing]
+* xref:developer:jira-rest-and-sync.adoc[Jira REST API and synchronisation]

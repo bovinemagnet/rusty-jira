@@ -1,0 +1,8 @@
+flowchart TD
+    need(["What are you looking for?"]) --> loaded{"Already in the<br/>current issue list?"}
+    loaded -->|"Yes"| local["Local filter (Ctrl/Cmd+F)<br/>Narrows rows already loaded in memory"]
+    loaded -->|"No"| key{"Know the issue key<br/>or words from its summary?"}
+    key -->|"Yes"| quick["Quick lookup (Ctrl/Cmd+K)<br/>Searches cache first; fetches exact<br/>key from Jira when not cached"]
+    key -->|"No"| scope{"Search cached descriptions<br/>and comments, or the whole server?"}
+    scope -->|"Cached projects (fast)"| fts["Content search: Local FTS5 (Ctrl/Cmd+Shift+F)<br/>BM25 ranked; shows cache coverage and age"]
+    scope -->|"All Jira issues"| jql["Content search: Live JQL (Ctrl/Cmd+Shift+F)<br/>or the JQL bar above the issue list"]
