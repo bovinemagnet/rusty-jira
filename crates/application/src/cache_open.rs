@@ -293,6 +293,8 @@ mod tests {
         open_plaintext_file_for_tests,
     };
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     const LIMIT: Duration = Duration::from_millis(200);
 
     fn site() -> AccountSite {
@@ -468,8 +470,20 @@ mod tests {
         }
     }
 
-    /// Any call panics: the test fails if the credential store is asked anything.
-    struct PanickingStore;
+    /// Records that it was asked anything, then panics. A panic alone would not show, since
+    /// the key exchange runs on the blocking pool and a panic there is taken for an
+    /// unavailable store.
+    #[derive(Default)]
+    struct PanickingStore {
+        asked: AtomicBool,
+    }
+
+    impl PanickingStore {
+        fn ask(&self, what: &str) -> ! {
+            self.asked.store(true, Ordering::SeqCst);
+            panic!("the credential store was asked {what}")
+        }
+    }
 
     impl CredentialStore for PanickingStore {
         fn store(
@@ -478,23 +492,23 @@ mod tests {
             _: CredentialPurpose,
             _: &SecretToken,
         ) -> Result<(), JiraError> {
-            panic!("the credential store was asked to store a token")
+            self.ask("to store a token")
         }
         fn load(
             &self,
             _: &TenantKey,
             _: CredentialPurpose,
         ) -> Result<Option<SecretToken>, JiraError> {
-            panic!("the credential store was asked for a token")
+            self.ask("for a token")
         }
         fn delete(&self, _: &TenantKey, _: CredentialPurpose) -> Result<(), JiraError> {
-            panic!("the credential store was asked to delete a token")
+            self.ask("to delete a token")
         }
         fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
-            panic!("the credential store was asked for the cache key")
+            self.ask("for the cache key")
         }
         fn store_cache_key(&self, _: &SecretToken) -> Result<(), JiraError> {
-            panic!("the credential store was asked to store the cache key")
+            self.ask("to store the cache key")
         }
     }
 
@@ -825,9 +839,42 @@ mod tests {
         let path = dir.path().join("cache.db");
         let _first_copy = DataDirLock::acquire(dir.path()).expect("lock");
 
-        let opened = open_cache(&path, Arc::new(PanickingStore), LIMIT).await;
+        let store = Arc::new(PanickingStore::default());
+
+        let opened = open_cache(&path, store.clone(), LIMIT).await;
 
         assert!(matches!(opened, Err(JiraError::AlreadyRunning { .. })));
+        assert!(
+            !store.asked.load(Ordering::SeqCst),
+            "the credential store was asked before the lock was taken"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unavailable_credential_store_leaves_a_plaintext_cache_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        let before = std::fs::read(&path).expect("plaintext bytes");
+
+        let opened = open_cache(&path, Arc::new(FailingStore), LIMIT)
+            .await
+            .expect("open");
+
+        assert_eq!(
+            opened.persistence,
+            Persistence::NotSaving(NotSavingReason::CredentialStoreUnavailable)
+        );
+        assert!(saved_sites(&opened.storage).await.is_empty());
+        drop(opened);
+        assert_eq!(
+            std::fs::read(&path).expect("plaintext bytes"),
+            before,
+            "the plaintext cache is left as it was"
+        );
+        for companion in ["cache.db-wal", "cache.db-shm", "cache.db.encrypting"] {
+            assert!(!dir.path().join(companion).exists(), "{companion} appeared");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
