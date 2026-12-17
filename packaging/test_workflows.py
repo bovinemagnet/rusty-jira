@@ -198,6 +198,8 @@ class CiWorkflow(unittest.TestCase):
         for command in (
             "cargo fmt --all -- --check",
             "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            # The optional `mcp` feature is compiled too, so it cannot break unnoticed.
+            "cargo check --workspace --all-features --locked",
             "python3 -m unittest discover -s packaging -p 'test_*.py'",
         ):
             self.assertIn(command, checks)
