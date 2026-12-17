@@ -83,6 +83,11 @@ pub enum JiraError {
     #[error("The local cache cannot be read with its key")]
     CacheUnreadable,
 
+    /// The cache is held in memory only this session, because the credential store could not
+    /// give its key. Signing in would store a token for a site that is not saved to disk.
+    #[error("Rusty Jira is not saving to disk this session, so it cannot sign in")]
+    NotSavingToDisk,
+
     #[error("Operation cancelled")]
     Cancelled,
 
@@ -170,6 +175,7 @@ impl JiraError {
                 "Rusty Jira is already running with the data directory {data_dir}. Switch to its window instead of starting another copy."
             ),
             Self::CacheUnreadable => "The local cache cannot be read with its key.".to_owned(),
+            Self::NotSavingToDisk => "Rusty Jira is not saving to disk this session, so it cannot sign in. Restart it once the system's credential store is available.".to_owned(),
             Self::Cancelled => "Request cancelled.".to_owned(),
             Self::WrongSite { issue_key } => format!(
                 "{issue_key} was loaded from a Jira site you are no longer signed in to, so nothing was sent. Open it again from the current site."
@@ -317,6 +323,17 @@ mod tests {
         assert_eq!(
             err.actionable_message(),
             "The local cache cannot be read with its key."
+        );
+        assert!(!err.is_retryable_read());
+    }
+
+    /// While the cache is not saved, signing in is refused and the message says how to recover.
+    #[test]
+    fn not_saving_to_disk_says_to_restart_once_the_credential_store_is_available() {
+        let err = JiraError::NotSavingToDisk;
+        assert_eq!(
+            err.actionable_message(),
+            "Rusty Jira is not saving to disk this session, so it cannot sign in. Restart it once the system's credential store is available."
         );
         assert!(!err.is_retryable_read());
     }
