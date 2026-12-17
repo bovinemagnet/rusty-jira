@@ -18458,6 +18458,9 @@ mod tests {
     #[gpui::test]
     fn theme_commands_switch_and_follow_the_system(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The first load, which runs on Tokio, applies the stored theme: arriving after a
+        // command here, it would undo it (#181).
+        wait_for_workspace_loaded(&mut demo);
         demo.cx.dispatch_action(UseLightTheme);
         demo.cx.run_until_parked();
         assert_eq!(
