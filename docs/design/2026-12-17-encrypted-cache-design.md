@@ -22,7 +22,6 @@ The threat this addresses: someone who gets the files without the user's unlocke
 - Per-tenant keys or one database file per tenant (ADR-004 already notes a whole-file key does not need them).
 - Key rotation, or a user-chosen passphrase.
 - Changing the default cache policy. It stays `MetadataOnly`; ADR-004 says to default to the policy-approved minimum, and full content still needs explicitly selected projects. Only the "stored unencrypted" warnings go.
-- Updating the Antora site in `src/docs/`. It is on the unmerged `docs-antora-site` branch (PR #179); its storage page is updated in a follow-up once that merges.
 
 ## Anti-goals (would be a failure even if it works)
 
@@ -121,6 +120,7 @@ The decision logic (steps 2 and 3 and the conversion, minus `main`'s process han
 
 - ADR-004 gets a decision update: SQLCipher, how each target gets its crypto, the raw key and where it is kept, fail-closed behaviour and refused sign-in, converting a plaintext cache, the 30-second start-up limit, the default policy staying `MetadataOnly`, the best-effort overwrite, and the accepted gap of tokens left behind by a cache that cannot be read. The 2026-12-07 interim measures stay in force (`secure_delete`, in-memory temp store, scrubbing purges, permissions) and the "does not meet the requirement" line is replaced. It links to this design.
 - CLAUDE.md's start-up description changes: bootstrap is still local only, but `main` now reads the database key before the window opens.
+- The Antora site in `src/docs/` is updated: the user guide's `offline-and-storage.adoc` (encryption, the not-saving state, refused sign-in, conversion on upgrade), and the developer pages on storage and on building and releasing (SQLCipher, per-target crypto, the CI workflow). The site must still build with `gradle25w antora`.
 
 ### Tests (written first)
 
