@@ -11495,8 +11495,15 @@ impl WorkspaceView {
 
     /// The About dialog: the app's name, version and licence, then the third-party licence
     /// notices, of which only the rows in view are drawn.
-    fn render_about_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_about_overlay(
+        &self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use crate::about::{COLUMNS, NoticeRow, VERSION, notice_rows};
+        /// The notices' text size.
+        const NOTICE_SIZE: gpui::Pixels = px(12.0);
         let mono = mono_font(cx);
         let row_font = mono.clone();
         let (text, strong) = (pal.text_secondary, pal.text_strong);
@@ -11512,7 +11519,7 @@ impl WorkspaceView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .font_family(row_font.clone())
-                            .text_size(px(12.0));
+                            .text_size(NOTICE_SIZE);
                         match &notice_rows()[ix] {
                             NoticeRow::Heading(heading) => row
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -11529,8 +11536,21 @@ impl WorkspaceView {
         .flex_1()
         .min_h_0();
 
-        // Wide enough for a row of the notices in the monospaced font, and the padding.
-        let width = px(COLUMNS as f32 * 7.4 + 64.0);
+        // Wide enough for a full row of the notices in the font they are drawn in, measured,
+        // since the monospaced font differs by platform; then the padding, border and scroll bar.
+        let mut style = window.text_style();
+        style.font_family = mono.clone();
+        let full_row = SharedString::from("M".repeat(COLUMNS));
+        let text_width = window
+            .text_system()
+            .shape_line(
+                full_row.clone(),
+                NOTICE_SIZE,
+                &[style.to_run(full_row.len())],
+                None,
+            )
+            .width;
+        let width = text_width + px(2.0 * 20.0 + 2.0 + 16.0);
         div()
             .absolute()
             .inset_0()
@@ -11543,6 +11563,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .w(width)
+                    .max_w(gpui::relative(0.95))
                     .h(gpui::relative(0.85))
                     .max_h(px(720.0))
                     .p_5()
@@ -12178,7 +12199,7 @@ impl Render for WorkspaceView {
                 root = root.child(self.render_help_overlay(&pal, cx));
             }
             ActiveOverlay::About => {
-                root = root.child(self.render_about_overlay(&pal, cx));
+                root = root.child(self.render_about_overlay(&pal, window, cx));
             }
             ActiveOverlay::Notifications => {
                 root = root.child(self.render_notifications_overlay(&pal, cx));
@@ -17905,6 +17926,41 @@ mod tests {
             "only the rows in view are drawn: {list:?}"
         );
         assert_escape_closes_help(&mut demo);
+    }
+
+    /// Notice rows are not wrapped, so the dialog must be wide enough for the longest of them
+    /// in the font it draws them in.
+    #[gpui::test]
+    fn about_is_wide_enough_for_every_notice_row(cx: &mut TestAppContext) {
+        let demo = DemoWorkspace::open(cx);
+        demo.cx.dispatch_action(OpenAbout);
+        demo.cx.run_until_parked();
+
+        let row = demo.cx.debug_bounds("about-notice-0").expect("the notices");
+        let widest = demo.cx.update(|window, cx| {
+            let mut style = window.text_style();
+            style.font_family = crate::appearance::mono_font(cx);
+            let mut rows: Vec<&str> = crate::about::notice_rows()
+                .iter()
+                .map(crate::about::NoticeRow::text)
+                .collect();
+            rows.sort_by_key(|text| std::cmp::Reverse(text.chars().count()));
+            rows.iter()
+                .take(50)
+                .map(|text| {
+                    let text = SharedString::from(text.to_string());
+                    window
+                        .text_system()
+                        .shape_line(text.clone(), px(12.0), &[style.to_run(text.len())], None)
+                        .width
+                })
+                .fold(px(0.0), |a, b| a.max(b))
+        });
+        assert!(
+            row.size.width >= widest,
+            "rows are {:?} wide but the widest notice needs {widest:?}",
+            row.size.width
+        );
     }
 
     #[gpui::test]

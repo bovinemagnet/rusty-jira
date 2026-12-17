@@ -104,8 +104,11 @@ Regenerate the file after any dependency change:
 [source,sh]
 ----
 cargo install cargo-about --locked --features cli --version 0.9.3
-cargo about generate --frozen -c packaging/about.toml -m crates/desktop/Cargo.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.txt
+cargo about generate --frozen -c packaging/about.toml -m crates/desktop/Cargo.toml packaging/about.hbs \
+  | tr -d '\r' > THIRD-PARTY-LICENSES.txt
 ----
+
+Some licence files upstream have Windows line endings; `tr` removes the carriage returns so a regeneration on any machine gives the same file.
 
 `packaging/test_licences.py`, part of the packaging tests that the CI checks job runs, fails when the file is stale.
 It checks that every package `cargo tree -p rusty-jira-desktop -e normal,build --target <target>` lists for each release target appears in the file, that each bundled licence text appears under a section naming its crate, and that `release.yml` copies the file into the Linux and Windows archives.
@@ -116,7 +119,7 @@ Two things need hand maintenance:
 * `packaging/about.toml` adds licence texts that crate metadata does not point to: SQLCipher (`sqlcipher/LICENSE-sqlcipher`, BSD-3-Clause) and libtomcrypt (`sqlcipher/LICENSE-libtomcrypt`) in `sqlcipher-src`, OpenSSL's Apache-2.0 licence (`openssl/LICENSE.txt`) in `openssl-src`, and the Lucide icons' ISC licence (`LICENSE-LUCIDE`) in `gpui-kit-assets`.
   Each is pinned by a SHA-256 checksum.
   When an upgrade changes one of these files, check that the licence still holds, then update the checksum.
-* `cargo-about` 0.9.3 misses `security-framework` 3.7.0 and `security-framework-sys` 2.17.0 on macOS: `keyring` declares two optional dependencies of that name for different targets and `cargo-about` resolves the iOS one.
+* `cargo-about` 0.9.3 leaves out `security-framework` 3.7.0 and `security-framework-sys` 2.17.0, which the macOS build uses through `keyring`. `keyring` declares two optional dependencies of that name, one for macOS and one for iOS, which is the likely cause.
   `packaging/about.hbs` therefore lists them by hand with their MIT text; update the template when their versions change.
 
 === macOS signing secrets

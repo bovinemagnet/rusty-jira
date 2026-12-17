@@ -3,14 +3,17 @@
 # packaging tests fail until it is):
 #
 #   cargo about generate --frozen -c packaging/about.toml -m crates/desktop/Cargo.toml \
-#     packaging/about.hbs -o THIRD-PARTY-LICENSES.txt
+#     packaging/about.hbs | tr -d '\r' > THIRD-PARTY-LICENSES.txt
+#
+# Some licence files upstream have Windows line endings; `tr` removes the carriage returns, so a
+# regeneration on any machine gives the same file.
 #
 # cargo-about is pinned to 0.9.3: `cargo install cargo-about --locked --features cli --version 0.9.3`.
 #
-# cargo-about 0.9.3 misses the macOS keyring's security-framework: keyring declares two optional
-# dependencies of that name for different targets, and cargo-about resolves the iOS one. The
-# template adds that crate and its -sys crate by hand; the packaging tests fail when their
-# versions change, so update about.hbs with them.
+# cargo-about 0.9.3 leaves out security-framework and security-framework-sys, which the macOS
+# build uses through keyring; keyring declares two optional dependencies of that name, one for
+# macOS and one for iOS, which is the likely cause. The template lists the two crates by hand;
+# the packaging tests fail when their versions change, so update about.hbs with them.
 
 # The licences deny.toml allows, including the per-crate exceptions.
 accepted = [
