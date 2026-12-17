@@ -12900,11 +12900,15 @@ mod tests {
             self.cx.run_until_parked();
         }
 
-        /// Quits as the menu does. Windows quits with Alt-F4 and gives Quit no key, so this
-        /// sends the action rather than a keystroke; the key is tested in `actions` (#181).
+        /// Quits with Cmd/Ctrl-Q where Quit has that key. Windows quits with Alt-F4 and gives
+        /// Quit no key, so there it sends the action, as the menu does (#181).
         fn quit(&mut self) {
-            self.cx.dispatch_action(Quit);
-            self.cx.run_until_parked();
+            if cfg!(target_os = "windows") {
+                self.cx.dispatch_action(Quit);
+                self.cx.run_until_parked();
+            } else {
+                self.press("secondary-q");
+            }
         }
 
         /// Reads a value from the workspace view.
@@ -21745,9 +21749,10 @@ mod tests {
 
         // Windows refuses a connection to a closed port only after retrying for about two
         // seconds, and a read is tried four times, so this can take longer than the usual
-        // wait there; the restore's own limit bounds it (#181).
+        // wait there. The restore's own limit bounds it; the margin lets a restore that
+        // timed out be reported by the checks below rather than by this wait (#181).
         demo.run_until_within(
-            RESTORE_TIME_LIMIT,
+            RESTORE_TIME_LIMIT + Duration::from_secs(5),
             "the saved site to open offline",
             |view| {
                 view.connection
