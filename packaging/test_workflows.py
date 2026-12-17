@@ -190,17 +190,12 @@ class CiWorkflow(unittest.TestCase):
         self.assertEqual(sorted(runners), ["macos-15", "ubuntu-24.04", "windows-2025"])
         self.assertIn("runs-on: ${{ matrix.runner }}", test)
         self.assertIn("fail-fast: false", test)
-        self.assertIn(
-            "run: cargo test --workspace --locked --no-fail-fast ${{ matrix.skip }}", test
-        )
+        self.assertRegex(test, r"(?m)run: cargo test --workspace --locked --no-fail-fast$")
 
-    def test_only_windows_skips_a_crate_and_says_which_issue_tracks_it(self):
+    def test_no_platform_skips_a_crate(self):
         test = "\n".join(jobs(self.ci())["test"])
-        skips = re.findall(r"skip: (.+)", test)
-        self.assertEqual(skips, ["--exclude rusty-jira-ui"])
-        windows = test.split("- runner: windows-2025", 1)[1].split("- runner:", 1)[0]
-        self.assertIn("skip: --exclude rusty-jira-ui", windows)
-        self.assertIn("#181", test)
+        self.assertNotIn("--exclude", test)
+        self.assertNotIn("skip:", test)
 
     def test_lints_and_policy_checks_run_once_on_linux(self):
         checks = "\n".join(jobs(self.ci())["checks"])
