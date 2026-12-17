@@ -190,7 +190,7 @@ class CiWorkflow(unittest.TestCase):
         self.assertEqual(sorted(runners), ["macos-15", "ubuntu-24.04", "windows-2025"])
         self.assertIn("runs-on: ${{ matrix.runner }}", test)
         self.assertIn("fail-fast: false", test)
-        self.assertIn("run: cargo test --workspace --locked", test)
+        self.assertIn("run: cargo test --workspace --locked --no-fail-fast", test)
 
     def test_lints_and_policy_checks_run_once_on_linux(self):
         checks = "\n".join(jobs(self.ci())["checks"])
