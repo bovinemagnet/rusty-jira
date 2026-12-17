@@ -266,16 +266,19 @@ pub fn recover_interrupted_conversion(path: &Path) -> Result<bool, JiraError> {
 }
 
 /// Whether the cache at `path` is as overwriting a plaintext cache leaves it: gone, or with
-/// its first [`FIRST_PASS_BYTES`] (or all of it, if shorter) zeroed by the first zeroing
-/// pass, or by part of it: each byte zero or still the plaintext header's, and not the whole
-/// header intact. An encrypted cache starts with a random salt, which this cannot mistake.
+/// its first [`FIRST_PASS_BYTES`] (or all of it, if shorter) zero, the state the first
+/// zeroing pass leaves; or, for a whole header, zeroed by part of that pass, each byte zero
+/// or still the plaintext header's but not the whole header intact. An encrypted cache
+/// starts with a random salt, which this cannot mistake.
 fn being_overwritten(path: &Path) -> Result<bool, JiraError> {
     Ok(read_header(path)?.is_none_or(|header| {
-        header.as_slice() != PLAINTEXT_HEADER
+        let torn = header.len() == PLAINTEXT_HEADER.len()
+            && header.as_slice() != PLAINTEXT_HEADER
             && header
                 .iter()
                 .zip(PLAINTEXT_HEADER)
-                .all(|(byte, plain)| *byte == 0 || byte == plain)
+                .all(|(byte, plain)| *byte == 0 || byte == plain);
+        torn || header.iter().all(|b| *b == 0)
     }))
 }
 
@@ -434,13 +437,14 @@ pub fn remove_cache_files(path: &Path) -> Result<(), JiraError> {
 }
 
 /// How many bytes at the start of a file are overwritten and synced before the rest: SQLite's
-/// header, which one sector holds, so a power cut leaves it either intact or all zeros.
+/// header, which one sector holds, so a power cut almost always leaves it either intact or
+/// all zeros; [`recover_interrupted_conversion`] also accepts one torn part-way.
 const FIRST_PASS_BYTES: u64 = PLAINTEXT_HEADER.len() as u64;
 
 /// The two parts of a file of `len` bytes that [`overwrite_and_remove`] overwrites and syncs
 /// in turn: the header, then the rest. A power cut part-way through can then never leave a
-/// plaintext header in front of overwritten data, and a header of zeros is how
-/// [`recover_interrupted_conversion`] knows the plaintext was being overwritten.
+/// plaintext header in front of overwritten data, and a header of zeros, wholly or in part,
+/// is how [`recover_interrupted_conversion`] knows the plaintext was being overwritten.
 fn zeroing_passes(len: u64) -> [Range<u64>; 2] {
     let first = len.min(FIRST_PASS_BYTES);
     [0..first, first..len]
@@ -928,8 +932,8 @@ mod tests {
 
     #[test]
     fn the_header_is_zeroed_and_synced_before_the_rest() {
-        // Just the header, which one sector holds, so a power cut leaves it either intact or
-        // all zeros.
+        // Just the header, which one sector holds, so a power cut almost always leaves it
+        // either intact or all zeros (a torn one is recovered too).
         assert_eq!(FIRST_PASS_BYTES, PLAINTEXT_HEADER.len() as u64);
         for len in [0_u64, 10, 16, 17, 4095, 4096, 4097, 1_000_000] {
             let [first, rest] = zeroing_passes(len);
@@ -1008,6 +1012,23 @@ mod tests {
 
         assert!(!encrypting.exists());
         assert_holds_the_site(&path, &t).await;
+    }
+
+    /// A cache shorter than the header can only be torn if it is all zeros: a short file that
+    /// starts like the plaintext header is not one the first pass left, so the copy beside it
+    /// is discarded and the file left as it was.
+    #[test]
+    fn a_short_cache_that_starts_like_the_header_is_not_being_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        let encrypting = beside(&path, ENCRYPTING_SUFFIX);
+        std::fs::write(&path, b"SQLit").expect("a short cache");
+        std::fs::write(&encrypting, b"a copy").expect("a copy");
+
+        assert!(!recover_interrupted_conversion(&path).expect("recover"));
+
+        assert!(!encrypting.exists());
+        assert_eq!(std::fs::read(&path).expect("the cache"), b"SQLit");
     }
 
     /// The converter converts only a plaintext cache. Beside a missing cache, a `.encrypting`
