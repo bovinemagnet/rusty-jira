@@ -40,6 +40,14 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.0" date="2026-12-17">
+      <description>
+        <p>Creating and linking issues, a command palette, favourite projects and issues, sortable
+          and resizable issue lists, an assignee filter, desktop notifications, alerts when Jira
+          cannot be reached, cross-project hierarchies, and a macOS app installable with
+          Homebrew.</p>
+      </description>
+    </release>
     <release version="0.0.1" date="2026-12-07">
       <description>
         <p>First release: a three-pane workspace for Jira Cloud with issue tabs, editing, workflow

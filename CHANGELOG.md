@@ -7,6 +7,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-17
+
 ### Added
 
 - **Install on macOS with Homebrew** ([#176](https://github.com/bovinemagnet/rusty-jira/issues/176)):
@@ -816,4 +818,5 @@ The first release: a native, keyboard-first desktop client for Jira Cloud built 
     `rustls-pemfile`, `rustybuzz`, `ttf-parser`, `zbus_names`, `zvariant`, `zvariant_derive`);
   - wildcard bans on the workspace's own path dependencies, which declare no version.
 
+[0.1.0]: https://github.com/bovinemagnet/rusty-jira/releases/tag/v0.1.0
 [0.0.1]: https://github.com/bovinemagnet/rusty-jira/releases/tag/v0.0.1
