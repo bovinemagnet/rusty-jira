@@ -136,9 +136,10 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             HelpLine::Text(
                 "\"Not saving to disk\" in the status bar means the credential store did not \
                  give Rusty Jira the cache key when it started; hover over it for why. Nothing \
-                 is kept after you quit, your saved sites and preferences are not available, \
-                 and you cannot sign in to a site, though the demo workspace still works. \
-                 Unlock or start the credential store, then restart Rusty Jira.",
+                 is kept after you quit, your saved sites, preferences and stored Jira token \
+                 are not available, and you cannot sign in to a site, though the demo \
+                 workspace still works. Unlock or start the credential store, then restart \
+                 Rusty Jira.",
             ),
             HelpLine::Text(
                 "Refresh ({secondary-r}) fetches what changed in the active project. Full \
@@ -340,7 +341,7 @@ mod tests {
             "{kept:?}"
         );
         let not_saving = line_for("\"Not saving to disk\"").to_lowercase();
-        for expected in ["after you quit", "sign in", "restart"] {
+        for expected in ["after you quit", "token", "sign in", "restart"] {
             assert!(not_saving.contains(expected), "{not_saving:?}: {expected}");
         }
     }

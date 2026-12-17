@@ -523,5 +523,9 @@ impl WorkspaceView {
 
 /// What hovering over the "Not saving to disk" indicator says: why, and what it means (#35).
 pub(super) fn not_saving_details(reason: NotSavingReason) -> String {
-    format!("{} Nothing is kept after you quit.", reason.describe())
+    format!(
+        "{} Nothing is kept after you quit, and your saved sites, preferences and stored Jira \
+         token are not available this session.",
+        reason.describe()
+    )
 }

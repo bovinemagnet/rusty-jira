@@ -14167,10 +14167,16 @@ mod tests {
             demo.cx.debug_bounds(shown).is_some(),
             "{shown} is not drawn"
         );
-        assert_eq!(
-            status_bar::not_saving_details(reason),
-            "The system's credential store could not be reached. Nothing is kept after you quit."
-        );
+        let details = status_bar::not_saving_details(reason);
+        assert!(details.starts_with(reason.describe()), "{details}");
+        for expected in [
+            "Nothing is kept after you quit",
+            "saved sites",
+            "preferences",
+            "token",
+        ] {
+            assert!(details.contains(expected), "{details:?}: {expected}");
+        }
 
         let mut demo = DemoWorkspace::open_with_persistence(cx, Persistence::Encrypted);
         wait_for_workspace_loaded(&mut demo);
