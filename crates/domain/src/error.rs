@@ -84,7 +84,8 @@ pub enum JiraError {
     CacheUnreadable,
 
     /// The cache is held in memory only this session, because the credential store could not
-    /// give its key. Signing in would store a token for a site that is not saved to disk.
+    /// give its key or the cache from an earlier version could not be converted. Signing in
+    /// would store a token for a site that is not saved to disk.
     #[error("Rusty Jira is not saving to disk this session, so it cannot sign in")]
     NotSavingToDisk,
 
@@ -175,7 +176,7 @@ impl JiraError {
                 "Rusty Jira is already running with the data directory {data_dir}. Switch to its window instead of starting another copy."
             ),
             Self::CacheUnreadable => "The local cache cannot be read with its key.".to_owned(),
-            Self::NotSavingToDisk => "Rusty Jira is not saving to disk this session, so it cannot sign in. Restart it once the system's credential store is available.".to_owned(),
+            Self::NotSavingToDisk => "Rusty Jira is not saving to disk this session, so it cannot sign in. The status bar shows why.".to_owned(),
             Self::Cancelled => "Request cancelled.".to_owned(),
             Self::WrongSite { issue_key } => format!(
                 "{issue_key} was loaded from a Jira site you are no longer signed in to, so nothing was sent. Open it again from the current site."
@@ -327,13 +328,14 @@ mod tests {
         assert!(!err.is_retryable_read());
     }
 
-    /// While the cache is not saved, signing in is refused and the message says how to recover.
+    /// While the cache is not saved, signing in is refused, and the message points to the
+    /// status bar for why, since there is more than one reason (#35).
     #[test]
-    fn not_saving_to_disk_says_to_restart_once_the_credential_store_is_available() {
+    fn not_saving_to_disk_says_the_status_bar_shows_why() {
         let err = JiraError::NotSavingToDisk;
         assert_eq!(
             err.actionable_message(),
-            "Rusty Jira is not saving to disk this session, so it cannot sign in. Restart it once the system's credential store is available."
+            "Rusty Jira is not saving to disk this session, so it cannot sign in. The status bar shows why."
         );
         assert!(!err.is_retryable_read());
     }

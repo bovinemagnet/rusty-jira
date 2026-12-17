@@ -14183,6 +14183,31 @@ mod tests {
         assert!(demo.cx.debug_bounds(shown).is_none(), "{shown} is drawn");
     }
 
+    /// A cache from an earlier version that could not be converted keeps the session in
+    /// memory too: the status bar says so, and hovering gives that reason (#35, ruling R22).
+    #[gpui::test]
+    fn the_status_bar_says_when_the_cache_could_not_be_converted(cx: &mut TestAppContext) {
+        let reason = NotSavingReason::CacheNotConverted;
+        let mut demo = DemoWorkspace::open_with_persistence(cx, Persistence::NotSaving(reason));
+        wait_for_workspace_loaded(&mut demo);
+        assert!(
+            demo.cx
+                .debug_bounds("not-saving-label-Not saving to disk")
+                .is_some()
+        );
+        let details = status_bar::not_saving_details(reason);
+        assert!(
+            details.starts_with(
+                "The cache from an earlier version could not be converted to an encrypted one."
+            ),
+            "{details}"
+        );
+        assert!(
+            details.contains("Nothing is kept after you quit"),
+            "{details}"
+        );
+    }
+
     /// Signing in while nothing is saved to disk is refused, and the status bar says why (#35).
     #[gpui::test]
     fn signing_in_while_not_saving_shows_why(cx: &mut TestAppContext) {
