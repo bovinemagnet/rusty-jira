@@ -2,6 +2,11 @@
 [advisories]
 db-path = "~/.cargo/advisory-dbs"
 yanked = "warn"
+ignore = [
+    # chrono is flagged unmaintained (informational, no known vulnerability). It is used widely
+    # across the workspace; replacing it is future work.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known vulnerability; replacing it is future work" },
+]
 
 [licenses]
 allow = [
@@ -17,12 +22,29 @@ allow = [
     "BSL-1.0",
     "CC0-1.0",
     "OpenSSL",
+    # 0BSD: OSI-approved, public-domain-equivalent. Used by adler2, enum-iterator and enum-iterator-derive.
+    "0BSD",
 ]
 confidence-threshold = 0.8
+
+# sqlcipher-src (SQLCipher for the cache, #35) is "MIT AND BSD-3-Clause AND blessing AND WTFPL":
+# SQLite's blessing and libtomcrypt's WTFPL are allowed for that crate only.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
+# webpki-roots bundles the Mozilla root certificate data under CDLA-Permissive-2.0, a permissive
+# data licence; allowed for that crate only.
+[[licenses.exceptions]]
+crate = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
 
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+# The workspace crates are all `publish = false`, so their unversioned internal path dependencies
+# are not wildcards that could be published to crates.io.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "warn"

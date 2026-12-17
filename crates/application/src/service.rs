@@ -1,5 +1,6 @@
 //! Application composition & use-case service layer (PRD Section 6, 9, 10, ADR-008).
 
+use crate::cache_open::Persistence;
 use crate::connection_check::{ConnectionCheck, PermissionReport, RequiredPermission};
 use crate::demo::DemoJiraGateway;
 use crate::keyring_calls::KeyringCalls;
@@ -211,6 +212,8 @@ pub struct WorkspaceService {
     notification_memory: Arc<std::sync::Mutex<NotificationMemory>>,
     /// What has been seen of each list, where that is kept in memory rather than stored (#33).
     seen_memory: Arc<std::sync::Mutex<SeenMemory>>,
+    /// Whether the cache is saved to disk this session; signing in is refused when it is not.
+    persistence: Persistence,
 }
 
 impl WorkspaceService {
@@ -269,12 +272,26 @@ impl WorkspaceService {
             notification_check: Arc::default(),
             notification_memory: Arc::default(),
             seen_memory: Arc::default(),
+            persistence: Persistence::default(),
         };
 
         // Seed demo projects, issues, comments, and default saved views into SQLite FTS5
         service.seed_demo_cache().await?;
 
         Ok(service)
+    }
+
+    /// Sets whether the cache is saved to disk this session. [`Self::bootstrap`] assumes
+    /// [`Persistence::Encrypted`]; the composition root passes what the cache opening found.
+    #[must_use]
+    pub fn with_persistence(mut self, persistence: Persistence) -> Self {
+        self.persistence = persistence;
+        self
+    }
+
+    /// Whether the cache is saved to disk this session.
+    pub fn persistence(&self) -> &Persistence {
+        &self.persistence
     }
 
     /// The demo site record. A previously stored demo site keeps its cache settings and
@@ -580,6 +597,11 @@ impl WorkspaceService {
         api_token: SecretToken,
         cache_policy: Option<CachePolicy>,
     ) -> Result<ConnectionSnapshot, JiraError> {
+        // Before any request or credential write: a token stored for a site that exists only
+        // in memory would be orphaned on the next start.
+        if matches!(self.persistence, Persistence::NotSaving(_)) {
+            return Err(JiraError::NotSavingToDisk);
+        }
         let PersonalTokenClient {
             client,
             site_url: clean_url,
@@ -2485,6 +2507,7 @@ async fn fetch_issue_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_open::NotSavingReason;
     use rusty_jira_credentials::InMemoryCredentialStore;
     use rusty_jira_storage::TextMatch;
 
@@ -3250,13 +3273,20 @@ mod tests {
 
     /// An `https://` origin whose listener answers in plaintext, so the TLS handshake fails.
     fn plaintext_tls_origin() -> String {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
+                // Read the client's greeting before answering and drain until it hangs up: a
+                // socket closed with unread data is reset, and Windows then drops the reply
+                // before the client reads it, so the client sees a reset, not a failed handshake.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
             }
         });
         format!("https://{addr}")
@@ -3556,14 +3586,18 @@ mod tests {
     /// would.
     fn file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, std::path::PathBuf) {
         let path = dir.path().join("cache.db");
-        (SqliteStorage::open_file(&path).expect("db"), path)
+        (
+            SqliteStorage::open_file(&path, &rusty_jira_storage::test_database_key()).expect("db"),
+            path,
+        )
     }
 
     fn corrupt_stored_time(path: &std::path::Path, sql: &str) {
-        rusqlite::Connection::open(path)
-            .expect("second connection")
-            .execute(sql, [])
-            .expect("corrupt a stored time");
+        let conn = rusqlite::Connection::open(path).expect("second connection");
+        let key = rusty_jira_storage::test_database_key().to_hex();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.as_str()))
+            .expect("apply the key");
+        conn.execute(sql, []).expect("corrupt a stored time");
     }
 
     #[tokio::test]
@@ -5178,6 +5212,54 @@ mod tests {
             .await
             .expect_err("rejected");
         assert!(matches!(err, JiraError::Unauthorized(_)));
+        assert!(svc.connection_snapshot().await.is_demo);
+        assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
+        let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");
+        assert!(
+            creds
+                .load(&would_be_tenant, CredentialPurpose::JiraApiToken)
+                .expect("load")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_reports_the_persistence_it_was_given() {
+        let (svc, _, _) = demo_service().await;
+        assert_eq!(svc.persistence(), &Persistence::Encrypted);
+        let svc = svc.with_persistence(Persistence::NotSaving(NotSavingReason::KeyNotStored));
+        assert_eq!(
+            svc.persistence(),
+            &Persistence::NotSaving(NotSavingReason::KeyNotStored)
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_in_is_refused_while_not_saving() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, creds) = demo_service().await;
+        let svc = svc.with_persistence(Persistence::NotSaving(
+            NotSavingReason::CredentialStoreTimedOut,
+        ));
+
+        let err = svc
+            .connect_personal_token(
+                &server.uri(),
+                "dev@example.com",
+                SecretToken::new("token"),
+                None,
+            )
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, JiraError::NotSavingToDisk), "{err:?}");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("recorded")
+                .is_empty()
+        );
         assert!(svc.connection_snapshot().await.is_demo);
         assert_eq!(storage.list_account_sites().await.expect("sites").len(), 1);
         let would_be_tenant = TenantKey::new(LIVE_ACCOUNT, "127.0.0.1");

@@ -5,15 +5,17 @@ use gpui::{
 };
 use gpui_component::Root;
 use gpui_kit_assets::Assets;
-use rusty_jira_application::WorkspaceService;
+use rusty_jira_application::{
+    CACHE_KEY_TIME_LIMIT, OpenedCache, Persistence, WorkspaceService, open_cache,
+};
 use rusty_jira_credentials::{CredentialStore, OsKeyringStore};
 use rusty_jira_domain::{JiraError, ThemePreference};
-use rusty_jira_storage::SqliteStorage;
 use rusty_jira_ui::already_running::AlreadyRunningNotice;
 use rusty_jira_ui::appearance::{apply_theme_preference, install_themes};
 use rusty_jira_ui::{WorkspaceView, register_keybindings, set_app_menus};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 /// The cache database's path inside the platform's local data directory, or `None` when
@@ -163,10 +165,19 @@ fn main() {
         std::process::exit(1);
     };
     info!(path = %db_path.display(), "opening SQLite FTS5 cache database");
-    // Locks the data directory before the database is opened, so a second copy stops here
-    // (ADR-010).
-    let storage = match SqliteStorage::open_file(&db_path) {
-        Ok(s) => s,
+    let credentials: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::new());
+    // Reads the cache key before the window opens. It locks the data directory first, so a
+    // second copy stops here (ADR-010).
+    let opened = tokio_rt.block_on(open_cache(
+        &db_path,
+        Arc::clone(&credentials),
+        CACHE_KEY_TIME_LIMIT,
+    ));
+    let OpenedCache {
+        storage,
+        persistence,
+    } = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             let code = exit_code_for_storage_error(&e);
             match e {
@@ -185,13 +196,17 @@ fn main() {
             }
         }
     };
-
-    let credentials: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::new());
+    match &persistence {
+        Persistence::Encrypted => info!("the cache is encrypted on disk"),
+        Persistence::NotSaving(reason) => {
+            warn!(reason = reason.describe(), "the cache is not saved to disk");
+        }
+    }
 
     // Local work only (the demo and the cache); the saved Jira site is restored once the
     // window is showing.
     let service = match tokio_rt.block_on(WorkspaceService::bootstrap(storage, credentials)) {
-        Ok(svc) => Arc::new(svc),
+        Ok(svc) => Arc::new(svc.with_persistence(persistence)),
         Err(e) => {
             error!(error = %e, "failed to bootstrap WorkspaceService");
             std::process::exit(1);
@@ -236,6 +251,10 @@ fn main() {
         }
         cx.activate(true);
     });
+
+    // A keyring call abandoned at its time limit may still be running, and dropping the
+    // runtime would wait for it; give it a few seconds, then leave it behind.
+    tokio_rt.shutdown_timeout(Duration::from_secs(3));
 }
 
 #[cfg(test)]

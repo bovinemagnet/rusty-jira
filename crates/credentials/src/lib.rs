@@ -108,6 +108,10 @@ fn legacy_entry_key(tenant: &TenantKey, purpose: CredentialPurpose) -> Option<St
         .then(|| format!("{site}:{account}:{}", purpose.as_str()))
 }
 
+/// The app-wide slot that holds the cache database key as 64 hex digits. It has no `:`, so it
+/// can never equal a tenant entry key, and no tenant purge or sign-out touches it.
+const CACHE_KEY_ENTRY: &str = "cache-database-key";
+
 /// Secrets held under raw keys, which [`CredentialStore`] implementations share so the key
 /// format and the fallback to the old format live in one place.
 trait SecretSlots {
@@ -204,6 +208,24 @@ pub trait CredentialStore: Send + Sync {
         }
         Ok(())
     }
+
+    /// Reads the app-wide cache database key, as 64 hex digits, or `None` if none is stored.
+    ///
+    /// The default reports the slot as unsupported, so a store that does not hold the key fails
+    /// closed rather than appearing empty.
+    fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+        Err(JiraError::Credential(
+            "this credential store cannot hold the cache key".to_owned(),
+        ))
+    }
+
+    /// Stores the app-wide cache database key, as 64 hex digits. Sign-out and tenant purges
+    /// leave it in place. The default reports the slot as unsupported.
+    fn store_cache_key(&self, _key_hex: &SecretToken) -> Result<(), JiraError> {
+        Err(JiraError::Credential(
+            "this credential store cannot hold the cache key".to_owned(),
+        ))
+    }
 }
 
 /// Production OS keychain / secret-service backend. Fails closed when unavailable.
@@ -280,6 +302,13 @@ impl CredentialStore for OsKeyringStore {
     fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
         delete_slot(self, tenant, purpose)
     }
+    fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+        self.read(CACHE_KEY_ENTRY)
+    }
+
+    fn store_cache_key(&self, key_hex: &SecretToken) -> Result<(), JiraError> {
+        self.write(CACHE_KEY_ENTRY, key_hex)
+    }
 }
 
 /// Ephemeral in-memory credential store for automated tests and non-persistent demo mode.
@@ -342,6 +371,13 @@ impl CredentialStore for InMemoryCredentialStore {
 
     fn delete(&self, tenant: &TenantKey, purpose: CredentialPurpose) -> Result<(), JiraError> {
         delete_slot(self, tenant, purpose)
+    }
+    fn load_cache_key(&self) -> Result<Option<SecretToken>, JiraError> {
+        self.read(CACHE_KEY_ENTRY)
+    }
+
+    fn store_cache_key(&self, key_hex: &SecretToken) -> Result<(), JiraError> {
+        self.write(CACHE_KEY_ENTRY, key_hex)
     }
 }
 
@@ -764,6 +800,71 @@ mod tests {
         assert_eq!(
             redact_sensitive_text("Bearer token has expired"),
             "[REDACTED_CREDENTIAL]"
+        );
+    }
+
+    #[test]
+    fn the_cache_key_round_trips() {
+        let store = InMemoryCredentialStore::new();
+        assert!(store.load_cache_key().expect("load").is_none());
+
+        store
+            .store_cache_key(&SecretToken::new("ab".repeat(32)))
+            .expect("store");
+        store
+            .store_cache_key(&SecretToken::new("cd".repeat(32)))
+            .expect("overwrite");
+        assert_eq!(
+            store
+                .load_cache_key()
+                .expect("load")
+                .expect("present")
+                .expose(),
+            "cd".repeat(32)
+        );
+    }
+
+    #[test]
+    fn the_cache_key_is_separate_from_every_tenant_slot() {
+        let store = InMemoryCredentialStore::new();
+        let tenant = TenantKey::new("acc-1", "site-a");
+        for purpose in [
+            CredentialPurpose::JiraApiToken,
+            CredentialPurpose::JiraOAuthAccess,
+            CredentialPurpose::JiraOAuthRefresh,
+            CredentialPurpose::RovoMcpToken,
+        ] {
+            store
+                .store(&tenant, purpose, &SecretToken::new("tenant-secret"))
+                .expect("store");
+        }
+        assert!(store.load_cache_key().expect("load").is_none());
+    }
+
+    #[test]
+    fn purging_a_tenant_keeps_the_cache_key() {
+        let store = InMemoryCredentialStore::new();
+        let tenant = TenantKey::new("acc-1", "site-a");
+        store
+            .store(
+                &tenant,
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("t"),
+            )
+            .expect("store");
+        store
+            .store_cache_key(&SecretToken::new("ef".repeat(32)))
+            .expect("store key");
+
+        store.purge_tenant(&tenant).expect("purge");
+
+        assert_eq!(
+            store
+                .load_cache_key()
+                .expect("load")
+                .expect("kept")
+                .expose(),
+            "ef".repeat(32)
         );
     }
 

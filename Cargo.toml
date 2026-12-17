@@ -37,6 +37,7 @@ async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+getrandom = "0.4"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -53,7 +54,10 @@ zeroize = { version = "1", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 # Only to recognise TLS failures inside reqwest errors; reqwest selects the provider.
 rustls = { version = "0.23", default-features = false }
-rusqlite = { version = "0.43", features = ["bundled", "functions", "modern_sqlite"] }
+# SQLCipher in place of SQLite (#35). Each crate that uses rusqlite picks the build for its target:
+# `bundled-sqlcipher` (Apple CommonCrypto) on macOS, `bundled-sqlcipher-vendored-openssl` (OpenSSL
+# built from source and linked statically) elsewhere.
+rusqlite = { version = "0.43", features = ["functions", "modern_sqlite"] }
 # `crypto-rust` encrypts the Secret Service session on Linux (a Diffie-Hellman session, not
 # plain text on the D-Bus), using pure-Rust crypto rather than OpenSSL.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

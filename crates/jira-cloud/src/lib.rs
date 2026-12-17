@@ -3212,7 +3212,7 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
     /// HTTP response, so a TLS client fails its handshake. Returns an `https://` origin for it
     /// and a count of the connections it accepted.
     pub(crate) fn start_plaintext_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::Write;
+        use std::io::{Read, Write};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -3223,7 +3223,14 @@ reporter,labels,fixVersions,parent,duedate,created,updated,comment,issuelinks,*n
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 counter.fetch_add(1, Ordering::SeqCst);
+                // Read the client's greeting before answering and drain until it hangs up: a
+                // socket closed with unread data is reset, and Windows then drops the reply
+                // before the client reads it, so the client sees a reset, not a failed handshake.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
             }
         });
         (format!("https://{addr}"), accepted)

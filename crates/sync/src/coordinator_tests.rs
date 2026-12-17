@@ -414,7 +414,14 @@ async fn harness() -> Harness {
 
 /// A harness on a temporary-file database, whose reads and writes can overlap (ADR-011).
 async fn file_harness(dir: &tempfile::TempDir) -> Harness {
-    harness_on(SqliteStorage::open_file(dir.path().join("cache.db")).expect("open")).await
+    harness_on(
+        SqliteStorage::open_file(
+            dir.path().join("cache.db"),
+            &rusty_jira_storage::test_database_key(),
+        )
+        .expect("open"),
+    )
+    .await
 }
 
 async fn harness_on(storage: SqliteStorage) -> Harness {

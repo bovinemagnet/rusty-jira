@@ -126,12 +126,22 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             ),
             HelpLine::Text(
                 "Full selected projects: descriptions and comments too, indexed for content \
-                 search. They are stored on this device unencrypted.",
+                 search.",
             ),
             HelpLine::Text(
-                "The local cache is not encrypted yet. Signing out overwrites what it removes, \
-                 and on Linux and macOS its folder and files can be read only by your user \
-                 account.",
+                "The local cache is encrypted, with a key kept in your operating system's \
+                 credential store. Signing out overwrites what it removes, and on Linux and \
+                 macOS its folder and files can be read only by your user account.",
+            ),
+            HelpLine::Text(
+                "\"Not saving to disk\" in the status bar means the credential store did not \
+                 give Rusty Jira the cache key when it started, or the cache from an earlier \
+                 version could not be converted to an encrypted one; hover over it for why. \
+                 Nothing is kept after you quit, your saved sites, preferences and stored Jira \
+                 token are not available, and you cannot sign in to a site, though the demo \
+                 workspace still works. If the credential store was the cause, unlock or start \
+                 it, then restart Rusty Jira. A cache that could not be converted is left as it \
+                 was, and converting it is tried again at the next start.",
             ),
             HelpLine::Text(
                 "Refresh ({secondary-r}) fetches what changed in the active project. Full \
@@ -296,10 +306,10 @@ mod tests {
         }
     }
 
-    /// The cache is not encrypted yet (#35), so Help names the default and what choosing
-    /// full content means for data on disk (#16).
+    /// The cache is encrypted with a key kept in the credential store (#35), Help says what
+    /// "Not saving to disk" means, and it still names the default policy (#16).
     #[test]
-    fn what_is_kept_says_the_cache_is_unencrypted_and_metadata_only_is_the_default() {
+    fn what_is_kept_says_the_cache_is_encrypted_and_metadata_only_is_the_default() {
         let kept = HELP_SECTIONS
             .iter()
             .find(|s| s.heading == "What is kept on this device")
@@ -321,11 +331,29 @@ mod tests {
         };
         assert!(line_for("Metadata only").contains("(the default)"));
         assert!(!line_for("Full selected projects").contains("(the default)"));
-        assert!(line_for("Full selected projects").contains("unencrypted"));
         assert!(
-            kept.iter().any(|line| line.contains("not encrypted")),
+            !kept
+                .iter()
+                .any(|line| line.contains("unencrypted") || line.contains("not encrypted")),
             "{kept:?}"
         );
+        assert!(
+            kept.iter()
+                .any(|line| line.contains("encrypted") && line.contains("credential store")),
+            "{kept:?}"
+        );
+        let not_saving = line_for("\"Not saving to disk\"").to_lowercase();
+        for expected in [
+            "after you quit",
+            "token",
+            "sign in",
+            "restart",
+            "earlier version",
+            "could not be converted",
+            "next start",
+        ] {
+            assert!(not_saving.contains(expected), "{not_saving:?}: {expected}");
+        }
     }
 
     #[test]

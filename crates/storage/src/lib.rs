@@ -9,7 +9,8 @@
 use chrono::{DateTime, Utc};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
-    Connection, InterruptHandle, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, InterruptHandle, OptionalExtension, Transaction, TransactionBehavior,
+    params,
 };
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
@@ -20,7 +21,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
+mod cache_file;
+mod database_key;
 mod seen_issues;
+
+pub use cache_file::{
+    CacheFileState, ConversionError, convert_plaintext_cache, inspect_cache_file,
+    plaintext_saved_tenants, recover_interrupted_conversion, remove_cache_files,
+};
+pub use database_key::DatabaseKey;
+#[cfg(any(test, feature = "test-support"))]
+pub use database_key::test_database_key;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_capabilities.sql");
@@ -327,8 +338,12 @@ fn unindex_docs(
 /// same settings (ADR-011).
 #[derive(Debug, Clone)]
 enum DatabaseLocation {
-    /// A database file, kept in WAL mode.
-    File(PathBuf),
+    /// A database file, kept in WAL mode and encrypted with `key`. Only tests open one with no
+    /// key, which SQLCipher reads and writes as a plain SQLite file.
+    File {
+        path: PathBuf,
+        key: Option<DatabaseKey>,
+    },
     /// An in-memory database, named by its `file:/…?vfs=memdb` URI. The memdb VFS shares it
     /// between every connection in this process that opens the same URI and frees it when the
     /// last one closes. It cannot use WAL, so a commit waits for active readers.
@@ -348,18 +363,26 @@ impl DatabaseLocation {
 
     /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
     fn is_file(&self) -> bool {
-        matches!(self, Self::File(_))
+        matches!(self, Self::File { .. })
     }
 
     /// Opens a new connection to the database with the settings every connection to it uses:
-    /// foreign keys, a busy timeout, `secure_delete`, in-memory temporary storage and the
-    /// `rj_casefold` function, plus WAL and `synchronous = NORMAL` for a file. It does not
-    /// create the file, tighten its permissions or run the migrations: those are done once per
-    /// database, by the storage that opens it.
+    /// a file's key, applied first, then foreign keys, a busy timeout, `secure_delete`,
+    /// in-memory temporary storage and the `rj_casefold` function, plus WAL and
+    /// `synchronous = NORMAL` for a file. It does not create the file, tighten its permissions
+    /// or run the migrations: those are done once per database, by the storage that opens it.
+    ///
+    /// A file that is not a database with its key fails with [`JiraError::CacheUnreadable`].
     fn open_connection(&self) -> Result<Connection, JiraError> {
         let conn = match self {
-            Self::File(path) => Connection::open(path)
-                .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?,
+            Self::File { path, key } => {
+                let conn = Connection::open(path)
+                    .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?;
+                if let Some(key) = key {
+                    apply_key(&conn, key)?;
+                }
+                conn
+            }
             Self::Memory(uri) => Connection::open(uri)
                 .map_err(|e| JiraError::Storage(format!("open in-memory sqlite: {e}")))?,
         };
@@ -394,6 +417,63 @@ impl DatabaseLocation {
         conn.pragma_update(None, "query_only", "ON")
             .map_err(|e| JiraError::Storage(format!("enable query_only: {e}")))?;
         Ok(conn)
+    }
+}
+
+/// SQLCipher's settings for the cache: those of SQLCipher 4 (4096-byte pages, HMAC-SHA512,
+/// PBKDF2-HMAC-SHA512), pinned so that a later SQLCipher with other defaults still reads the
+/// files this one wrote.
+pub(crate) const CIPHER_COMPATIBILITY: u8 = 4;
+
+/// Applies `key` to `conn` as its first statement, then checks that the library is SQLCipher
+/// (`PRAGMA cipher_version` answers), pins its settings to [`CIPHER_COMPATIBILITY`], and reads
+/// the schema. The settings apply only after the key and before the database is first read.
+/// Reading the schema fails with `SQLITE_NOTADB` when the file is not a database with this
+/// key: written with another key, not encrypted, or damaged. That alone is
+/// [`JiraError::CacheUnreadable`]; any other failure, a library that is not SQLCipher
+/// included, is a storage error.
+fn apply_key(conn: &Connection, key: &DatabaseKey) -> Result<(), JiraError> {
+    // The statement holds the key, and rusqlite can quote a failed statement in its error, so
+    // the error is not included.
+    conn.execute_batch(&key.pragma())
+        .map_err(|_| JiraError::Storage("apply the cache key".to_owned()))?;
+    // Plain SQLite ignores `PRAGMA key`, and would then read the file as unencrypted.
+    let version = conn
+        .query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("read the cipher version: {e}")))?;
+    require_sqlcipher(version)?;
+    conn.execute_batch(&format!(
+        "PRAGMA cipher_compatibility = {CIPHER_COMPATIBILITY};"
+    ))
+    .map_err(|e| JiraError::Storage(format!("set the cipher settings: {e}")))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(keyed_schema_error)?;
+    Ok(())
+}
+
+/// Checks the answer to `PRAGMA cipher_version`: SQLCipher gives its version, and a library
+/// that is not SQLCipher gives no row. That is a storage error, never
+/// [`JiraError::CacheUnreadable`], since the cache was not even read.
+fn require_sqlcipher(version: Option<String>) -> Result<(), JiraError> {
+    match version {
+        Some(_) => Ok(()),
+        None => Err(JiraError::Storage(
+            "the SQLite library cannot encrypt the cache: it is not SQLCipher".to_owned(),
+        )),
+    }
+}
+
+/// The error for a failed read of the schema just after the key was applied: only
+/// `SQLITE_NOTADB` is [`JiraError::CacheUnreadable`], and any other failure, such as a busy or
+/// damaged file, is a storage error. A cache is removed only when it is unreadable, so nothing
+/// else may map to it.
+fn keyed_schema_error(e: rusqlite::Error) -> JiraError {
+    match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => JiraError::CacheUnreadable,
+        _ => JiraError::Storage(format!("read the cache schema: {e}")),
     }
 }
 
@@ -714,34 +794,55 @@ struct StorageInner {
     readers: Arc<ReadPool>,
     /// Where the database lives, so another connection to it can be opened.
     location: DatabaseLocation,
-    /// The instance lock of a file database, released when the storage is dropped. Declared
-    /// after the connections, so they close before the lock is released.
-    _instance_lock: Option<InstanceLock>,
+    /// The data-directory lock the storage holds, if any: a file database's, or the one an
+    /// in-memory database was given. Released when the storage is dropped. Declared after the
+    /// connections, so they close before the lock is released.
+    _instance_lock: Option<DataDirLock>,
 }
 
 impl SqliteStorage {
-    /// Opens (creating if needed) the cache database at `path`. On Unix the directory that
-    /// holds it is made readable only by the user (0700) and the database and its `-wal` and
-    /// `-shm` files only by the user (0600), tightening them if they already exist.
+    /// Opens (creating if needed) the cache database at `path`, encrypted with `key`
+    /// (SQLCipher, #35). Every connection to it applies the key first. A file that is not a
+    /// database with this key (written with another key, not encrypted, or damaged) fails with
+    /// [`JiraError::CacheUnreadable`]; any other failure is a storage error. On Unix the
+    /// directory that holds it is made readable only by the user (0700) and the database and
+    /// its `-wal` and `-shm` files only by the user (0600), tightening them if they already
+    /// exist.
     ///
     /// Only one storage at a time, in this process or another, may hold a data directory
     /// (ADR-010). Before it touches the database it locks [`INSTANCE_LOCK_FILE`] in the same
     /// directory, and fails with [`JiraError::AlreadyRunning`] if another holds that lock. The
     /// lock lasts until the last clone of the storage is dropped, or the process ends.
-    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, JiraError> {
+    pub fn open_file(path: impl AsRef<Path>, key: &DatabaseKey) -> Result<Self, JiraError> {
         let path = path.as_ref();
-        let data_dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => {
-                create_private_dir(parent)?;
-                parent
-            }
-            None => Path::new("."),
-        };
-        let instance_lock = lock_data_dir(data_dir)?;
+        Self::open_locked(path, key, &lock_dir_of(path)?)
+    }
+
+    /// [`Self::open_file`] for a caller that already holds `lock`, the lock on the directory
+    /// that holds `path`, such as one that has just converted the cache there. The storage
+    /// shares the lock until the last clone of it is dropped. The caller's lock is never
+    /// released by this, so after a failed open it can still remove the files and try again.
+    pub fn open_locked(
+        path: &Path,
+        key: &DatabaseKey,
+        lock: &DataDirLock,
+    ) -> Result<Self, JiraError> {
+        Self::open_path(path, Some(key.clone()), lock.clone())
+    }
+
+    /// [`Self::open_locked`], with `key` applied to every connection when there is one.
+    fn open_path(
+        path: &Path,
+        key: Option<DatabaseKey>,
+        instance_lock: DataDirLock,
+    ) -> Result<Self, JiraError> {
         // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
         create_private_file(path)?;
         let storage = Self::initialize(
-            DatabaseLocation::File(path.to_path_buf()),
+            DatabaseLocation::File {
+                path: path.to_path_buf(),
+                key,
+            },
             Some(instance_lock),
         )?;
         for suffix in ["-wal", "-shm"] {
@@ -758,9 +859,16 @@ impl SqliteStorage {
         Self::initialize(DatabaseLocation::new_memory(), None)
     }
 
+    /// [`Self::open_in_memory`], sharing `lock` until the last clone of the storage is
+    /// dropped, so that a second copy of the app still stops while this one keeps its cache
+    /// only in memory.
+    pub fn open_in_memory_holding(lock: &DataDirLock) -> Result<Self, JiraError> {
+        Self::initialize(DatabaseLocation::new_memory(), Some(lock.clone()))
+    }
+
     fn initialize(
         location: DatabaseLocation,
-        instance_lock: Option<InstanceLock>,
+        instance_lock: Option<DataDirLock>,
     ) -> Result<Self, JiraError> {
         let mut conn = location.open_connection()?;
         migrate(&mut conn)?;
@@ -3714,10 +3822,31 @@ fn create_private_file(path: &Path) -> Result<(), JiraError> {
     restrict_existing_file(path)
 }
 
-/// A data directory's locked [`INSTANCE_LOCK_FILE`]. Dropping it releases the lock.
-struct InstanceLock(std::fs::File);
+/// A data directory's locked `instance.lock` file, which only one running copy of the app
+/// holds (ADR-010). Its clones share the lock, which is released when the last one is
+/// dropped.
+#[derive(Debug, Clone)]
+pub struct DataDirLock {
+    /// Held only so that the file stays locked while any clone lives.
+    _file: Arc<LockedFile>,
+}
 
-impl Drop for InstanceLock {
+impl DataDirLock {
+    /// Creates `data_dir` and any missing parents, on Unix readable only by the user (0700),
+    /// then locks it for this process. Another holder, in this process or another, is
+    /// [`JiraError::AlreadyRunning`]; any other failure is a storage error, and nothing is
+    /// locked.
+    pub fn acquire(data_dir: &Path) -> Result<Self, JiraError> {
+        create_private_dir(data_dir)?;
+        lock_data_dir(data_dir)
+    }
+}
+
+/// The open, locked `instance.lock` file that the clones of a [`DataDirLock`] share.
+#[derive(Debug)]
+struct LockedFile(std::fs::File);
+
+impl Drop for LockedFile {
     /// Unlocks the file rather than only closing it. On Unix a child process shares the open
     /// file from when it is created until it starts its own program, and closing one side of a
     /// shared file leaves it locked.
@@ -3730,11 +3859,12 @@ impl Drop for InstanceLock {
 /// Locks `data_dir` for this process by taking an exclusive lock on its
 /// [`INSTANCE_LOCK_FILE`] (0600 on Unix), and returns the guard that holds the lock.
 ///
-/// The lock is released when the guard is dropped, and the operating system releases it when
-/// the process ends, even after a crash, so a lock is never left behind. Another holder, in
-/// this process or another, is [`JiraError::AlreadyRunning`]. Any other failure is a storage
-/// error that names the directory: the database is then not opened unlocked.
-fn lock_data_dir(data_dir: &Path) -> Result<InstanceLock, JiraError> {
+/// The lock is released when the guard and all its clones are dropped, and the operating
+/// system releases it when the process ends, even after a crash, so a lock is never left
+/// behind. Another holder, in this process or another, is [`JiraError::AlreadyRunning`]. Any
+/// other failure is a storage error that names the directory: the database is then not opened
+/// unlocked.
+fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, JiraError> {
     let lock_path = data_dir.join(INSTANCE_LOCK_FILE);
     let unavailable = |e: std::io::Error| {
         JiraError::Storage(format!(
@@ -3756,12 +3886,34 @@ fn lock_data_dir(data_dir: &Path) -> Result<InstanceLock, JiraError> {
         ))
     })?;
     match file.try_lock() {
-        Ok(()) => Ok(InstanceLock(file)),
+        Ok(()) => Ok(DataDirLock {
+            _file: Arc::new(LockedFile(file)),
+        }),
         Err(std::fs::TryLockError::WouldBlock) => Err(JiraError::AlreadyRunning {
             data_dir: data_dir.display().to_string(),
         }),
         Err(std::fs::TryLockError::Error(e)) => Err(unavailable(e)),
     }
+}
+
+/// Locks the directory that holds the cache file at `path`, creating it as
+/// [`DataDirLock::acquire`] does. A bare file name is in the current directory, which is
+/// locked but left as it is: its permissions are not changed.
+pub fn lock_dir_of(path: &Path) -> Result<DataDirLock, JiraError> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => DataDirLock::acquire(parent),
+        None => lock_data_dir(Path::new(".")),
+    }
+}
+
+/// Opens (creating if needed) the cache database at `path` with no key, as plain SQLite, the
+/// way releases before the cache was encrypted did (#35). It locks the directory that holds
+/// it, as [`SqliteStorage::open_file`] does. Only for tests: those of converting a plaintext
+/// cache, and those that look for purged content in the raw bytes of the files, which
+/// encryption would hide.
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_plaintext_file_for_tests(path: &Path) -> Result<SqliteStorage, JiraError> {
+    SqliteStorage::open_path(path, None, lock_dir_of(path)?)
 }
 
 /// On Unix, makes `path` readable and writable only by the user (0600) if it exists.

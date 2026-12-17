@@ -45,8 +45,8 @@ cargo clippy --workspace --all-targets
 
 Rusty Jira keeps a SQLite cache, `cache.db`, in a `rusty-jira` folder in the platform's local data directory (for example `~/.local/share/rusty-jira` on Linux). If that directory cannot be found, the app exits with an error rather than keeping the cache anywhere else. API tokens are never stored there; they live in the operating system's credential store.
 
-- **The cache is not encrypted yet** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)).
-- The default cache policy is `MetadataOnly`: projects and issue details such as summary, status and assignee, without descriptions, comments or custom fields. Choosing `FullSelectedProjects` in Settings stores descriptions, comments and their search index on disk unencrypted. Sites that already had a policy keep it.
+- **The cache is encrypted on disk** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)) with a key kept in the system's credential store.
+- The default cache policy is `MetadataOnly`: projects and issue details such as summary, status and assignee, without descriptions, comments or custom fields. Choosing `FullSelectedProjects` in Settings stores descriptions, comments and their search index in the encrypted cache. Sites that already had a policy keep it.
 - On Linux and macOS the folder is readable only by your user account (`0700`) and the database files only by you (`0600`).
 - New issue drafts are kept there too, one per project, until Jira confirms the issue; none are kept under `Disabled`.
 - Preferences such as the theme, layout and the last view are kept for each site and account. On start, the app reopens the view last shown for that site: a project's list with the same preset (All issues, In progress or Open bugs), its Releases or Hierarchy, My Work, or a saved view, with that project expanded in the sidebar. If the project or saved view is no longer there, it opens the first project instead. Recent, Favourites and typed JQL queries are not reopened; the view before them is. The issue tabs open at the end come back too; see [Issue tabs](#issue-tabs). Signing out clears them.

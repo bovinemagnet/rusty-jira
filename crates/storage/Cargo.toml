@@ -3,10 +3,11 @@ name = "rusty-jira-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 chrono.workspace = true
-rusqlite.workspace = true
+getrandom.workspace = true
 rusty-jira-adf.workspace = true
 rusty-jira-domain.workspace = true
 serde.workspace = true
@@ -14,6 +15,17 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[features]
+# `test_database_key`, for other crates' tests.
+test-support = []
 
 [dev-dependencies]
 tempfile.workspace = true

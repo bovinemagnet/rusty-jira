@@ -35,7 +35,7 @@ pub enum CachePolicy {
     #[default]
     MetadataOnly,
     /// Full descriptions, comments, and SQLite FTS5 index for selected projects. The cache is
-    /// not encrypted yet, so this content is stored on disk unencrypted.
+    /// encrypted at rest, so this content is stored on disk encrypted.
     FullSelectedProjects,
 }
 
