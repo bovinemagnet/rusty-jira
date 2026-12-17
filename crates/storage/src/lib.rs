@@ -27,7 +27,7 @@ mod seen_issues;
 
 pub use cache_file::{
     CacheFileState, convert_plaintext_cache, inspect_cache_file, plaintext_saved_tenants,
-    remove_cache_files,
+    recover_interrupted_conversion, remove_cache_files,
 };
 pub use database_key::DatabaseKey;
 #[cfg(any(test, feature = "test-support"))]
@@ -785,19 +785,19 @@ impl SqliteStorage {
     /// lock lasts until the last clone of the storage is dropped, or the process ends.
     pub fn open_file(path: impl AsRef<Path>, key: &DatabaseKey) -> Result<Self, JiraError> {
         let path = path.as_ref();
-        Self::open_locked(path, key, lock_dir_of(path)?)
+        Self::open_locked(path, key, &lock_dir_of(path)?)
     }
 
     /// [`Self::open_file`] for a caller that already holds `lock`, the lock on the directory
     /// that holds `path`, such as one that has just converted the cache there. The storage
-    /// keeps the lock until the last clone of it is dropped; if the open fails, the lock is
-    /// released.
+    /// shares the lock until the last clone of it is dropped. The caller's lock is never
+    /// released by this, so after a failed open it can still remove the files and try again.
     pub fn open_locked(
         path: &Path,
         key: &DatabaseKey,
-        lock: DataDirLock,
+        lock: &DataDirLock,
     ) -> Result<Self, JiraError> {
-        Self::open_path(path, Some(key.clone()), lock)
+        Self::open_path(path, Some(key.clone()), lock.clone())
     }
 
     /// [`Self::open_locked`], with `key` applied to every connection when there is one.
@@ -829,11 +829,11 @@ impl SqliteStorage {
         Self::initialize(DatabaseLocation::new_memory(), None)
     }
 
-    /// [`Self::open_in_memory`], holding `lock` until the last clone of the storage is
+    /// [`Self::open_in_memory`], sharing `lock` until the last clone of the storage is
     /// dropped, so that a second copy of the app still stops while this one keeps its cache
     /// only in memory.
-    pub fn open_in_memory_holding(lock: DataDirLock) -> Result<Self, JiraError> {
-        Self::initialize(DatabaseLocation::new_memory(), Some(lock))
+    pub fn open_in_memory_holding(lock: &DataDirLock) -> Result<Self, JiraError> {
+        Self::initialize(DatabaseLocation::new_memory(), Some(lock.clone()))
     }
 
     fn initialize(
@@ -3793,9 +3793,13 @@ fn create_private_file(path: &Path) -> Result<(), JiraError> {
 }
 
 /// A data directory's locked `instance.lock` file, which only one running copy of the app
-/// holds (ADR-010). Dropping it releases the lock.
-#[derive(Debug)]
-pub struct DataDirLock(std::fs::File);
+/// holds (ADR-010). Its clones share the lock, which is released when the last one is
+/// dropped.
+#[derive(Debug, Clone)]
+pub struct DataDirLock {
+    /// Held only so that the file stays locked while any clone lives.
+    _file: Arc<LockedFile>,
+}
 
 impl DataDirLock {
     /// Creates `data_dir` and any missing parents, on Unix readable only by the user (0700),
@@ -3808,7 +3812,11 @@ impl DataDirLock {
     }
 }
 
-impl Drop for DataDirLock {
+/// The open, locked `instance.lock` file that the clones of a [`DataDirLock`] share.
+#[derive(Debug)]
+struct LockedFile(std::fs::File);
+
+impl Drop for LockedFile {
     /// Unlocks the file rather than only closing it. On Unix a child process shares the open
     /// file from when it is created until it starts its own program, and closing one side of a
     /// shared file leaves it locked.
@@ -3821,10 +3829,11 @@ impl Drop for DataDirLock {
 /// Locks `data_dir` for this process by taking an exclusive lock on its
 /// [`INSTANCE_LOCK_FILE`] (0600 on Unix), and returns the guard that holds the lock.
 ///
-/// The lock is released when the guard is dropped, and the operating system releases it when
-/// the process ends, even after a crash, so a lock is never left behind. Another holder, in
-/// this process or another, is [`JiraError::AlreadyRunning`]. Any other failure is a storage
-/// error that names the directory: the database is then not opened unlocked.
+/// The lock is released when the guard and all its clones are dropped, and the operating
+/// system releases it when the process ends, even after a crash, so a lock is never left
+/// behind. Another holder, in this process or another, is [`JiraError::AlreadyRunning`]. Any
+/// other failure is a storage error that names the directory: the database is then not opened
+/// unlocked.
 fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, JiraError> {
     let lock_path = data_dir.join(INSTANCE_LOCK_FILE);
     let unavailable = |e: std::io::Error| {
@@ -3847,7 +3856,9 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, JiraError> {
         ))
     })?;
     match file.try_lock() {
-        Ok(()) => Ok(DataDirLock(file)),
+        Ok(()) => Ok(DataDirLock {
+            _file: Arc::new(LockedFile(file)),
+        }),
         Err(std::fs::TryLockError::WouldBlock) => Err(JiraError::AlreadyRunning {
             data_dir: data_dir.display().to_string(),
         }),

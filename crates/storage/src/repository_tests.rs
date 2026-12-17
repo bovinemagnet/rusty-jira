@@ -5972,6 +5972,7 @@ fn closing_the_storage_releases_the_lock_even_while_a_child_process_shares_the_l
         ._instance_lock
         .as_ref()
         .expect("a file database holds the lock")
+        ._file
         .0
         .try_clone()
         .expect("share the lock file");

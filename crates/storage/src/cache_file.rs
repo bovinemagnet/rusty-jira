@@ -61,23 +61,70 @@ pub fn inspect_cache_file(path: &Path) -> Result<CacheFileState, JiraError> {
 /// an interrupted conversion, after every change still in the plaintext WAL is checkpointed
 /// into the main file. It must pass SQLite's integrity check and hold as many rows as the
 /// plaintext in every table, the per-tenant search indexes included, before the plaintext is
-/// removed and the copy renamed to `path`. If anything fails, the copy is removed and the
-/// error returned; a failure before the plaintext is removed leaves it as it was.
+/// overwritten and removed and the copy renamed to `path`.
+///
+/// A failure before the plaintext is overwritten removes the copy and leaves the plaintext
+/// as it was. A failure after that keeps the copy, which is then the only good one, for
+/// [`recover_interrupted_conversion`] to finish the job.
 ///
 /// The caller holds the data-directory lock, and no storage has the cache open.
 pub fn convert_plaintext_cache(path: &Path, key: &DatabaseKey) -> Result<(), JiraError> {
+    convert_with(path, key, replace_plaintext)
+}
+
+/// [`convert_plaintext_cache`], with `replace` overwriting the plaintext and putting the
+/// verified copy in its place, so that tests can make that step fail.
+fn convert_with(
+    path: &Path,
+    key: &DatabaseKey,
+    replace: fn(&Path, &Path) -> Result<(), JiraError>,
+) -> Result<(), JiraError> {
     let encrypting = beside(path, ENCRYPTING_SUFFIX);
     remove_encrypting(&encrypting)?;
-    let converted = export_encrypted(path, &encrypting, key).and_then(|()| {
-        remove_cache_files(path)?;
-        std::fs::rename(&encrypting, path)
-            .map_err(|e| JiraError::Storage(format!("replace the plaintext cache: {e}")))
-    });
-    if converted.is_err() {
+    if let Err(e) = export_encrypted(path, &encrypting, key) {
         // The conversion's own error is the one to report.
         let _ = remove_encrypting(&encrypting);
+        return Err(e);
     }
-    converted
+    // From here the copy is verified, and once the plaintext is touched it is the only good
+    // copy, so it is kept whatever happens.
+    replace(path, &encrypting)
+}
+
+/// Overwrites and removes the plaintext cache at `path` and its companions, then renames the
+/// verified copy at `encrypting` to `path`.
+fn replace_plaintext(path: &Path, encrypting: &Path) -> Result<(), JiraError> {
+    remove_cache_files(path)?;
+    std::fs::rename(encrypting, path)
+        .map_err(|e| JiraError::Storage(format!("replace the plaintext cache: {e}")))
+}
+
+/// Finishes or discards a conversion that [`convert_plaintext_cache`] did not complete, as
+/// found from the files beside the cache at `path`. Returns whether it finished one.
+///
+/// - With no `<path>.encrypting`, there is nothing to do.
+/// - Beside a plaintext cache, the copy may be unfinished, and the plaintext is intact, so
+///   the copy is removed and the plaintext converted again later.
+/// - Beside a missing cache, or one that is no longer plaintext because it was being
+///   overwritten, the copy was verified: the plaintext is only ever overwritten after that.
+///   What is left of the plaintext is overwritten and removed, and the copy renamed to
+///   `path`.
+///
+/// The caller holds the data-directory lock, and no storage has the cache open.
+pub fn recover_interrupted_conversion(path: &Path) -> Result<bool, JiraError> {
+    let encrypting = beside(path, ENCRYPTING_SUFFIX);
+    let leftover = encrypting
+        .try_exists()
+        .map_err(|e| JiraError::Storage(format!("look for an unfinished encrypted cache: {e}")))?;
+    if !leftover {
+        return Ok(false);
+    }
+    if inspect_cache_file(path)? == CacheFileState::Plaintext {
+        remove_encrypting(&encrypting)?;
+        return Ok(false);
+    }
+    replace_plaintext(path, &encrypting)?;
+    Ok(true)
 }
 
 /// Writes the plaintext cache at `path` to `encrypting`, encrypted with `key`, and checks the
@@ -399,7 +446,7 @@ mod tests {
         convert_plaintext_cache(&path, &test_database_key()).expect("convert");
 
         let lock = DataDirLock::acquire(dir.path()).expect("lock");
-        let storage = SqliteStorage::open_locked(&path, &test_database_key(), lock).expect("open");
+        let storage = SqliteStorage::open_locked(&path, &test_database_key(), &lock).expect("open");
         let sites = storage.list_account_sites().await.expect("sites");
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].tenant_key(), t);
@@ -502,7 +549,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().join("rusty-jira");
         let storage =
-            SqliteStorage::open_in_memory_holding(DataDirLock::acquire(&data_dir).expect("lock"))
+            SqliteStorage::open_in_memory_holding(&DataDirLock::acquire(&data_dir).expect("lock"))
                 .expect("in memory");
         #[cfg(unix)]
         {
@@ -521,5 +568,126 @@ mod tests {
 
         drop(storage);
         DataDirLock::acquire(&data_dir).expect("released with the storage");
+    }
+
+    /// A plaintext cache with one saved site at `dir/cache.db`, and that site's tenant.
+    async fn plaintext_cache_with_a_site(dir: &Path) -> (PathBuf, TenantKey) {
+        let path = dir.join("cache.db");
+        let storage = open_plaintext_file_for_tests(&path).expect("a plaintext cache");
+        let t = tenant(&storage, "acc", "site").await;
+        (path, t)
+    }
+
+    /// Opens the cache at `path` with the test key and checks that it holds just `t`'s site.
+    async fn assert_holds_the_site(path: &Path, t: &TenantKey) {
+        let storage = SqliteStorage::open_file(path, &test_database_key()).expect("open");
+        let sites = storage.list_account_sites().await.expect("sites");
+        assert_eq!(
+            sites.iter().map(|s| s.tenant_key()).collect::<Vec<_>>(),
+            vec![t.clone()]
+        );
+    }
+
+    /// A conversion whose last step overwrites and removes the plaintext, then fails before
+    /// the rename, as a full disk or a crash at that point would.
+    fn shred_then_fail(path: &Path, _encrypting: &Path) -> Result<(), JiraError> {
+        remove_cache_files(path)?;
+        Err(JiraError::Storage(
+            "simulated failure after shredding".to_owned(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_shredding_keeps_the_verified_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, t) = plaintext_cache_with_a_site(dir.path()).await;
+
+        assert!(convert_with(&path, &test_database_key(), shred_then_fail).is_err());
+
+        assert!(!path.exists(), "the plaintext was shredded");
+        assert!(
+            beside(&path, ENCRYPTING_SUFFIX).exists(),
+            "the only good copy is kept"
+        );
+        assert!(recover_interrupted_conversion(&path).expect("recover"));
+        assert_holds_the_site(&path, &t).await;
+    }
+
+    #[tokio::test]
+    async fn a_conversion_interrupted_after_shredding_is_recovered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, t) = plaintext_cache_with_a_site(dir.path()).await;
+        let encrypting = beside(&path, ENCRYPTING_SUFFIX);
+        // A verified copy, as a conversion leaves it just before the rename.
+        convert_plaintext_cache(&path, &test_database_key()).expect("convert");
+        std::fs::rename(&path, &encrypting).expect("set the copy aside");
+        // The plaintext, interrupted while it was being overwritten.
+        std::fs::write(&path, vec![0_u8; 8192]).expect("a zero-filled cache");
+
+        assert!(recover_interrupted_conversion(&path).expect("recover"));
+
+        assert!(!encrypting.exists());
+        assert_holds_the_site(&path, &t).await;
+    }
+
+    #[tokio::test]
+    async fn a_conversion_interrupted_after_removing_the_plaintext_is_recovered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, t) = plaintext_cache_with_a_site(dir.path()).await;
+        let encrypting = beside(&path, ENCRYPTING_SUFFIX);
+        convert_plaintext_cache(&path, &test_database_key()).expect("convert");
+        std::fs::rename(&path, &encrypting).expect("set the copy aside");
+
+        assert!(recover_interrupted_conversion(&path).expect("recover"));
+
+        assert!(!encrypting.exists());
+        assert_holds_the_site(&path, &t).await;
+    }
+
+    #[tokio::test]
+    async fn a_partial_encrypting_file_beside_plaintext_is_discarded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _) = plaintext_cache_with_a_site(dir.path()).await;
+        let before = std::fs::read(&path).expect("plaintext bytes");
+        let encrypting = beside(&path, ENCRYPTING_SUFFIX);
+        std::fs::write(&encrypting, b"half an export").expect("a leftover");
+
+        assert!(!recover_interrupted_conversion(&path).expect("recover"));
+
+        assert!(!encrypting.exists());
+        assert_eq!(std::fs::read(&path).expect("plaintext bytes"), before);
+    }
+
+    #[tokio::test]
+    async fn no_encrypting_file_means_nothing_to_recover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nothing-here.db");
+        assert!(!recover_interrupted_conversion(&missing).expect("recover"));
+        assert!(!missing.exists());
+
+        let (path, _) = plaintext_cache_with_a_site(dir.path()).await;
+        let before = std::fs::read(&path).expect("plaintext bytes");
+        assert!(!recover_interrupted_conversion(&path).expect("recover"));
+        assert_eq!(std::fs::read(&path).expect("plaintext bytes"), before);
+    }
+
+    #[test]
+    fn a_failed_open_keeps_the_callers_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        drop(open_plaintext_file_for_tests(&path).expect("a plaintext cache"));
+        let lock = DataDirLock::acquire(dir.path()).expect("lock");
+
+        assert!(matches!(
+            SqliteStorage::open_locked(&path, &test_database_key(), &lock),
+            Err(JiraError::CacheUnreadable)
+        ));
+
+        assert!(matches!(
+            DataDirLock::acquire(dir.path()),
+            Err(JiraError::AlreadyRunning { .. })
+        ));
+        drop(lock);
+        DataDirLock::acquire(dir.path()).expect("released by its last holder");
     }
 }
