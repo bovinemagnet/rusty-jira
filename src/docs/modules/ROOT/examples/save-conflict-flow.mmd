@@ -1,0 +1,10 @@
+flowchart TD
+    save(["Save issue edit (Ctrl/Cmd+S)"]) --> online{"Online and<br/>connected to site?"}
+    online -->|"No"| keep_offline["Refuse write;<br/>keep edit as local draft"]
+    online -->|"Yes"| meta["Check editmeta and<br/>re-fetch current issue from Jira"]
+    meta --> diff{"Any edited field<br/>changed on Jira<br/>since baseline?"}
+    diff -->|"No"| put["PUT /issue/{key}<br/>(or /assignee)"]
+    diff -->|"Yes"| conflict["Show conflict banner<br/>with changed fields;<br/>keep draft for reload or overwrite"]
+    put -->|"Confirmed"| clear["Delete draft,<br/>refresh issue and cache"]
+    put -->|"Timeout / 5xx"| ambig["Do not retry blindly;<br/>keep draft and report<br/>unconfirmed outcome"]
+    put -->|"Validation / 403"| keep_err["Show error;<br/>keep draft"]

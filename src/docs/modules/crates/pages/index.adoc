@@ -1,0 +1,38 @@
+= Crates
+Paul Snow
+:revnumber: 0.0.0
+:description: Reference pages for every crate in the Rusty Jira Cargo workspace.
+
+Rusty Jira is a Cargo workspace of 11 crates under `crates/`.
+Each page in this section summarises one crate: what it owns, its key public types and modules, its dependencies, and how to test it.
+
+.Workspace crate dependencies
+[mermaid]
+----
+include::developer:example$crate-layers.mmd[]
+----
+
+See xref:developer:architecture.adoc[Architecture] for the layering rules and ADR summary.
+
+== Core
+
+* xref:rusty-jira-domain.adoc[`rusty-jira-domain`]: explicit identifiers, errors, domain models, highlight rules, URL safety and async ports.
+* xref:rusty-jira-adf.adoc[`rusty-jira-adf`]: three-layer lossless Atlassian Document Format parser, render projection and plain-text extractor.
+* xref:rusty-jira-credentials.adoc[`rusty-jira-credentials`]: OS keyring credential storage, memory zeroisation and secret redaction.
+
+== Data and integration
+
+* xref:rusty-jira-storage.adoc[`rusty-jira-storage`]: SQLite writer thread, 4-reader pool, embedded migrations, per-tenant FTS5 and purge scrubbing.
+* xref:rusty-jira-search.adoc[`rusty-jira-search`]: quick lookup, FTS5 query sanitisation, BM25 ranking, literal fallback and JQL building/rewriting.
+* xref:rusty-jira-jira-cloud.adoc[`rusty-jira-jira-cloud`]: Jira Cloud REST API v3 client, retries, rate-limit tracking and defensive DTO mapping.
+* xref:rusty-jira-sync.adoc[`rusty-jira-sync`]: incremental project sync, truncation resume, comment backfill and 7-day reconciliation eviction.
+* xref:rusty-jira-mcp-client.adoc[`rusty-jira-mcp-client`]: optional Atlassian Rovo MCP trust boundary (`--features mcp`).
+
+== Application
+
+* xref:rusty-jira-application.adoc[`rusty-jira-application`]: `WorkspaceService` facade, use cases, conflict detection, drafts, notifications and demo workspace.
+
+== Presentation
+
+* xref:rusty-jira-ui.adoc[`rusty-jira-ui`]: native GPUI workspace views, actions, menus, command palette, themes and headless UI tests.
+* xref:rusty-jira-desktop.adoc[`rusty-jira-desktop`]: `rusty-jira` binary entry point, Tokio runtime setup, single-instance lock notice and GPUI wiring.

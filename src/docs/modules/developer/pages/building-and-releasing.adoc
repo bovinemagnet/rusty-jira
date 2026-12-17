@@ -1,0 +1,117 @@
+= Building and releasing
+Paul Snow
+:revnumber: 0.0.0
+:description: Toolchain, platform libraries, build commands, packaging, macOS signing and notarisation, the GitHub release workflow and the Homebrew tap.
+
+== Toolchain and build commands
+
+The workspace pins Rust `1.100.0` (edition 2024) with `rustfmt` and `clippy` in `rust-toolchain.toml`.
+The actual language minimum is Rust 1.89 because `crates/storage` uses `std::fs::File::try_lock` (ADR-010).
+
+[source,sh]
+----
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run -p rusty-jira-desktop                 # launch the desktop app
+cargo check --workspace --all-features --locked # include optional --features mcp
+cargo deny check                                # licences and advisories (deny.toml)
+----
+
+On Debian and Ubuntu, GPUI and the D-Bus Secret Service adapter need these development packages:
+
+[source,sh]
+----
+sudo apt-get install pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
+----
+
+=== Build profiles
+
+* `[profile.dev]` sets `debug = "line-tables-only"` so backtraces keep file and line numbers while linking stays fast.
+  To inspect local variables in a debugger, pass `CARGO_PROFILE_DEV_DEBUG=full`.
+* `[profile.release]` sets `lto = "thin"` and `strip = "symbols"`, and intentionally keeps `panic = "unwind"` so the UI turns a panicked background task into a `JoinError` rather than aborting.
+
+== Packaging and icons
+
+The application identifier `io.github.bovinemagnet.RustyJira` is shared across the Wayland `app_id`, X11 `WM_CLASS`, Windows AppUserModelID, macOS `CFBundleIdentifier` and Linux packaging files so desktops match the window to its icon and notifications.
+
+* *Icons (`packaging/icons/`):* generated from `docs/design/icons/app_icon_1.png` with ImageMagick 7 via `packaging/icons/build-icons.sh`:
+  ** `rusty-jira.png` (1024 × 1024 RGBA) -- master for macOS `.icns`
+  ** `rusty-jira-256.png` (256 × 256 RGBA) -- Linux hicolor icon
+  ** `rusty-jira.ico` (16, 24, 32, 48, 64 and 256 px, 32-bit) -- embedded as resource 1 on Windows by `crates/desktop/build.rs`
+* *Linux (`packaging/linux/`):* `io.github.bovinemagnet.RustyJira.desktop` and `io.github.bovinemagnet.RustyJira.metainfo.xml`.
+  A unit test in `crates/desktop/src/main.rs` verifies that the newest `<release>` in the AppStream metainfo matches `[workspace.package].version` in `Cargo.toml`.
+* *macOS (`packaging/macos/`):* `Info.plist` and `bundle.sh`, which constructs `Rusty Jira.app`, builds `RustyJira.icns` with `sips` and `iconutil`, signs the app, builds a compressed UDZO DMG and prints the DMG path on stdout:
++
+[source,sh]
+----
+packaging/macos/bundle.sh target/release/rusty-jira 0.1.0 dist
+----
++
+With `APPLE_SIGNING_IDENTITY` set it signs with the hardened runtime and a secure timestamp; with `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` set too, it notarises (`xcrun notarytool submit --wait`) and staples (retrying up to 5 times) both the `.app` and the `.dmg`.
+Without those variables, it signs ad hoc so Apple silicon can run it locally.
+
+== Release workflow
+
+Pushing a version tag `vX.Y.Z` triggers `.github/workflows/release.yml`.
+Pull requests that modify `.github/workflows/release.yml` also run the full build matrix without publishing, so workflow changes are tested before a tag depends on them.
+
+.The GitHub release pipeline
+[mermaid]
+----
+include::example$release-pipeline.mmd[]
+----
+
+. *`version` job (`ubuntu-24.04`):* reads `version` from `Cargo.toml` (`cargo pkgid -p rusty-jira-desktop`) and, on a `v*` tag, fails before any compilation if `${TAG#v}` does not match `Cargo.toml` or if `CHANGELOG.md` has no `## [X.Y.Z]` heading.
+. *`build` matrix:* compiles `rusty-jira-desktop` (`--release --locked`) across three platforms in parallel:
+  ** `ubuntu-24.04` → `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` (`rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md`, `linux/`, `icons/`)
+  ** `macos-15` → runs `packaging/test_*.py`, imports the Developer ID certificate and SHA-256-verified Apple Developer ID G2 intermediate into a temporary keychain (when `APPLE_CERTIFICATE` is configured, always deleted afterwards), runs `packaging/macos/bundle.sh`, verifies Gatekeeper (`spctl --assess`) and `stapler validate`, and produces `rusty-jira-X.Y.Z-macos-aarch64.dmg`
+  ** `windows-2025` → `rusty-jira-X.Y.Z-windows-x86_64.zip` (`rusty-jira.exe` with embedded icon, `LICENSE`, `README.md`, `CHANGELOG.md`)
+. *`publish` job (tags only):* downloads all three artefacts, extracts the matching section from `CHANGELOG.md`, writes `SHA256SUMS` and publishes the GitHub release via `gh release create`.
+
+=== macOS signing secrets
+
+[cols="2,4"]
+|===
+|Repository secret |Value
+
+|`APPLE_CERTIFICATE`
+|Developer ID Application certificate and private key exported as `.p12`, base64-encoded.
+
+|`APPLE_CERTIFICATE_PASSWORD`
+|Password for the `.p12` file.
+
+|`APPLE_SIGNING_IDENTITY`
+|Signing identity name (`Developer ID Application: <name> (<team id>)`).
+
+|`APPLE_ID`
+|Apple ID used for `xcrun notarytool`.
+
+|`APPLE_TEAM_ID`
+|Apple Developer Team ID.
+
+|`APPLE_APP_PASSWORD`
+|App-specific password for that Apple ID.
+|===
+
+== Cutting a release
+
+. Bump `[workspace.package].version` in `Cargo.toml`, update `display_version` in `src/docs/antora.yml`, add the new `<release>` entry to `packaging/linux/io.github.bovinemagnet.RustyJira.metainfo.xml`, and move `CHANGELOG.md` items under `## [X.Y.Z] - YYYY-MM-DD`.
+. Run all four quality gates (`fmt`, `check`, `clippy -D warnings`, `test --locked`).
+. Merge to `main`, create an annotated tag and push it:
++
+[source,sh]
+----
+git switch main && git pull --ff-only
+git tag -a vX.Y.Z -m "Rusty Jira X.Y.Z"
+git push origin vX.Y.Z
+----
+. Once GitHub publishes the release, update `Casks/rusty-jira.rb` in https://github.com/bovinemagnet/homebrew-tap[`bovinemagnet/homebrew-tap`] with the new `version` and the DMG's `sha256` from `SHA256SUMS`, then verify it:
++
+[source,sh]
+----
+brew style --cask bovinemagnet/tap/rusty-jira
+brew audit --cask --online bovinemagnet/tap/rusty-jira
+----

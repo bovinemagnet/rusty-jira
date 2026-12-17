@@ -1,0 +1,9 @@
+name: rusty-jira
+title: Rusty Jira
+version: ~
+# The release the site describes, shown in place of a version.
+display_version: '0.0.1'
+nav:
+  - modules/ROOT/nav.adoc
+  - modules/developer/nav.adoc
+  - modules/crates/nav.adoc

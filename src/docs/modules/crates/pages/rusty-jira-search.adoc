@@ -1,0 +1,35 @@
+= rusty-jira-search
+Paul Snow
+:revnumber: 0.0.0
+:description: Quick lookup with server fallback, FTS5 query sanitisation, BM25 ranking, literal fallback and JQL building/rewriting.
+
+`rusty-jira-search` (`crates/search`) orchestrates local FTS5 search, exact-key quick lookup and JQL generation without exposing raw SQLite or HTTP details to the UI.
+
+== Key public items (`crates/search/src/lib.rs`)
+
+* `JqlBuilder` & `escape_jql_string()`: composes escaped JQL clauses (`project`, `not_project`, `keys_in`, `parents_in`, `status`, `status_not_done`, `assigned_to_current_user`, `assignee_filter`, `assignee_account_id`, `issue_type`, `text_contains`, `updated_since`, `order_by`).
+* `order_by_clause()` & `replace_order_by()`: quote- and parenthesis-aware replacement of trailing `ORDER BY` clauses for column-heading sorting of saved views and custom JQL.
+* `bound_query()`, `build_fts_query()` & `sanitize_fts_query()`: caps queries at `MAX_QUERY_CHARS` (`256`) and `MAX_FTS_TERMS` (`16`), preserves technical token characters (`._-`), double-quotes every term (neutralising `-` as FTS5 `NOT`), and adds prefix wildcards for terms ≥ 2 chars without `.`.
+* `SearchService`:
+  ** `quick_lookup()`: checks local cache first; if no exact key matches locally, the input is a valid issue key and a live `JiraGateway` is available, fetches the issue from Jira and prepends it tagged `DataSource::LiveServer`.
+  ** `local_content_search()`: respects `CachePolicy` (`Disabled` returns empty; `MetadataOnly` sets `include_content = false`), falls back to `TextMatch::Literal` on punctuated queries (`.`, `:`, `/`) with zero FTS hits, groups `RawSearchMatch` rows into ranked `SearchHit`s and computes `IndexCoverage` and staleness.
+  ** `live_jql_search()`: executes paginated JQL directly against `JiraGateway`.
+
+== Where it sits
+
+Depends on `rusty-jira-domain` and `rusty-jira-storage`.
+Used by `rusty-jira-sync`, `rusty-jira-application` and `rusty-jira-ui`.
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-search
+----
+
+50 tests across `src/lib.rs` (10) and `src/service_tests.rs` (40), including 4 `proptest` suites (with committed regression seeds in `proptest-regressions/lib.txt`) and mock-gateway fallback tests.
+
+== Related
+
+* xref:ROOT:searching.adoc[Searching and filtering]
+* xref:developer:storage-and-search.adoc[Storage and search]

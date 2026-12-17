@@ -1,0 +1,170 @@
+= Getting started
+Paul Snow
+:revnumber: 0.0.0
+:description: Installing Rusty Jira, connecting to a Jira Cloud site and verifying permissions.
+
+This page covers installing Rusty Jira, starting it for the first time and connecting it to your Jira Cloud site.
+
+== Install a package
+
+Release packages are attached to each release at https://github.com/bovinemagnet/rusty-jira/releases, alongside a `SHA256SUMS` file.
+
+=== macOS
+
+On Apple silicon (macOS 13 or later), install Rusty Jira with Homebrew from the `bovinemagnet/tap` tap (https://github.com/bovinemagnet/homebrew-tap).
+The cask installs `Rusty Jira.app` into `/Applications` from the release's DMG (available from release 0.1.0, https://github.com/bovinemagnet/rusty-jira/issues/176[#176]).
+
+[source,sh]
+----
+brew install --cask bovinemagnet/tap/rusty-jira
+----
+
+To update or remove it:
+
+[source,sh]
+----
+brew upgrade --cask rusty-jira
+brew uninstall --cask rusty-jira
+----
+
+Adding `--zap` to `brew uninstall` removes the local cache as well, but leaves any API token in the macOS Keychain until you sign out inside Rusty Jira.
+
+You can also download `rusty-jira-<version>-macos-aarch64.dmg` from GitHub, open it and drag `Rusty Jira.app` to Applications.
+
+When a release is built with Developer ID secrets, the app and DMG are signed, notarised and stapled, so Gatekeeper accepts them without a prompt.
+Without those secrets, the app is signed ad hoc, and macOS blocks a downloaded copy until you clear its quarantine attribute:
+
+[source,sh]
+----
+xattr -dr com.apple.quarantine "/Applications/Rusty Jira.app"
+----
+
+NOTE: On macOS, desktop notifications work only when Rusty Jira runs from `Rusty Jira.app`, not from a bare binary started with `cargo run`.
+
+=== Linux
+
+Download `rusty-jira-<version>-linux-x86_64.tar.gz` and unpack it.
+The archive holds the `rusty-jira` binary, `LICENSE`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files.
+
+To add Rusty Jira to your application launcher and give its window the right icon on Wayland and X11, install the desktop entry and 256 px icon for your user:
+
+[source,sh]
+----
+install -Dm755 rusty-jira ~/.local/bin/rusty-jira
+install -Dm644 linux/io.github.bovinemagnet.RustyJira.desktop -t ~/.local/share/applications
+install -Dm644 icons/rusty-jira-256.png ~/.local/share/icons/hicolor/256x256/apps/io.github.bovinemagnet.RustyJira.png
+----
+
+The Linux binary is not signed.
+Credential storage uses the freedesktop Secret Service over D-Bus, so a running keyring daemon (such as GNOME Keyring or KWallet's Secret Service backend) must be unlocked when you connect.
+
+=== Windows
+
+Download `rusty-jira-<version>-windows-x86_64.zip` and unpack it.
+The archive holds `rusty-jira.exe` (with the app icon embedded), `LICENSE`, `README.md` and `CHANGELOG.md`.
+Credentials are stored in Windows Credential Manager.
+
+The Windows executable is not signed, so Windows SmartScreen may warn before the first run.
+
+== Build from source
+
+You need Rust installed through `rustup`, which picks up the toolchain pinned in `rust-toolchain.toml` (`1.100.0`) automatically.
+On Debian or Ubuntu, install the system libraries GPUI and D-Bus Secret Service need first:
+
+[source,sh]
+----
+sudo apt-get install pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
+----
+
+Clone the repository and run the desktop binary:
+
+[source,sh]
+----
+git clone https://github.com/bovinemagnet/rusty-jira.git
+cd rusty-jira
+cargo run -p rusty-jira-desktop
+----
+
+== First launch and the Demo workspace
+
+When Rusty Jira starts, it opens the built-in *Demo workspace* straight away rather than waiting on the network.
+The demo has synthetic projects (`ARCH`, `PLAT` and `INT`), realistic rich-text issues, releases, hierarchy links and sample notifications, and sends no requests to Jira.
+
+If you have connected a Jira Cloud site before, Rusty Jira reconnects to the last site you used in the background while the demo is on screen.
+The status bar reads *Connecting to <site>* until that check finishes.
+
+.What happens when Rusty Jira starts
+[mermaid]
+----
+include::example$startup-flow.mmd[]
+----
+
+Only one copy of Rusty Jira can open a data directory at a time.
+If you launch a second copy while one is already running, the second copy shows a short notice naming the data directory, leaves the cache and keyring untouched, and exits with status `2`.
+
+== Connecting to Jira Cloud
+
+=== What you need
+
+* Your Jira Cloud site address, starting with `https://` (for example `https://your-site.atlassian.net`).
+* The email address of your Atlassian account.
+* A personal API token for that account.
+
+Use a personal API token only where your organisation allows it.
+Signing in through Atlassian OAuth 2.0 is not available yet.
+
+=== Create an API token
+
+. Open https://id.atlassian.com/manage-profile/security/api-tokens[your Atlassian API token page] (also linked from *Help › Connecting to Jira* inside the app).
+. Choose *Create API token* -- not the option with scopes, which uses a different API address that Rusty Jira does not talk to.
+. Give the token a name, choose an expiry date (up to a year), create it and copy it to the clipboard.
+
+=== Verify and connect
+
+. Open Settings with kbd:[Cmd+,] / kbd:[Ctrl+,] or *File › Connect to Jira…*.
+. Enter your site address, email address and API token.
+. Select *Verify* first if you want to check your details without connecting or storing anything.
+  Verify reports who you are signed in as, how many projects your account can see, and whether you hold the six permissions Rusty Jira uses:
+  *Browse projects*, *Create issues*, *Edit issues*, *Transition issues*, *Assign issues* and *Add comments*.
++
+NOTE: Jira reports a permission as held if you have it in at least one project.
+A particular project or issue may still refuse an edit or transition.
+. Select *Connect* to start using the site.
+  Rusty Jira checks `/myself` before storing anything.
+  Once connected, the token is written to your operating system's credential store and cleared from the form.
+
+You can switch back to the sample data at any time with *File › Use Demo Workspace* (or the button in Settings).
+Switching to the demo does not sign you out: your saved token and cache remain on the device, and Rusty Jira reconnects to your site the next time you start it.
+
+== Troubleshooting connection problems
+
+If something fails, select *Verify* in Settings: it names the problem without saving credentials.
+
+[cols="2,4"]
+|===
+|Error |What to check
+
+|Authentication rejected (401)
+|Check that the email address and API token belong to the same Atlassian account, and that the token has not expired or been revoked.
+
+|No permission (403)
+|You are signed in, but your account cannot access that site, project or action. Ask your Jira administrator.
+
+|Site URL must use HTTPS
+|Enter the full site address starting with `https://`. Plain HTTP is refused.
+
+|Something answered, but not as Jira does
+|Check the site address. A corporate proxy or captive portal sign-in page may be answering in Jira's place.
+
+|TLS / certificate error
+|Rusty Jira always verifies TLS certificates. A proxy or firewall intercepting HTTPS with an untrusted certificate will fail the handshake.
+
+|OS credential store unavailable
+|Unlock your Keychain, Windows Credential Manager or Linux Secret Service keyring, then try again. Rusty Jira refuses to store tokens anywhere else.
+
+|Rate limit reached (429)
+|Jira is throttling requests. Wait a moment; Rusty Jira retries reads automatically after Jira's `Retry-After` interval.
+|===
+
+Press kbd:[F1] or kbd:[Cmd+/] / kbd:[Ctrl+/] at any time to open the in-app *Connecting to Jira* guide and shortcut list.

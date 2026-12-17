@@ -1,0 +1,89 @@
+= Testing
+Paul Snow
+:revnumber: 0.0.0
+:description: Test-driven development workflow, workspace quality gates, headless GPUI tests, stack headroom, mock HTTP and packaging tests.
+
+All changes in Rusty Jira follow test-driven development:
+
+. Write a test that reproduces the defect or specifies the new behaviour and run it to confirm it fails for the expected reason.
+. Write the smallest change that makes the test pass.
+. Refactor while keeping the suite green.
+
+This applies to UI behaviour, key bindings, menus and packaging scripts as well as backend crates.
+
+== Workspace quality gates
+
+Run these four commands from the repository root before considering a change complete:
+
+[source,sh]
+----
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+----
+
+Also check optional features and packaging/documentation tests when touching those areas:
+
+[source,sh]
+----
+cargo check --workspace --all-features --locked
+cargo test -p rusty-jira-mcp-client --features mcp --locked
+python3 -m unittest discover -s packaging -p 'test_*.py' -v
+----
+
+On non-macOS hosts, run `packaging/test_workflows.py` directly (the bundle tests in `packaging/test_bundle.py` invoke macOS `sips`, `iconutil`, `codesign` and `hdiutil`):
+
+[source,sh]
+----
+python3 -m unittest packaging/test_workflows.py -v
+----
+
+== Test layers across the workspace
+
+[cols="2,1,4"]
+|===
+|Suite |Scope |What it covers
+
+|Domain & ADF unit + property tests
+|`domain`, `adf`
+|81 domain invariant tests (IDs, errors, highlights, URL checks, status lights, models) and 40 ADF tests including `proptest` round-trips and `fixtures/adf/rich_architecture_ticket.json`.
+
+|Credentials & log privacy
+|`credentials`, `application`
+|21 keyring key-escaping, legacy fallback, redaction and purge tests over `InMemoryCredentialStore`, plus `crates/application/tests/log_privacy.rs` asserting no display names, site hosts or URLs leak into `tracing`.
+
+|Async SQLite & FTS5 integration
+|`storage`
+|161 tests in `lib.rs` and `repository_tests.rs` using `SqliteStorage::open_in_memory()` and `tempfile` databases: migrations, per-tenant FTS5 isolation, byte-level `VACUUM`/WAL scrub verification, `instance.lock`, Unix `0700`/`0600` modes, reader cancellation (`InterruptOnDrop`) and policy downgrades.
+
+|Search & sync tests
+|`search`, `sync`
+|50 search tests (including `proptest` FTS/JQL sanitisation and mock gateway fallback) and 48 sync tests (`coordinator_tests.rs`) covering overlap windows, truncation resume, cancellation, 7-day membership eviction and comment backfill.
+
+|Mock HTTP (`wiremock`) & release-config tests
+|`jira-cloud`, `mcp-client`
+|150 `jira-cloud` tests (cursor pagination, `bulkfetch`, retries, `Retry-After`, 32 MiB gzip cap, redirect refusal, TLS errors, rate-limit status tracking) and 26 `mcp-client` tests + `compile_fail` doctests. Both crates include `tests/release_config.rs` verifying release builds ignore debug-only test features.
+
+|Application use cases & E2E
+|`application`
+|305 tests covering `WorkspaceService` conflict detection, drafts, creating/linking issues, cross-project hierarchy lookups, notification detection, keyed fetches, seen/updated highlights, plus `tests/integration_e2e.rs` (WireMock connect → sync → FTS5 → purge and large-corpus FTS5 latency).
+
+|Headless GPUI UI tests
+|`ui`
+|778 tests (517 `#[gpui::test]` + 261 unit tests) driving `WorkspaceView` headlessly via GPUI `test-support` (`TestAppContext` / `VisualTestContext`) against the Demo workspace and loopback `wiremock` servers. Includes single-source-of-truth checks for actions/menus/shortcuts, WCAG contrast tests and `stack_headroom_tests.rs`.
+
+|Desktop & packaging tests
+|`desktop`, `packaging/`
+|14 tests in `crates/desktop/src/main.rs` (window options, exit codes 1 and 2, desktop entry, AppStream version parity, PNG/ICO headers) plus `packaging/test_bundle.py` (macOS DMG/codesign) and `packaging/test_workflows.py` (release and docs workflows, pinned inputs, crate docs coverage and Mermaid diagram links).
+|===
+
+== Notable test conventions
+
+* *Stack headroom guard (`crates/ui/src/stack_headroom_tests.rs`):* re-runs the UI test binary with `RUST_MIN_STACK=1572864` (1.5 MiB) so growing debug-build GPUI `render` stack frames fail loudly with the offending test's name rather than silently crashing later.
+  If this test fails, split the large `render` function into helper methods -- never raise the 1.5 MiB ceiling.
+* *Loopback HTTP in tests only:* `rusty-jira-jira-cloud`'s `test-loopback-http` feature allows `wiremock` over `http://127.0.0.1` in debug builds only.
+  Release builds refuse plain HTTP unconditionally; never enable `test-loopback-http` in normal `[dependencies]`.
+* *Live Jira tests:* live Jira checks are opt-in against a dedicated test site, never production, and no real ticket data or URLs may be committed as fixtures.
+* *Menu and context-menu ordering:* when adding new items to a `PopupMenu` (row menu, tab menu, project menu, hierarchy menu), append them at the end so existing keyboard-navigation tests stay stable.
+* *Storage concurrency tests:* `SqliteStorage::open_in_memory()` uses a shared `memdb` URI without WAL; tests that exercise concurrent WAL readers and writers must open a temporary file instead.

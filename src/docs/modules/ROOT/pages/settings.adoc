@@ -1,0 +1,154 @@
+= Settings
+Paul Snow
+:revnumber: 0.0.0
+:description: Every section and option in the Rusty Jira Settings dialog.
+
+Open Settings with kbd:[Cmd+,] / kbd:[Ctrl+,], *File › Settings…*, the gear icon in the toolbar, or by clicking the workspace switcher.
+Settings is a single scrollable dialog organised into six sections, with a sign-out bar pinned at the bottom.
+Every preference except your API token is stored per site and account inside `cache.db`; your API token is stored only in your operating system's credential store.
+
+== Jira Cloud Connection (Personal API Token)
+
+[cols="2,4"]
+|===
+|Control |What it does
+
+|Site URL
+|Your Jira Cloud address, starting with `https://` (for example `https://your-site.atlassian.net`).
+
+|Email
+|The email address of your Atlassian account.
+
+|API token
+|Your personal Atlassian API token. Cleared from the input field once connected and written only to the OS credential store.
+
+|How to connect
+|Opens the in-app *Connecting to Jira* guide (same as kbd:[F1]).
+
+|Connect
+|Checks `/myself` against Jira, stores the token in the OS keyring and switches the workspace to that site.
+
+|Verify
+|Checks the site URL, email, token, visible project count and six core Jira permissions without connecting or storing anything.
+
+|Use Demo Workspace
+|Switches to the built-in synthetic demo data without signing out of your live site.
+|===
+
+== Appearance & Offline
+
+[cols="2,2,4"]
+|===
+|Setting |Options |Meaning
+
+|Theme
+|Light / Dark
+|Switches between *Rusty Jira Light* and *Rusty Jira Dark*.
+
+|Follow system appearance
+|On / Off
+|Tracks your operating system's light or dark mode automatically.
+
+|Network
+|Online / Offline
+|Switches into or out of offline mode. Offline reads use cached data only and disable all writes.
+
+|Zebra stripes in long lists
+|Off, Subtle (default), Strong
+|Controls alternating row shading across issue lists, releases, the Hierarchy tree and content search results.
+
+|Highlight issues new to a list
+|On (default) / Off
+|Highlights issues created since you first opened a given list.
+
+|Highlight issues others updated since you opened them
+|On (default) / Off
+|Highlights previously opened issues that someone else changed or commented on.
+
+|Show highlights with
+|Tint and marker (default), Marker only, Tint only
+|Chooses how *NEW* and *UPDATED* highlights are drawn in rows.
+
+|Clear highlights
+|When opened (default), Also after 7 days, Also after 30 days
+|Optionally expires highlights automatically after 7 or 30 days.
+
+|Animate activity light
+|On (default) / Off
+|When on, the status bar's activity light blinks green while requests are in flight; when off, it stays steady green.
+|===
+
+== Layout
+
+[cols="2,2,4"]
+|===
+|Setting |Options |Meaning
+
+|Sidebar width
+|Same on every screen (default), Per screen
+|Shares one sidebar width across *Issues*, *Releases* and *Hierarchy*, or stores an independent width for each screen.
+
+|Remember pane and column widths between sessions
+|On (default) / Off
+|Saves resized pane and column widths per site and account. When off, every launch starts with the default layout.
+
+|Collapse panes and columns dragged past their minimum
+|Off (default) / On
+|Allows dragging or narrowing a pane or issue-list column past its minimum width to collapse it to its divider or handle.
+Turning this off immediately reopens any collapsed pane or column.
+|===
+
+== Issue List
+
+[cols="2,2,4"]
+|===
+|Setting |Options |Meaning
+
+|Remember list sort
+|Per view (default), One sort for all lists, Don't remember
+|Controls whether each list keeps its own sort order across restarts, shares one global sort, or always opens in its default order. Typed JQL queries always open in their own order.
+
+|Column sort in saved views and custom JQL
+|Replace the view's order (default), Keep the view's own order
+|Controls whether clicking a column heading rewrites the trailing `ORDER BY` of a saved view or custom JQL query, or leaves it unchanged.
+|===
+
+== Notifications
+
+[cols="2,2,4"]
+|===
+|Setting |Options |Meaning
+
+|Desktop notifications
+|Off (default) / On
+|Raises an operating-system notification for new activity (clicking it opens the issue). On macOS, requires running `Rusty Jira.app`.
+
+|Desktop alert for rate limits and connection problems
+|Off (default) / On
+|Raises an OS alert alongside the title-bar warning banner when Jira rate-limits or refuses requests, or cannot be reached. Shown only where desktop notifications are available.
+
+|Notify me about
+|Assigned, Mentions, Comments, Status changes, Other updates
+|Chooses which kinds of activity trigger a desktop notification. The in-app Notifications panel lists all kinds regardless.
+
+|Show in notifications
+|Issue key only, Key and summary (default), Key, summary and who
+|Controls how much issue detail appears in OS notifications (useful when notifications show on a locked screen).
+
+|Pause notifications
+|Off, For 1 hour, Until 08:00, Until resumed
+|Pauses background notification polling and all desktop alerts until the chosen time or until you resume.
+
+|Check every
+|30 s, 1 min (default), 2 min, 5 min
+|How often Rusty Jira polls Jira Cloud for new activity.
+|===
+
+== Cache Policy
+
+Chooses between *Disabled*, *Metadata only* (default) and *Full selected projects* for the active site.
+See xref:offline-and-storage.adoc[Local cache, sync and working offline] for what each mode keeps on disk and how lowering a policy scrubs removed data.
+
+== Footer
+
+The bottom bar displays the status of the optional Atlassian Rovo MCP integration (*Disabled* by default) and the *Sign Out & Purge Local Data* button.

@@ -1,0 +1,122 @@
+= Jira REST API and synchronisation
+Paul Snow
+:revnumber: 0.0.0
+:description: Jira Cloud REST API v3 endpoints, retries and rate-limit handling, incremental sync, reconciliation and notification polling.
+
+Every deterministic Jira operation runs through `JiraGateway` implemented by `JiraCloudClient` in `crates/jira-cloud`.
+Sync orchestration lives in `crates/sync`, and notification polling lives in `crates/application`.
+
+== REST API v3 endpoints
+
+All core calls target `<site>/rest/api/3/...` (with one Jira Software Agile call for project boards):
+
+[cols="2,4"]
+|===
+|Endpoint |Use
+
+|`GET myself`
+|Verify sign-in and resolve the active `UserIdentity` (`account_id`, display name, email).
+
+|`GET mypermissions`
+|Check the 6 permissions shown by *Verify* (`BROWSE_PROJECTS`, `CREATE_ISSUES`, `EDIT_ISSUES`, `TRANSITION_ISSUES`, `ASSIGN_ISSUES`, `ADD_COMMENTS`), plus per-project `CREATE_ISSUES` and `LINK_ISSUES`.
+
+|`GET project/search` & `+GET project/{key}/versions+`
+|Paginated project list (including Jira stars) and fix versions for the Releases screen.
+
+|`POST search/jql`
+|Enhanced cursor-based search using `nextPageToken` (never the deprecated offset `/search` endpoint). Used for lists, live JQL, incremental sync, ID-only membership scans, cross-project hierarchy lookups and notification watch queries.
+
+|`POST issue/bulkfetch`
+|Keyed issue fetches (Favourites, Recent, reopened tabs, up to 100 keys) so one deleted issue does not fail the whole batch, plus recent changelog/comment activity checks (up to 50 issues) for *UPDATED* highlights.
+
+|`+GET / PUT issue/{id_or_key}+`, `PUT .../assignee`, `GET .../editmeta`
+|Issue detail fetch (`MAPPED_ISSUE_FIELDS,*navigable`), dynamic editable field metadata, inline edits and assignee updates.
+
+|`+GET / POST issue/{id_or_key}/transitions+`
+|Dynamic transitions with `?expand=transitions.fields`; status changes always go through transitions.
+
+|`+GET / POST issue/{id_or_key}/comment+` & `GET .../changelog`
+|Paginated comments (`orderBy=-created` for recent checks) and issue history.
+
+|`GET user/assignable/search` & `POST jql/parse`
+|Assignable user lookup (debounced 250 ms in UI) and JQL syntax validation before applying rewritten `ORDER BY` clauses.
+
+|`+GET issue/createmeta/{project}/issuetypes[/{id}]+`, `POST issue`
+|Dynamic create metadata (paged up to 20 pages) and issue creation.
+
+|`GET issueLinkType`, `POST issueLink`
+|Site link types and creating issue links.
+
+|`+GET /rest/agile/1.0/board?projectKeyOrId={key}+`
+|Lazy-loaded project boards for the *Open in Jira › Board* submenu.
+|===
+
+=== Defensive DTO mapping
+
+Jira Cloud fields are frequently nullable, omitted or shaped differently across team-managed and company-managed projects.
+`crates/jira-cloud/src/dto.rs` isolates wire DTOs from domain models using lenient deserialisers (`null_as_default`, `null_as_true`) and preserves unknown `customfield_*` values verbatim.
+Missing or unparseable timestamps on issues, comments or history entries map to `UNKNOWN_TIME` (Unix epoch, displayed as `–`) rather than `Utc::now()`, preventing phantom updates or repeated notifications.
+
+== HTTP resilience, retries and rate limits
+
+* *Concurrency and timeouts:* a `Semaphore(6)` caps in-flight requests per client (held until the response body finishes reading), with a 20-second default request timeout.
+* *Body caps:* response bodies are capped at 32 MiB (checked on `Content-Length` and while streaming post-decompression), and error bodies at 64 KiB (redacted with `redact_sensitive_text()`).
+* *HTTPS and redirects:* only `https://` URLs are accepted in release builds (`test-loopback-http` is debug-only).
+  Redirects are disabled (`redirect::Policy::none()`) so `Authorization` headers can never leak across origins.
+  Dynamic path segments reject empty, `.` and `..` values and are RFC 3986 percent-encoded.
+* *Idempotent reads vs mutations:*
+  ** Reads (`send_read`) retry up to 3 times on `RateLimited` (HTTP 429) or `Transient` (network error / 5xx).
+     They honour `Retry-After` (delta seconds or HTTP date) plus `0..=1000 ms` jitter, refusing to sleep longer than `RETRY_AFTER_CEILING` (30 s); otherwise they back off exponentially (`200 ms * 2^attempt` + `0..=150 ms` jitter, capped at 5 s).
+  ** Mutations (`send_mutation`) *never* retry automatically.
+     Post-connect transport errors, 5xx responses or unreadable success bodies return `JiraError::AmbiguousMutation`, leaving callers to reconcile server state before telling the user what happened.
+  ** TLS handshake errors are inspected via `rustls::Error` and mapped to non-retryable `JiraError::Tls`.
+* *Rate-limit tracking:* `crates/jira-cloud/src/rate_limits.rs` parses `X-RateLimit-*`, `RateLimit-*` and `Beta-RateLimit-*` headers into `JiraStatus`.
+  Only HTTP 429 sets `RateLimited`; `Beta-` headers are informational; remaining hourly quota below 20% or a 429 within the last 5 minutes triggers the amber *Near limit* light.
+
+== Incremental synchronisation and eviction
+
+`SyncCoordinator` (`crates/sync`) keeps the local cache up to date per project (`+scope = "project:{key}"+`):
+
+.Project synchronisation and reconciliation lifecycle
+[mermaid]
+----
+include::example$sync-lifecycle.mmd[]
+----
+
+Key invariants from ADR-008:
+
+* *5-minute overlap window:* incremental queries start at `watermark.min(now) - 5 minutes` using relative JQL `updated >= "-Nm"` so clock skew or concurrent indexing delays do not miss edits.
+* *Oldest-first ordering for truncation safety:* sync queries sort `ORDER BY updated ASC, key ASC` and stop at `MAX_PAGES_PER_SYNC` (200 pages).
+  If a huge project hits the cap, the committed prefix is contiguous, so sync advances the watermark only to the newest committed `updated_at < sync_started_at`, sets `SyncReport::truncated = true`, and skips comment backfill and eviction until the remaining pages are fetched on the next run.
+* *Eviction only on complete scans:*
+  ** `sync_projects()` evicts missing projects only when `is_last == true` and the distinct project count matches Jira's `total`. `refresh_projects()` (used by `Ctrl/Cmd+R`) updates names and Jira stars without evicting.
+  ** Full project syncs (`full_reconcile = true`, or first sync) evict cached issues absent from `seen_ids`.
+  ** Incremental syncs run a lightweight ID-only membership scan (`fields: ["id"]`, 1000 issues/page, `ORDER BY key ASC`) once `RECONCILE_INTERVAL_DAYS` (7 days) have passed since `last_reconciled_at`.
+     A failed or capped scan treats absence as inconclusive and evicts nothing.
+  ** Drafts are preserved when a cached issue is evicted (only sign-out or cache purge deletes drafts).
+* *Comment backfill:* under `FullSelectedProjects`, comments are fetched per synced issue; if `comments_complete` was previously false (for example after raising the cache policy from `MetadataOnly`), the next complete incremental sync backfills comments across all cached issues in that project.
+* *Session cancellation:* each active session owns a `CancellationToken` cancelled immediately on sign-out or site switch.
+  A cancelled sync keeps already committed pages and leaves the checkpoint unchanged without recording an error.
+
+== Cross-project hierarchy lookups
+
+When loading a project's Hierarchy, `WorkspaceService::load_project_hierarchy_with_relatives()` runs bounded `POST /search/jql` searches for:
+
+* parents in other projects referenced by this project's issues (up to 100 parents, 50 keys/query, plus 1 extra hop for the epic above a non-epic parent);
+* children in other projects belonging to this project's epics (up to 200 children, 50 keys/query).
+
+Each side is capped at 8 requests and a 20-second deadline.
+If Jira rejects a batch of keys with HTTP 400 (because one key is deleted or invisible), the lookup recursively bisects the batch so valid keys still load and single refused keys are reported cleanly.
+Cross-project relatives are requested with tree-only fields and are never written to `cache.db`, preventing sparse fetches from blanking full cached issues.
+
+== Notification polling
+
+Notification polling (ADR-012) runs in `crates/application/src/notifications.rs` and `service/notification_checks.rs`:
+
+* *Watch query:* `(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser()) AND updated >= -Nm ORDER BY updated DESC`, up to 4 pages × 50 issues (never cached).
+* *Window:* minutes since the last check plus 5 minutes overlap, capped at 24 hours (`1440` minutes).
+  The first check on a site records a checkpoint without backfilling old activity.
+* *Detection:* a pure function inspects the newest changelog page and 20 newest comments (`orderBy=-created`), ignoring changes authored by the signed-in account.
+  It detects assignments/unassignments, status changes, comments, mentions (ADF `mention.attrs.id` in comments and `[~accountid:<id>]` in description diffs), and updates restricted to the 8 `UPDATE_FIELDS` (`status`, `assignee`, `priority`, `summary`, `description`, `resolution`, `fixVersions`, `duedate`), matched by `fieldId` -- the same list shared with *UPDATED* list highlights (ADR-004).
+* *Overlap guard and backoff:* a `tokio::sync::Mutex::try_lock` prevents overlapping checks.
+  `CheckSchedule` (`crates/ui/src/notification_schedule.rs`) backs off exponentially up to 15 minutes on errors and honours `Retry-After`.

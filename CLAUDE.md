@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 @AGENTS.md
 
-AGENTS.md (imported above) holds the mission, engineering rules, security constraints and quality gates. This file adds commands and the architecture as it is actually implemented. Product requirements live in `docs/prd/rusty-jira-prd.md`; design decisions are recorded in `docs/adr/ADR-001` to `ADR-013`.
+AGENTS.md (imported above) holds the mission, engineering rules, security constraints and quality gates. This file adds commands and the architecture as it is actually implemented. Product requirements live in `docs/prd/rusty-jira-prd.md`; design decisions are recorded in `docs/adr/ADR-001` to `ADR-014`.
 
 ## Commands
 
@@ -26,7 +26,7 @@ Workspace lints: `unsafe_code = "forbid"`; clippy `unwrap_used`/`expect_used` wa
 
 ## Architecture as implemented
 
-Where this differs from the planned layering in AGENTS.md, treat it as current state, not licence to deepen the divergence.
+Where this adds detail beyond the architecture section of AGENTS.md, treat it as current state, not licence to deepen the divergence.
 
 - **Ports live in `domain`**, not `application`: `crates/domain/src/ports.rs` defines `JiraGateway` (REST v3 operations) and `SemanticSearchPort` (optional Rovo MCP). Stable ID newtypes (`IssueKey`, `AccountId`, `SiteId`, `TenantKey`, `Generation`, …) are in `domain/src/ids.rs`; `JiraError` in `domain/src/error.rs` is the shared error type across crates.
 - **`application::WorkspaceService`** (`crates/application/src/service.rs`) is the single façade the UI calls. It depends directly on concrete adapters (`SqliteStorage`, `JiraCloudClient`, `SearchService`, `SyncCoordinator`, `RovoMcpAdapter`) and holds the active session (`site`, `identity`, `Arc<dyn JiraGateway>`, offline/demo flags) behind a `tokio::sync::RwLock`. Connecting with a personal token swaps the gateway; sign-out purges credentials and the tenant's cache.

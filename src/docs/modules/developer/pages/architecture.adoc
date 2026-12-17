@@ -1,0 +1,153 @@
+= Architecture
+Paul Snow
+:revnumber: 0.0.0
+:description: The workspace crate graph, layer responsibilities, current deviations from the initial plan and the ADR index.
+
+Rusty Jira is organised as a Cargo workspace of 11 crates under `crates/`.
+SQL migrations live in `migrations/`, synthetic test fixtures in `fixtures/`, and platform packaging files in `packaging/`.
+
+.Workspace crate dependencies
+[mermaid]
+----
+include::example$crate-layers.mmd[]
+----
+
+== The crates
+
+[cols="2,2,5"]
+|===
+|Tier |Crate |Responsibility
+
+|Core
+|xref:crates:rusty-jira-domain.adoc[`rusty-jira-domain`]
+|Explicit domain IDs (`IssueKey`, `AccountId`, `SiteId`, `TenantKey`, `Generation`), `JiraError`, issue/project/sync/search/notification/preference models, highlight rules, Open-in-Jira URL checks, `JiraStatus`, and async ports (`JiraGateway`, `SemanticSearchPort`).
+
+|Core
+|xref:crates:rusty-jira-adf.adoc[`rusty-jira-adf`]
+|Three-layer lossless Atlassian Document Format handling: raw-JSON `AdfDocument`, safe render projection (`RenderBlock`/`RenderInline`) with URL sanitisation, and read-only plain-text extraction for FTS5. No internal workspace dependencies.
+
+|Core
+|xref:crates:rusty-jira-credentials.adoc[`rusty-jira-credentials`]
+|OS credential-store adapter (`OsKeyringStore` over `keyring`, `secrecy` and `zeroize`), `InMemoryCredentialStore` for tests, fail-closed behaviour and `redact_sensitive_text()`.
+
+|Data & integration
+|xref:crates:rusty-jira-storage.adoc[`rusty-jira-storage`]
+|Tenant-partitioned SQLite + per-tenant FTS5 persistence, embedded migrations (`0001`–`0005`), single writer thread + 4-reader pool with `InterruptHandle`, `instance.lock`, cache policy enforcement and `VACUUM`/WAL scrub on purge.
+
+|Data & integration
+|xref:crates:rusty-jira-search.adoc[`rusty-jira-search`]
+|Quick lookup with exact-key server fallback, FTS5 query sanitisation for technical identifiers, BM25 ranking with field boosts, literal fallback, `JqlBuilder` and quote-aware `ORDER BY` rewriting.
+
+|Data & integration
+|xref:crates:rusty-jira-jira-cloud.adoc[`rusty-jira-jira-cloud`]
+|Jira Cloud REST API v3 adapter (`POST /search/jql`, `POST /issue/bulkfetch`, dynamic `createmeta`/`editmeta`/`transitions`, Agile boards), strict HTTPS and redirect refusal, rate-limit header tracking, jittered read retries and defensive DTO mapping.
+
+|Data & integration
+|xref:crates:rusty-jira-sync.adoc[`rusty-jira-sync`]
+|Incremental project sync with 5-minute overlap windows, page-cap truncation resume, paginated comment backfill, cancellation handling and 7-day / full reconciliation eviction.
+
+|Data & integration
+|xref:crates:rusty-jira-mcp-client.adoc[`rusty-jira-mcp-client`]
+|Optional Atlassian Rovo MCP trust boundary gated behind `--features mcp`: read-only default, explicit tool allowlist, `<untrusted_data>` framing and `ProposedMutation` confirmation gate executing writes through REST.
+
+|Application
+|xref:crates:rusty-jira-application.adoc[`rusty-jira-application`]
+|`WorkspaceService` facade, session lifecycle, demo workspace (`DemoJiraGateway`), conflict detection, draft persistence, creating/linking issues, cross-project hierarchy relatives, notification polling and serialised keyring calls.
+
+|Presentation
+|xref:crates:rusty-jira-ui.adoc[`rusty-jira-ui`]
+|Native GPUI three-pane workspace (`WorkspaceView`), actions, menus, command palette, Hierarchy and Releases screens, Settings modal, lossless ADF view, bundled light/dark themes and headless GPUI tests.
+
+|Presentation
+|xref:crates:rusty-jira-desktop.adoc[`rusty-jira-desktop`]
+|Binary entry point (`rusty-jira`), Tokio multi-threaded runtime setup, local data directory check, single-instance lock notice window, GPUI wiring and Windows icon embedding (`build.rs`).
+|===
+
+== Planned boundaries vs current state
+
+The workspace follows clean dependency direction -- `ui` never calls `reqwest` or `rusqlite` directly, and `domain` never depends on GPUI, HTTP, SQLite or MCP -- with two deliberate pragmatisms in the current tree:
+
+. *Ports live in `domain`:* `JiraGateway` and `SemanticSearchPort` are defined in `crates/domain/src/ports.rs` rather than `crates/application`, which lets `jira-cloud`, `search`, `sync` and `mcp-client` depend only on `domain` without a separate ports crate.
+. *`domain` depends on `tokio` for `watch` only:* `JiraGateway::status()` returns `Option<tokio::sync::watch::Receiver<JiraStatus>>` (ADR-006) so the status bar lights can subscribe directly to in-flight and rate-limit state without polling.
+. *Concrete adapters in `WorkspaceService`:* `crates/application/src/service.rs` holds concrete adapters (`SqliteStorage`, `SearchService`, `SyncCoordinator`, `RovoMcpAdapter`) behind `WorkspaceService` rather than introducing speculative trait layers for single implementations.
+
+Keep new code within these boundaries rather than deepening coupling; do not import GPUI outside `ui` and `desktop`, and do not import HTTP or SQLite outside their adapter crates.
+
+== Architecture decision records
+
+Every substantive design choice is recorded under `docs/adr/`.
+
+[cols="1,3,1,4"]
+|===
+|ADR |Title |Status |Core decision
+
+|ADR-001
+|GPUI Native Desktop Framework
+|Accepted
+|Pin Zed's `gpui-pre` (`=0.3.11`), `gpui-pre-platform` (`=0.3.11`), `gpui-component` (`=0.9.0`) and `gpui-kit-assets` (`=0.9.0`); isolate widgets in `crates/ui`.
+
+|ADR-002
+|REST-First Integration with Jira Cloud v3
+|Accepted
+|Use `POST /search/jql` cursor pagination, `POST /issue/bulkfetch` for keyed lists, dynamic `editmeta`/`transitions`, bounded cross-project hierarchy lookups and lazy Agile board lookup.
+
+|ADR-003
+|Authentication and Distribution Boundary
+|Accepted
+|Store tokens exclusively in the OS keyring and fail closed if unavailable. Personal API tokens are for personal/internal use; broad customer distribution requires OAuth 2.0 (3LO).
+
+|ADR-004
+|SQLite FTS5 and Policy-Controlled Cache
+|Accepted
+|Tenant-partitioned SQLite with `Disabled`, `MetadataOnly` (default) and `FullSelectedProjects`; per-tenant FTS5 tables (`search_fts_<n>`); seen/updated issue tracking; `0700`/`0600` permissions and scrub on purge.
+
+|ADR-005
+|Lossless Atlassian Document Format Handling
+|Accepted
+|Separate raw-JSON `AdfDocument`, safe render projection and read-only plain-text extractor; never round-trip ADF through Markdown.
+
+|ADR-006
+|Async Runtime and UI Handoff
+|Accepted
+|Multi-threaded Tokio runtime in `desktop`, bounded DB workers, GPUI foreground handoff with `Generation` cancellation guards, and `watch::Receiver<JiraStatus>` for status lights.
+
+|ADR-007
+|Optional MCP and AI Trust Boundary
+|Accepted
+|Isolate MCP in `crates/mcp-client` behind `--features mcp`; read-only allowlist by default; untrusted data framing; explicit user confirmation applying writes via REST.
+
+|ADR-008
+|Synchronisation and Conflict Policy
+|Accepted
+|Online-only writes with pre-save refresh and field diff; never retry ambiguous mutations blindly; incremental sync with 5-minute overlap, truncation resume, 7-day reconciliation and session cancellation.
+
+|ADR-009
+|Rovo MCP Connection and Session Lifecycle
+|Proposed
+|Outbound `rmcp` over Streamable HTTP to `https://mcp.atlassian.com/v2/mcp` with independent OAuth 2.1, `cloudId` verification and generation-checked lifecycle.
+
+|ADR-010
+|Single Running Instance per Data Directory
+|Accepted
+|Acquire an OS file lock on `instance.lock` via `File::try_lock` before opening SQLite; a second copy shows a notice and exits with status `2`.
+
+|ADR-011
+|Storage Writer, Read Pool and Blocking Calls
+|Accepted
+|Single writer thread (`mpsc` 64, `BEGIN IMMEDIATE`), 4 `query_only` readers (`Semaphore(4)` + `InterruptHandle`), and 1-permit keyring `spawn_blocking` semaphore.
+
+|ADR-012
+|Notifications by Polling Jira
+|Accepted
+|Bounded JQL + changelog/comment polling restricted to `UPDATE_FIELDS`, exponential backoff up to 15 minutes, opt-in desktop alerts with privacy levels and pausing.
+
+|ADR-013
+|Creating Issues
+|Accepted
+|Dynamic `createmeta` and `mypermissions`, per-project/parent drafts, ambiguous-create reconciliation via 15-minute creator JQL, hierarchy child filtering and `POST /issueLink` read-back.
+
+|ADR-014
+|Command Palette
+|Accepted
+|Build the command palette directly from `menus()` and `default_bindings()` (excluding itself) with word-based filtering and focus restoration.
+|===

@@ -1,0 +1,43 @@
+= rusty-jira-storage
+Paul Snow
+:revnumber: 0.0.0
+:description: Tenant-partitioned SQLite storage with a dedicated writer thread, 4-reader pool, per-tenant FTS5 and scrub-on-purge.
+
+`rusty-jira-storage` (`crates/storage`) owns `cache.db`, the embedded SQL migrations in `migrations/`, single-instance file locking (ADR-010) and bounded async SQLite concurrency (ADR-011).
+
+.Writer thread, 4-reader pool and scrub coordination
+[mermaid]
+----
+include::example$storage-concurrency.mmd[]
+----
+
+== Modules and responsibilities
+
+* `src/lib.rs`: `SqliteStorage` (`open_file()`, `open_in_memory()`, `read()`, `write()`, `write_and_scrub()`), embedded migrations (`0001`–`0005`), PRAGMA and file-permission enforcement (`0700` dir, `0600` files, `WAL`, `foreign_keys = ON`, `secure_delete = ON`, `temp_store = MEMORY`, custom `rj_casefold`), per-tenant FTS5 (`search_fts_<index_id>` with `tokenize='unicode61 tokenchars ''._-'''`), BM25 field-boosted search (`score_sql`), and async repository methods for sites, projects, issues, comments, sync checkpoints, saved views, drafts, preferences, MCP settings, recents, favourites and notifications (capped at `NOTIFICATIONS_KEPT = 200`).
+* `src/seen_issues.rs`: repository methods for *NEW* and *UPDATED* list highlights (`list_seen`, `start_list`, `mark_list_seen`, `opened_issues`, `mark_issue_seen`, `record_issue_checks`).
+* `src/repository_tests.rs`: 158 async integration tests.
+
+== Key invariants
+
+* Every write passes through the single dedicated thread `rusty-jira-db-writer` (`mpsc` capacity 64, FIFO `BEGIN IMMEDIATE`) and enforces `policy_in_force = min(caller_policy, stored_site_policy)` inside its transaction.
+* Every read runs on one of four `query_only = ON` connections behind a 4-permit `Semaphore` + `spawn_blocking`, with `InterruptOnDrop` calling `sqlite3_interrupt()` if the caller drops the future.
+* `write_and_scrub()` drains all active readers via `ReadPool::hold_all()`, runs FTS5 `optimize`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM` and a second `wal_checkpoint(TRUNCATE)`.
+
+== Where it sits
+
+Depends on `rusty-jira-domain` and `rusty-jira-adf`.
+Used by `rusty-jira-search`, `rusty-jira-sync`, `rusty-jira-application` and `rusty-jira-desktop` (plus dev-dependency in `rusty-jira-ui`).
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-storage
+----
+
+161 tests run against both shared in-memory `memdb` databases and temporary files (covering WAL concurrent reads, `instance.lock`, Unix file modes, byte-level `VACUUM` scrubs and migration idempotency).
+
+== Related
+
+* xref:developer:storage-and-search.adoc[Storage and search]
+* xref:developer:async-and-ui.adoc[Async runtime and UI handoff]

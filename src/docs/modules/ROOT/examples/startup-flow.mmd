@@ -1,0 +1,14 @@
+flowchart TD
+    launch(["Start rusty-jira"]) --> lock{"Acquire instance.lock<br/>in local data folder"}
+    lock -->|"Held by another copy"| notice["Show Already Running notice<br/>and exit with status 2"]
+    lock -->|"Acquired"| open["Open cache.db and<br/>load saved theme"]
+    open --> demo["Open window on the Demo workspace<br/>(no network wait)"]
+    demo --> saved{"Saved Jira site?"}
+    saved -->|"No"| stay_demo["Stay in Demo workspace"]
+    saved -->|"Yes"| restore["Reconnect in background<br/>(GET /myself, 30 s limit)"]
+    restore -->|"Accepted"| live["Switch to saved site<br/>and reopen last view &amp; tabs"]
+    restore -->|"401 / 403 rejected"| auth_err["Stay in Demo;<br/>show Sign in again bar"]
+    restore -->|"Unreachable / timeout"| offline_ok{"Offline reads allowed<br/>and policy not Disabled?"}
+    offline_ok -->|"Yes"| offline["Open saved site offline<br/>from local cache"]
+    offline_ok -->|"No"| stay_demo
+    restore -->|"Not Jira (proxy / portal)"| proxy_err["Stay in Demo;<br/>report unexpected response"]

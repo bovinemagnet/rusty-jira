@@ -1,0 +1,73 @@
+= Async runtime and UI handoff
+Paul Snow
+:revnumber: 0.0.0
+:description: Threading model, Tokio-to-GPUI handoff, generation guards, status lights watch channel, single-instance lock and GPUI UI rules.
+
+GPUI owns the main thread and draws every frame synchronously.
+All network I/O, SQLite work and OS keyring calls run off that thread so scrolling, typing and switching tabs never stall.
+
+.Thread and task boundaries across the desktop process
+[mermaid]
+----
+include::example$runtime-threading.mmd[]
+----
+
+== Start-up sequence (`crates/desktop/src/main.rs`)
+
+Start-up is intentionally split so the window opens immediately without waiting on the network or the OS keyring:
+
+. Initialise `tracing_subscriber` (reading `RUST_LOG`, defaulting to `"info,gpui=warn"`).
+. Build the multi-threaded Tokio runtime (`rusty-jira-worker` threads) and clone its `Handle` for `WorkspaceView`.
+. Resolve `<data_local_dir>/rusty-jira/cache.db` via `dirs::data_local_dir()`.
+  If no local data directory exists, log an error and exit with status `1`; Rusty Jira never falls back to the current working directory.
+. Open `SqliteStorage::open_file(&db_path)`, which acquires the OS lock on `instance.lock` before touching SQLite.
+  If another copy holds that lock (`JiraError::AlreadyRunning`), open a small non-resizable `AlreadyRunningNotice` window (480 × 200) and exit with status `2` when it closes -- or exit `2` immediately if there is no display.
+. Create `OsKeyringStore` and run `tokio_rt.block_on(WorkspaceService::bootstrap(storage, credentials))`.
+  Bootstrap is strictly local: it mounts `DemoJiraGateway` and loads saved theme preferences without touching Jira or the keyring.
+. Start GPUI (`QuitMode::LastWindowClosed`), register the app identity (`io.github.bovinemagnet.RustyJira`), key bindings, macOS native menus and bundled themes, then open the main 1440 × 900 window on `Root::new(WorkspaceView::new(...))`.
+. Once `WorkspaceView` mounts, it kicks off `restore_saved_site()` asynchronously (with `RESTORE_TIME_LIMIT = 30s`) to reconnect to the last used Jira Cloud site in the background.
+
+On Linux, GPUI starts in headless mode if neither `WAYLAND_DISPLAY` nor `DISPLAY` is set; `exit_code_if_window_failed()` checks `on_display(cx)` (`cx.graphical_environment().is_some()`) and exits with status `1` so the process never lingers invisibly.
+
+== Tokio-to-GPUI handoff and cancellation
+
+Every background call from `WorkspaceView` follows the same two-step handoff (ADR-006):
+
+. Spawn the async use case onto Tokio (`self.tokio.spawn(...)`), obtaining a `JoinHandle`.
+. Await that `JoinHandle` inside GPUI's foreground executor (`cx.spawn_in(window, ...)`), then update entity state via `this.update_in(...)`.
+  Release builds keep `panic = "unwind"` so a panicked worker turns into a `JoinError` handled cleanly by `task_output` instead of aborting the process.
+
+To keep fast navigation responsive and prevent slow responses from overwriting newer selections:
+
+* *Generation guards:* `WorkspaceView` and `WorkspaceService` tag stateful reads (opening an issue, loading a list, searching, switching sites) with a monotonic `Generation`.
+  When a task finishes, the UI checks that its generation still matches before applying results -- even for tasks that finished just as cancellation fired.
+* *Superseded read slots:* `supersede_read` aborts the previous Tokio task for the same UI slot (such as selection or search) before spawning the replacement.
+  On the SQLite side, dropping a read future triggers `InterruptOnDrop` and calls `sqlite3_interrupt()` on the checked-out reader connection.
+* *Writes are never aborted:* once a save, comment, transition, issue creation, link or purge begins, the UI tracks it with `begin_write` / `finish_write` / `drop_stale_write`, and `WorkspaceService` enforces that the active site and session still match before sending the mutation.
+
+== Bounded blocking concurrency
+
+Under ADR-011, synchronous blocking work never runs directly on Tokio worker threads and is capped at *6 dedicated/blocking slots* across the process:
+
+* *1 SQLite writer thread* (`rusty-jira-db-writer`), fed by a bounded `tokio::sync::mpsc` channel (capacity 64), executing each job in one `BEGIN IMMEDIATE` transaction in FIFO order.
+* *4 SQLite reader connections* (`query_only = ON`), gated by a 4-permit `tokio::sync::Semaphore` and executed on `tokio::task::spawn_blocking`.
+* *1 keyring slot* (`KeyringCalls`), gated by a 1-permit `tokio::sync::Semaphore` on `spawn_blocking` so concurrent start-up/UI calls never trigger overlapping OS keychain unlock prompts.
+
+== Status bar lights (`watch::Receiver<JiraStatus>`)
+
+`JiraCloudClient` updates a `StatusTracker` around every HTTP call (using a RAII `TrackedRequest` guard) and publishes snapshots of `domain::JiraStatus` over a `tokio::sync::watch` channel exposed via `JiraGateway::status()` (which returns `None` for `DemoJiraGateway`).
+
+`WorkspaceView` subscribes whenever a live site connects (and re-subscribes on site switch).
+Using a `watch` channel means a busy UI naturally coalesces intermediate updates and only redraws when the visible light state (`ActivityLight` / `ConnectionLight`) or tooltip data changes.
+The green activity blink timer (400 ms) stops promptly once `in_flight == 0`, and the 5-minute amber `near_limit` memory expires passively without a background ticker.
+
+== GPUI UI conventions and guardrails
+
+* *Single source of truth for actions, menus, help and palette:* all 91 actions are declared in `crates/ui/src/actions.rs`, bound in `default_bindings()`, listed in `crates/ui/src/menus.rs` (which also builds the macOS menu bar), rendered in `help.rs` via `shortcut_rows()`, and searched by `command_palette.rs`.
+  Unit tests (`every_declared_action_is_in_a_menu` and `every_bound_action_is_in_a_menu`) fail if a new action is neither in a menu nor justified in `NOT_IN_MENUS`.
+* *Platform key labels:* production UI code never hard-codes the literal string `"Ctrl"` (enforced by `no_ui_text_names_the_secondary_key_except_shortcut_label`); all labels flow through `shortcut_label()`.
+* *Vector icons only:* `crates/ui/src/icons.rs` draws crisp 24 × 24 stroke icons with GPUI canvas rather than emoji.
+* *Theme parity:* `crates/ui/themes/rusty-jira.json` ("Rusty Jira Light" and "Rusty Jira Dark") keeps `gpui-component` widget colours identical to `Palette::light()` / `Palette::dark()`, enforced by `bundled_themes_match_the_palette` and WCAG text-contrast tests (`danger_button_labels_meet_text_contrast`).
+* *Debug stack headroom:* large GPUI `render` functions accumulate `Div` temporaries on the stack in debug builds.
+  `crates/ui/src/stack_headroom_tests.rs` re-runs the entire UI test suite with `RUST_MIN_STACK=1572864` (1.5 MiB).
+  If that test fails, split the offending render method into focused helper functions rather than raising the stack limit.

@@ -1,0 +1,127 @@
+= The workspace
+Paul Snow
+:revnumber: 0.0.0
+:description: Navigating the three-pane workspace, tabs, resizing panes and columns, favourites, highlights and themes.
+
+Rusty Jira opens into a three-pane layout designed so you can scan a project's issues and read or edit one without losing your place.
+
+== Window structure
+
+From top to bottom and left to right:
+
+* *Title bar and toolbar:* the menu button at the left opens *File*, *Edit*, *View*, *Go* and *Help* (on macOS, the same menus also appear in the native menu bar). Beside it sits the workspace switcher (clicking it opens Settings), a centred *Quick lookup* button (kbd:[Cmd+K] / kbd:[Ctrl+K]), and buttons on the right for *Content search*, *Sync*, *Help* and *Settings*.
+* *Icon rail:* a fixed 52 px strip on the far left for switching between *Issues*, *Hierarchy*, *Releases*, *Content search* and *Notifications*, plus a button at the bottom to show or hide the sidebar (kbd:[Cmd+B] / kbd:[Ctrl+B]).
+* *Sidebar:* lists *My Work* (*Assigned to me*, *Recent*, *Favourites*), *Favourites* (your favourite and Jira-starred projects), *Projects*, and *Saved Views*.
+  Expanding a project reveals *All issues*, *In progress*, *Open bugs*, *Releases* and *Hierarchy*.
+* *Middle pane:* shows the active issue list (or the Releases timeline, or the Hierarchy graph).
+* *Side pane:* shows the multi-tab issue inspector on *Issues*, the *Release Detail* pane on *Releases*, or the *Hierarchy* tree on *Hierarchy*.
+* *Status bar:* shows the activity and connection lights on the left, last sync time and cache status in the middle, and the active cache policy on the right.
+
+== Resizing panes and columns
+
+You can drag the divider at the edge of the sidebar or any screen's side pane (the issue inspector, Release Detail or Hierarchy tree) to resize it.
+Double-clicking a divider restores that pane's default width.
+
+From the keyboard:
+
+* kbd:[Cmd+Alt+=] / kbd:[Ctrl+Alt+=] and kbd:[Cmd+Alt+-] / kbd:[Ctrl+Alt+-] widen or narrow the current screen's side pane.
+* *View › Widen sidebar* and *View › Narrow sidebar* resize the sidebar.
+* *View › Reset layout* restores every pane and column to its default width.
+
+When the window narrows, the middle pane gives way first so the sidebar and side pane keep their width until minimum limits are reached.
+
+In the issue list, the *KEY*, *STATUS* and *UPD.* columns can also be resized by dragging the handle on the side of their heading that faces *SUMMARY*.
+Dragging a handle never triggers a sort, and double-clicking it resets that column's width.
+*SUMMARY* takes the remaining space, while the type (*T*), priority (*P*) and assignee (*A*) icon columns stay fixed.
+If the list gets tight, *STATUS* narrows first, then *KEY*, then *UPD.*, before *SUMMARY* shrinks past its minimum.
+*View › Widen/Narrow key, status and updated column* do the same from the keyboard.
+
+Pane and column widths are saved per site and account.
+In xref:settings.adoc[Settings › Layout] you can also:
+
+* keep one sidebar width across every screen (default) or store a separate width for *Issues*, *Releases* and *Hierarchy*;
+* turn off remembering widths between sessions;
+* allow dragging or narrowing a pane or column past its minimum to collapse it to its divider (double-click the divider, drag it back out, press kbd:[Cmd+B] / kbd:[Ctrl+B] for the sidebar, or run *View › Reset layout* to reopen it).
+
+== Issue tabs
+
+Opening an issue loads it into a tab in the inspector pane.
+When more tabs are open than fit, the tab strip scrolls sideways with a mouse wheel or trackpad, and scrolls automatically to keep the active tab in view whenever you open or switch to one.
+
+Right-click a tab (or run *Go › Tabs* and press kbd:[Shift+F10] or the Menu key) for the tab menu:
+
+* *Pin tab* / *Unpin tab*: pinned tabs show a pin icon and stay open when you choose *Close other tabs*, *Close tabs to the left* or *Close tabs to the right*. *Close tab* and *Close all tabs* still close them.
+* *Close tab* (kbd:[Cmd+W] / kbd:[Ctrl+W]), *Close other tabs*, *Close tabs to the left*, *Close tabs to the right* and *Close all tabs* (kbd:[Cmd+Shift+W] / kbd:[Ctrl+Shift+W]).
+* *Open in Jira* (issue, parent, project or project boards) and *Open in Hierarchy*.
+* *Reveal in issue list*: selects the issue's row in the list on screen (clearing the local filter if it hid the row), or switches to its project's *All issues* list and selects it there.
+* *Copy key*, *Copy link* and *Copy key and summary*.
+
+When one or more tabs being closed have unsaved edits or a typed comment, Rusty Jira asks once, naming all of them, and lets you *Close all*, *Keep unsaved tabs open* or *Cancel*.
+Closing a tab does not cancel a save, comment or transition that is already in flight.
+
+=== Reopening your last session
+
+When you quit and start again, Rusty Jira restores both the last view you were on and the issue tabs that were open, in the same order and with the same tab active, per site and account (and separately for the demo workspace).
+
+* Reopened views include a project's list (with its *All issues*, *In progress* or *Open bugs* preset), its *Releases* or *Hierarchy*, *My Work*, or a saved view, with that project expanded in the sidebar.
+  *Recent*, *Favourites* and typed JQL queries are not reopened; the view before them is.
+  If a saved project or view is gone, Rusty Jira opens the first project instead.
+* Up to 20 tabs are saved; when more are open, the oldest unpinned tabs are dropped first, never the active tab.
+* Only the active tab loads at start-up; other tabs load the first time you select them.
+* Tabs whose issues were deleted, are no longer visible to you, or are not cached while offline are dropped with a single notice.
+  Unsaved edits are not restored as open tab state between sessions (saved drafts stay in the local cache when cache policy allows).
+* Signing out clears saved views and saved tabs.
+
+== Favourites
+
+=== Favourite projects
+
+Right-click any project in the sidebar (or press kbd:[Cmd+Shift+E] / kbd:[Ctrl+Shift+E] to focus the projects list, move with kbd:[Up] / kbd:[Down] and press kbd:[Shift+F10]) to add it to or remove it from *Favourites*.
+Favourite projects appear in a *Favourites* section above *Projects* and keep their place alphabetically under *Projects* marked with a star.
+
+Projects you starred in Jira appear under *Favourites* too, marked *Jira*.
+Jira's REST API can read project stars but cannot change them, so the context menu tells you to change Jira stars in the browser.
+Local project favourites are stored per site and account, and require a cache policy other than `Disabled`.
+
+=== Favourite issues
+
+Mark an issue as a favourite with kbd:[Cmd+D] / kbd:[Ctrl+D], the *Favourite* button in the inspector header, or *Add to favourites* on its row menu.
+The same action removes it.
+Jira has no issue favourites of its own, so these are stored locally per site and account and work offline.
+
+*My Work › Favourites* lists your favourite issues, newest marked first (up to 100).
+Issues already in the cache are listed from the cache; others are fetched from Jira using bulk fetch so one deleted issue does not hide the rest.
+Any favourite that cannot be listed appears under *Not available*:
+
+* *Jira did not return it:* deleted, moved or no longer visible. Remove it individually or run *Edit › Remove favourites Jira no longer has*.
+* *Not cached, and it could not be read from Jira:* for instance while offline. It stays in your list and reappears once Jira is reachable.
+
+== New and updated highlights
+
+Rusty Jira highlights issues in lists so you can see what arrived or changed since you last looked:
+
+* *NEW* (light blue-green row tint and marker): an issue created since the first time you opened that list.
+  Each project list, *My Work*, *Favourites* and each saved view keeps its own timestamp, so nothing is marked new the very first time you open a list.
+* *UPDATED* (light amber row tint and marker): an issue you have already opened that someone else has changed since you last viewed it -- specifically a change to its status, assignee, priority, summary, description, resolution, fix versions or due date, or a new comment.
+  Your own edits and comments do not trigger it, nor do changes to rank, labels or logged work.
+
+Opening an issue from anywhere (a list, quick lookup, a link or a notification) clears its highlight across every list.
+An issue opened automatically by the app when no tab was open stays highlighted until you open it yourself.
+Click *Mark all as seen* above the list (or *View › Mark all as seen*) to clear the list on screen without touching other lists.
+Typed JQL queries never show highlights.
+
+Because Jira's list endpoints do not report who made the latest change, Rusty Jira checks the issues in the current list that you have previously opened and whose `updated` timestamp moved, in batches of up to 50.
+Until Jira answers, an issue is not marked updated.
+Offline, only updates already known are shown.
+
+You can turn *New* and *Updated* highlights off separately, pick *Tint and marker*, *Marker only* or *Tint only*, or expire highlights after 7 or 30 days in xref:settings.adoc[Settings › Appearance].
+
+== Zebra stripes and themes
+
+Long lists -- the issue list, releases and a release's issues, the Hierarchy tree and content search results -- shade alternating rows so wide rows are easier to track.
+Stripes follow row position after filtering, sorting and loading more pages, while selected rows keep their selection colour.
+Change them between *Off*, *Subtle* (default) and *Strong* in *Settings › Appearance*.
+
+Rusty Jira ships with two bundled themes, *Rusty Jira Light* and *Rusty Jira Dark*, and can follow your operating system's appearance automatically.
+Switch themes from *View › Light theme*, *View › Dark theme*, *View › Follow system appearance*, the command palette or *Settings › Appearance*.
+Your choice is saved per site and account and applied before the window's first frame on the next launch.

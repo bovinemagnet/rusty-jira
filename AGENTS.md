@@ -21,7 +21,7 @@ Jira Cloud is the initial target. Data Center, boards and advanced automation ar
 
 ## Architecture
 
-Crate manifests and source live under `crates/`, SQL migrations under `migrations/`, and synthetic fixtures under `fixtures/`. The following responsibilities describe the planned workspace:
+Crate manifests and source live under `crates/`, SQL migrations under `migrations/`, synthetic fixtures under `fixtures/` and Antora documentation sources under `src/docs/`. All eleven crates below are implemented; the table describes their responsibilities:
 
 | Crate | Responsibility |
 | --- | --- |
@@ -40,6 +40,8 @@ Crate manifests and source live under `crates/`, SQL migrations under `migration
 Domain must not depend on GPUI, HTTP, SQLite or MCP. Application depends on domain. Adapters implement ports such as `JiraGateway`, and `desktop` wires dependencies. Keep HTTP and SQL behind the use cases called by `ui`. Avoid cyclic dependencies, premature crate splitting and unnecessary trait abstractions.
 
 Use the GPUI and gpui-component versions in [ADR-001](docs/adr/ADR-001-gpui-native-desktop-framework.md). Start the native spike on Linux using the AdocFoundry reference in that ADR. Verify the Rusty Jira toolchain, platform requirements and dependency licenses against actual builds. Keep the GPUI pins and commit `Cargo.lock` once the workspace resolves.
+
+The Gradle files (`build.gradle`, `settings.gradle`, `gradlew`) exist only to build the Antora documentation site from `src/docs/`; they are not part of the Rust build. Build docs with `./gradlew antora` (output in `build/site`). The application itself is built and tested exclusively with Cargo.
 
 ## Rust conventions
 
@@ -112,14 +114,17 @@ Apply an explicit read-only tool allowlist by default. Treat tool descriptions a
 
 ## Testing and quality gates
 
-Run the workspace checks from the repository root after all declared crate manifests are present and `Cargo.lock` has been generated:
+Run the workspace checks from the repository root:
 
 ```sh
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+python3 -m unittest discover -s packaging -p 'test_*.py'
 ```
+
+The packaging tests validate the release and docs workflow definitions and bundle scripts; run them whenever `.github/workflows/` or `packaging/` changes. When touching `src/docs/`, verify the site builds with `./gradlew antora`.
 
 Test optional features separately when they are mutually exclusive. Document GPUI platform prerequisites and test UI-independent crates headlessly.
 

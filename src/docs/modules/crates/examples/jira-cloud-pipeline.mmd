@@ -1,0 +1,12 @@
+flowchart LR
+    req["JiraGateway call"] --> url["Validate HTTPS URL<br/>and percent-encode segments"]
+    url --> sem["Concurrency Semaphore<br/>(max 6 in-flight)"]
+    sem --> track["TrackedRequest<br/>updates watch::Sender&lt;JiraStatus&gt;"]
+    track --> http["reqwest (rustls-tls, gzip,<br/>redirect::Policy::none)"]
+    http --> cap["Cap body at 32 MiB<br/>(64 KiB error bodies redacted)"]
+    cap --> headers["Parse X-RateLimit-* and<br/>RateLimit-* headers"]
+    headers --> kind{"Read or<br/>mutation?"}
+    kind -->|"Read (429 / 5xx / transient)"| retry["Up to 3 retries:<br/>Retry-After (&le; 30 s) + jitter<br/>or exponential backoff"]
+    retry --> http
+    kind -->|"Mutation (timeout / 5xx)"| ambig["Never retry:<br/>return AmbiguousMutation"]
+    kind -->|"2xx JSON"| dto["Defensive DTO mapping<br/>to domain models"]

@@ -1,0 +1,66 @@
+= rusty-jira-ui
+Paul Snow
+:revnumber: 0.0.0
+:description: Native GPUI three-pane workspace, actions, menus, command palette, Hierarchy and Releases screens, Settings, themes and headless UI tests.
+
+`rusty-jira-ui` (`crates/ui`) contains every GPUI view, action, menu, theme and pure UI layout/planning module.
+It talks to the rest of the system solely through `WorkspaceService` (`rusty-jira-application`), never importing `reqwest` or `rusqlite` directly.
+
+.Action dispatch and Tokio-to-GPUI foreground handoff
+[mermaid]
+----
+include::example$ui-workspace-flow.mmd[]
+----
+
+== Top-level exports (`crates/ui/src/lib.rs`)
+
+* `APP_ID` (`"io.github.bovinemagnet.RustyJira"`) and `APP_NAME` (`"Rusty Jira"`)
+* `set_app_identity(cx)` -- sets the process identity for OS desktop notifications
+* `register_keybindings(cx)` -- installs `default_bindings()` from `actions.rs`
+* `set_app_menus(cx)` -- mirrors `menus.rs` into the macOS native menu bar
+* `WorkspaceView` -- root GPUI workspace entity
+
+== Modules by concern
+
+[cols="2,4"]
+|===
+|Concern |Modules
+
+|Workspace root & overlays
+|`workspace.rs` and submodules (`assignee_filter`, `command_palette_dialog`, `favourite_issues`, `hierarchy_menu`, `highlights`, `jira_links`, `link_issue_dialog`, `list_columns`, `list_headings`, `new_issue_dialog`, `sidebar_projects`, `status_bar`, `tabs`), `already_running.rs`.
+
+|Actions, menus, palette & help
+|`actions.rs` (91 actions, `default_bindings()`, `shortcut_label()`, `shortcut_rows()`), `menus.rs` (`File`, `Edit`, `View`, `Go`, `Help`, `AppMenu`), `command_palette.rs`, `help.rs` (9 connection sections), `verify.rs`.
+
+|Screens & rendering
+|`hierarchy_view.rs` + `hierarchy_view/connection_graph.rs` (3-level tree, GPUI canvas epic & connection graphs), `releases_view.rs` + `timeline_zoom.rs` (zoomable timeline & Markdown release notes), `adf_view.rs` (lossless ADF view with placeholders), `icons.rs` (24 × 24 vector stroke icons).
+
+|Pure UI state & layout rules
+|`pane_layout.rs`, `column_layout.rs`, `open_tabs.rs` (max 20 saved tabs, pinning, bulk close), `list_sort.rs`, `favourites.rs`, `new_issue.rs`, `link_issue.rs`, `transition_prompt.rs`, `status_lights.rs`, `notification_alerts.rs`, `notification_schedule.rs`.
+
+|Theming
+|`appearance.rs`, `tokens.rs` (`Palette::light()` / `Palette::dark()`), `themes/rusty-jira.json` ("Rusty Jira Light" and "Rusty Jira Dark").
+
+|Safety guards
+|`stack_headroom_tests.rs` (re-runs the UI suite on a 1.5 MiB stack to catch oversized debug `render` frames).
+|===
+
+== Where it sits
+
+Depends on `gpui`, `gpui-component`, `rusty-jira-application`, `rusty-jira-search`, `rusty-jira-adf`, `rusty-jira-credentials` and `rusty-jira-domain`.
+Used by `rusty-jira-desktop`.
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-ui
+----
+
+778 tests (517 headless `#[gpui::test]` tests over `TestAppContext`/`VisualTestContext` and 261 synchronous unit tests), including `workspace/tests/` (9 focused suites), WCAG contrast checks, action/menu completeness tests and the 1.5 MiB stack headroom test.
+
+== Related
+
+* xref:ROOT:workspace.adoc[The workspace]
+* xref:developer:async-and-ui.adoc[Async runtime and UI handoff]
+* xref:developer:testing.adoc[Testing]

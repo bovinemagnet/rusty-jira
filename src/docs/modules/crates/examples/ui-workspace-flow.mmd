@@ -1,0 +1,14 @@
+sequenceDiagram
+    participant U as User (keys / menus / palette)
+    participant V as WorkspaceView (GPUI)
+    participant T as Tokio runtime
+    participant S as WorkspaceService
+
+    U->>V: Trigger action (e.g. select issue or search)
+    V->>V: Bump Generation, abort superseded read task
+    V->>T: tokio.spawn async use case
+    T->>S: Execute against storage / JiraGateway
+    S-->>T: Typed Result
+    T-->>V: Resolve JoinHandle on GPUI foreground executor
+    V->>V: Check Generation still matches
+    V->>V: Update view state and call cx.notify()

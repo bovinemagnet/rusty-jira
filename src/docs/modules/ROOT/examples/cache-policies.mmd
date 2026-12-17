@@ -1,0 +1,13 @@
+flowchart LR
+    subgraph policies["Cache policies (per site and account)"]
+        disabled["Disabled<br/>Nothing persisted on disk.<br/>Lists, seen state, drafts and<br/>notifications stay in memory only."]
+        meta["MetadataOnly (default)<br/>Projects, saved views, preferences,<br/>summaries, status, assignee,<br/>seen state and notifications."]
+        full["FullSelectedProjects<br/>Everything in MetadataOnly plus<br/>ADF descriptions, comments and<br/>per-tenant FTS5 search index<br/>(unencrypted on disk)."]
+    end
+    disabled -->|"Raise policy"| reset["Reset sync checkpoints<br/>for a full rescan"]
+    meta -->|"Raise policy"| reset
+    full -->|"Lower policy"| scrub["Write new policy first,<br/>purge removed content,<br/>FTS5 optimize + VACUUM + WAL truncate"]
+    meta -->|"Lower policy"| scrub
+    full -->|"Sign out"| purge["Delete OS keyring token,<br/>drop tenant FTS5 table,<br/>delete tenant rows and scrub DB"]
+    meta -->|"Sign out"| purge
+    disabled -->|"Sign out"| purge

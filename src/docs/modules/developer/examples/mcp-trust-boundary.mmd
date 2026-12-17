@@ -1,0 +1,14 @@
+flowchart TD
+    user["User invokes AI / semantic query"] --> feat{"Built with<br/>--features mcp<br/>and enabled?"}
+    feat -->|"No"| core["Core Jira REST workflows<br/>unaffected"]
+    feat -->|"Yes"| check["Validate Rovo MCP endpoint<br/>(https://mcp.atlassian.com/v2/mcp)"]
+    check --> allow{"Tool in read-only<br/>allowlist?"}
+    allow -->|"No"| deny["Refuse tool call"]
+    allow -->|"Yes"| call["Call Rovo MCP tool<br/>(separate OAuth 2.1 token)"]
+    call --> wrap["wrap_untrusted_data()<br/>(&lt;untrusted_data&gt; framing)"]
+    wrap --> proposal{"Proposes a write?"}
+    proposal -->|"No"| display["Display read-only results"]
+    proposal -->|"Yes"| review["ProposedMutation<br/>(show site, issue key, field diff)"]
+    review --> confirm{"User explicitly<br/>approves?"}
+    confirm -->|"No"| discard["Discard proposal"]
+    confirm -->|"Yes"| rest["apply_via_rest()<br/>verify site &amp; key match,<br/>write via JiraGateway REST v3"]

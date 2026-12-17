@@ -1,0 +1,58 @@
+= Developer guide
+Paul Snow
+:revnumber: 0.0.0
+:description: Internals, architecture, runtime rules, testing and releasing for Rusty Jira contributors.
+
+This guide is for people working on Rusty Jira itself.
+For installing and using the desktop client, see the xref:ROOT:index.adoc[user guide].
+
+Rusty Jira is a Cargo workspace of 11 crates built with Rust edition 2024.
+A GPUI desktop front end (`rusty-jira-desktop` and `rusty-jira-ui`) sits above a single application facade (`WorkspaceService`), which coordinates Jira Cloud REST v3, tenant-partitioned SQLite FTS5 storage, lossless ADF handling, OS keyring credentials and an optional Atlassian Rovo MCP boundary.
+
+The guiding ideas are:
+
+* *REST API v3 is the source of truth:* every deterministic read and write goes through Jira Cloud REST API v3; MCP is optional and gated behind `--features mcp`.
+* *Never block the UI or Tokio workers:* network calls run on a multi-threaded Tokio runtime, SQLite writes go through a single dedicated writer thread, SQLite reads share a 4-connection pool with cancellation, and keyring calls run on `spawn_blocking` behind a 1-permit semaphore.
+* *Stale reads never overwrite fresh UI state:* cancellable reads bump a monotonic `Generation` and abort superseded tasks; writes are never aborted once started.
+* *Fail closed on secrets and data loss:* credentials stay in the OS keyring only, raw ADF JSON is never round-tripped through Markdown, and ambiguous mutations are reconciled against Jira rather than blindly retried.
+* *Strict test-driven development:* every change -- including key bindings, menus and UI behaviour -- starts with a failing headless test.
+
+== Contents
+
+* xref:architecture.adoc[Architecture] -- the 11 crates, dependency graph and accepted ADRs.
+* xref:async-and-ui.adoc[Async runtime and UI handoff] -- Tokio-to-GPUI bridging, cancellation, status lights, single-instance locking and GPUI conventions.
+* xref:jira-rest-and-sync.adoc[Jira REST API and synchronisation] -- endpoints, pagination, retries, incremental sync, eviction and notification polling.
+* xref:storage-and-search.adoc[Storage and search] -- SQLite concurrency, migrations, per-tenant FTS5, cache policies and query sanitisation.
+* xref:adf-and-editing.adoc[ADF and editing] -- the three-layer lossless ADF model, conflict detection, drafts and creating or linking issues.
+* xref:security-and-mcp.adoc[Security, privacy and MCP] -- OS keyring, TLS/redirect checks, log redaction, cache encryption status and the Rovo MCP trust boundary.
+* xref:testing.adoc[Testing] -- TDD workflow, quality gates, headless GPUI tests, stack headroom and mock HTTP suites.
+* xref:building-and-releasing.adoc[Building and releasing] -- toolchain, platform libraries, packaging, macOS signing/notarisation and GitHub releases.
+* xref:documentation-site.adoc[This documentation site] -- how the Antora site is laid out, built with Gradle and published to GitHub Pages.
+* xref:crates:index.adoc[Crates reference] -- one page for each of the 11 workspace crates.
+
+== Source documents in the repository
+
+[cols="2,4"]
+|===
+|Path |Purpose
+
+|`docs/prd/rusty-jira-prd.md`
+|Product requirements, functional scope and proposed performance targets.
+
+|`docs/adr/ADR-001` .. `ADR-014`
+|Architecture decision records (ADR-001 through ADR-014; ADR-009 is currently Proposed, the rest Accepted).
+
+|`docs/design/`
+|Workspace UI design specification and design references.
+
+|`AGENTS.md`
+|Repository engineering conventions, architectural constraints and quality gates.
+|===
+
+== Working rules
+
+* Use the toolchain pinned in `rust-toolchain.toml` (`1.100.0`).
+* Keep `unsafe_code = "forbid"` across the workspace.
+* Use `Result` and typed `JiraError` variants; `clippy::unwrap_used` and `clippy::expect_used` fail under `-D warnings`.
+* Never commit real Jira issues, customer URLs, credentials, tokens, database files or production logs.
+* Check all four workspace gates (`fmt`, `check`, `clippy -D warnings`, `test --locked`) before finishing a change.

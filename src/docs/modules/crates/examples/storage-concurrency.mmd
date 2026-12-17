@@ -1,0 +1,30 @@
+flowchart LR
+    callers["Async callers<br/>(WorkspaceService, SyncCoordinator, SearchService)"]
+    callers -->|"write() / write_and_scrub()"| queue["mpsc channel<br/>(capacity 64)"]
+    callers -->|"read()"| sem["Tokio Semaphore<br/>(4 permits)"]
+
+    subgraph writer_thread["Dedicated thread: rusty-jira-db-writer"]
+        wconn["Writer Connection<br/>BEGIN IMMEDIATE, FIFO"]
+        scrub["write_and_scrub()<br/>hold_all() readers -&gt;<br/>FTS5 optimize -&gt; WAL truncate -&gt;<br/>VACUUM -&gt; WAL truncate"]
+    end
+
+    subgraph read_pool["Read pool (spawn_blocking)"]
+        r1["Reader 1 (query_only = ON)"]
+        r2["Reader 2 (query_only = ON)"]
+        r3["Reader 3 (query_only = ON)"]
+        r4["Reader 4 (query_only = ON)"]
+        int["InterruptOnDrop<br/>calls sqlite3_interrupt()"]
+    end
+
+    queue --> wconn
+    wconn -.-> scrub
+    sem --> r1
+    sem --> r2
+    sem --> r3
+    sem --> r4
+    int -.-> r1
+    wconn --> db[("cache.db (WAL)<br/>0700 dir / 0600 files<br/>instance.lock")]
+    r1 --> db
+    r2 --> db
+    r3 --> db
+    r4 --> db

@@ -1,0 +1,9 @@
+flowchart LR
+    raw["Raw Jira ADF JSON<br/>(serde_json::Value)"] --> doc["AdfDocument<br/>(lossless wrapper;<br/>unknown nodes &amp; attrs preserved)"]
+    doc -->|"to_render_blocks()"| render["Safe render model<br/>(RenderBlock / RenderInline;<br/>sanitised URLs, placeholders)"]
+    doc -->|"extract_plain_text()"| text["Read-only plain text<br/>(FTS5 indexing &amp; snippets)"]
+    doc -->|"replace_plain_text_lossless()"| edit{"Edited block<br/>plain-editable?"}
+    edit -->|"Yes"| updated["Updated AdfDocument<br/>(untouched blocks byte-identical)"]
+    edit -->|"No (marks, media, tables)"| refused["AdfError::UnsupportedNodesForFullEdit<br/>(edit refused; draft kept)"]
+    render --> ui["GPUI adf_view"]
+    text --> fts[("Per-tenant FTS5<br/>search_fts_&lt;n&gt;")]

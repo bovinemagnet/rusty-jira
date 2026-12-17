@@ -1,0 +1,115 @@
+= Creating, editing and linking issues
+Paul Snow
+:revnumber: 0.0.0
+:description: Creating top-level and child issues, inline editing, conflict handling, workflow transitions, ADF descriptions, comments and issue links.
+
+All writes in Rusty Jira go online to Jira Cloud REST API v3 and wait for confirmation from the server before reporting success.
+Offline writes are disabled, and unsent edits are kept as local drafts when your cache policy permits.
+
+== Creating a new issue
+
+Press kbd:[Cmd+N] / kbd:[Ctrl+N] (or *File › New issue…*) to open the New Issue form for the project on screen, or right-click any project in the sidebar and choose *New issue…* (from the keyboard: kbd:[Cmd+Shift+E] / kbd:[Ctrl+Shift+E], move to the project and press kbd:[Shift+F10]).
+
+The form queries Jira's create metadata (`createmeta`) for that project:
+
+* It lists the project's top-level issue types (excluding sub-tasks).
+* It asks for summary and description, plus priority and labels when the chosen issue type supports them.
+* It also shows any extra required fields it knows how to fill.
+  If a project requires a field type Rusty Jira cannot edit yet (for example, a custom user picker), the form names that field instead of letting you submit a failing request.
+* Missing fields and field-level errors returned by Jira are shown beside their fields.
+
+=== Creating from the keyboard
+
+Inside the New Issue form:
+
+* kbd:[Tab] and kbd:[Shift+Tab] move between fields (including out of the description box).
+* kbd:[Cmd+Alt+Up] / kbd:[Ctrl+Alt+Up] and kbd:[Cmd+Alt+Down] / kbd:[Ctrl+Alt+Down] cycle the issue type.
+* kbd:[Cmd+Alt+Left] / kbd:[Ctrl+Alt+Left] and kbd:[Cmd+Alt+Right] / kbd:[Ctrl+Alt+Right] cycle the priority.
+* kbd:[Left] and kbd:[Right] choose a value inside a required choice field.
+* kbd:[Cmd+Enter] / kbd:[Ctrl+Enter] creates the issue and opens it in a new tab.
+* kbd:[Esc] closes the form and keeps what you typed as a draft for that project (under `MetadataOnly` and `FullSelectedProjects`).
+
+=== Creating child issues and sub-issues
+
+On the xref:hierarchy-and-releases.adoc[Hierarchy] screen, right-click an epic and choose *New child issue…*, or right-click a story or task and choose *Add sub-issue…* (or press kbd:[Shift+F10] on the selected node).
+The form displays the parent and offers only the issue types Jira allows one level down.
+Drafts for child issues are kept per parent, and the new issue appears immediately under its parent while Jira's search index catches up.
+
+=== Ambiguous create outcomes
+
+If a network drop or server error leaves it unclear whether Jira created the issue, Rusty Jira never blindly submits it a second time.
+Instead, it searches your recent issues in that project for a matching summary, type and parent.
+If it finds the issue, it opens it and clears the draft; otherwise it tells you the outcome could not be confirmed and keeps your draft intact.
+
+== Editing an open issue
+
+In the issue inspector, you can edit fields in place without navigating away:
+
+* *Summary* and *Description*: edit inline and press kbd:[Cmd+S] / kbd:[Ctrl+S] (or *Edit › Save edit*).
+* *Priority* and *Assignee*: pick a new value from the field card dropdown (assignee search queries Jira's assignable users for that issue, debounced by 250 ms).
+* *Labels*: add or remove labels directly on the issue card.
+
+=== Conflict detection and drafts
+
+Before sending an edit, Rusty Jira refreshes the issue from Jira and compares every field you changed against the baseline you loaded.
+
+.How Rusty Jira checks for conflicts when saving
+[mermaid]
+----
+include::example$save-conflict-flow.mmd[]
+----
+
+If someone else modified one of the same fields on Jira while you were editing, Rusty Jira stops the save, shows a conflict banner naming the conflicting fields, and keeps your draft so you can reload Jira's version or deliberately overwrite it.
+
+== Descriptions and Atlassian Document Format (ADF)
+
+Jira Cloud stores descriptions and comments as Atlassian Document Format (ADF) JSON.
+Rusty Jira keeps the raw ADF JSON rather than converting it to Markdown and back, so editing one part of an issue never silently strips tables, panels, mentions or Jira extensions elsewhere in the document.
+
+* *Reading:* headings, paragraphs, text marks (bold, italic, code, strikethrough, underline, sanitised links), code blocks, blockquotes, bullet and numbered lists, tables, horizontal rules, panels, mentions, inline cards and emojis render natively.
+  Unsupported blocks (such as embedded media or third-party macros) appear as explicit dashed placeholders while their underlying JSON stays untouched.
+* *Editing:* when you edit a description in plain text, Rusty Jira maps changes line-by-line onto plain paragraphs and leaves unmodified blocks byte-for-byte identical.
+  If an edit tries to rewrite a block containing rich marks, tables or unsupported extensions, Rusty Jira refuses the lossy rewrite and keeps your draft so you can make that change in the browser instead.
+
+== Workflow transitions
+
+Status changes always go through Jira's transitions endpoint (`transitions?expand=transitions.fields`), never by forcing a status field directly.
+
+* Opening the *Status* dropdown on the inspector fetches the transitions currently available for that issue.
+* If a transition requires no extra fields, choosing it sends the transition immediately.
+* If Jira requires fields on the transition screen (such as a resolution or comment), Rusty Jira prompts you for those fields first.
+  If a transition requires an unsupported field type, the prompt says so rather than failing halfway.
+
+== Comments
+
+The *Activity* section at the bottom of the inspector switches between *Comments* and *History*.
+Type a comment and press kbd:[Cmd+Enter] / kbd:[Ctrl+Enter] (or *Edit › Submit comment*) to post it.
+Your typed text is saved as a local draft before the request is sent and cleared once Jira confirms it.
+As with issue creation, an ambiguous timeout never blindly reposts a duplicate comment.
+
+== Linking issues
+
+To link two issues, choose *Link issue…* on an issue row's context menu or a Hierarchy node's menu:
+
+. Pick the relation with kbd:[Cmd+Alt+Up] / kbd:[Ctrl+Alt+Up] and kbd:[Cmd+Alt+Down] / kbd:[Ctrl+Alt+Down].
+  Each link type from your Jira site is offered in both directions (for example, *blocks* and *is blocked by*).
+. Type the target issue's key or words from its summary, select it with kbd:[Up] / kbd:[Down] and kbd:[Enter].
+. Press kbd:[Cmd+Enter] / kbd:[Ctrl+Enter] to create the link.
+
+Both issues are re-read afterwards so the inspector's *Linked issues* section and the Hierarchy graph reflect the new link.
+Linking is disabled offline or when your account lacks the *Link Issues* permission.
+
+== Opening issues in Jira
+
+Press kbd:[Cmd+Shift+O] / kbd:[Ctrl+Shift+O] (or *Go › Open in Jira*), or kbd:[Cmd]+click / kbd:[Ctrl]+click an issue row, tab or inspector key, to open the issue in your browser.
+
+*Open in Jira* on a row menu, a tab menu, or a right-click on the inspector's *Open in Jira ↗* button opens a submenu offering:
+
+* the issue itself;
+* its parent (if it has one);
+* its project;
+* *Board*, which lists the project's Jira Software boards (loaded lazily on first open and cached in memory until you sync or switch sites).
+
+Only `https://` URLs on the active Jira site are opened.
+In the Demo workspace these items are disabled because there is no Jira site.
+Offline, browser links stay available because your browser makes its own request.

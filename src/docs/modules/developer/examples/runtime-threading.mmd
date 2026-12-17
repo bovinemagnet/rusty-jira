@@ -1,0 +1,31 @@
+flowchart LR
+    subgraph main["GPUI main thread"]
+        view["WorkspaceView<br/>(actions, focus, render)"]
+        fg["GPUI foreground executor<br/>(Generation check + redraw)"]
+    end
+    subgraph tokio["Tokio multi-thread runtime (rusty-jira-worker)"]
+        tasks["Async use cases<br/>(reads cancellable; writes never aborted)"]
+        watch["watch::Receiver&lt;JiraStatus&gt;<br/>(activity and connection lights)"]
+        readsem["Read Semaphore (4 permits)<br/>spawn_blocking + InterruptHandle"]
+        keysem["Keyring Semaphore (1 permit)<br/>spawn_blocking"]
+    end
+    subgraph dedicated["Dedicated OS thread"]
+        writer["rusty-jira-db-writer<br/>mpsc queue (64), BEGIN IMMEDIATE"]
+    end
+    subgraph external["Local and remote stores"]
+        sqlite[("SQLite cache.db<br/>WAL + per-tenant FTS5")]
+        keyring[("OS credential store")]
+        jira(("Jira Cloud REST v3"))
+    end
+
+    view -->|"tokio.spawn"| tasks
+    tasks -->|"JoinHandle"| fg
+    watch -->|"status change"| fg
+    tasks -->|"mpsc + oneshot"| writer
+    writer --> sqlite
+    tasks --> readsem
+    readsem -->|"query_only = ON"| sqlite
+    tasks --> keysem
+    keysem --> keyring
+    tasks -->|"HTTPS (semaphore 6)"| jira
+    jira -.->|"rate limits / in-flight"| watch

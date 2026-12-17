@@ -1,0 +1,102 @@
+= Local cache, sync and working offline
+Paul Snow
+:revnumber: 0.0.0
+:description: Where Rusty Jira stores local data, how cache policies work, syncing, full resync, working offline and signing out.
+
+Rusty Jira stores its local cache in a single SQLite database, `cache.db`, inside a `rusty-jira` folder in your platform's local data directory:
+
+[cols="1,3"]
+|===
+|Platform |Local data directory
+
+|Linux
+|`$XDG_DATA_HOME/rusty-jira/cache.db` (usually `~/.local/share/rusty-jira/cache.db`)
+
+|macOS
+|`~/Library/Application Support/rusty-jira/cache.db`
+
+|Windows
+|`%LOCALAPPDATA%\rusty-jira\cache.db`
+|===
+
+If the operating system does not provide a local data directory, Rusty Jira exits with an error rather than placing the cache in the current working directory.
+API tokens are never stored in `cache.db`; they live exclusively in your operating system's credential store.
+
+Every table and search index in `cache.db` is partitioned by `(account_id, site_id)`, so switching between Jira sites or between a live site and the Demo workspace keeps data, preferences, tabs, favourites and search rankings completely separate.
+
+== Cache policies
+
+You choose a cache policy per site in xref:settings.adoc[Settings › Cache Policy]:
+
+.Cache policies and what happens when you change them
+[mermaid]
+----
+include::example$cache-policies.mmd[]
+----
+
+[cols="2,4"]
+|===
+|Policy |What is stored on disk
+
+|`Disabled`
+|No issues, comments, drafts or search index are stored on disk.
+Lists, seen-issue highlights and notifications stay in memory only for the current session.
+Project favourites cannot be saved under `Disabled`.
+
+|`MetadataOnly` (default)
+|Projects, saved views, preferences, open tabs, favourites, issue metadata (key, summary, status, priority, assignee, labels, fix versions, timestamps), seen-issue state, drafts and notifications -- without issue descriptions, comments or custom fields.
+Local content search matches keys and summaries only.
+
+|`FullSelectedProjects`
+|Everything in `MetadataOnly`, plus ADF descriptions, comments, custom fields and a per-tenant FTS5 full-text search index so Content search can search full bodies and comments locally.
+|===
+
+WARNING: *The local cache is not encrypted yet* (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]).
+That is why `MetadataOnly` is the default for new sites.
+Choosing `FullSelectedProjects` stores issue descriptions, comments and the search index on disk unencrypted.
+
+On Linux and macOS, Rusty Jira creates its data folder with mode `0700` and its database, `-wal`, `-shm` and `instance.lock` files with mode `0600` so other local accounts cannot read them.
+SQLite runs with `secure_delete = ON` (deleted pages are overwritten) and `temp_store = MEMORY`.
+Lowering a site's cache policy or signing out also optimises FTS5, runs `VACUUM` and truncates the write-ahead log so purged text does not linger on disk.
+
+== Syncing and full resync
+
+* *Sync active project* (kbd:[Cmd+R] / kbd:[Ctrl+R] or *View › Refresh*): refreshes the project list (picking up new projects, renamed projects and Jira stars without dropping existing projects) and runs an incremental sync on the active project using a 5-minute overlap window so edits around the boundary are not missed.
+  If a project has not been reconciled in the last 7 days, sync also runs a lightweight ID-only membership scan to drop cached issues that Jira no longer returns.
+* *Full resync* (kbd:[Cmd+Shift+R] / kbd:[Ctrl+Shift+R] or *View › Full resync*): re-reads the complete project list and every issue in the active project, removing projects and issues that Jira no longer has straight away instead of waiting for the 7-day reconciliation pass.
+  If an open issue tab's issue was removed on Jira, the tab closes unless it holds unsaved edits, in which case it stays open marked *Unavailable* so you can copy your text.
+
+If a sync is interrupted because you sign out or switch sites, Rusty Jira cancels the running sync immediately, keeps any complete pages already committed for a site you can return to, and leaves the sync checkpoint intact for next time.
+
+== Working offline
+
+Switch *Settings › Appearance & Offline › Network* to *Offline* (or let Rusty Jira fall back automatically at start-up when your saved site cannot be reached and offline reads are permitted).
+
+While offline:
+
+* Lists, tabs, Hierarchy and local Content search show only issues already cached on this device (nothing when the cache policy is `Disabled`), clearly marked as cached along with cache freshness.
+* Writing to Jira -- creating issues, saving edits, transitioning status, posting comments and linking issues -- is disabled.
+  Unsent work in progress is preserved as local drafts when the cache policy permits, and must be submitted explicitly once you are back online.
+* Sorting by *Status*, *Priority* or *Type* is disabled because Jira's site ordering is not cached; lists previously sorted by one of those fall back to *Updated* (newest first) with a note.
+* Background notification checks stop.
+* *Open in Jira* still works because your web browser makes its own request.
+
+NOTE: Cached issues remain readable offline on this device even if your Jira permissions have since been revoked on the server.
+Sign out to remove them immediately.
+
+== Signing out and purging local data
+
+Choose *Sign Out & Purge Local Data* at the bottom of Settings (or *File › Sign out…*) while connected to a site to:
+
+. delete that site's stored API token from your operating system's credential store;
+. drop that site's FTS5 search index and delete all its cached projects, issues, comments, drafts, favourites, recent issues, saved tabs, seen highlights, notifications and preferences;
+. run `VACUUM` and truncate the WAL file so removed content does not remain on disk;
+. switch back to the Demo workspace.
+
+Using *Sign Out & Purge Local Data* while already in the Demo workspace resets only the demo cache.
+
+== One running copy per data directory
+
+Rusty Jira holds an exclusive operating-system lock on `instance.lock` beside `cache.db` for as long as it runs.
+Starting a second copy against the same data directory shows a small notice and exits with status `2` without touching the database or credential store, preventing two windows from racing over writes or sign-out purges.
+If Rusty Jira crashes or is killed, the operating system releases the lock automatically so the next launch starts cleanly.

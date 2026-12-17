@@ -1,0 +1,59 @@
+= Security, privacy and MCP
+Paul Snow
+:revnumber: 0.0.0
+:description: Credential storage, TLS and redirect checks, log redaction, cache encryption status and the optional Rovo MCP trust boundary.
+
+Rusty Jira handles corporate issue data and personal Jira credentials, so security boundaries are enforced in library code and checked by automated tests rather than left to convention.
+
+== Credentials and OS keyring (`crates/credentials`)
+
+* *OS keyring only:* `OsKeyringStore` wraps the `keyring` crate (`apple-native`, `windows-native`, `sync-secret-service` with pure-Rust `crypto-rust` D-Bus encryption).
+  If the keyring is locked or unavailable, Rusty Jira fails closed with `JiraError::Credential` and never falls back to a plaintext file or SQLite.
+* *Entry naming:* service `"rusty-jira"`, entry key `+{escaped_site}:{escaped_account}:{purpose}+` (`%` → `%25`, `:` → `%3A`), with purposes `jira_api_token`, `jira_oauth_access`, `jira_oauth_refresh` and `rovo_mcp_token`.
+  Legacy unescaped keys (where `account_id` contained `:`) are read on fallback, migrated on store and deleted alongside escaped keys on sign-out.
+* *Memory zeroisation:* `SecretToken` wraps `secrecy::SecretString` (`zeroize` on drop), formats as `"[REDACTED]"` in both `Debug` and `Display`, and `JiraAuth` builds HTTP headers in `Zeroizing<Vec<u8>>` marked `HeaderValue::set_sensitive(true)`.
+* *Serialised access:* `KeyringCalls` (`crates/application/src/keyring_calls.rs`) puts every keyring call on `spawn_blocking` behind a 1-permit `Semaphore`, preventing competing OS unlock prompts.
+* *Distribution boundary (ADR-003):* personal API tokens are restricted to personal or internal use.
+  Broad customer distribution requires a reviewed OAuth 2.0 (3LO) PKCE flow or minimal trusted token broker; confidential OAuth client secrets must never be embedded in the desktop binary.
+
+== Network, URL and log safety
+
+* *Strict HTTPS and TLS:* `JiraCloudClient` requires `https://` in release builds (verified by `crates/jira-cloud/tests/release_config.rs`) and uses `rustls-tls` with certificate verification enabled.
+* *No redirect auth leaks:* `redirect::Policy::none()` rejects HTTP redirects so `Authorization` headers are never forwarded across origins.
+* *Safe Open-in-Jira links:* `domain::check_opens_on_site()` permits opening a URL in the browser only when it uses `https`, matches the active site's origin and contains no userinfo.
+* *Structured logging without leaks:* `redact_sensitive_text()` strips Atlassian API tokens (`ATATT3x...`), JWTs (`eyJ...`), `Basic <base64>` and `Bearer <token>` from error bodies before logging or surfacing.
+  `crates/application/tests/log_privacy.rs` captures `tracing` events during connect and sync flows to assert that display names, site hostnames and request URLs do not leak into logs.
+* *Untrusted content:* ADF descriptions, comments, links and MCP outputs are treated as untrusted data.
+  `crates/adf` allows only `https`, `http` and `mailto` URLs and never executes embedded markup or fetches remote resources automatically.
+* *Memory safety:* `[workspace.lints.rust] unsafe_code = "forbid"` applies to every crate.
+
+== Local cache protection and encryption status
+
+* *Current interim controls (ADR-004):*
+  ** Default cache policy is `MetadataOnly` (no descriptions, comments or custom fields on disk).
+  ** Data folder is created with Unix mode `0700` and `cache.db`, `-wal`, `-shm` and `instance.lock` with `0600`.
+  ** SQLite runs with `secure_delete = ON`, `temp_store = MEMORY`, per-tenant FTS5 tables (`search_fts_<n>`), and full FTS5 `optimize` + `VACUUM` + WAL truncate scrubs on purge, policy downgrade and eviction.
+  ** Desktop notifications never log content and let users restrict lock-screen text to keys only.
+* *Not implemented yet -- encryption at rest (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]):* `FullSelectedProjects` stores descriptions, comments and the FTS5 index unencrypted on disk today.
+  Enabling SQLite encryption will require opening all five connections (writer + 4 readers) with the key and deciding between a single database key and per-tenant keys.
+
+== Optional Atlassian Rovo MCP trust boundary
+
+Core Jira workflows run with MCP completely disabled and without compiling `rmcp`.
+MCP support is isolated in `crates/mcp-client` behind the optional Cargo feature `--features mcp` (ADR-007 and proposed ADR-009).
+
+.Optional Rovo MCP trust boundary
+[mermaid]
+----
+include::example$mcp-trust-boundary.mmd[]
+----
+
+Implemented guardrails in `crates/mcp-client`:
+
+* *Compile-time isolation:* `MCP_FEATURE_ENABLED` is `false` in default builds.
+  Release builds allow only the documented endpoint `https://mcp.atlassian.com/v2/mcp` (enforced by `crates/mcp-client/tests/release_config.rs`; `test-endpoints` works only in debug builds).
+* *Read-only default and explicit allowlist:* `McpConfig` defaults to `enabled: false`, `read_only: true`, and an explicit allowlist of four read tools (`search`, `searchJiraIssuesUsingJql`, `getJiraIssue`, `getConfluencePage`).
+* *Prompt-injection framing:* `wrap_untrusted_data()` wraps tool results in `<untrusted_data source="..." treat_as="data_not_instructions">...</untrusted_data>` with XML escaping.
+* *Confirmation gate for writes:* `ProposedMutation` keeps its fields private (preventing post-inspection tampering, checked by a `compile_fail` doctest) and marks `approved` with `#[serde(skip_deserializing)]` so untrusted JSON can never arrive pre-approved.
+  `apply_via_rest()` verifies approval, destination site ID match and unchanged issue key before applying the diff through `JiraGateway` REST API v3.
+* *Current status:* `RovoMcpAdapter::semantic_search()` is currently a stub returning `JiraError::Unauthorized` when built with `--features mcp` until the independent OAuth 2.1 session and live `tools/list` flow in ADR-009 are implemented.

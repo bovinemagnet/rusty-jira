@@ -1,0 +1,41 @@
+= rusty-jira-desktop
+Paul Snow
+:revnumber: 0.0.0
+:description: Binary entry point (rusty-jira), Tokio runtime setup, single-instance lock handling, GPUI start-up and Windows icon embedding.
+
+`rusty-jira-desktop` (`crates/desktop`) is the composition root that produces the `rusty-jira` executable.
+It contains no business logic or UI views of its own; it wires the Tokio runtime, SQLite storage, OS keyring, `WorkspaceService` and GPUI together.
+
+== Responsibilities
+
+* `src/main.rs`:
+  ** Initialises `tracing_subscriber` from `RUST_LOG` (defaulting to `"info,gpui=warn"`).
+  ** Builds the multi-threaded Tokio runtime (`rusty-jira-worker` threads).
+  ** Resolves `<data_local_dir>/rusty-jira/cache.db` via `dirs::data_local_dir()` and exits with status `1` if unavailable (never falling back to the current working directory).
+  ** Opens `SqliteStorage::open_file(&db_path)`. On `JiraError::AlreadyRunning`, displays the non-resizable 480 × 200 `AlreadyRunningNotice` window (when a display is present) and exits with status `2` without touching the cache, keyring or Jira.
+  ** Bootstraps `WorkspaceService` locally with `OsKeyringStore`, reads saved theme preferences before the first frame, and starts GPUI (`QuitMode::LastWindowClosed`) with `set_app_identity`, `register_keybindings`, `set_app_menus`, `install_themes` and a 1440 × 900 `WorkspaceView` window.
+  ** Exits with status `1` if the window fails to open or if Linux GPUI started headless without `WAYLAND_DISPLAY` / `DISPLAY`.
+* `build.rs`: embeds `packaging/icons/rusty-jira.ico` as Windows icon resource `1` via `embed-resource`.
+
+== Cargo features
+
+* `default = []`: builds without MCP.
+* `mcp = ["rusty-jira-mcp-client/mcp"]`: forwards the optional Rovo MCP feature.
+
+== Where it sits
+
+Top-level binary crate depending on `gpui`, `gpui_platform`, `gpui-component`, `gpui-kit-assets`, `tokio`, `dirs`, `tracing-subscriber`, `rusty-jira-ui`, `rusty-jira-application`, `rusty-jira-storage`, `rusty-jira-credentials`, `rusty-jira-mcp-client` and `rusty-jira-domain`.
+
+== Testing
+
+[source,sh]
+----
+cargo test -p rusty-jira-desktop
+----
+
+14 unit tests in `crates/desktop/src/main.rs` check window options (`APP_ID`, native titlebar), exit codes `1` and `2`, `cache_db_path`, desktop entry parity, AppStream `<release>` version matching `Cargo.toml`, and PNG/ICO header invariants.
+
+== Related
+
+* xref:developer:async-and-ui.adoc[Async runtime and UI handoff]
+* xref:developer:building-and-releasing.adoc[Building and releasing]
