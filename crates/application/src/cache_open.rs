@@ -1,6 +1,6 @@
 //! Opening the cache at start-up (#35): reading the database key from the credential store,
 //! then creating, converting, or opening the encrypted cache with it, or keeping the cache in
-//! memory only when there is no key to use.
+//! memory only when there is no key to use or a plaintext cache could not be converted.
 //!
 //! [`open_cache`] runs before the window opens. It needs no GPUI, so it is tested headlessly.
 

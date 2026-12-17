@@ -319,8 +319,8 @@ fn export_encrypted(
             "PRAGMA encrypted.cipher_compatibility = {CIPHER_COMPATIBILITY};"
         ))
         .map_err(|e| environmental("set the encrypted cache's cipher settings", e))?;
-    // A failure here may be reading the plaintext or writing the copy; SQLite does not say
-    // which.
+    // SQLCipher 4.20 reports every failure of the export as plain `SQLITE_ERROR`, so in
+    // practice this is environmental; a damaged plaintext shows when it is counted above.
     plain
         .query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))
         .map_err(|e| reading_plaintext("export the cache", &e))?;
@@ -1231,6 +1231,19 @@ mod tests {
         assert!(dir_synced(Ok(())).is_ok());
         assert!(dir_synced(Err(std::io::Error::from_raw_os_error(EINVAL))).is_ok());
         assert!(dir_synced(Err(std::io::Error::from(ErrorKind::Unsupported))).is_ok());
+        // ENOTSUP (and EOPNOTSUPP, which differs from it on macOS) as the OS reports them.
+        #[cfg(target_os = "linux")]
+        let not_supported: &[i32] = &[95];
+        #[cfg(target_os = "macos")]
+        let not_supported: &[i32] = &[45, 102];
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let not_supported: &[i32] = &[];
+        for errno in not_supported {
+            assert!(
+                dir_synced(Err(std::io::Error::from_raw_os_error(*errno))).is_ok(),
+                "{errno}"
+            );
+        }
         assert!(matches!(
             dir_synced(Err(std::io::Error::from(ErrorKind::PermissionDenied))),
             Err(JiraError::Storage(_))

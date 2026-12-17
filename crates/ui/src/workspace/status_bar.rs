@@ -442,7 +442,8 @@ impl WorkspaceView {
     }
 
     /// The status bar's "Not saving to disk" indicator, shown only while the cache is kept in
-    /// memory because the credential store gave no cache key (#35). Built here so its elements
+    /// memory because the credential store gave no cache key or the cache from an earlier
+    /// version could not be converted (#35). Built here so its elements
     /// are not held in the status bar's frame (#151).
     pub(super) fn render_not_saving(&self, pal: &Palette) -> Option<AnyElement> {
         let Persistence::NotSaving(reason) = *self.service.persistence() else {
