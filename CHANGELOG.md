@@ -7,6 +7,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **The cache is encrypted** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)):
+  the local cache, its search index and its `-wal` file are encrypted with SQLCipher. The key is
+  32 random bytes kept in the operating system's credential store, never in the cache folder.
+  An existing plaintext cache is converted on the first start, checked, and its plaintext file is
+  overwritten with zeros and removed. If the conversion cannot finish, the saved sites' tokens are
+  removed and a new cache is made. Overwriting is best effort on SSDs and copy-on-write file
+  systems.
+- **Not saving to disk**: when the credential store is unavailable, does not answer within
+  30 seconds or cannot keep the key, the app runs on an in-memory cache and leaves any cache on
+  disk alone. The status bar shows "Not saving to disk" and Help explains it. Signing in to a
+  Jira site is refused until the next start with the credential store available.
+- **Continuous integration**: build, tests, clippy, formatting and `cargo deny` run on every
+  pull request, on macOS, Linux and Windows.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

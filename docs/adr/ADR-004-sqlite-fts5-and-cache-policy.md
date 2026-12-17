@@ -24,14 +24,14 @@ AdocFoundry's cancellable file search provides a reference for bounded result ba
 
 ## Decision update (2026-12-07)
 
-Encryption at rest is not implemented yet; it is tracked in [#35](https://github.com/bovinemagnet/rusty-jira/issues/35). Until it lands, these interim measures apply ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)):
+Encryption at rest was not implemented at this point; it was tracked in [#35](https://github.com/bovinemagnet/rusty-jira/issues/35). Until it lands, these interim measures apply ([#16](https://github.com/bovinemagnet/rusty-jira/issues/16)):
 
-- The default policy is `MetadataOnly`, so no issue content is persisted unless the user chooses `FullSelectedProjects`, which stores it unencrypted. Stored per-site policies are kept.
+- The default policy is `MetadataOnly`, so no issue content is persisted unless the user chooses `FullSelectedProjects`, which stored it unencrypted at the time. Stored per-site policies are kept.
 - Databases open with `secure_delete = ON` and `temp_store = MEMORY`.
 - A purge that removes anything merges the FTS5 index (`optimize`), then, for a file database, checkpoints and truncates the WAL, runs `VACUUM` and truncates the WAL again. Index merge errors are reported. `VACUUM` rewrites the whole database, so it runs only after a purge that removed something, not on every start-up.
 - On Unix the data directory is `0700` and the database, `-wal` and `-shm` files are `0600`. Without a local data directory the app exits rather than falling back to the current directory.
 
-This does not meet the encryption requirement in the consequences above.
+Encryption at rest has since been implemented; see [Decision update: encryption at rest (2026-12-17)](#decision-update-encryption-at-rest-2026-12-17). These interim measures stay in force.
 
 ## Decision update: applying the policy to reads and sync (2026-12-07)
 
@@ -98,3 +98,22 @@ Lists also highlight the issues someone else changed since the user opened them.
 **Nothing is guessed.** An update that is found is enough to highlight an issue. Finding none is recorded only if what was read goes back to what had been seen or looked at before. Otherwise the issue is left unmarked and looked at again when the list is next read. There is no back-off for this: a look that fails or settles nothing is repeated each time the list is refreshed, sorted or extended, at one request each time, plus one for each issue with many comments.
 
 A notification check reads the same changes for the issues it covers, and records what it finds here too.
+
+## Decision update: encryption at rest (2026-12-17)
+
+The cache is encrypted with SQLCipher ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)). The full design is in [the encrypted cache design](../design/2026-12-17-encrypted-cache-design.md). This meets the encryption requirement in the consequences above, including the indexes and the `-wal` and `-shm` files.
+
+- **Cipher:** SQLCipher 4.20 (`sqlcipher-src` 420.0.0, SQLite 3.54.1), through `rusqlite` 0.43 and `libsqlite3-sys` 0.40.0, which stays at that version or later. FTS5 is still available.
+- **Crypto per target:** macOS uses `bundled-sqlcipher`, which uses Apple CommonCrypto and no OpenSSL. Linux and Windows use `bundled-sqlcipher-vendored-openssl`, which builds OpenSSL from source and links it statically, so the Linux tarball gains no `libcrypto` runtime dependency and Windows needs no `OPENSSL_DIR`.
+- **Key:** 32 random bytes from the operating system, stored as 64 hex digits in one app-wide credential store entry, `cache-database-key`. Signing out or purging a tenant does not touch it. It is applied as a raw key with `PRAGMA key` as the first statement on every file connection, which skips key derivation on each of the pooled connections. The key is held in a type that zeroes its memory on drop and has a redacting `Debug`, and is never logged.
+- **In-memory databases:** `SqliteStorage::open_in_memory()` is unchanged and unencrypted, since it never touches disk. `SqliteStorage::open_file` takes the key.
+- **Unreadable cache:** only a not-a-database error after the key is applied (`JiraError::CacheUnreadable`) marks a cache unreadable: it was written with another key, the key was lost from the credential store, or the file is damaged. Every other error is returned and nothing is removed.
+- **Fail closed:** when the credential store is unavailable, does not answer within 30 seconds (`CACHE_KEY_TIME_LIMIT`, equal to `RESTORE_TIME_LIMIT`, long enough to answer a keyring unlock prompt), or the key cannot be stored and read back, no file is touched, a plaintext cache included. The app runs on an in-memory cache and still holds the data-directory lock, so a second copy stops. A plaintext cache waits for a later start.
+- **Sign-in is refused while not saving:** `connect_personal_token` returns `JiraError::NotSavingToDisk`. Otherwise a keyring that answers late could store a token for a site recorded only in memory, orphaning the token on the next start. The status bar shows "Not saving to disk", and Help says what that means. The demo workspace still works.
+- **Converting a plaintext cache:** `application::open_cache` takes the data-directory lock, exchanges the key, recovers an interrupted conversion, then inspects `cache.db`. A plaintext file (header `SQLite format 3\0`) is checkpointed, exported with `sqlcipher_export` into `cache.db.encrypting` (`0600`), and verified with an integrity check and a row count per table, the per-tenant FTS5 tables included. The plaintext `cache.db` is then overwritten with zeros, header first and synced, then the rest and synced, and removed. The copy is renamed into place and the directory synced. Only `cache.db` is zero-overwritten: SQLite removes the `-wal` and `-shm` files itself. If the conversion fails before the plaintext is shredded, the plaintext stays and the copy is removed, so the next start tries again. If recovering after a failed conversion fails, start-up stops with that error and nothing is reset.
+- **Resetting a cache that could not be converted or read:** the saved sites' tokens are purged from the credential store first. A purge failure is logged and the reset goes on, then a new encrypted cache is created.
+- **Default policy:** `MetadataOnly` is unchanged.
+- **Best effort:** overwriting the plaintext file is not a guarantee on SSDs or copy-on-write file systems, which may keep the old blocks.
+- **Accepted gap:** a cache that cannot be read with the stored key cannot be read for its site list either, so the Jira tokens it pointed to stay in the credential store. That happens only when the key itself has gone from the credential store or the file is damaged.
+- **Interim measures stay in force:** `secure_delete`, the in-memory temp store, scrubbing purges and the file permissions from the 2026-12-07 update still apply.
+- **CI:** `.github/workflows/ci.yml` runs build, tests, clippy, format check and `cargo deny` on every pull request, on macOS, Linux and Windows, so each crypto backend is built and tested.
