@@ -9,7 +9,8 @@
 use chrono::{DateTime, Utc};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{
-    Connection, InterruptHandle, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, InterruptHandle, OptionalExtension, Transaction, TransactionBehavior,
+    params,
 };
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::*;
@@ -20,7 +21,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
+mod database_key;
 mod seen_issues;
+
+pub use database_key::DatabaseKey;
+#[cfg(any(test, feature = "test-support"))]
+pub use database_key::test_database_key;
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_capabilities.sql");
@@ -327,8 +333,12 @@ fn unindex_docs(
 /// same settings (ADR-011).
 #[derive(Debug, Clone)]
 enum DatabaseLocation {
-    /// A database file, kept in WAL mode.
-    File(PathBuf),
+    /// A database file, kept in WAL mode and encrypted with `key`. Only tests open one with no
+    /// key, which SQLCipher reads and writes as a plain SQLite file.
+    File {
+        path: PathBuf,
+        key: Option<DatabaseKey>,
+    },
     /// An in-memory database, named by its `file:/…?vfs=memdb` URI. The memdb VFS shares it
     /// between every connection in this process that opens the same URI and frees it when the
     /// last one closes. It cannot use WAL, so a commit waits for active readers.
@@ -348,18 +358,26 @@ impl DatabaseLocation {
 
     /// Whether the database lives in a file, whose WAL and free pages a purge scrubs.
     fn is_file(&self) -> bool {
-        matches!(self, Self::File(_))
+        matches!(self, Self::File { .. })
     }
 
     /// Opens a new connection to the database with the settings every connection to it uses:
-    /// foreign keys, a busy timeout, `secure_delete`, in-memory temporary storage and the
-    /// `rj_casefold` function, plus WAL and `synchronous = NORMAL` for a file. It does not
-    /// create the file, tighten its permissions or run the migrations: those are done once per
-    /// database, by the storage that opens it.
+    /// a file's key, applied first, then foreign keys, a busy timeout, `secure_delete`,
+    /// in-memory temporary storage and the `rj_casefold` function, plus WAL and
+    /// `synchronous = NORMAL` for a file. It does not create the file, tighten its permissions
+    /// or run the migrations: those are done once per database, by the storage that opens it.
+    ///
+    /// A file that is not a database with its key fails with [`JiraError::CacheUnreadable`].
     fn open_connection(&self) -> Result<Connection, JiraError> {
         let conn = match self {
-            Self::File(path) => Connection::open(path)
-                .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?,
+            Self::File { path, key } => {
+                let conn = Connection::open(path)
+                    .map_err(|e| JiraError::Storage(format!("open sqlite db: {e}")))?;
+                if let Some(key) = key {
+                    apply_key(&conn, key)?;
+                }
+                conn
+            }
             Self::Memory(uri) => Connection::open(uri)
                 .map_err(|e| JiraError::Storage(format!("open in-memory sqlite: {e}")))?,
         };
@@ -395,6 +413,25 @@ impl DatabaseLocation {
             .map_err(|e| JiraError::Storage(format!("enable query_only: {e}")))?;
         Ok(conn)
     }
+}
+
+/// Applies `key` to `conn` as its first statement, then reads the schema, which fails with
+/// `SQLITE_NOTADB` when the file is not a database with this key: written with another key,
+/// not encrypted, or damaged. That alone is [`JiraError::CacheUnreadable`]; any other failure
+/// is a storage error.
+fn apply_key(conn: &Connection, key: &DatabaseKey) -> Result<(), JiraError> {
+    // The statement holds the key, and rusqlite can quote a failed statement in its error, so
+    // the error is not included.
+    conn.execute_batch(&key.pragma())
+        .map_err(|_| JiraError::Storage("apply the cache key".to_owned()))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(|e| match e.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => JiraError::CacheUnreadable,
+        _ => JiraError::Storage(format!("read the cache schema: {e}")),
+    })?;
+    Ok(())
 }
 
 /// How many read-only connections a storage keeps for its reads (ADR-011).
@@ -720,16 +757,31 @@ struct StorageInner {
 }
 
 impl SqliteStorage {
-    /// Opens (creating if needed) the cache database at `path`. On Unix the directory that
-    /// holds it is made readable only by the user (0700) and the database and its `-wal` and
-    /// `-shm` files only by the user (0600), tightening them if they already exist.
+    /// Opens (creating if needed) the cache database at `path`, encrypted with `key`
+    /// (SQLCipher, #35). Every connection to it applies the key first. A file that is not a
+    /// database with this key (written with another key, not encrypted, or damaged) fails with
+    /// [`JiraError::CacheUnreadable`]; any other failure is a storage error. On Unix the
+    /// directory that holds it is made readable only by the user (0700) and the database and
+    /// its `-wal` and `-shm` files only by the user (0600), tightening them if they already
+    /// exist.
     ///
     /// Only one storage at a time, in this process or another, may hold a data directory
     /// (ADR-010). Before it touches the database it locks [`INSTANCE_LOCK_FILE`] in the same
     /// directory, and fails with [`JiraError::AlreadyRunning`] if another holds that lock. The
     /// lock lasts until the last clone of the storage is dropped, or the process ends.
-    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, JiraError> {
-        let path = path.as_ref();
+    pub fn open_file(path: impl AsRef<Path>, key: &DatabaseKey) -> Result<Self, JiraError> {
+        Self::open_path(path.as_ref(), Some(key.clone()))
+    }
+
+    /// Opens the file database at `path` with no key, as plain SQLite, for the tests that look
+    /// for purged content in the raw bytes of the files, which encryption would hide.
+    #[cfg(test)]
+    fn open_file_without_key(path: impl AsRef<Path>) -> Result<Self, JiraError> {
+        Self::open_path(path.as_ref(), None)
+    }
+
+    /// [`Self::open_file`], with `key` applied to every connection when there is one.
+    fn open_path(path: &Path, key: Option<DatabaseKey>) -> Result<Self, JiraError> {
         let data_dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => {
                 create_private_dir(parent)?;
@@ -741,7 +793,10 @@ impl SqliteStorage {
         // SQLite gives the `-wal` and `-shm` files it creates the database file's mode.
         create_private_file(path)?;
         let storage = Self::initialize(
-            DatabaseLocation::File(path.to_path_buf()),
+            DatabaseLocation::File {
+                path: path.to_path_buf(),
+                key,
+            },
             Some(instance_lock),
         )?;
         for suffix in ["-wal", "-shm"] {

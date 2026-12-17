@@ -78,6 +78,11 @@ pub enum JiraError {
     #[error("Rusty Jira is already running with the data directory {data_dir}")]
     AlreadyRunning { data_dir: String },
 
+    /// The cache file is not a database with the key it was opened with (SQLite's
+    /// `SQLITE_NOTADB`): it was written with another key, is not encrypted, or is damaged.
+    #[error("The local cache cannot be read with its key")]
+    CacheUnreadable,
+
     #[error("Operation cancelled")]
     Cancelled,
 
@@ -164,6 +169,7 @@ impl JiraError {
             Self::AlreadyRunning { data_dir } => format!(
                 "Rusty Jira is already running with the data directory {data_dir}. Switch to its window instead of starting another copy."
             ),
+            Self::CacheUnreadable => "The local cache cannot be read with its key.".to_owned(),
             Self::Cancelled => "Request cancelled.".to_owned(),
             Self::WrongSite { issue_key } => format!(
                 "{issue_key} was loaded from a Jira site you are no longer signed in to, so nothing was sent. Open it again from the current site."
@@ -300,6 +306,18 @@ mod tests {
         let msg = err.actionable_message();
         assert!(msg.contains("already running"), "{msg}");
         assert!(msg.contains("/home/user/.local/share/rusty-jira"), "{msg}");
+        assert!(!err.is_retryable_read());
+    }
+
+    /// The cache file is not a database with its key: the message says so, and the error is
+    /// not a retryable read.
+    #[test]
+    fn an_unreadable_cache_says_it_cannot_be_read_with_its_key() {
+        let err = JiraError::CacheUnreadable;
+        assert_eq!(
+            err.actionable_message(),
+            "The local cache cannot be read with its key."
+        );
         assert!(!err.is_retryable_read());
     }
 

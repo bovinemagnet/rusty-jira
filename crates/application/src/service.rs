@@ -3556,14 +3556,18 @@ mod tests {
     /// would.
     fn file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, std::path::PathBuf) {
         let path = dir.path().join("cache.db");
-        (SqliteStorage::open_file(&path).expect("db"), path)
+        (
+            SqliteStorage::open_file(&path, &rusty_jira_storage::test_database_key()).expect("db"),
+            path,
+        )
     }
 
     fn corrupt_stored_time(path: &std::path::Path, sql: &str) {
-        rusqlite::Connection::open(path)
-            .expect("second connection")
-            .execute(sql, [])
-            .expect("corrupt a stored time");
+        let conn = rusqlite::Connection::open(path).expect("second connection");
+        let key = rusty_jira_storage::test_database_key().to_hex();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.as_str()))
+            .expect("apply the key");
+        conn.execute(sql, []).expect("corrupt a stored time");
     }
 
     #[tokio::test]

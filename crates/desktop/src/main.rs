@@ -8,7 +8,7 @@ use gpui_kit_assets::Assets;
 use rusty_jira_application::WorkspaceService;
 use rusty_jira_credentials::{CredentialStore, OsKeyringStore};
 use rusty_jira_domain::{JiraError, ThemePreference};
-use rusty_jira_storage::SqliteStorage;
+use rusty_jira_storage::{DatabaseKey, SqliteStorage};
 use rusty_jira_ui::already_running::AlreadyRunningNotice;
 use rusty_jira_ui::appearance::{apply_theme_preference, install_themes};
 use rusty_jira_ui::{WorkspaceView, register_keybindings, set_app_menus};
@@ -165,7 +165,9 @@ fn main() {
     info!(path = %db_path.display(), "opening SQLite FTS5 cache database");
     // Locks the data directory before the database is opened, so a second copy stops here
     // (ADR-010).
-    let storage = match SqliteStorage::open_file(&db_path) {
+    // Replaced in the start-up change (#35).
+    let opened = DatabaseKey::generate().and_then(|key| SqliteStorage::open_file(&db_path, &key));
+    let storage = match opened {
         Ok(s) => s,
         Err(e) => {
             let code = exit_code_for_storage_error(&e);

@@ -104,7 +104,11 @@ async fn wiremock_e2e_connect_sync_search_and_purge() {
         .await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let storage = SqliteStorage::open_file(tmp.path().join("test.db")).expect("sqlite file");
+    let storage = SqliteStorage::open_file(
+        tmp.path().join("test.db"),
+        &rusty_jira_storage::test_database_key(),
+    )
+    .expect("sqlite file");
     let creds = Arc::new(InMemoryCredentialStore::new());
     let svc = WorkspaceService::bootstrap(storage, creds.clone())
         .await

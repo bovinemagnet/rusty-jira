@@ -280,7 +280,7 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
     let path = dir.path().join("nested").join("cache.db");
 
     {
-        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
         let t = tenant(&storage, "acc", "site").await;
         upsert(
             &storage,
@@ -296,7 +296,7 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
         .await;
     }
 
-    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("second open");
     let t = site("acc", "site").tenant_key();
     let found = storage
         .get_issue_by_key(t.clone(), IssueKey::new("ARCH-1"))
@@ -333,10 +333,18 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
     assert_eq!(fk, 1);
 }
 
+/// A connection of the test's own to the file database at `path`, with [`test_database_key`]
+/// applied, as [`SqliteStorage::open_file`] applies it.
+fn keyed_connection(path: &Path) -> Connection {
+    let conn = Connection::open(path).expect("connection");
+    conn.execute_batch(&test_database_key().pragma())
+        .expect("apply the key");
+    conn
+}
+
 /// The names of `table`'s columns, over a connection of the test's own.
 fn columns(path: &Path, table: &str) -> Vec<String> {
-    Connection::open(path)
-        .expect("connection")
+    keyed_connection(path)
         .prepare("SELECT name FROM pragma_table_info(?1)")
         .expect("prepare")
         .query_map([table], |r| r.get(0))
@@ -349,7 +357,7 @@ fn columns(path: &Path, table: &str) -> Vec<String> {
 fn a_new_database_has_no_issue_capabilities_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
-    drop(SqliteStorage::open_file(&path).expect("open"));
+    drop(SqliteStorage::open_file(&path, &test_database_key()).expect("open"));
     let columns = columns(&path, "issues");
     assert!(columns.contains(&"fix_versions_json".to_owned()));
     assert!(!columns.contains(&"capabilities_json".to_owned()));
@@ -368,7 +376,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
     ];
     {
         // Version 1 of the schema, as earlier versions of the app made and filled it.
-        let old = Connection::open(&path).expect("connection");
+        let old = keyed_connection(&path);
         old.execute_batch(MIGRATION_0001).expect("version 1 schema");
         old.execute_batch(SHARED_INDEX).expect("shared index");
         let config = serde_json::to_string(&site("acc", "site").cache_config).expect("config");
@@ -420,7 +428,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
     }
     let before = columns(&path, "issues");
 
-    let storage = SqliteStorage::open_file(&path).expect("upgrade");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("upgrade");
 
     let kept: Vec<String> = before
         .into_iter()
@@ -458,7 +466,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
     // The upgraded cache can be written to, and opens again.
     upsert(&storage, &t, &[issue("3", "ARCH-3", "ARCH", "Third", None)]).await;
     drop(storage);
-    let storage = SqliteStorage::open_file(&path).expect("open again");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open again");
     let issues = "SELECT COUNT(*) FROM issues WHERE account_id = ?1 AND site_id = ?2";
     assert_eq!(count(&storage, issues, &t).await, 3);
     let versions: Vec<i64> = on_writer(&storage, |conn| {
@@ -479,7 +487,7 @@ async fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
     let path = dir.path().join("cache.db");
     let at = ts("2026-03-01T00:00:00Z");
     {
-        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
         let t = tenant(&storage, "acc", "site").await;
         storage
             .upsert_sync_state(
@@ -505,7 +513,7 @@ async fn reopening_a_database_from_before_reconcile_times_adds_the_column() {
         .await;
     }
 
-    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("second open");
     let t = site("acc", "site").tenant_key();
     assert_eq!(
         storage
@@ -2387,7 +2395,7 @@ async fn purging_a_tenant_drops_only_its_own_search_index() {
 
 /// Caches an issue with a comment for each of two tenants in a new file database.
 async fn two_tenant_cache(path: &Path) -> (TenantKey, TenantKey) {
-    let storage = SqliteStorage::open_file(path).expect("open");
+    let storage = SqliteStorage::open_file(path, &test_database_key()).expect("open");
     let a = tenant(&storage, "557058:o'neil", "site-1").await;
     let b = tenant(&storage, "acc-b", "site-1").await;
     for (t, key, project) in [(&a, "OPS-1", "OPS"), (&b, "ARCH-1", "ARCH")] {
@@ -2421,7 +2429,7 @@ async fn opening_a_cache_with_a_shared_index_gives_each_tenant_its_own() {
     let path = dir.path().join("cache.db");
     let (a, b) = two_tenant_cache(&path).await;
     {
-        let old = Connection::open(&path).expect("connection");
+        let old = keyed_connection(&path);
         for name in fts_tables(&old) {
             old.execute_batch(&format!("DROP TABLE {name}"))
                 .expect("drop index");
@@ -2441,7 +2449,7 @@ async fn opening_a_cache_with_a_shared_index_gives_each_tenant_its_own() {
     }
 
     for opening in ["upgrade", "open again"] {
-        let storage = SqliteStorage::open_file(&path).expect(opening);
+        let storage = SqliteStorage::open_file(&path, &test_database_key()).expect(opening);
         for (t, key) in [(&a, "OPS-1"), (&b, "ARCH-1")] {
             for term in ["\"latency\"", "\"queries\"", "\"proxy\""] {
                 assert_eq!(
@@ -2475,7 +2483,7 @@ async fn a_cache_an_older_build_has_written_to_is_indexed_again() {
     let path = dir.path().join("cache.db");
     let (a, b) = two_tenant_cache(&path).await;
     {
-        let old = Connection::open(&path).expect("connection");
+        let old = keyed_connection(&path);
         old.execute_batch(SHARED_INDEX).expect("shared index");
         old.execute(
             "UPDATE search_documents SET extracted_text = 'Renamed'
@@ -2490,7 +2498,7 @@ async fn a_cache_an_older_build_has_written_to_is_indexed_again() {
         .expect("purge");
     }
 
-    let storage = SqliteStorage::open_file(&path).expect("open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open");
 
     assert!(hits(&storage, &a, "\"latency\"").await.is_empty());
     assert!(hits(&storage, &b, "\"latency\"").await.is_empty());
@@ -3735,7 +3743,7 @@ async fn an_older_cache_gains_the_jira_star_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     {
-        let conn = rusqlite::Connection::open(&path).expect("open raw");
+        let conn = keyed_connection(&path);
         conn.execute_batch(
             "CREATE TABLE projects (
                 account_id TEXT NOT NULL,
@@ -3753,7 +3761,8 @@ async fn an_older_cache_gains_the_jira_star_column() {
         )
         .expect("old projects table");
     }
-    let storage = SqliteStorage::open_file(&path).expect("open the older cache");
+    let storage =
+        SqliteStorage::open_file(&path, &test_database_key()).expect("open the older cache");
     let t = tenant(&storage, "acc", "site").await;
     storage
         .upsert_projects(
@@ -4298,7 +4307,7 @@ async fn reopening_a_database_from_before_last_use_times_adds_the_column() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     {
-        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
         storage
             .upsert_account_site((site_created("acc", "a", "2026-01-01T00:00:00Z")).clone())
             .await
@@ -4315,7 +4324,7 @@ async fn reopening_a_database_from_before_last_use_times_adds_the_column() {
         .await;
     }
 
-    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("second open");
     assert_eq!(
         site_ids(&storage.sites_by_last_use().await.expect("list")),
         ["b", "a"]
@@ -4481,7 +4490,8 @@ fn connection_pragma(conn: &Connection, name: &str) -> String {
 #[tokio::test]
 async fn opened_databases_overwrite_deleted_content_and_keep_temporary_data_in_memory() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("file db");
+    let file = SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key())
+        .expect("file db");
     assert_eq!(pragma_value(&file, "secure_delete").await, "1");
     assert_eq!(pragma_value(&file, "temp_store").await, "2", "MEMORY");
     assert_eq!(pragma_value(&file, "journal_mode").await, "wal");
@@ -4511,7 +4521,7 @@ fn file_contains_sentinel(path: &Path) -> bool {
 /// entries, and checks that the sentinel reached the files on disk.
 async fn file_db_with_sentinel(dir: &Path) -> (SqliteStorage, TenantKey, [std::path::PathBuf; 2]) {
     let path = dir.join("cache.db");
-    let storage = SqliteStorage::open_file(&path).expect("file db");
+    let storage = SqliteStorage::open_file_without_key(&path).expect("file db");
     let t = tenant(&storage, "acc", "site").await;
     let i = issue(
         "1",
@@ -5036,7 +5046,7 @@ fn an_async_purge_runs_after_the_writes_queued_before_it() {
         current_thread_runtime(READERS + 1).block_on(async {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("cache.db");
-            let storage = SqliteStorage::open_file(&path).expect("open");
+            let storage = SqliteStorage::open_file_without_key(&path).expect("open");
             let t = tenant(&storage, "acc", "site").await;
             let gate = Gate::new();
             let held_gate = Arc::clone(&gate);
@@ -5802,7 +5812,7 @@ async fn a_new_database_and_its_directory_are_private_to_the_user() {
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("rusty-jira");
     let path = data_dir.join("cache.db");
-    let storage = SqliteStorage::open_file(&path).expect("open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open");
     let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
@@ -5826,7 +5836,7 @@ async fn opening_tightens_an_existing_database_and_directory() {
     let data_dir = dir.path().join("rusty-jira");
     let path = data_dir.join("cache.db");
     {
-        let storage = SqliteStorage::open_file(&path).expect("first open");
+        let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
         let t = tenant(&storage, "acc", "site").await;
         upsert(
             &storage,
@@ -5841,7 +5851,7 @@ async fn opening_tightens_an_existing_database_and_directory() {
     loosen(&data_dir, 0o755);
     loosen(&path, 0o644);
 
-    let storage = SqliteStorage::open_file(&path).expect("second open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("second open");
     let t = site("acc", "site").tenant_key();
     upsert(
         &storage,
@@ -5875,13 +5885,13 @@ async fn a_second_open_of_a_data_directory_in_use_is_refused_and_leaves_the_data
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("rusty-jira");
     let path = data_dir.join("cache.db");
-    let first = SqliteStorage::open_file(&path).expect("first open");
+    let first = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
     let t = tenant(&first, "acc", "site").await;
     upsert(&first, &t, &[issue("1", "ARCH-1", "ARCH", "Summary", None)]).await;
     let before = database_files(&data_dir);
     assert!(before.contains_key("cache.db"));
 
-    match SqliteStorage::open_file(&path) {
+    match SqliteStorage::open_file(&path, &test_database_key()) {
         Err(JiraError::AlreadyRunning { data_dir: named }) => {
             assert_eq!(Path::new(&named), data_dir.as_path());
         }
@@ -5916,7 +5926,7 @@ fn a_held_lock_stops_the_open_before_the_database_is_created() {
     holder.try_lock().expect("hold the lock");
 
     assert!(matches!(
-        SqliteStorage::open_file(data_dir.join("cache.db")),
+        SqliteStorage::open_file(data_dir.join("cache.db"), &test_database_key()),
         Err(JiraError::AlreadyRunning { .. })
     ));
     assert!(
@@ -5931,16 +5941,17 @@ fn a_held_lock_stops_the_open_before_the_database_is_created() {
 fn the_next_open_succeeds_once_every_clone_of_the_first_storage_is_dropped() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("rusty-jira").join("cache.db");
-    let first = SqliteStorage::open_file(&path).expect("first open");
+    let first = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
     let clone = first.clone();
     drop(first);
     assert!(matches!(
-        SqliteStorage::open_file(&path),
+        SqliteStorage::open_file(&path, &test_database_key()),
         Err(JiraError::AlreadyRunning { .. })
     ));
 
     drop(clone);
-    SqliteStorage::open_file(&path).expect("open after the first storage is gone");
+    SqliteStorage::open_file(&path, &test_database_key())
+        .expect("open after the first storage is gone");
 }
 
 /// A child process shares its parent's open files from when it is created until it starts its
@@ -5951,7 +5962,7 @@ fn the_next_open_succeeds_once_every_clone_of_the_first_storage_is_dropped() {
 fn closing_the_storage_releases_the_lock_even_while_a_child_process_shares_the_lock_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
-    let storage = SqliteStorage::open_file(&path).expect("first open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("first open");
     let _shared = storage
         .inner
         ._instance_lock
@@ -5963,15 +5974,23 @@ fn closing_the_storage_releases_the_lock_even_while_a_child_process_shares_the_l
 
     drop(storage);
 
-    SqliteStorage::open_file(&path).expect("the same file reopens at once");
+    SqliteStorage::open_file(&path, &test_database_key()).expect("the same file reopens at once");
 }
 
 /// The lock is per data directory: copies with different data directories run side by side.
 #[test]
 fn different_data_directories_do_not_block_each_other() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let _one = SqliteStorage::open_file(dir.path().join("one").join("cache.db")).expect("one");
-    let _two = SqliteStorage::open_file(dir.path().join("two").join("cache.db")).expect("two");
+    let _one = SqliteStorage::open_file(
+        dir.path().join("one").join("cache.db"),
+        &test_database_key(),
+    )
+    .expect("one");
+    let _two = SqliteStorage::open_file(
+        dir.path().join("two").join("cache.db"),
+        &test_database_key(),
+    )
+    .expect("two");
 }
 
 /// Names the data directory a [`lock_holding_child_process`] run should lock.
@@ -5986,7 +6005,8 @@ fn lock_holding_child_process() {
     let Some(data_dir) = std::env::var_os(LOCK_CHILD_DIR).map(std::path::PathBuf::from) else {
         return;
     };
-    let _storage = SqliteStorage::open_file(data_dir.join("cache.db")).expect("child open");
+    let _storage = SqliteStorage::open_file(data_dir.join("cache.db"), &test_database_key())
+        .expect("child open");
     let ready = data_dir.parent().expect("parent").join("child-ready");
     std::fs::write(ready, b"").expect("ready marker");
     std::thread::sleep(std::time::Duration::from_secs(60));
@@ -6037,7 +6057,7 @@ fn a_lock_left_by_a_killed_process_does_not_block_the_next_open() {
     }
     assert!(
         matches!(
-            SqliteStorage::open_file(&path),
+            SqliteStorage::open_file(&path, &test_database_key()),
             Err(JiraError::AlreadyRunning { .. })
         ),
         "the child holds the lock"
@@ -6046,7 +6066,8 @@ fn a_lock_left_by_a_killed_process_does_not_block_the_next_open() {
     child.0.kill().expect("kill the child");
     child.0.wait().expect("wait for the child");
 
-    SqliteStorage::open_file(&path).expect("open after the holder was killed");
+    SqliteStorage::open_file(&path, &test_database_key())
+        .expect("open after the holder was killed");
 }
 
 // -----------------------------------------------------------------------------
@@ -6080,7 +6101,8 @@ fn assert_connection_settings(conn: &Connection, file: bool) {
 #[tokio::test]
 async fn every_connection_to_a_file_database_gets_the_same_settings() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let storage =
+        SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key()).expect("open");
     on_writer(&storage, |conn| assert_connection_settings(conn, true)).await;
 
     let second = storage
@@ -6179,7 +6201,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
     {
         // A `schema_migrations` table the migration keeps, with a trigger that refuses its
         // last step, the record of the last migration.
-        let seed = Connection::open(&path).expect("seed");
+        let seed = keyed_connection(&path);
         seed.execute_batch(
             "CREATE TABLE schema_migrations (
                  version INTEGER PRIMARY KEY,
@@ -6194,7 +6216,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
         .expect("seed schema");
     }
 
-    match SqliteStorage::open_file(&path) {
+    match SqliteStorage::open_file(&path, &test_database_key()) {
         Err(JiraError::Storage(message)) => assert!(
             message.starts_with("record migration 5"),
             "fails at the last step: {message}"
@@ -6203,7 +6225,7 @@ fn a_failed_migration_leaves_no_partial_schema() {
         Ok(_) => panic!("the migration cannot be recorded, so the open must fail"),
     }
 
-    let conn = Connection::open(&path).expect("reopen");
+    let conn = keyed_connection(&path);
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .expect("prepare")
@@ -6220,7 +6242,8 @@ fn a_failed_migration_leaves_no_partial_schema() {
 #[test]
 fn a_write_transaction_holds_the_write_lock_from_its_start() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let storage =
+        SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key()).expect("open");
     let mut writer = storage.inner.location.open_connection().expect("writer");
     let other = storage.inner.location.open_connection().expect("other");
     other
@@ -6573,7 +6596,8 @@ fn count_issues(conn: &Connection) -> Result<i64, JiraError> {
 #[tokio::test]
 async fn a_read_of_several_statements_sees_one_snapshot() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let storage =
+        SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key()).expect("open");
     let t = tenant(&storage, "acc", "site").await;
     upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "First", None)]).await;
 
@@ -6625,7 +6649,8 @@ fn wait_for_pool(storage: &SqliteStorage, ready: impl Fn(&ReadPoolState) -> bool
 
 /// A file storage holding one issue with a description, and its tenant.
 async fn purgeable_file_storage(dir: &tempfile::TempDir) -> (SqliteStorage, TenantKey) {
-    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let storage =
+        SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key()).expect("open");
     let t = tenant(&storage, "acc", "site").await;
     upsert(
         &storage,
@@ -6747,7 +6772,8 @@ async fn reads_still_run_after_a_scrub_fails() {
 #[tokio::test]
 async fn pooled_readers_get_the_connection_settings_and_are_query_only() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let file = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open file");
+    let file = SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key())
+        .expect("open file");
     let memory = SqliteStorage::open_in_memory().expect("open memory");
     for (storage, is_file) in [(&file, true), (&memory, false)] {
         storage
@@ -7091,7 +7117,8 @@ fn a_read_dropped_after_it_finished_does_not_interrupt_the_next_read_on_its_conn
 /// A file storage with a `write_log` table that test writes append to. The table is made
 /// over a connection of the test's own, so no runtime is needed.
 fn file_storage_with_write_log(dir: &tempfile::TempDir) -> SqliteStorage {
-    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let storage =
+        SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key()).expect("open");
     storage
         .inner
         .location
@@ -7296,7 +7323,8 @@ fn dropping_the_last_handle_finishes_queued_writes_and_the_file_reopens_at_once(
         !Path::new(&wal).exists(),
         "every connection was closed before the drop returned"
     );
-    let reopened = SqliteStorage::open_file(&path).expect("the same file reopens at once");
+    let reopened = SqliteStorage::open_file(&path, &test_database_key())
+        .expect("the same file reopens at once");
     assert_eq!(
         write_log(&reopened),
         vec![(1, "only".to_owned()), (2, "only".to_owned())],
@@ -7341,7 +7369,8 @@ fn dropping_the_last_handle_waits_for_a_queued_scrub_and_the_file_reopens_at_onc
     gate.open();
     dropping.join().expect("drop the storage");
 
-    let reopened = SqliteStorage::open_file(&path).expect("the same file reopens at once");
+    let reopened = SqliteStorage::open_file(&path, &test_database_key())
+        .expect("the same file reopens at once");
     assert_eq!(write_log(&reopened), vec![(1, "only".to_owned())]);
     assert!(!gate.gave_up());
 }
@@ -7396,7 +7425,7 @@ fn dropping_the_writer_waits_for_its_thread_to_stop() {
 fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
-    let storage = SqliteStorage::open_file(&path).expect("open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open");
     let runtime = current_thread_runtime(READERS + 1);
     runtime.block_on(tenant(&storage, "acc", "site"));
     let gate = Gate::new();
@@ -7414,7 +7443,7 @@ fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
     drop(storage);
     assert!(
         matches!(
-            SqliteStorage::open_file(&path),
+            SqliteStorage::open_file(&path, &test_database_key()),
             Err(JiraError::AlreadyRunning { .. })
         ),
         "the read that is still stopping holds the storage open"
@@ -7422,7 +7451,8 @@ fn a_dropped_read_still_stopping_keeps_the_storage_open_until_it_ends() {
     gate.open();
     // Dropping the runtime waits for its blocking jobs, the stopping read among them.
     drop(runtime);
-    SqliteStorage::open_file(&path).expect("the file reopens once the read has ended");
+    SqliteStorage::open_file(&path, &test_database_key())
+        .expect("the file reopens once the read has ended");
     assert!(!gate.gave_up());
 }
 
@@ -7488,7 +7518,7 @@ fn a_write_that_drops_the_last_handle_finishes() {
         .recv_timeout(HANG_GUARD)
         .expect("the job dropped the last handle and went on");
     // The open waits for the old writer's transaction to commit before it migrates.
-    let reopened = SqliteStorage::open_file(&path).expect("reopen");
+    let reopened = SqliteStorage::open_file(&path, &test_database_key()).expect("reopen");
     assert_eq!(write_log(&reopened), vec![(1, "only".to_owned())]);
 }
 
@@ -7496,7 +7526,8 @@ fn a_write_that_drops_the_last_handle_finishes() {
 async fn notification_reads_do_not_wait_for_the_writer() {
     // A file database, since a memory database's readers wait for an open write transaction.
     let dir = tempfile::tempdir().expect("tempdir");
-    let storage = SqliteStorage::open_file(dir.path().join("cache.db")).expect("open");
+    let storage =
+        SqliteStorage::open_file(dir.path().join("cache.db"), &test_database_key()).expect("open");
     let key = tenant(&storage, "acc", "site").await;
     let gate = Gate::new();
     let job_gate = Arc::clone(&gate);
@@ -7664,7 +7695,7 @@ async fn opened(
 async fn a_list_keeps_when_it_was_first_viewed_until_it_is_marked_as_seen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
-    let storage = SqliteStorage::open_file(&path).expect("open");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open");
     let t = tenant(&storage, "acc", "site").await;
     let other = tenant(&storage, "acc", "other").await;
     let (first, later) = (ts("2026-03-01T00:00:00Z"), ts("2026-03-02T00:00:00Z"));
@@ -7689,7 +7720,7 @@ async fn a_list_keeps_when_it_was_first_viewed_until_it_is_marked_as_seen() {
         .await
         .expect("mark as seen");
     drop(storage);
-    let storage = SqliteStorage::open_file(&path).expect("open again");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open again");
     assert_eq!(
         seen_of(&storage, &t, "my_work", &[]).await.since,
         Some(later)
@@ -7853,7 +7884,7 @@ async fn opening_a_version_4_database_keeps_the_issues_opened() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.db");
     let t = {
-        let storage = SqliteStorage::open_file(&path).expect("open");
+        let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("open");
         let t = tenant(&storage, "acc", "site").await;
         upsert(&storage, &t, &[issue("1", "ARCH-1", "ARCH", "Kept", None)]).await;
         storage
@@ -7867,8 +7898,7 @@ async fn opening_a_version_4_database_keeps_the_issues_opened() {
             .expect("open");
         t
     };
-    Connection::open(&path)
-        .expect("connection")
+    keyed_connection(&path)
         .execute_batch(
             "ALTER TABLE seen_issues DROP COLUMN checked_through;
              ALTER TABLE seen_issues DROP COLUMN changed_at;
@@ -7876,9 +7906,122 @@ async fn opening_a_version_4_database_keeps_the_issues_opened() {
         )
         .expect("back to version 4");
 
-    let storage = SqliteStorage::open_file(&path).expect("upgrade");
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("upgrade");
     assert_eq!(
         seen_of(&storage, &t, "my_work", &["1"]).await.opened,
         HashMap::from([(IssueId::new("1"), opened_issue(1, None, None))])
     );
+}
+
+// -----------------------------------------------------------------------------
+// Encryption at rest (#35)
+// -----------------------------------------------------------------------------
+
+/// A summary no other test data contains, to look for in the raw bytes of the database files.
+const DISTINCTIVE_SUMMARY: &str = "ZEBRA-QUASAR-7731";
+
+/// An FTS5 search for [`DISTINCTIVE_SUMMARY`]. The index keeps `-` inside a token, so the whole
+/// summary is one term.
+const DISTINCTIVE_TERM: &str = "\"zebra-quasar-7731\"";
+
+/// Whether `needle` appears, in any case, in the bytes of `path`. A missing file holds
+/// nothing.
+fn file_holds(path: &Path, needle: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let needle = needle.to_ascii_lowercase();
+    bytes
+        .to_ascii_lowercase()
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+/// Opens an encrypted cache at `path` with [`test_database_key`] and caches an issue whose
+/// summary is [`DISTINCTIVE_SUMMARY`], under a site whose policy caches full content.
+async fn encrypted_cache_with_distinctive_summary(path: &Path) -> (SqliteStorage, TenantKey) {
+    let storage = SqliteStorage::open_file(path, &test_database_key()).expect("open");
+    let t = tenant(&storage, "acc", "site").await;
+    upsert(
+        &storage,
+        &t,
+        &[issue("1", "ARCH-1", "ARCH", DISTINCTIVE_SUMMARY, None)],
+    )
+    .await;
+    (storage, t)
+}
+
+#[tokio::test]
+async fn an_encrypted_cache_keeps_its_content_out_of_the_file_and_wal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let wal = dir.path().join("cache.db-wal");
+    let (storage, t) = encrypted_cache_with_distinctive_summary(&path).await;
+
+    // Read while the database is open: closing it would checkpoint and delete the WAL.
+    assert!(
+        std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+        "the upsert reached the WAL"
+    );
+    for file in [&path, &wal] {
+        // FTS5 keeps its terms lower case, so look for one on its own as well.
+        for needle in [DISTINCTIVE_SUMMARY, "quasar"] {
+            assert!(
+                !file_holds(file, needle),
+                "{} holds {needle}",
+                file.display()
+            );
+        }
+    }
+    assert_eq!(hit_keys(&storage, &t, DISTINCTIVE_TERM).await, ["ARCH-1"]);
+    drop(storage);
+}
+
+#[tokio::test]
+async fn an_encrypted_cache_cannot_be_opened_without_its_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    let (storage, _) = encrypted_cache_with_distinctive_summary(&path).await;
+    // Released first: the instance lock would refuse a second open as another running copy.
+    drop(storage);
+
+    let other_key = DatabaseKey::generate().expect("another key");
+    match SqliteStorage::open_file(&path, &other_key) {
+        Err(JiraError::CacheUnreadable) => {}
+        Err(other) => panic!("expected CacheUnreadable, got {other:?}"),
+        Ok(_) => panic!("a cache must not open with another key"),
+    }
+
+    let plain = Connection::open(&path).expect("a connection with no key");
+    let err = plain
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .expect_err("the file is not a database without its key");
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::NotADatabase)
+    );
+    drop(plain);
+
+    // The failed opens left the cache as it was.
+    let storage = SqliteStorage::open_file(&path, &test_database_key()).expect("its own key");
+    let t = site("acc", "site").tenant_key();
+    assert_eq!(hit_keys(&storage, &t, DISTINCTIVE_TERM).await, ["ARCH-1"]);
+}
+
+#[test]
+fn an_open_that_fails_for_another_reason_is_not_unreadable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("cache.db");
+    std::fs::create_dir(&path).expect("a directory where the file should be");
+
+    match SqliteStorage::open_file(&path, &test_database_key()) {
+        Err(JiraError::Storage(message)) => assert!(
+            !message.contains(test_database_key().to_hex().as_str()),
+            "the error never shows the key: {message}"
+        ),
+        Err(other) => panic!("expected a storage error, got {other:?}"),
+        Ok(_) => panic!("a directory is not a database"),
+    }
 }

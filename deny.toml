@@ -20,6 +20,12 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# sqlcipher-src (SQLCipher for the cache, #35) is "MIT AND BSD-3-Clause AND blessing AND WTFPL":
+# SQLite's blessing and libtomcrypt's WTFPL are allowed for that crate only.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
