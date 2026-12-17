@@ -26,8 +26,8 @@ mod database_key;
 mod seen_issues;
 
 pub use cache_file::{
-    CacheFileState, convert_plaintext_cache, inspect_cache_file, plaintext_saved_tenants,
-    recover_interrupted_conversion, remove_cache_files,
+    CacheFileState, ConversionError, convert_plaintext_cache, inspect_cache_file,
+    plaintext_saved_tenants, recover_interrupted_conversion, remove_cache_files,
 };
 pub use database_key::DatabaseKey;
 #[cfg(any(test, feature = "test-support"))]

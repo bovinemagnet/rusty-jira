@@ -8,9 +8,9 @@ use crate::RESTORE_TIME_LIMIT;
 use rusty_jira_credentials::{CredentialStore, SecretToken};
 use rusty_jira_domain::JiraError;
 use rusty_jira_storage::{
-    CacheFileState, DataDirLock, DatabaseKey, SqliteStorage, convert_plaintext_cache,
-    inspect_cache_file, plaintext_saved_tenants, recover_interrupted_conversion,
-    remove_cache_files,
+    CacheFileState, ConversionError, DataDirLock, DatabaseKey, SqliteStorage,
+    convert_plaintext_cache, inspect_cache_file, plaintext_saved_tenants,
+    recover_interrupted_conversion, remove_cache_files,
 };
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,10 @@ pub enum NotSavingReason {
     CredentialStoreTimedOut,
     /// No cache key was stored, and a new one could not be stored and read back.
     KeyNotStored,
+    /// The plaintext cache an earlier version left could not be converted to an encrypted
+    /// one, for a reason that does not show it is damaged, such as a full disk or a
+    /// permission error. It is left as it was, and converted at a later start.
+    CacheNotConverted,
 }
 
 impl NotSavingReason {
@@ -56,6 +60,9 @@ impl NotSavingReason {
             }
             Self::KeyNotStored => {
                 "The cache key could not be saved in the system's credential store."
+            }
+            Self::CacheNotConverted => {
+                "The cache from an earlier version could not be converted to an encrypted one."
             }
         }
     }
@@ -81,8 +88,11 @@ pub struct OpenedCache {
 /// With a key, it finishes a conversion an earlier run left unfinished, then:
 /// - creates an encrypted cache where there is none;
 /// - converts a plaintext cache, left by a release before the cache was encrypted, to an
-///   encrypted one. If that fails, the plaintext's saved sites have their credentials
-///   purged, and the plaintext is overwritten and removed, before a new cache is created;
+///   encrypted one. A failure that leaves the plaintext intact removes nothing: the session
+///   runs on an in-memory cache ([`NotSavingReason::CacheNotConverted`]) and a later start
+///   tries again. Only a plaintext proven bad ([`ConversionError::PlaintextBad`]) is reset:
+///   its saved sites are read, its files overwritten and removed, then the sites'
+///   credentials purged, before a new cache is created;
 /// - opens an encrypted cache, replacing it with a new one only if it cannot be read with
 ///   the key ([`JiraError::CacheUnreadable`]).
 ///
@@ -101,21 +111,15 @@ async fn open_cache_with(
     db_path: &Path,
     credentials: Arc<dyn CredentialStore>,
     time_limit: Duration,
-    convert: fn(&Path, &DatabaseKey) -> Result<(), JiraError>,
+    convert: fn(&Path, &DatabaseKey) -> Result<(), ConversionError>,
 ) -> Result<OpenedCache, JiraError> {
     let lock = lock_dir_of(db_path)?;
     let key = match exchange_key_within(Arc::clone(&credentials), time_limit).await? {
         Ok(key) => key,
-        Err(reason) => {
-            info!(?reason, "keeping the cache in memory only for this session");
-            return Ok(OpenedCache {
-                storage: SqliteStorage::open_in_memory_holding(&lock)?,
-                persistence: Persistence::NotSaving(reason),
-            });
-        }
+        Err(reason) => return not_saving(reason, &lock),
     };
     let path = db_path.to_path_buf();
-    let storage = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         open_with_key(&path, &key, &lock, credentials.as_ref(), convert)
     })
     .await
@@ -124,9 +128,22 @@ async fn open_cache_with(
         Err(JiraError::Storage(
             "opening the cache stopped before it finished".to_owned(),
         ))
-    })?;
+    })
+}
+
+/// An in-memory cache for this session, holding `lock`, because of `reason`.
+fn not_saving(reason: NotSavingReason, lock: &DataDirLock) -> Result<OpenedCache, JiraError> {
+    info!(?reason, "keeping the cache in memory only for this session");
     Ok(OpenedCache {
-        storage,
+        storage: SqliteStorage::open_in_memory_holding(lock)?,
+        persistence: Persistence::NotSaving(reason),
+    })
+}
+
+/// The encrypted cache at `path`, opened with `key` while `lock` is held.
+fn encrypted(path: &Path, key: &DatabaseKey, lock: &DataDirLock) -> Result<OpenedCache, JiraError> {
+    Ok(OpenedCache {
+        storage: SqliteStorage::open_locked(path, key, lock)?,
         persistence: Persistence::Encrypted,
     })
 }
@@ -188,58 +205,77 @@ fn open_with_key(
     key: &DatabaseKey,
     lock: &DataDirLock,
     credentials: &dyn CredentialStore,
-    convert: fn(&Path, &DatabaseKey) -> Result<(), JiraError>,
-) -> Result<SqliteStorage, JiraError> {
+    convert: fn(&Path, &DatabaseKey) -> Result<(), ConversionError>,
+) -> Result<OpenedCache, JiraError> {
     if recover_interrupted_conversion(path)? {
         warn!("finished converting the cache to an encrypted one after an interruption");
     }
     match inspect_cache_file(path)? {
-        CacheFileState::Missing => SqliteStorage::open_locked(path, key, lock),
-        CacheFileState::Plaintext => {
-            match convert(path, key) {
-                Ok(()) => info!("converted the plaintext cache to an encrypted one"),
-                // The verified copy was kept after the plaintext was touched: it is now the
-                // only good copy. A failure to put it in place is returned, so the copy is
-                // kept for the next start, rather than reset.
-                Err(e) if recover_interrupted_conversion(path)? => warn!(
-                    error = %e,
-                    "finished converting the cache to an encrypted one after a failed step"
-                ),
-                Err(e) => {
-                    warn!(error = %e, "the plaintext cache could not be converted");
-                    reset_unconvertible_cache(path, credentials)?;
+        CacheFileState::Missing => encrypted(path, key, lock),
+        CacheFileState::Plaintext => match convert(path, key) {
+            Ok(()) => {
+                info!("converted the plaintext cache to an encrypted one");
+                encrypted(path, key, lock)
+            }
+            // Nothing shows the plaintext is bad, and none of it was overwritten: it is kept,
+            // with its sites and their tokens, for a later start to convert.
+            Err(ConversionError::Environmental(e)) => {
+                warn!(error = %e, "the plaintext cache could not be converted this time");
+                not_saving(NotSavingReason::CacheNotConverted, lock)
+            }
+            // The verified copy was kept after the plaintext was touched: it is now the only
+            // good copy. A failure to put it in place is returned, so the copy is kept for
+            // the next start, rather than reset.
+            Err(ConversionError::CopyIsOnlyGood(e)) => {
+                if recover_interrupted_conversion(path)? {
+                    warn!(
+                        error = %e,
+                        "finished converting the cache to an encrypted one after a failed step"
+                    );
+                    encrypted(path, key, lock)
+                } else {
+                    warn!(error = %e, "the plaintext cache could not be converted this time");
+                    not_saving(NotSavingReason::CacheNotConverted, lock)
                 }
             }
-            SqliteStorage::open_locked(path, key, lock)
-        }
+            Err(ConversionError::PlaintextBad(e)) => {
+                warn!(error = %e, "the plaintext cache is damaged and cannot be converted");
+                reset_unconvertible_cache(path, credentials)?;
+                encrypted(path, key, lock)
+            }
+        },
         CacheFileState::Other => match SqliteStorage::open_locked(path, key, lock) {
             Err(JiraError::CacheUnreadable) => {
                 remove_unreadable_cache(path)?;
-                SqliteStorage::open_locked(path, key, lock)
+                encrypted(path, key, lock)
             }
-            opened => opened,
+            opened => opened.map(|storage| OpenedCache {
+                storage,
+                persistence: Persistence::Encrypted,
+            }),
         },
     }
 }
 
-/// Purges the credentials of the saved sites of the plaintext cache at `path`, so none is left
-/// behind, then overwrites and removes the plaintext and any encrypted copy beside it.
+/// Resets the damaged plaintext cache at `path`: reads its saved sites, overwrites and
+/// removes the plaintext and any encrypted copy beside it, and only then purges the sites'
+/// credentials, so none is left behind. A cache that cannot be removed returns the error with
+/// every credential kept, so its sites are never left without their tokens.
 fn reset_unconvertible_cache(
     path: &Path,
     credentials: &dyn CredentialStore,
 ) -> Result<(), JiraError> {
-    match plaintext_saved_tenants(path) {
-        Ok(tenants) => {
-            for tenant in tenants {
-                if credentials.purge_tenant(&tenant).is_err() {
-                    warn!("a saved site's stored credentials could not be removed");
-                }
-            }
-        }
-        Err(_) => warn!("the saved sites' stored credentials could not all be found to remove"),
+    let tenants = plaintext_saved_tenants(path);
+    if tenants.is_err() {
+        warn!("the saved sites' stored credentials could not all be found to remove");
     }
     remove_cache_files(path)?;
     remove_encrypted_copy(path)?;
+    for tenant in tenants.unwrap_or_default() {
+        if credentials.purge_tenant(&tenant).is_err() {
+            warn!("a saved site's stored credentials could not be removed");
+        }
+    }
     warn!("reset the cache: it was replaced with a new, empty encrypted one");
     Ok(())
 }
@@ -512,23 +548,66 @@ mod tests {
         }
     }
 
-    /// A conversion that fails before touching the plaintext, leaving a partial encrypted
-    /// copy beside it.
-    fn conversion_failing_early(path: &Path, _: &DatabaseKey) -> Result<(), JiraError> {
+    /// A conversion that finds the plaintext damaged, after failing to remove the partial
+    /// encrypted copy it left beside it.
+    fn conversion_finding_the_plaintext_bad(
+        path: &Path,
+        _: &DatabaseKey,
+    ) -> Result<(), ConversionError> {
+        std::fs::write(encrypting_beside(path), b"half an encrypted copy").expect("a partial copy");
+        Err(ConversionError::PlaintextBad(JiraError::Storage(
+            "simulated damaged plaintext".into(),
+        )))
+    }
+
+    /// A conversion that fails before touching anything, as a full disk does while the copy
+    /// is written.
+    fn conversion_failing_early(_: &Path, _: &DatabaseKey) -> Result<(), ConversionError> {
+        Err(ConversionError::Environmental(JiraError::Storage(
+            "simulated full disk".into(),
+        )))
+    }
+
+    /// A conversion that fails after its copy was verified but before any byte of the
+    /// plaintext was overwritten, as a failure to sync the copy or to open the plaintext for
+    /// writing does: both files are left (C1).
+    fn conversion_failing_before_shredding(
+        path: &Path,
+        _: &DatabaseKey,
+    ) -> Result<(), ConversionError> {
+        std::fs::write(encrypting_beside(path), b"a verified copy").expect("a verified copy");
+        Err(ConversionError::Environmental(JiraError::Storage(
+            "simulated failure to open the plaintext for writing".into(),
+        )))
+    }
+
+    /// A conversion that reports a failure after overwriting had begun, though the plaintext
+    /// is intact and there is no copy to put in place.
+    fn conversion_failing_with_no_copy(_: &Path, _: &DatabaseKey) -> Result<(), ConversionError> {
+        Err(ConversionError::CopyIsOnlyGood(JiraError::Storage(
+            "simulated failure with no copy left".into(),
+        )))
+    }
+
+    fn encrypting_beside(path: &Path) -> PathBuf {
         let mut copy = path.as_os_str().to_owned();
         copy.push(".encrypting");
-        std::fs::write(PathBuf::from(copy), b"half an encrypted copy").expect("a partial copy");
-        Err(JiraError::Storage("simulated conversion failure".into()))
+        PathBuf::from(copy)
     }
 
     /// A conversion that fails after its copy was verified and the plaintext removed, so the
     /// verified copy is the only one left.
-    fn conversion_failing_after_shredding(path: &Path, key: &DatabaseKey) -> Result<(), JiraError> {
+    fn conversion_failing_after_shredding(
+        path: &Path,
+        key: &DatabaseKey,
+    ) -> Result<(), ConversionError> {
         convert_plaintext_cache(path, key).expect("convert");
         let mut copy = path.as_os_str().to_owned();
         copy.push(".encrypting");
         std::fs::rename(path, PathBuf::from(copy)).expect("move the copy back");
-        Err(JiraError::Storage("simulated failure to rename".into()))
+        Err(ConversionError::CopyIsOnlyGood(JiraError::Storage(
+            "simulated failure to rename".into(),
+        )))
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -653,7 +732,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_conversion_resets_the_cache_and_purges_its_sites_credentials() {
+    async fn a_damaged_plaintext_cache_is_reset_and_its_sites_credentials_purged() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cache.db");
         plaintext_cache_with_site_and_draft(&path).await;
@@ -666,9 +745,14 @@ mod tests {
             )
             .expect("store the token");
 
-        let opened = open_cache_with(&path, store.clone(), LIMIT, conversion_failing_early)
-            .await
-            .expect("open");
+        let opened = open_cache_with(
+            &path,
+            store.clone(),
+            LIMIT,
+            conversion_finding_the_plaintext_bad,
+        )
+        .await
+        .expect("open");
 
         assert_eq!(opened.persistence, Persistence::Encrypted);
         assert!(
@@ -693,6 +777,187 @@ mod tests {
             stored_key(store.as_ref()).is_some_and(|key| is_key_hex(&key)),
             "the cache key is kept"
         );
+    }
+
+    fn store_with_a_token() -> Arc<InMemoryCredentialStore> {
+        let store = Arc::new(InMemoryCredentialStore::new());
+        store
+            .store(
+                &tenant(),
+                CredentialPurpose::JiraApiToken,
+                &SecretToken::new("a-jira-token"),
+            )
+            .expect("store the token");
+        store
+    }
+
+    fn holds_the_token(store: &dyn CredentialStore) -> bool {
+        store
+            .load(&tenant(), CredentialPurpose::JiraApiToken)
+            .expect("load the token")
+            .is_some()
+    }
+
+    /// Opens the cache with `convert` and checks that the session does not save to disk
+    /// because the cache was not converted, and that nothing was removed: the plaintext is as
+    /// it was, and the site's token and the cache key are kept (ruling R22).
+    async fn assert_not_converted_and_nothing_removed(
+        convert: fn(&Path, &DatabaseKey) -> Result<(), ConversionError>,
+    ) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        let before = std::fs::read(&path).expect("plaintext bytes");
+        let store = store_with_a_token();
+
+        let opened = open_cache_with(&path, store.clone(), LIMIT, convert)
+            .await
+            .expect("open");
+
+        assert_eq!(
+            opened.persistence,
+            Persistence::NotSaving(NotSavingReason::CacheNotConverted)
+        );
+        assert!(
+            saved_sites(&opened.storage).await.is_empty(),
+            "the session runs in memory"
+        );
+        drop(opened);
+        assert_eq!(
+            std::fs::read(&path).expect("plaintext bytes"),
+            before,
+            "the plaintext cache is left as it was"
+        );
+        assert!(holds_the_token(store.as_ref()), "the site's token is kept");
+        assert!(
+            stored_key(store.as_ref()).is_some(),
+            "the cache key is kept"
+        );
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversion_failing_for_another_reason_keeps_the_plaintext_and_does_not_save() {
+        assert_not_converted_and_nothing_removed(conversion_failing_early).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversion_failing_before_shredding_keeps_both_files_and_the_tokens() {
+        let dir =
+            assert_not_converted_and_nothing_removed(conversion_failing_before_shredding).await;
+        assert_eq!(
+            std::fs::read(encrypting(dir.path())).expect("the verified copy is kept"),
+            b"a verified copy"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversion_whose_copy_cannot_be_put_in_place_does_not_reset() {
+        assert_not_converted_and_nothing_removed(conversion_failing_with_no_copy).await;
+    }
+
+    /// Makes the file at `path` read-only and returns a guard that restores its permissions
+    /// when dropped, or `None` when it can still be opened for writing, as it can by root.
+    fn read_only(path: &Path) -> Option<RestorePermissions> {
+        let permissions = std::fs::metadata(path).expect("metadata").permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(path, read_only).expect("make the file read-only");
+        let guard = RestorePermissions {
+            path: path.to_path_buf(),
+            permissions,
+        };
+        if std::fs::OpenOptions::new().write(true).open(path).is_ok() {
+            eprintln!("skipped: {} is still writable", path.display());
+            return None;
+        }
+        Some(guard)
+    }
+
+    struct RestorePermissions {
+        path: PathBuf,
+        permissions: std::fs::Permissions,
+    }
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.permissions.clone());
+        }
+    }
+
+    /// Switches the cache at `path` out of WAL mode, so that SQLite can still read it once it
+    /// is read-only.
+    fn without_wal(path: &Path) {
+        rusqlite::Connection::open(path)
+            .expect("a connection")
+            .pragma_update(None, "journal_mode", "DELETE")
+            .expect("leave WAL mode");
+    }
+
+    /// End to end with the real converter: a plaintext cache that cannot be overwritten, as
+    /// after a permission error, is kept with its sites and tokens and the session does not
+    /// save; the next start, with the error gone, converts it (C1, ruling R22).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cache_that_cannot_be_converted_now_is_converted_at_a_later_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        without_wal(&path);
+        let before = std::fs::read(&path).expect("plaintext bytes");
+        let store = store_with_a_token();
+        let Some(writable_again) = read_only(&path) else {
+            return;
+        };
+
+        let opened = open_cache(&path, store.clone(), LIMIT).await.expect("open");
+
+        assert_eq!(
+            opened.persistence,
+            Persistence::NotSaving(NotSavingReason::CacheNotConverted)
+        );
+        drop(opened);
+        assert_eq!(std::fs::read(&path).expect("plaintext bytes"), before);
+        assert!(holds_the_token(store.as_ref()), "the site's token is kept");
+
+        drop(writable_again);
+        let opened = open_cache(&path, store.clone(), LIMIT)
+            .await
+            .expect("open again");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert_eq!(saved_sites(&opened.storage).await, vec![tenant()]);
+        let drafts = opened
+            .storage
+            .list_drafts_for_issue(tenant(), IssueId::new("10001"))
+            .await
+            .expect("drafts");
+        assert_eq!(drafts.len(), 1, "the draft is kept");
+        drop(opened);
+        assert!(holds_the_token(store.as_ref()), "the site's token is kept");
+        assert!(!encrypting(dir.path()).exists());
+        assert_eq!(
+            inspect_cache_file(&path).expect("inspect"),
+            CacheFileState::Other
+        );
+    }
+
+    /// A reset reads the saved sites, removes the cache files and only then purges the sites'
+    /// tokens, so that a cache that cannot be removed never leaves its sites without tokens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_that_cannot_remove_the_cache_keeps_the_tokens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        plaintext_cache_with_site_and_draft(&path).await;
+        without_wal(&path);
+        let store = store_with_a_token();
+        let Some(_writable_again) = read_only(&path) else {
+            return;
+        };
+
+        assert!(reset_unconvertible_cache(&path, store.as_ref()).is_err());
+
+        assert!(path.exists(), "the cache could not be removed");
+        assert!(holds_the_token(store.as_ref()), "the site's token is kept");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -779,7 +1044,7 @@ mod tests {
             .store_cache_key(&SecretToken::new(key_b.to_hex().as_str()))
             .expect("store key B");
 
-        let opened = open_cache(&path, store, LIMIT).await.expect("open");
+        let opened = open_cache(&path, store.clone(), LIMIT).await.expect("open");
 
         assert_eq!(opened.persistence, Persistence::Encrypted);
         assert!(
@@ -788,6 +1053,42 @@ mod tests {
         );
         drop(opened);
         let reopened = SqliteStorage::open_file(&path, &key_b).expect("opens with key B");
+        assert!(saved_sites(&reopened).await.is_empty());
+        assert_eq!(
+            stored_key(store.as_ref()).as_deref(),
+            Some(key_b.to_hex().as_str()),
+            "the stored key is kept, and no new one is written"
+        );
+    }
+
+    /// With no key stored, a new one is made, so an encrypted cache already there, written
+    /// with a key since lost, cannot be read: it is replaced with a new cache encrypted with
+    /// the new key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encrypted_cache_with_no_stored_key_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        {
+            let storage = SqliteStorage::open_file(&path, &DatabaseKey::generate().expect("a key"))
+                .expect("an encrypted cache");
+            storage
+                .upsert_account_site(site())
+                .await
+                .expect("save the site");
+        }
+        let store = Arc::new(InMemoryCredentialStore::new());
+
+        let opened = open_cache(&path, store.clone(), LIMIT).await.expect("open");
+
+        assert_eq!(opened.persistence, Persistence::Encrypted);
+        assert!(
+            saved_sites(&opened.storage).await.is_empty(),
+            "the new cache is empty"
+        );
+        drop(opened);
+        let key = stored_key(store.as_ref()).expect("a new key is stored");
+        let key = DatabaseKey::from_hex(&key).expect("a valid key");
+        let reopened = SqliteStorage::open_file(&path, &key).expect("opens with the new key");
         assert!(saved_sites(&reopened).await.is_empty());
     }
 
@@ -927,6 +1228,10 @@ mod tests {
             assert!(text.ends_with('.'), "{text}");
             assert!(text.contains("credential store"), "{text}");
         }
+        assert_eq!(
+            NotSavingReason::CacheNotConverted.describe(),
+            "The cache from an earlier version could not be converted to an encrypted one."
+        );
         assert_eq!(Persistence::default(), Persistence::Encrypted);
         assert_eq!(CACHE_KEY_TIME_LIMIT, RESTORE_TIME_LIMIT);
     }
