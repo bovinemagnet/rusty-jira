@@ -8066,3 +8066,30 @@ fn only_not_a_database_marks_the_cache_unreadable() {
         assert!(matches!(err, JiraError::Storage(_)), "{code}: {err:?}");
     }
 }
+
+/// The library is SQLCipher only if `PRAGMA cipher_version` answers. Plain SQLite gives no
+/// row, and ignores `PRAGMA key`, so that is a storage error and never marks a cache
+/// unreadable, which could lead to its removal.
+#[test]
+fn a_library_that_is_not_sqlcipher_is_a_storage_error() {
+    assert!(require_sqlcipher(Some("4.20.0 community".to_owned())).is_ok());
+    assert!(matches!(
+        require_sqlcipher(None),
+        Err(JiraError::Storage(_))
+    ));
+}
+
+/// This build is SQLCipher: `PRAGMA cipher_version` answers with a version.
+#[test]
+fn this_build_is_sqlcipher() {
+    let conn = Connection::open_in_memory().expect("a connection");
+    let version = conn
+        .query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))
+        .optional()
+        .expect("PRAGMA cipher_version");
+    assert!(
+        version.as_deref().is_some_and(|v| v.starts_with('4')),
+        "{version:?}"
+    );
+    assert!(require_sqlcipher(version).is_ok());
+}

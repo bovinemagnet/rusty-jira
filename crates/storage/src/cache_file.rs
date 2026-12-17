@@ -5,7 +5,7 @@
 //! None of these take the data-directory lock: the caller holds it, as a [`crate::DataDirLock`],
 //! while it uses them.
 
-use crate::{DatabaseKey, apply_key, create_private_file};
+use crate::{CIPHER_COMPATIBILITY, DatabaseKey, apply_key, create_private_file};
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use rusty_jira_domain::{AccountId, JiraError, SiteId, TenantKey};
 use std::collections::BTreeMap;
@@ -311,6 +311,14 @@ fn export_encrypted(
                 format!("{:?}", e.sqlite_error_code()),
             )
         })?;
+    // The copy's settings are pinned as every keyed connection's are, after its key and
+    // before anything is written to it. Qualified with the schema, the pragma applies to the
+    // attached copy alone.
+    plain
+        .execute_batch(&format!(
+            "PRAGMA encrypted.cipher_compatibility = {CIPHER_COMPATIBILITY};"
+        ))
+        .map_err(|e| environmental("set the encrypted cache's cipher settings", e))?;
     // A failure here may be reading the plaintext or writing the copy; SQLite does not say
     // which.
     plain

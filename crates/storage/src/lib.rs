@@ -420,20 +420,50 @@ impl DatabaseLocation {
     }
 }
 
-/// Applies `key` to `conn` as its first statement, then reads the schema, which fails with
-/// `SQLITE_NOTADB` when the file is not a database with this key: written with another key,
-/// not encrypted, or damaged. That alone is [`JiraError::CacheUnreadable`]; any other failure
-/// is a storage error.
+/// SQLCipher's settings for the cache: those of SQLCipher 4 (4096-byte pages, HMAC-SHA512,
+/// PBKDF2-HMAC-SHA512), pinned so that a later SQLCipher with other defaults still reads the
+/// files this one wrote.
+pub(crate) const CIPHER_COMPATIBILITY: u8 = 4;
+
+/// Applies `key` to `conn` as its first statement, then checks that the library is SQLCipher
+/// (`PRAGMA cipher_version` answers), pins its settings to [`CIPHER_COMPATIBILITY`], and reads
+/// the schema. The settings apply only after the key and before the database is first read.
+/// Reading the schema fails with `SQLITE_NOTADB` when the file is not a database with this
+/// key: written with another key, not encrypted, or damaged. That alone is
+/// [`JiraError::CacheUnreadable`]; any other failure, a library that is not SQLCipher
+/// included, is a storage error.
 fn apply_key(conn: &Connection, key: &DatabaseKey) -> Result<(), JiraError> {
     // The statement holds the key, and rusqlite can quote a failed statement in its error, so
     // the error is not included.
     conn.execute_batch(&key.pragma())
         .map_err(|_| JiraError::Storage("apply the cache key".to_owned()))?;
+    // Plain SQLite ignores `PRAGMA key`, and would then read the file as unencrypted.
+    let version = conn
+        .query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(|e| JiraError::Storage(format!("read the cipher version: {e}")))?;
+    require_sqlcipher(version)?;
+    conn.execute_batch(&format!(
+        "PRAGMA cipher_compatibility = {CIPHER_COMPATIBILITY};"
+    ))
+    .map_err(|e| JiraError::Storage(format!("set the cipher settings: {e}")))?;
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
         r.get::<_, i64>(0)
     })
     .map_err(keyed_schema_error)?;
     Ok(())
+}
+
+/// Checks the answer to `PRAGMA cipher_version`: SQLCipher gives its version, and a library
+/// that is not SQLCipher gives no row. That is a storage error, never
+/// [`JiraError::CacheUnreadable`], since the cache was not even read.
+fn require_sqlcipher(version: Option<String>) -> Result<(), JiraError> {
+    match version {
+        Some(_) => Ok(()),
+        None => Err(JiraError::Storage(
+            "the SQLite library cannot encrypt the cache: it is not SQLCipher".to_owned(),
+        )),
+    }
 }
 
 /// The error for a failed read of the schema just after the key was applied: only
