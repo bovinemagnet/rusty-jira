@@ -718,11 +718,7 @@ mod tests {
         let mut found = Vec::new();
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
-            let production = production
-                .split("#[cfg(test)]\npub(crate) mod tests")
-                .next()
-                .unwrap_or("");
+            let production = crate::source_scan::production_source(&text);
             for (n, line) in production.lines().enumerate() {
                 let code = line.trim_start();
                 if code.starts_with("//") || code.starts_with("\"secondary\" =>") {
