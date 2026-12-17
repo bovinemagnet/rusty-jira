@@ -13,15 +13,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the local cache, its search index and its `-wal` file are encrypted with SQLCipher. The key is
   32 random bytes kept in the operating system's credential store, never in the cache folder.
   An existing plaintext cache is converted on the first start, checked, and its plaintext file is
-  overwritten with zeros and removed. If the conversion cannot finish, the saved sites' tokens are
-  removed and a new cache is made. Overwriting is best effort on SSDs and copy-on-write file
-  systems.
+  overwritten with zeros and removed. If the conversion fails for a reason that does not show the
+  old cache is damaged, such as a full disk or a permission error, nothing is removed: the app
+  runs without saving to disk and tries again at the next start. Only an old cache found damaged
+  is replaced with a new one, and its saved sites' tokens removed. Overwriting is best effort on
+  SSDs and copy-on-write file systems. The cipher settings are pinned to SQLCipher 4's.
 - **Not saving to disk**: when the credential store is unavailable, does not answer within
-  30 seconds or cannot keep the key, the app runs on an in-memory cache and leaves any cache on
-  disk alone. The status bar shows "Not saving to disk" and Help explains it. Signing in to a
-  Jira site is refused until the next start with the credential store available.
-- **Continuous integration**: tests, clippy, formatting and `cargo deny` run on every
-  pull request, on macOS, Linux and Windows.
+  30 seconds or cannot keep the key, or the cache from an earlier version could not be converted,
+  the app runs on an in-memory cache and leaves any cache on disk alone. The status bar shows
+  "Not saving to disk" with the reason, and Help explains it. Signing in to a Jira site is
+  refused for the rest of that session.
+- **Continuous integration**: on every pull request, the tests run on macOS, Linux and Windows,
+  and formatting, clippy, a check with every feature, `cargo deny` and the packaging tests run on
+  Ubuntu.
 
 ## [0.1.0] - 2026-12-17
 

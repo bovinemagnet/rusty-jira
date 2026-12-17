@@ -98,7 +98,10 @@ There is no CI workflow today: `release.yml` runs only on tags, or on pull reque
 2. Attach a new file beside it (`cache.db.encrypting`, `0600`) with the key, run `SELECT sqlcipher_export('encrypted')`, and detach. Remove any `cache.db.encrypting` left by an interrupted earlier attempt first.
 3. Open the new file with the key and check it: `PRAGMA integrity_check`, and the same row count in every table, the per-tenant `search_fts_<n>` FTS5 tables included.
 4. Overwrite the plaintext `cache.db`, `-wal` and `-shm` with zeros, sync, and remove them; then rename `cache.db.encrypting` to `cache.db`. On SSDs and copy-on-write file systems the overwrite is best effort, which ADR-004's update records.
-5. **If any step fails:** remove the partial encrypted file. Read the saved sites from the plaintext file (still readable) and purge each one's credentials from the credential store, so no token is orphaned. Then overwrite and remove the plaintext files, create a new encrypted database, and log that the cache was reset. Leaving the plaintext in place to retry would keep it on disk indefinitely if the failure persists.
+5. **If any step fails:** (Amended by ruling R22 after the final review (2026-12-17).)
+   - **The plaintext is intact** (nothing shows it is damaged: a full disk, an I/O or permission error, a busy or locked file, a path that is not valid UTF-8, or a failure to sync the copy, sync the directory or open `cache.db` for writing): remove nothing. A partial copy from a failed export is removed; a verified copy is left beside the plaintext, and the next start's recovery discards it and converts again. The plaintext, its saved sites and their tokens stay as they were, and the session runs on an in-memory cache with the not-saving reason "The cache from an earlier version could not be converted to an encrypted one." A failure that never clears leaves the plaintext on disk and the app not saving at every start, which is preferred to losing data.
+   - **The plaintext is proven bad** (`SQLITE_CORRUPT` or `SQLITE_NOTADB` while reading it, or a fully written copy that fails `integrity_check` or the row counts): read the saved sites from the plaintext, overwrite and remove the plaintext files and any copy, then purge each saved site's credentials, so a removal failure never leaves sites without tokens. Create a new encrypted database and log that the cache was reset.
+   - **Overwriting had begun** (the plaintext's first byte was written): the verified copy is the only good one. It is kept, and recovery puts it in place. Recovery finishes a conversion only when `cache.db` is missing or its first 16 bytes are all zero, the state the first overwrite pass leaves; beside any other `cache.db` the copy is removed and `cache.db` left alone.
 
 **A cache that cannot be read with the stored key** (the third case in step 3) cannot be read for its site list either, so any Jira tokens it pointed to stay in the keyring. That only happens when the key itself has gone from the keyring or the file is damaged. The ADR-004 update records it as an accepted gap.
 
@@ -134,7 +137,10 @@ From the issue:
 Also:
 
 - A plaintext cache with uncheckpointed changes in its `-wal` keeps them after conversion.
-- A conversion that fails (simulated, such as by a failing check) leaves no plaintext and no partial file, a new encrypted cache, and no credentials for the old cache's saved sites.
+- A conversion that fails because the plaintext is damaged leaves no plaintext and no partial file, a new encrypted cache, and no credentials for the old cache's saved sites. (Amended by ruling R22 after the final review (2026-12-17).)
+- A conversion that fails for any other reason, before or after its copy is verified, removes nothing: the plaintext, any verified copy and the saved sites' tokens are kept, the session does not save, and the next start converts the cache. (Ruling R22.)
+- A reset whose files cannot be removed keeps every token. (Ruling R22.)
+- An encrypted cache beside a stale `cache.db.encrypting` is left alone and the copy removed. (Ruling R22.)
 - A leftover `cache.db.encrypting` from an interrupted conversion is removed and the conversion runs again.
 - Credential store unavailable, or slower than the time limit, with a plaintext cache present: in-memory, and the plaintext file is untouched.
 - Key found but the file was written with another key: removed and recreated with the stored key.
