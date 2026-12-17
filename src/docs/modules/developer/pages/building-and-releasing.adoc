@@ -85,10 +85,39 @@ include::example$release-pipeline.mmd[]
 
 . *`version` job (`ubuntu-24.04`):* reads `version` from `Cargo.toml` (`cargo pkgid -p rusty-jira-desktop`) and, on a `v*` tag, fails before any compilation if `${TAG#v}` does not match `Cargo.toml` or if `CHANGELOG.md` has no `## [X.Y.Z]` heading.
 . *`build` matrix:* compiles `rusty-jira-desktop` (`--release --locked`) across three platforms in parallel:
-  ** `ubuntu-24.04` → `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` (`rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md`, `linux/`, `icons/`)
-  ** `macos-15` → runs `packaging/test_*.py`, imports the Developer ID certificate and SHA-256-verified Apple Developer ID G2 intermediate into a temporary keychain (when `APPLE_CERTIFICATE` is configured, always deleted afterwards), runs `packaging/macos/bundle.sh`, verifies Gatekeeper (`spctl --assess`) and `stapler validate`, and produces `rusty-jira-X.Y.Z-macos-aarch64.dmg`
-  ** `windows-2025` → `rusty-jira-X.Y.Z-windows-x86_64.zip` (`rusty-jira.exe` with embedded icon, `LICENSE`, `README.md`, `CHANGELOG.md`)
+  ** `ubuntu-24.04` → `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` (`rusty-jira`, `LICENSE`, `THIRD-PARTY-LICENSES.txt`, `README.md`, `CHANGELOG.md`, `linux/`, `icons/`)
+  ** `macos-15` → runs `packaging/test_*.py`, imports the Developer ID certificate and SHA-256-verified Apple Developer ID G2 intermediate into a temporary keychain (when `APPLE_CERTIFICATE` is configured, always deleted afterwards), runs `packaging/macos/bundle.sh`, verifies Gatekeeper (`spctl --assess`) and `stapler validate`, and produces `rusty-jira-X.Y.Z-macos-aarch64.dmg` (the app carries `LICENSE` and `THIRD-PARTY-LICENSES.txt` in `Rusty Jira.app/Contents/Resources`)
+  ** `windows-2025` → `rusty-jira-X.Y.Z-windows-x86_64.zip` (`rusty-jira.exe` with embedded icon, `LICENSE`, `THIRD-PARTY-LICENSES.txt`, `README.md`, `CHANGELOG.md`)
 . *`publish` job (tags only):* downloads all three artefacts, extracts the matching section from `CHANGELOG.md`, writes `SHA256SUMS` and publishes the GitHub release via `gh release create`.
+
+=== Third-party licence notices
+
+`THIRD-PARTY-LICENSES.txt` at the repository root lists every open-source library the app is built from, grouped by licence, with each licence's full text.
+The *Help › About Rusty Jira* dialog embeds it with `include_str!` (`crates/ui/src/about.rs`), and the release archives ship it next to `LICENSE`.
+
+`cargo-about` 0.9.3 generates it from `packaging/about.toml` and the template `packaging/about.hbs`.
+It covers all three release targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), so it lists OpenSSL even though only the Linux and Windows builds include it.
+Dev-dependencies and the workspace's own crates (`publish = false`) are left out; build dependencies stay in, because `sqlcipher-src` and `openssl-src` compile C code into the binary.
+
+Regenerate the file after any dependency change:
+
+[source,sh]
+----
+cargo install cargo-about --locked --features cli --version 0.9.3
+cargo about generate --frozen -c packaging/about.toml -m crates/desktop/Cargo.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.txt
+----
+
+`packaging/test_licences.py`, part of the packaging tests that the CI checks job runs, fails when the file is stale.
+It checks that every package `cargo tree -p rusty-jira-desktop -e normal,build --target <target>` lists for each release target appears in the file, that each bundled licence text appears under a section naming its crate, and that `release.yml` copies the file into the Linux and Windows archives.
+`packaging/test_bundle.py` checks that the macOS app has `LICENSE` and `THIRD-PARTY-LICENSES.txt` in `Contents/Resources`.
+
+Two things need hand maintenance:
+
+* `packaging/about.toml` adds licence texts that crate metadata does not point to: SQLCipher (`sqlcipher/LICENSE-sqlcipher`, BSD-3-Clause) and libtomcrypt (`sqlcipher/LICENSE-libtomcrypt`) in `sqlcipher-src`, OpenSSL's Apache-2.0 licence (`openssl/LICENSE.txt`) in `openssl-src`, and the Lucide icons' ISC licence (`LICENSE-LUCIDE`) in `gpui-kit-assets`.
+  Each is pinned by a SHA-256 checksum.
+  When an upgrade changes one of these files, check that the licence still holds, then update the checksum.
+* `cargo-about` 0.9.3 misses `security-framework` 3.7.0 and `security-framework-sys` 2.17.0 on macOS: `keyring` declares two optional dependencies of that name for different targets and `cargo-about` resolves the iOS one.
+  `packaging/about.hbs` therefore lists them by hand with their MIT text; update the template when their versions change.
 
 === macOS signing secrets
 

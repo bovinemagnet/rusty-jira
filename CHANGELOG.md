@@ -23,6 +23,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the app runs on an in-memory cache and leaves any cache on disk alone. The status bar shows
   "Not saving to disk" with the reason, and Help explains it. Signing in to a Jira site is
   refused for the rest of that session.
+- **About Rusty Jira** (Help menu, command palette, and the app menu on macOS): shows the
+  version and the app's licence, then the third-party licence notices, every open-source
+  library the app is built from with its licence's full text. The same notices,
+  `THIRD-PARTY-LICENSES.txt`, ship in the Linux and Windows archives and in the macOS app. They
+  are generated with cargo-about from `packaging/about.toml`, and the packaging tests fail when
+  a dependency change leaves them out of date.
 - **Continuous integration**: on every pull request, the tests run on macOS, Linux and Windows,
   and formatting, clippy, a check with every feature, `cargo deny` and the packaging tests run on
   Ubuntu.

@@ -229,6 +229,7 @@ enum ActiveOverlay {
     ContentSearch,
     Settings,
     Help,
+    About,
     Notifications,
     NewIssue,
     LinkIssue,
@@ -572,6 +573,8 @@ pub struct WorkspaceView {
     overlay: ActiveOverlay,
     /// The Help overlay's scroll position, so Keyboard shortcuts can open it at its list.
     help_scroll: gpui::ScrollHandle,
+    /// The About dialog's list of licence notices.
+    about_scroll: UniformListScrollHandle,
     row_menu: Option<RowMenu>,
     release_menu: Option<ReleaseMenu>,
     /// The context menu open on a sidebar project.
@@ -1039,6 +1042,7 @@ impl WorkspaceView {
             )),
             overlay: ActiveOverlay::None,
             help_scroll: gpui::ScrollHandle::new(),
+            about_scroll: UniformListScrollHandle::new(),
             row_menu: None,
             release_menu: None,
             project_menu: None,
@@ -5525,6 +5529,16 @@ impl WorkspaceView {
 
     fn on_open_help(&mut self, _: &OpenHelp, window: &mut Window, cx: &mut Context<Self>) {
         self.open_help(window, cx);
+    }
+
+    /// Shows About from the top of the licence notices, with focus on the workspace so escape
+    /// closes it, as for Help.
+    fn on_open_about(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::About;
+        self.about_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     /// Shows Help from the top. Focus moves to the workspace, since it may have been in a
@@ -11479,6 +11493,107 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The About dialog: the app's name, version and licence, then the third-party licence
+    /// notices, of which only the rows in view are drawn.
+    fn render_about_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::about::{COLUMNS, NoticeRow, VERSION, notice_rows};
+        let mono = mono_font(cx);
+        let row_font = mono.clone();
+        let (text, strong) = (pal.text_secondary, pal.text_strong);
+        let notices = uniform_list(
+            "about-notices",
+            notice_rows().len(),
+            move |range: std::ops::Range<usize>, _window, _cx| {
+                range
+                    .map(|ix| {
+                        let row = div()
+                            .debug_selector(move || format!("about-notice-{ix}"))
+                            .h(px(18.0))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .font_family(row_font.clone())
+                            .text_size(px(12.0));
+                        match &notice_rows()[ix] {
+                            NoticeRow::Heading(heading) => row
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(strong)
+                                .child(heading.clone()),
+                            NoticeRow::Text(line) => row.text_color(text).child(line.clone()),
+                        }
+                    })
+                    .collect()
+            },
+        )
+        .debug_selector(|| "about-notices".to_owned())
+        .track_scroll(&self.about_scroll)
+        .flex_1()
+        .min_h_0();
+
+        // Wide enough for a row of the notices in the monospaced font, and the padding.
+        let width = px(COLUMNS as f32 * 7.4 + 64.0);
+        div()
+            .absolute()
+            .inset_0()
+            // Modal: clicks and scrolls must not reach the workspace behind the backdrop.
+            .occlude()
+            .bg(pal.overlay_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(width)
+                    .h(gpui::relative(0.85))
+                    .max_h(px(720.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(pal.bg_input)
+                    .border_1()
+                    .border_color(pal.border_control)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_strong)
+                                    .child("About Rusty Jira"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-about")
+                                    .debug_selector(|| "close-about".to_owned())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_overlay(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(kbd_cap("Esc", pal, &mono)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "about-version".to_owned())
+                            .text_size(px(12.5))
+                            .text_color(pal.text_secondary)
+                            .child(format!(
+                                "Version {VERSION}. Rusty Jira is licensed under the Apache \
+                                 License 2.0; it is built from the open-source software below, \
+                                 under the licences that follow."
+                            )),
+                    )
+                    .child(notices),
+            )
+            .into_any_element()
+    }
+
     fn cache_policy_chip(
         &self,
         label: &str,
@@ -11937,6 +12052,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_next_new_issue_priority))
             .on_action(cx.listener(Self::on_prev_new_issue_priority))
             .on_action(cx.listener(Self::on_open_help))
+            .on_action(cx.listener(Self::on_open_about))
             .on_action(cx.listener(Self::on_connect_to_jira))
             .on_action(cx.listener(Self::on_verify_connection))
             .on_action(cx.listener(Self::on_use_demo_workspace))
@@ -12060,6 +12176,9 @@ impl Render for WorkspaceView {
             }
             ActiveOverlay::Help => {
                 root = root.child(self.render_help_overlay(&pal, cx));
+            }
+            ActiveOverlay::About => {
+                root = root.child(self.render_about_overlay(&pal, cx));
             }
             ActiveOverlay::Notifications => {
                 root = root.child(self.render_notifications_overlay(&pal, cx));
@@ -17759,6 +17878,42 @@ mod tests {
         demo.press("f1");
 
         click(&mut demo, "close-help".to_owned());
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+        demo.press("secondary-k");
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::QuickLookup);
+    }
+
+    #[gpui::test]
+    fn about_shows_the_version_and_the_third_party_licences(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+
+        demo.cx.dispatch_action(OpenAbout);
+        demo.cx.run_until_parked();
+
+        assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::About);
+        assert!(demo.cx.debug_bounds("about-version").is_some());
+        assert!(
+            demo.cx.debug_bounds("about-notice-0").is_some(),
+            "the notices start with their title"
+        );
+        let list = demo.cx.debug_bounds("about-notices").expect("the notices");
+        let last = crate::about::notice_rows().len() - 1;
+        let last: &'static str = format!("about-notice-{last}").leak();
+        assert!(
+            demo.cx.debug_bounds(last).is_none(),
+            "only the rows in view are drawn: {list:?}"
+        );
+        assert_escape_closes_help(&mut demo);
+    }
+
+    #[gpui::test]
+    fn the_about_close_button_closes_it(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        demo.cx.dispatch_action(OpenAbout);
+        demo.cx.run_until_parked();
+
+        click(&mut demo, "close-about".to_owned());
 
         assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
         demo.press("secondary-k");

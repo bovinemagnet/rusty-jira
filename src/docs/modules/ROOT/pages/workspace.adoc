@@ -10,6 +10,7 @@ Rusty Jira opens into a three-pane layout designed so you can scan a project's i
 From top to bottom and left to right:
 
 * *Title bar and toolbar:* the menu button at the left opens *File*, *Edit*, *View*, *Go* and *Help* (on macOS, the same menus also appear in the native menu bar). Beside it sits the workspace switcher (clicking it opens Settings), a centred *Quick lookup* button (kbd:[Cmd+K] / kbd:[Ctrl+K]), and buttons on the right for *Content search*, *Sync*, *Help* and *Settings*.
+  At the end of *Help*, *About Rusty Jira* (on macOS also first in the *Rusty Jira* app menu) opens a dialog showing the version, the Apache-2.0 licence Rusty Jira is released under, and the licence notices of every open-source library it is built from, grouped by licence with each licence's full text. The list scrolls; kbd:[Esc] or the *Esc* button closes it.
 * *Icon rail:* a fixed 52 px strip on the far left for switching between *Issues*, *Hierarchy*, *Releases*, *Content search* and *Notifications*, plus a button at the bottom to show or hide the sidebar (kbd:[Cmd+B] / kbd:[Ctrl+B]).
 * *Sidebar:* lists *My Work* (*Assigned to me*, *Recent*, *Favourites*), *Favourites* (your favourite and Jira-starred projects), *Projects*, and *Saved Views*.
   Expanding a project reveals *All issues*, *In progress*, *Open bugs*, *Releases* and *Hierarchy*.

@@ -36,6 +36,7 @@ actions!(
         OpenInHierarchy,
         OpenInJira,
         ShowKeyboardShortcuts,
+        OpenAbout,
         FullResync,
         ZoomTimelineIn,
         ZoomTimelineOut,

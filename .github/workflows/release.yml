@@ -108,7 +108,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p "stage/$PACKAGE" dist
-          cp LICENSE README.md CHANGELOG.md "target/$TARGET/release/rusty-jira" "stage/$PACKAGE/"
+          cp LICENSE THIRD-PARTY-LICENSES.txt README.md CHANGELOG.md "target/$TARGET/release/rusty-jira" "stage/$PACKAGE/"
           cp -R packaging/linux packaging/icons "stage/$PACKAGE/"
           tar -czf "dist/$PACKAGE.tar.gz" -C stage "$PACKAGE"
       # The bundle script and these checks of the workflow, on the runner that uses them.
@@ -192,7 +192,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "stage/$env:PACKAGE", dist | Out-Null
-          Copy-Item LICENSE, README.md, CHANGELOG.md, "target/$env:TARGET/release/rusty-jira.exe" "stage/$env:PACKAGE/"
+          Copy-Item LICENSE, THIRD-PARTY-LICENSES.txt, README.md, CHANGELOG.md, "target/$env:TARGET/release/rusty-jira.exe" "stage/$env:PACKAGE/"
           Compress-Archive -Path "stage/$env:PACKAGE" -DestinationPath "dist/$env:PACKAGE.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

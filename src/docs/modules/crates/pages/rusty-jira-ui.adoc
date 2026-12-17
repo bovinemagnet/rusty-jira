@@ -30,7 +30,7 @@ include::example$ui-workspace-flow.mmd[]
 |`workspace.rs` and submodules (`assignee_filter`, `command_palette_dialog`, `favourite_issues`, `hierarchy_menu`, `highlights`, `jira_links`, `link_issue_dialog`, `list_columns`, `list_headings`, `new_issue_dialog`, `sidebar_projects`, `status_bar`, `tabs`), `already_running.rs`.
 
 |Actions, menus, palette & help
-|`actions.rs` (91 actions, `default_bindings()`, `shortcut_label()`, `shortcut_rows()`), `menus.rs` (`File`, `Edit`, `View`, `Go`, `Help`, `AppMenu`), `command_palette.rs`, `help.rs` (9 connection sections), `verify.rs`.
+|`actions.rs` (91 actions, `default_bindings()`, `shortcut_label()`, `shortcut_rows()`), `menus.rs` (`File`, `Edit`, `View`, `Go`, `Help`, `AppMenu`), `command_palette.rs`, `help.rs` (9 connection sections), `about.rs` (the *About Rusty Jira* dialog's licence text, embedded from `THIRD-PARTY-LICENSES.txt` and split into wrapped rows), `verify.rs`.
 
 |Screens & rendering
 |`hierarchy_view.rs` + `hierarchy_view/connection_graph.rs` (3-level tree, GPUI canvas epic & connection graphs), `releases_view.rs` + `timeline_zoom.rs` (zoomable timeline & Markdown release notes), `adf_view.rs` (lossless ADF view with placeholders), `icons.rs` (24 × 24 vector stroke icons).
