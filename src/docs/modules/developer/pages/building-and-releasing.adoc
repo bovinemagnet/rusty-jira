@@ -33,6 +33,25 @@ sudo apt-get install pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-
   To inspect local variables in a debugger, pass `CARGO_PROFILE_DEV_DEBUG=full`.
 * `[profile.release]` sets `lto = "thin"` and `strip = "symbols"`, and intentionally keeps `panic = "unwind"` so the UI turns a panicked background task into a `JoinError` rather than aborting.
 
+=== SQLCipher build requirements
+
+The cache is encrypted with SQLCipher, which `rusqlite` builds from source, so every platform needs a C toolchain.
+
+* *Linux and Windows:* use the `bundled-sqlcipher-vendored-openssl` feature, which builds OpenSSL from source and links it statically.
+  That needs a C compiler and Perl, which GitHub's Ubuntu and Windows runners provide.
+  The Linux tarball gains no `libcrypto` runtime dependency, and Windows needs no `OPENSSL_DIR`.
+* *macOS:* uses `bundled-sqlcipher` with Apple's CommonCrypto, so it needs the Xcode command line tools but no OpenSSL.
+* *Licences:* `sqlcipher-src` is `MIT AND BSD-3-Clause AND blessing AND WTFPL`, so `deny.toml` has a `[[licenses.exceptions]]` entry that allows `blessing` and `WTFPL` for that crate only.
+
+== Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`.
+A newer push to a branch cancels the run it replaces, and the workflow has `contents: read` permission only.
+
+* *`test` job:* runs `cargo test --workspace --locked` on `ubuntu-24.04`, `macos-15` and `windows-2025`, so each platform's SQLCipher and crypto backend is tested before a release.
+  The Ubuntu run installs the same system libraries as the Debian and Ubuntu list above.
+* *`checks` job (Ubuntu, once):* `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` and the packaging tests.
+
 == Packaging and icons
 
 The application identifier `io.github.bovinemagnet.RustyJira` is shared across the Wayland `app_id`, X11 `WM_CLASS`, Windows AppUserModelID, macOS `CFBundleIdentifier` and Linux packaging files so desktops match the window to its icon and notifications.

@@ -3,7 +3,7 @@ Paul Snow
 :revnumber: 0.0.0
 :description: Tenant-partitioned SQLite storage with a dedicated writer thread, 4-reader pool, per-tenant FTS5 and scrub-on-purge.
 
-`rusty-jira-storage` (`crates/storage`) owns `cache.db`, the embedded SQL migrations in `migrations/`, single-instance file locking (ADR-010) and bounded async SQLite concurrency (ADR-011).
+`rusty-jira-storage` (`crates/storage`) owns the encrypted `cache.db` (SQLCipher, #35), the embedded SQL migrations in `migrations/`, single-instance file locking (ADR-010) and bounded async SQLite concurrency (ADR-011).
 
 .Writer thread, 4-reader pool and scrub coordination
 [mermaid]
@@ -13,7 +13,10 @@ include::example$storage-concurrency.mmd[]
 
 == Modules and responsibilities
 
-* `src/lib.rs`: `SqliteStorage` (`open_file()`, `open_in_memory()`, `read()`, `write()`, `write_and_scrub()`), embedded migrations (`0001`–`0005`), PRAGMA and file-permission enforcement (`0700` dir, `0600` files, `WAL`, `foreign_keys = ON`, `secure_delete = ON`, `temp_store = MEMORY`, custom `rj_casefold`), per-tenant FTS5 (`search_fts_<index_id>` with `tokenize='unicode61 tokenchars ''._-'''`), BM25 field-boosted search (`score_sql`), and async repository methods for sites, projects, issues, comments, sync checkpoints, saved views, drafts, preferences, MCP settings, recents, favourites and notifications (capped at `NOTIFICATIONS_KEPT = 200`).
+* `src/lib.rs`: `SqliteStorage` (`open_file(path, &key)`, `open_locked()`, `open_in_memory()`, `open_in_memory_holding()`, `read()`, `write()`, `write_and_scrub()`), embedded migrations (`0001`–`0005`), PRAGMA and file-permission enforcement (`0700` dir, `0600` files, `WAL`, `foreign_keys = ON`, `secure_delete = ON`, `temp_store = MEMORY`, custom `rj_casefold`), per-tenant FTS5 (`search_fts_<index_id>` with `tokenize='unicode61 tokenchars ''._-'''`), BM25 field-boosted search (`score_sql`), and async repository methods for sites, projects, issues, comments, sync checkpoints, saved views, drafts, preferences, MCP settings, recents, favourites and notifications (capped at `NOTIFICATIONS_KEPT = 200`).
+* `src/database_key.rs`: `DatabaseKey`, the 32-byte cache key (generated, hex-encoded for the credential store, zeroed on drop, redacting `Debug`), and `test_database_key()`.
+* `src/cache_file.rs`: the cache as files on disk: `inspect_cache_file()` returns a `CacheFileState` (`Missing`, `Plaintext` or `Other`), `convert_plaintext_cache()` converts a cache left by 0.1.0, `recover_interrupted_conversion()` finishes or discards an interrupted conversion, and `remove_cache_files()` overwrites and removes `cache.db`, `-wal` and `-shm`.
+* `DataDirLock` (in `src/lib.rs`): the held `instance.lock`, so that a caller can keep the data directory locked while it converts or removes a cache and then calls `SqliteStorage::open_locked()`.
 * `src/seen_issues.rs`: repository methods for *NEW* and *UPDATED* list highlights (`list_seen`, `start_list`, `mark_list_seen`, `opened_issues`, `mark_issue_seen`, `record_issue_checks`).
 * `src/repository_tests.rs`: 158 async integration tests.
 
@@ -22,6 +25,10 @@ include::example$storage-concurrency.mmd[]
 * Every write passes through the single dedicated thread `rusty-jira-db-writer` (`mpsc` capacity 64, FIFO `BEGIN IMMEDIATE`) and enforces `policy_in_force = min(caller_policy, stored_site_policy)` inside its transaction.
 * Every read runs on one of four `query_only = ON` connections behind a 4-permit `Semaphore` + `spawn_blocking`, with `InterruptOnDrop` calling `sqlite3_interrupt()` if the caller drops the future.
 * `write_and_scrub()` drains all active readers via `ReadPool::hold_all()`, runs FTS5 `optimize`, `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM` and a second `wal_checkpoint(TRUNCATE)`.
+
+== Features
+
+* `test-support`: exposes `test_database_key()` and `open_plaintext_file_for_tests()` to other crates' tests.
 
 == Where it sits
 

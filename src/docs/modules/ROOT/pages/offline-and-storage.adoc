@@ -3,7 +3,7 @@ Paul Snow
 :revnumber: 0.0.0
 :description: Where Rusty Jira stores local data, how cache policies work, syncing, full resync, working offline and signing out.
 
-Rusty Jira stores its local cache in a single SQLite database, `cache.db`, inside a `rusty-jira` folder in your platform's local data directory:
+Rusty Jira stores its local cache in a single encrypted SQLite database, `cache.db`, inside a `rusty-jira` folder in your platform's local data directory:
 
 [cols="1,3"]
 |===
@@ -51,9 +51,47 @@ Local content search matches keys and summaries only.
 |Everything in `MetadataOnly`, plus ADF descriptions, comments, custom fields and a per-tenant FTS5 full-text search index so Content search can search full bodies and comments locally.
 |===
 
-WARNING: *The local cache is not encrypted yet* (https://github.com/bovinemagnet/rusty-jira/issues/35[#35]).
-That is why `MetadataOnly` is the default for new sites.
-Choosing `FullSelectedProjects` stores issue descriptions, comments and the search index on disk unencrypted.
+`MetadataOnly` remains the default for new sites, so issue descriptions, comments and the search index are stored only when you choose `FullSelectedProjects` for a site.
+
+== Encryption
+
+The whole of `cache.db` is encrypted on disk, the search index and the write-ahead log included, so the files are unreadable without the key.
+Rusty Jira generates a random key the first time it needs one and keeps it in your operating system's credential store: the macOS Keychain, Windows Credential Manager, or the Secret Service on Linux.
+The key is never written to any other place.
+This protects the cache if someone gets the files without your unlocked session, such as from a lost disk or a backup.
+It does not protect against other software running as you while your credential store is unlocked.
+
+Rusty Jira reads the key before its window opens.
+If the credential store asks you to unlock it, the prompt appears first, and Rusty Jira waits up to 30 seconds for an answer.
+
+=== Upgrading from 0.1.0
+
+Version 0.1.0 stored the cache unencrypted.
+On the first start with a working credential store, Rusty Jira converts that cache to an encrypted one, keeping everything in it: saved sites, drafts, saved views, favourites, preferences and the rest.
+It then overwrites the old file with zeros and removes it.
+On SSDs and copy-on-write file systems the overwrite is best effort, because the drive may keep the old blocks.
+If the conversion fails after the old file was touched, Rusty Jira finishes it from the checked encrypted copy.
+If it fails and there is no checked copy to finish from, Rusty Jira removes the old cache, removes the stored tokens of its saved sites, and starts with a new, empty encrypted cache, so you sign in again.
+
+=== A cache that cannot be read
+
+If `cache.db` cannot be read with the stored key, for example because the key has gone from your credential store or the file is damaged, Rusty Jira replaces it with an empty encrypted cache.
+Other problems, such as a full disk or a permissions error, never cause the cache to be replaced.
+
+=== Not saving to disk
+
+If the credential store cannot be reached, does not answer within 30 seconds, or will not keep a new key, Rusty Jira cannot use an encrypted cache.
+It then writes nothing to disk, and the status bar shows *Not saving to disk*.
+Hover over it to see which of these happened.
+While it shows:
+
+* nothing is kept after you quit;
+* your saved sites, preferences and stored Jira token are unavailable, because the first two live in the cache and the token lives in the same credential store;
+* signing in to a Jira site is refused, so that a token is not stored for a site Rusty Jira will not remember;
+* the Demo workspace still works.
+
+Rusty Jira leaves an existing cache, including an unencrypted one from 0.1.0, exactly as it was.
+To get back to normal, unlock or start your credential store and restart Rusty Jira.
 
 On Linux and macOS, Rusty Jira creates its data folder with mode `0700` and its database, `-wal`, `-shm` and `instance.lock` files with mode `0600` so other local accounts cannot read them.
 SQLite runs with `secure_delete = ON` (deleted pages are overwritten) and `temp_store = MEMORY`.

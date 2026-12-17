@@ -20,7 +20,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   30 seconds or cannot keep the key, the app runs on an in-memory cache and leaves any cache on
   disk alone. The status bar shows "Not saving to disk" and Help explains it. Signing in to a
   Jira site is refused until the next start with the credential store available.
-- **Continuous integration**: build, tests, clippy, formatting and `cargo deny` run on every
+- **Continuous integration**: tests, clippy, formatting and `cargo deny` run on every
   pull request, on macOS, Linux and Windows.
 
 ## [0.1.0] - 2026-12-17

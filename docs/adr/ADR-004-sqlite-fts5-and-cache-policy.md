@@ -116,4 +116,4 @@ The cache is encrypted with SQLCipher ([#35](https://github.com/bovinemagnet/rus
 - **Best effort:** overwriting the plaintext file is not a guarantee on SSDs or copy-on-write file systems, which may keep the old blocks.
 - **Accepted gap:** a cache that cannot be read with the stored key cannot be read for its site list either, so the Jira tokens it pointed to stay in the credential store. That happens only when the key itself has gone from the credential store or the file is damaged.
 - **Interim measures stay in force:** `secure_delete`, the in-memory temp store, scrubbing purges and the file permissions from the 2026-12-07 update still apply.
-- **CI:** `.github/workflows/ci.yml` runs build, tests, clippy, format check and `cargo deny` on every pull request, on macOS, Linux and Windows, so each crypto backend is built and tested.
+- **CI:** `.github/workflows/ci.yml` runs the tests (which build the workspace), clippy, format check and `cargo deny` on every pull request, on macOS, Linux and Windows, so each crypto backend is built and tested.
