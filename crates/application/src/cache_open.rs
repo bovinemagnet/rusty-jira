@@ -249,9 +249,10 @@ fn open_with_key(
     }
 }
 
-/// Resets the damaged plaintext cache at `path`: reads its saved sites, overwrites and
-/// removes the plaintext and any encrypted copy beside it, and only then purges the sites'
-/// credentials, so none is left behind. A cache that cannot be removed returns the error with
+/// Resets the damaged plaintext cache at `path`: reads its saved sites, removes any encrypted
+/// copy beside it, overwrites and removes the plaintext, and only then purges the sites'
+/// credentials, so none is left behind. The copy goes first, so a reset that stops part-way
+/// never leaves an unverified copy beside a missing cache for the next start to put in place. A cache that cannot be removed returns the error with
 /// every credential kept, so its sites are never left without their tokens.
 fn reset_unconvertible_cache(
     path: &Path,
@@ -261,8 +262,8 @@ fn reset_unconvertible_cache(
     if tenants.is_err() {
         warn!("the saved sites' stored credentials could not all be found to remove");
     }
-    remove_cache_files(path)?;
     remove_encrypted_copy(path)?;
+    remove_cache_files(path)?;
     for tenant in tenants.unwrap_or_default() {
         if credentials.purge_tenant(&tenant).is_err() {
             warn!("a saved site's stored credentials could not be removed");
@@ -272,11 +273,12 @@ fn reset_unconvertible_cache(
     Ok(())
 }
 
-/// Removes the cache at `path`, which cannot be read with the key, and any encrypted copy
-/// beside it, so a new cache can be created there.
+/// Removes any encrypted copy beside the cache at `path`, then the cache, which cannot be
+/// read with the key, so a new cache can be created there. The copy goes first, as in
+/// [`reset_unconvertible_cache`].
 fn remove_unreadable_cache(path: &Path) -> Result<(), JiraError> {
-    remove_cache_files(path)?;
     remove_encrypted_copy(path)?;
+    remove_cache_files(path)?;
     warn!(
         "the cache could not be read with its key, so it was replaced with a new, empty encrypted one"
     );
@@ -1207,6 +1209,36 @@ mod tests {
 
         assert!(!path.exists());
         assert!(!encrypting(dir.path()).exists(), "no stale copy is left");
+    }
+
+    /// A reset removes the encrypted copy before the cache, so a reset that stops part-way
+    /// can never leave a copy that was never verified beside a missing cache, which the next
+    /// start would put in place.
+    #[test]
+    fn a_reset_that_stops_part_way_has_already_removed_the_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        std::fs::write(&path, b"SQLite format 3\0 but damaged").expect("a damaged plaintext");
+        std::fs::write(encrypting(dir.path()), b"an unverified copy").expect("a copy");
+        // A `-wal` that cannot be overwritten stops the reset part-way.
+        std::fs::create_dir(dir.path().join("cache.db-wal")).expect("an unremovable -wal");
+
+        assert!(reset_unconvertible_cache(&path, &InMemoryCredentialStore::new()).is_err());
+
+        assert!(!encrypting(dir.path()).exists(), "the copy went first");
+    }
+
+    #[test]
+    fn replacing_an_unreadable_cache_that_stops_part_way_has_already_removed_the_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.db");
+        std::fs::write(&path, b"not a database with this key").expect("an unreadable cache");
+        std::fs::write(encrypting(dir.path()), b"a stale copy").expect("a stale copy");
+        std::fs::create_dir(dir.path().join("cache.db-wal")).expect("an unremovable -wal");
+
+        assert!(remove_unreadable_cache(&path).is_err());
+
+        assert!(!encrypting(dir.path()).exists(), "the copy went first");
     }
 
     #[test]
