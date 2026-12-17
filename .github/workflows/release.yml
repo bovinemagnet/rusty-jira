@@ -78,7 +78,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
       PACKAGE: rusty-jira-${{ needs.version.outputs.version }}-${{ matrix.platform }}
+      # The macOS app is signed and notarised with the Developer ID secrets; without them it is
+      # signed ad hoc.
+      SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,12 +111,82 @@ jobs:
           cp LICENSE README.md CHANGELOG.md "target/$TARGET/release/rusty-jira" "stage/$PACKAGE/"
           cp -R packaging/linux packaging/icons "stage/$PACKAGE/"
           tar -czf "dist/$PACKAGE.tar.gz" -C stage "$PACKAGE"
+      # The bundle script and these checks of the workflow, on the runner that uses them.
+      - name: Packaging tests (macOS)
+        if: runner.os == 'macOS'
+        run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
+      - name: Import the Developer ID certificate
+        if: runner.os == 'macOS' && env.SIGNED == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -f pkcs12 \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          # Apple's Developer ID G2 intermediate, which issued the certificate: without it
+          # codesign cannot build the chain to Apple's root and fails with
+          # errSecInternalComponent. Checked against its known digest before it is trusted, and
+          # imported only when no keychain that codesign reads already holds it.
+          intermediate_sha256="F16CD3C54C7F83CEA4BF1A3E6A0819C8AAA8E4A1528FD144715F350643D2DF3A"
+          # The user's search list, one quoted path a line.
+          searched=()
+          while IFS= read -r line; do
+            line="${line//\"/}"
+            searched+=("${line#"${line%%[![:space:]]*}"}")
+          done < <(security list-keychains -d user)
+          # Finding none is not an error: the intermediate is then imported.
+          digests="$(security find-certificate -a -Z "$keychain" "${searched[@]}" /Library/Keychains/System.keychain || true)"
+          if grep -qx "SHA-256 hash: $intermediate_sha256" <<< "$digests"; then
+            echo "A keychain already holds the Developer ID G2 intermediate."
+          else
+            intermediate="$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            curl -fsSL -o "$intermediate" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+            echo "$intermediate_sha256  $intermediate" | shasum -a 256 -c -
+            security import "$intermediate" -k "$keychain"
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "${searched[@]}"
+          # The identities codesign can use. The log masks a name equal to
+          # APPLE_SIGNING_IDENTITY as ***, so a name shown in clear means that secret differs.
+          security find-identity -v -p codesigning "$keychain"
+      # The app bundle in a DMG, which the Homebrew cask installs. The identity is passed only
+      # when its certificate was imported: bundle.sh signs with whatever identity it is given,
+      # and an identity without its certificate fails the build.
       - name: Package (macOS)
         if: runner.os == 'macOS'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_APP_PASSWORD || '' }}
         run: |
-          mkdir -p "stage/$PACKAGE" dist
-          cp LICENSE README.md CHANGELOG.md "target/$TARGET/release/rusty-jira" "stage/$PACKAGE/"
-          tar -czf "dist/$PACKAGE.tar.gz" -C stage "$PACKAGE"
+          mkdir -p dist
+          dmg="$(packaging/macos/bundle.sh "target/$TARGET/release/rusty-jira" "$VERSION" stage)"
+          case "$dmg" in *.dmg) ;; *) echo "::error::bundle.sh printed no DMG"; exit 1 ;; esac
+          mv "$dmg" dist/
+      - name: Check the signatures
+        if: runner.os == 'macOS' && env.SIGNED == 'true'
+        run: |
+          codesign --verify --strict --deep --verbose=2 "stage/Rusty Jira.app"
+          spctl --assess --type execute -vv "stage/Rusty Jira.app"
+          xcrun stapler validate "stage/Rusty Jira.app"
+          xcrun stapler validate dist/*.dmg
+          spctl --assess --type open --context context:primary-signature -vv dist/*.dmg
+          echo "macOS: signed with a Developer ID, notarised and stapled" >> "$GITHUB_STEP_SUMMARY"
+      - name: Unsigned (macOS)
+        if: runner.os == 'macOS' && env.SIGNED != 'true'
+        run: |
+          echo "macOS: signed ad hoc; no Developer ID secrets" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove the signing keychain
+        if: always() && runner.os == 'macOS' && env.SIGNED == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

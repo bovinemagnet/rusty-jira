@@ -9,6 +9,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Install on macOS with Homebrew** ([#176](https://github.com/bovinemagnet/rusty-jira/issues/176)):
+  the macOS release is now `Rusty Jira.app` in a DMG for Apple silicon, signed with a Developer
+  ID and notarised when the release has the signing secrets, in place of the bare binary in a
+  tarball. `brew install --cask bovinemagnet/tap/rusty-jira` installs it into `/Applications`.
+  Desktop notifications work from the app, which they did not from the bare binary.
 - **Alerts when Jira refuses requests or cannot be reached** ([#46](https://github.com/bovinemagnet/rusty-jira/issues/46)):
   when the activity or connection light turns amber or red, or from amber to red, a bar under
   the title bar says why. It keeps up as the light eases and goes when the light is back to

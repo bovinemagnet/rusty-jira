@@ -2,6 +2,11 @@
 
 A fast, keyboard-first native Rust desktop Jira Cloud client built with Zed's **GPUI**, **Jira Cloud REST API v3**, **SQLite FTS5**, and optional **Atlassian Rovo MCP** support.
 
+## Installing
+
+- **macOS with Homebrew** (Apple silicon, macOS 13 or later; from release 0.1.0, the first with the DMG the cask needs, [#176](https://github.com/bovinemagnet/rusty-jira/issues/176)): `brew install --cask bovinemagnet/tap/rusty-jira` installs `Rusty Jira.app` into `/Applications` from the release's DMG, using [the tap](https://github.com/bovinemagnet/homebrew-tap). `brew upgrade --cask rusty-jira` updates it once the tap has the new release, and `brew uninstall --cask rusty-jira` removes it; adding `--zap` also removes the local cache, but not the API token, which stays in the keychain until you sign out.
+- **Any platform**: download the package for your platform from [the releases](https://github.com/bovinemagnet/rusty-jira/releases); see [Releasing](#releasing) for what each holds.
+
 ## Architecture
 
 Modular Cargo workspace implementing [docs/prd/rusty-jira-prd.md](docs/prd/rusty-jira-prd.md):
@@ -54,7 +59,7 @@ The app id `io.github.bovinemagnet.RustyJira` names the window (Wayland app id a
 
 - `packaging/icons/`: `rusty-jira.png` (1024×1024), `rusty-jira-256.png` (to be installed as `share/icons/hicolor/256x256/apps/io.github.bovinemagnet.RustyJira.png`) and `rusty-jira.ico` (16–256 pixels, for Windows; `crates/desktop/build.rs` embeds it in the executable as resource 1, which GPUI uses for the window icon and Explorer for the file icon).
 - `packaging/linux/`: the desktop entry and AppStream metainfo.
-- `packaging/macos/Info.plist`: the app bundle's property list. There is no bundle script yet: building the bundle means substituting `@VERSION@` and making `RustyJira.icns` from `rusty-jira.png` on macOS with `sips` and `iconutil`.
+- `packaging/macos/`: the app bundle's property list, `Info.plist`, and `bundle.sh`, which builds `Rusty Jira.app` and its DMG from a release binary: `packaging/macos/bundle.sh target/release/rusty-jira X.Y.Z <output-dir>`. With the Developer ID variables described in the script it signs, notarises and staples both; without them it signs ad hoc. Its tests, and the release workflow's, run with `python3 -m unittest discover -s packaging -p 'test_*.py'`.
 
 The icons are generated from the design master `docs/design/icons/app_icon_1.png` with ImageMagick 7; regenerate them with `packaging/icons/build-icons.sh`.
 
@@ -71,10 +76,10 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which:
 | Package | Contents |
 | --- | --- |
 | `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` | `rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files described under Packaging |
-| `rusty-jira-X.Y.Z-macos-aarch64.tar.gz` | `rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md` |
+| `rusty-jira-X.Y.Z-macos-aarch64.dmg` | `Rusty Jira.app`, for Apple silicon, made by `packaging/macos/bundle.sh` |
 | `rusty-jira-X.Y.Z-windows-x86_64.zip` | `rusty-jira.exe` (with its icon embedded), `LICENSE`, `README.md`, `CHANGELOG.md` |
 
-The binaries are not signed. macOS quarantines a downloaded unsigned binary; clear it with `xattr -d com.apple.quarantine rusty-jira` before running it. Windows SmartScreen may warn before the first run.
+The macOS app is signed with a Developer ID, notarised and stapled when the repository has the `APPLE_CERTIFICATE` (a base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` secrets; the run's summary says which. Without them the app is signed ad hoc, and macOS blocks it once downloaded until the quarantine is cleared with `xattr -dr com.apple.quarantine "/Applications/Rusty Jira.app"`. The Linux and Windows binaries are not signed; Windows SmartScreen may warn before the first run.
 
 A pull request that changes the workflow builds all three packages without publishing anything, so the workflow is tested before a tag relies on it.
 
@@ -89,6 +94,13 @@ cargo test --workspace --locked
 git switch main && git pull --ff-only
 git tag -a vX.Y.Z -m "Rusty Jira X.Y.Z"
 git push origin vX.Y.Z
+```
+
+Once the release is published, update the Homebrew cask in [`bovinemagnet/homebrew-tap`](https://github.com/bovinemagnet/homebrew-tap): set `version` and `sha256` in `Casks/rusty-jira.rb`, taking the `sha256` from the DMG's line in the release's `SHA256SUMS`, check the cask, then merge the change.
+
+```bash
+brew style --cask bovinemagnet/tap/rusty-jira
+brew audit --cask --online bovinemagnet/tap/rusty-jira
 ```
 
 ## Keyboard Shortcuts
@@ -235,7 +247,7 @@ New activity can also raise a **desktop notification**, which opens the issue wh
 - **Show in notifications:** the issue key only, the key and summary (the default), or also who made the change. Desktop notifications can appear on a locked screen, so this is a privacy choice. A notification that also covers a kind you left out shows neither the detail nor who made the change.
 - **Pause notifications:** for an hour, until 08:00, or until resumed. While paused, Rusty Jira does not check Jira or show desktop notifications, and the bell is struck through. Resuming catches up on up to 24 hours.
 
-On macOS, desktop notifications only work when Rusty Jira runs from an app bundle (`Rusty Jira.app`); the release's bare binary cannot show them, and Settings says so.
+On macOS, desktop notifications only work when Rusty Jira runs from an app bundle (`Rusty Jira.app`, as the release's DMG and the Homebrew cask install it); a bare binary, such as one run with `cargo run`, cannot show them, and Settings says so.
 
 ### Activity and connection lights
 
