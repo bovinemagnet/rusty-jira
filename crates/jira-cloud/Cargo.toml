@@ -3,6 +3,7 @@ name = "rusty-jira-jira-cloud"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 # Accepts plain `http://` to a loopback address in debug builds, so other crates' tests can
