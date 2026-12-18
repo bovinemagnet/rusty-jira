@@ -13,7 +13,7 @@ Click it, choose *Go › Notifications*, or press kbd:[Cmd+Shift+N] / kbd:[Ctrl+
 Inside the panel:
 
 * Notifications are listed one entry per issue: unread first, then newest first.
-  Opening the panel selects the newest notification, the first row, not a section header.
+  Opening the panel selects its first notification (the newest unread one in the first section), not a section header.
   Unread items are marked *New*, or *Updated* if new activity arrived after you had already read them.
 * Filter chips narrow the list by kind: *Assigned*, *Unassigned*, *Mentioned*, *Created*, *Commented*, *Status changed* and *Updated*.
   *Created* marks an issue someone else created.

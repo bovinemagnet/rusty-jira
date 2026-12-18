@@ -237,13 +237,13 @@ To link issues, choose **Link issue…** on an issue row's menu or a Hierarchy n
 
 ### Notifications
 
-The bell in the rail counts the unread notifications: what others changed on issues you are assigned to, reported or watch. It, Go › Notifications and `Ctrl/Cmd+Shift+N` open a panel listing them newest first, with the unread marked *New*, or *Updated* when there has been more activity since you read them. Chips filter it by kind (assigned, unassigned, mentioned, commented, status changed, updated), and Mark all as read clears the badge.
+The bell in the rail counts the unread notifications: what others changed on issues you are assigned to, reported or watch. It, Go › Notifications and `Ctrl/Cmd+Shift+N` open a panel listing them unread first, then newest first, with the unread marked *New*, or *Updated* when there has been more activity since you read them. Chips filter it by kind (assigned, unassigned, mentioned, commented, created, status changed, updated), and Mark all as read clears the badge.
 
 Rusty Jira checks Jira in the background, every minute by default; Settings › Notifications offers 30 seconds to 5 minutes. A quiet site costs one search a minute, plus two or three requests for each issue that changed. The first check on a site only marks where checking starts, so no old activity appears, and after 24 hours without a complete check (the device asleep, say), older activity is not reported. After a failure or a rate limit, checks back off, and the panel says so. There are no checks offline, and the demo workspace has a few synthetic notifications instead. See [ADR-012](docs/adr/ADR-012-notifications-by-polling.md).
 
 New activity can also raise a **desktop notification**, which opens the issue when clicked. They are off until you turn them on: the first time a Jira site loads, a bar under the title bar asks once, and Settings › Notifications changes the answer. Settings also chooses:
 
-- **Notify me about:** assigned (and unassigned), mentions, comments, status changes and other updates. The panel lists every kind either way. An update is a change to the issue's assignee, priority, summary, description, resolution, fix versions or due date; other changes, such as to its rank, labels or logged work, are not reported.
+- **Notify me about:** assigned (and unassigned), mentions, comments, new issues, status changes and other updates. The panel lists every kind either way. An update is a change to the issue's assignee, priority, summary, description, resolution, fix versions or due date; other changes, such as to its rank, labels or logged work, are not reported.
 - **Show in notifications:** the issue key only, the key and summary (the default), or also who made the change. Desktop notifications can appear on a locked screen, so this is a privacy choice. A notification that also covers a kind you left out shows neither the detail nor who made the change.
 - **Pause notifications:** for an hour, until 08:00, or until resumed. While paused, Rusty Jira does not check Jira or show desktop notifications, and the bell is struck through. Resuming catches up on up to 24 hours.
 
