@@ -10419,6 +10419,7 @@ mod tests {
             },
             layout: rusty_jira_domain::LayoutSettings::default(),
             notifications: rusty_jira_domain::NotificationSettings::default(),
+            notification_sources: rusty_jira_domain::NotificationSources::default(),
             last_view: Some(rusty_jira_domain::LastView::MyWork),
             list_sort: rusty_jira_domain::ListSortSettings {
                 remember: rusty_jira_domain::RememberListSort::OneForAllLists,

@@ -244,6 +244,7 @@ pub fn merge(
         changed_at: detected.changed_at,
         read_at: None,
         updated_since_read,
+        sources: rusty_jira_domain::for_you_only(),
     };
     match existing {
         None => fresh(detected.kinds.clone(), false),

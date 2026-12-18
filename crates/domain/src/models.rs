@@ -3,7 +3,7 @@ use crate::highlights::HighlightSettings;
 use crate::ids::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The time an issue, comment or history entry is given when Jira sent none, or one that could
 /// not be read (#24): the Unix epoch. It is never shown as a date, and as the earliest time it
@@ -1121,6 +1121,8 @@ pub struct WorkspacePreferences {
     pub layout: LayoutSettings,
     /// How notifications are checked: the Settings › Notifications options (#32).
     pub notifications: NotificationSettings,
+    /// The saved views and favourite projects that also raise notifications (#149).
+    pub notification_sources: NotificationSources,
     /// The view open when the app was last used, reopened on start (#6).
     pub last_view: Option<LastView>,
     /// How the issue lists' column sorts behave: the Settings › Issue list options (#4).
@@ -1387,11 +1389,106 @@ pub struct IssueNotification {
     pub read_at: Option<DateTime<Utc>>,
     /// Whether the issue had been read before this activity, so it shows as updated.
     pub updated_since_read: bool,
+    /// What brought the issue in: "For you", and the saved views and favourite projects that
+    /// matched it. One notification is kept however many sources match (#149).
+    #[serde(default = "for_you_only")]
+    pub sources: BTreeSet<NotificationSource>,
 }
 
 impl IssueNotification {
     pub fn is_unread(&self) -> bool {
         self.read_at.is_none()
+    }
+
+    /// The section the panel shows it under: the first of its sources, "For you" when it has
+    /// none.
+    pub fn section(&self) -> NotificationSource {
+        self.sources
+            .first()
+            .cloned()
+            .unwrap_or(NotificationSource::ForYou)
+    }
+}
+
+/// Where a notification comes from. The order is the panel's: "For you", then favourite
+/// projects by key, then saved views by id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NotificationSource {
+    /// Issues the signed-in user is involved in; always on.
+    ForYou,
+    /// A favourite project.
+    Project(ProjectKey),
+    /// A saved view.
+    SavedView(SavedViewId),
+}
+
+/// The sources of a notification stored before sources existed: "For you" only.
+pub fn for_you_only() -> BTreeSet<NotificationSource> {
+    BTreeSet::from([NotificationSource::ForYou])
+}
+
+/// A saved view or favourite project that raises notifications, and whether it also raises
+/// desktop alerts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnabledSource {
+    pub source: NotificationSource,
+    pub desktop_alerts: bool,
+}
+
+/// No more than [`NotificationSources::MAX_ENABLED`] sources can be turned on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceCapReached;
+
+/// The sources, besides "For you", that raise notifications (#149). Every source is off until
+/// the user turns it on, and its desktop alerts are off until they turn those on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSources {
+    pub enabled: Vec<EnabledSource>,
+}
+
+impl NotificationSources {
+    /// How many sources can be on at once, to bound the requests each check sends.
+    pub const MAX_ENABLED: usize = 10;
+
+    fn find(&self, source: &NotificationSource) -> Option<&EnabledSource> {
+        self.enabled.iter().find(|e| &e.source == source)
+    }
+
+    pub fn is_enabled(&self, source: &NotificationSource) -> bool {
+        self.find(source).is_some()
+    }
+
+    /// Whether `source` is on and raises desktop alerts.
+    pub fn alerts_on(&self, source: &NotificationSource) -> bool {
+        self.find(source).is_some_and(|e| e.desktop_alerts)
+    }
+
+    /// Turns `source` on with desktop alerts off. Does nothing if it is on already, and for
+    /// "For you", which is always on and never stored.
+    pub fn enable(&mut self, source: NotificationSource) -> Result<(), SourceCapReached> {
+        if source == NotificationSource::ForYou || self.is_enabled(&source) {
+            return Ok(());
+        }
+        if self.enabled.len() >= Self::MAX_ENABLED {
+            return Err(SourceCapReached);
+        }
+        self.enabled.push(EnabledSource {
+            source,
+            desktop_alerts: false,
+        });
+        Ok(())
+    }
+
+    pub fn disable(&mut self, source: &NotificationSource) {
+        self.enabled.retain(|e| &e.source != source);
+    }
+
+    /// Sets the desktop alerts of `source`; does nothing unless it is on.
+    pub fn set_alerts(&mut self, source: &NotificationSource, on: bool) {
+        if let Some(e) = self.enabled.iter_mut().find(|e| &e.source == source) {
+            e.desktop_alerts = on;
+        }
     }
 }
 
@@ -1510,6 +1607,7 @@ impl Default for WorkspacePreferences {
             pane_widths: PaneWidths::default(),
             layout: LayoutSettings::default(),
             notifications: NotificationSettings::default(),
+            notification_sources: NotificationSources::default(),
             last_view: None,
             list_sort: ListSortSettings::default(),
             list_sorts: RememberedListSorts::default(),
@@ -2589,6 +2687,135 @@ mod tests {
             ]
         );
         assert_eq!(NotificationKind::StatusChanged.label(), "Status changed");
+    }
+
+    fn view_source(id: &str) -> NotificationSource {
+        NotificationSource::SavedView(SavedViewId::new(id))
+    }
+
+    #[test]
+    fn sources_sort_in_panel_order() {
+        let mut set = std::collections::BTreeSet::new();
+        set.insert(view_source("v1"));
+        set.insert(NotificationSource::Project(ProjectKey::new("CORE")));
+        set.insert(NotificationSource::ForYou);
+        set.insert(NotificationSource::Project(ProjectKey::new("ARCH")));
+        let order: Vec<_> = set.into_iter().collect();
+        assert_eq!(order[0], NotificationSource::ForYou);
+        assert_eq!(
+            order[1],
+            NotificationSource::Project(ProjectKey::new("ARCH"))
+        );
+        assert_eq!(order[3], view_source("v1"));
+    }
+
+    #[test]
+    fn an_eleventh_source_is_refused_and_not_stored() {
+        let mut sources = NotificationSources::default();
+        for n in 0..NotificationSources::MAX_ENABLED {
+            assert_eq!(sources.enable(view_source(&format!("v{n}"))), Ok(()));
+        }
+        let extra = NotificationSource::Project(ProjectKey::new("ARCH"));
+        assert_eq!(sources.enable(extra.clone()), Err(SourceCapReached));
+        assert!(!sources.is_enabled(&extra));
+        assert_eq!(sources.enabled.len(), 10);
+    }
+
+    #[test]
+    fn enabling_a_source_twice_changes_nothing_even_at_the_cap() {
+        let mut sources = NotificationSources::default();
+        for n in 0..NotificationSources::MAX_ENABLED {
+            assert_eq!(sources.enable(view_source(&format!("v{n}"))), Ok(()));
+        }
+        sources.set_alerts(&view_source("v0"), true);
+        assert_eq!(sources.enable(view_source("v0")), Ok(()));
+        assert!(sources.alerts_on(&view_source("v0")));
+        assert_eq!(sources.enabled.len(), 10);
+    }
+
+    #[test]
+    fn a_source_starts_with_desktop_alerts_off() {
+        let mut sources = NotificationSources::default();
+        let source = view_source("v1");
+        sources.enable(source.clone()).expect("room");
+        assert!(sources.is_enabled(&source));
+        assert!(!sources.alerts_on(&source));
+        sources.set_alerts(&source, true);
+        assert!(sources.alerts_on(&source));
+        sources.disable(&source);
+        assert!(!sources.is_enabled(&source));
+        assert!(!sources.alerts_on(&source));
+    }
+
+    #[test]
+    fn turning_alerts_on_for_a_source_that_is_off_does_nothing() {
+        let mut sources = NotificationSources::default();
+        let source = view_source("v1");
+        sources.set_alerts(&source, true);
+        assert!(!sources.is_enabled(&source));
+        assert!(sources.enabled.is_empty());
+    }
+
+    #[test]
+    fn for_you_is_never_stored_as_a_source() {
+        let mut sources = NotificationSources::default();
+        assert_eq!(sources.enable(NotificationSource::ForYou), Ok(()));
+        assert!(sources.enabled.is_empty());
+    }
+
+    #[test]
+    fn preferences_stored_before_sources_load_with_every_source_off() {
+        let prefs: WorkspacePreferences = serde_json::from_str("{}").expect("empty preferences");
+        assert!(prefs.notification_sources.enabled.is_empty());
+    }
+
+    #[test]
+    fn enabled_sources_survive_a_round_trip_through_preferences() {
+        let mut prefs = WorkspacePreferences::default();
+        prefs
+            .notification_sources
+            .enable(view_source("v1"))
+            .expect("room");
+        prefs
+            .notification_sources
+            .set_alerts(&view_source("v1"), true);
+        let json = serde_json::to_string(&prefs).expect("serialise");
+        let back: WorkspacePreferences = serde_json::from_str(&json).expect("read back");
+        assert_eq!(back.notification_sources, prefs.notification_sources);
+    }
+
+    #[test]
+    fn a_notification_stored_before_sources_is_for_you() {
+        let n = IssueNotification {
+            issue_key: IssueKey::new("ARCH-1"),
+            summary: "Summary".into(),
+            kinds: [NotificationKind::Commented].into_iter().collect(),
+            actor_account_id: None,
+            actor_name: None,
+            detail: None,
+            changed_at: Utc::now(),
+            read_at: None,
+            updated_since_read: false,
+            sources: [NotificationSource::Project(ProjectKey::new("ARCH"))]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            n.section(),
+            NotificationSource::Project(ProjectKey::new("ARCH"))
+        );
+        let mut value = serde_json::to_value(&n).expect("serialise");
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("sources")
+            .expect("the field was written");
+        let old: IssueNotification = serde_json::from_value(value).expect("an old notification");
+        assert_eq!(
+            old.sources,
+            std::collections::BTreeSet::from([NotificationSource::ForYou])
+        );
+        assert_eq!(old.section(), NotificationSource::ForYou);
     }
 
     fn issue_type(name: &str, hierarchy_level: Option<i32>) -> IssueType {

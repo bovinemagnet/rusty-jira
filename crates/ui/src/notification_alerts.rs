@@ -121,6 +121,7 @@ mod tests {
                 changed_at: Utc::now(),
                 read_at: None,
                 updated_since_read: false,
+                sources: for_you_only(),
             },
             kinds: kinds.iter().copied().collect(),
         }

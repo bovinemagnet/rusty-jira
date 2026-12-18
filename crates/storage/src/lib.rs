@@ -38,6 +38,7 @@ const MIGRATION_0002: &str = include_str!("../../../migrations/0002_drop_issue_c
 const MIGRATION_0003: &str = include_str!("../../../migrations/0003_search_index_per_tenant.sql");
 const MIGRATION_0004: &str = include_str!("../../../migrations/0004_seen_issues.sql");
 const MIGRATION_0005: &str = include_str!("../../../migrations/0005_updated_issues.sql");
+const MIGRATION_0006: &str = include_str!("../../../migrations/0006_notification_sources.sql");
 
 /// The file, beside the cache database, whose lock one running copy of Rusty Jira holds for as
 /// long as its storage lives (ADR-010). It is never deleted, and its contents are not used.
@@ -2150,7 +2151,7 @@ fn write_notifications(
     conn.execute(
         "DELETE FROM notifications WHERE account_id = ?1 AND site_id = ?2 AND issue_key NOT IN (
              SELECT issue_key FROM notifications WHERE account_id = ?1 AND site_id = ?2
-             ORDER BY changed_at DESC LIMIT ?3)",
+             ORDER BY for_you DESC, changed_at DESC LIMIT ?3)",
         params![
             tenant.account_id.as_str(),
             tenant.site_id.as_str(),
@@ -2276,17 +2277,21 @@ fn write_notification(
 ) -> Result<(), JiraError> {
     let json = serde_json::to_string(n).map_err(|e| JiraError::Storage(e.to_string()))?;
     conn.execute(
-        "INSERT INTO notifications (account_id, site_id, issue_key, notification_json, changed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO notifications
+             (account_id, site_id, issue_key, notification_json, changed_at, for_you)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(account_id, site_id, issue_key) DO UPDATE SET
            notification_json = excluded.notification_json,
-           changed_at = excluded.changed_at",
+           changed_at = excluded.changed_at,
+           for_you = excluded.for_you",
         params![
             tenant.account_id.as_str(),
             tenant.site_id.as_str(),
             n.issue_key.as_str(),
             json,
-            n.changed_at.to_rfc3339()
+            n.changed_at.to_rfc3339(),
+            // No sources counts as "For you", as `IssueNotification::section` has it.
+            n.sources.is_empty() || n.sources.contains(&NotificationSource::ForYou)
         ],
     )
     .map_err(|e| JiraError::Storage(e.to_string()))?;
@@ -3649,7 +3654,7 @@ fn begin_write(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
 }
 
 /// Brings the schema up to date in one transaction (ADR-011): migration 0001, run idempotently
-/// on every open, the columns added since, then migrations 0002 to 0005, each run once, with a
+/// on every open, the columns added since, then migrations 0002 to 0006, each run once, with a
 /// record of each, and last the tenants' search indexes (see
 /// [`split_shared_search_index`]). If any step fails, none is kept.
 fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
@@ -3679,6 +3684,7 @@ fn migrate(conn: &mut Connection) -> Result<(), JiraError> {
         (3, MIGRATION_0003),
         (4, MIGRATION_0004),
         (5, MIGRATION_0005),
+        (6, MIGRATION_0006),
     ] {
         let applied: bool = tx
             .query_row(
