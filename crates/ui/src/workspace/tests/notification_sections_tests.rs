@@ -69,6 +69,8 @@ fn titles(demo: &mut DemoWorkspace) -> Vec<String> {
 #[gpui::test]
 fn the_panel_groups_notifications_by_source(cx: &mut TestAppContext) {
     let mut demo = DemoWorkspace::open(cx);
+    // Loaded first, so the load's list of saved views cannot replace the one stored here.
+    wait_for_workspace_loaded(&mut demo);
     let saved = store_saved_view(&mut demo);
     let saved_source = NotificationSource::SavedView(saved.id.clone());
     let deleted = NotificationSource::SavedView(SavedViewId::new("zz-deleted"));
@@ -123,6 +125,34 @@ fn the_panel_groups_notifications_by_source(cx: &mut TestAppContext) {
     );
 }
 
+/// Opening the panel selects its first notification, not the header above it, so Enter opens
+/// the newest unread one at once.
+#[gpui::test]
+fn opening_the_panel_selects_the_first_notification(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open(cx);
+    seed(
+        &mut demo,
+        vec![
+            notification("PLAT-30", 1, false, &[project_source("PLAT")]),
+            notification("ARCH-119", 2, true, &[NotificationSource::ForYou]),
+            notification("ARCH-124", 3, false, &[NotificationSource::ForYou]),
+        ],
+    );
+    demo.press("secondary-shift-n");
+    assert!(drawn(&mut demo, "notifications-section-for-you"));
+    assert_eq!(
+        demo.read(|view| view.selected_notification().map(|(key, _)| key)),
+        Some(IssueKey::new("ARCH-124"))
+    );
+
+    demo.press("enter");
+    assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::None);
+    assert_eq!(
+        demo.read(|view| view.active_tab_key.clone()),
+        Some(IssueKey::new("ARCH-124"))
+    );
+}
+
 #[gpui::test]
 fn enter_on_a_section_header_collapses_it(cx: &mut TestAppContext) {
     let mut demo = DemoWorkspace::open(cx);
@@ -137,8 +167,8 @@ fn enter_on_a_section_header_collapses_it(cx: &mut TestAppContext) {
     demo.press("secondary-shift-n");
     assert!(drawn(&mut demo, "notification-PLAT-30"));
 
-    // For you's header, its row, then the project's header.
-    demo.press("down down");
+    // Opening selects For you's row; the project's header is next.
+    demo.press("down");
     demo.press("enter");
     assert_eq!(demo.read(|view| view.overlay), ActiveOverlay::Notifications);
     assert!(drawn(&mut demo, "notifications-section-project-PLAT"));

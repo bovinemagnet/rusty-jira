@@ -1500,7 +1500,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.overlay = ActiveOverlay::Notifications;
-        self.notification_selected = 0;
+        // The first notification, not the header above it, so Enter opens the newest unread.
+        self.notification_selected = self
+            .notification_entries()
+            .iter()
+            .position(|entry| matches!(entry, PanelEntry::Row(_)))
+            .unwrap_or(0);
         window.focus(&self.notifications_focus, cx);
         cx.notify();
     }
