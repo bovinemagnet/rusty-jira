@@ -10649,6 +10649,13 @@ impl WorkspaceView {
                 cx,
             ))
             .child(chip(
+                "toggle-alert-created",
+                "New issues",
+                kinds.created,
+                |s| s.alert_kinds.created = !s.alert_kinds.created,
+                cx,
+            ))
+            .child(chip(
                 "toggle-alert-commented",
                 "Comments",
                 kinds.commented,
@@ -23737,6 +23744,24 @@ mod tests {
         stored_preferences_when(&mut demo, "resumed", |prefs| {
             prefs.notifications.pause == NotificationPause::Off
         });
+    }
+
+    /// Settings › Notifications offers `New issues` beside the other kinds, and clicking it
+    /// stores the change.
+    #[gpui::test]
+    fn the_new_issues_alert_option_is_stored(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-,");
+        assert!(demo.cx.debug_bounds("toggle-alert-created").is_some());
+        click(&mut demo, "toggle-alert-created".to_owned());
+        let prefs = stored_preferences_when(&mut demo, "new issues off", |prefs| {
+            !prefs.notifications.alert_kinds.created
+        });
+        assert!(
+            prefs.notifications.alert_kinds.mentioned,
+            "only the one kind"
+        );
     }
 
     /// Where desktop alerts cannot be shown, as on macOS outside an app bundle, none is

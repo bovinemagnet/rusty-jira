@@ -1267,6 +1267,8 @@ pub struct AlertKinds {
     pub status_changed: bool,
     /// Any other field changed.
     pub updated: bool,
+    /// A new issue someone else created.
+    pub created: bool,
 }
 
 impl AlertKinds {
@@ -1278,6 +1280,7 @@ impl AlertKinds {
             NotificationKind::Commented => self.commented,
             NotificationKind::StatusChanged => self.status_changed,
             NotificationKind::Updated => self.updated,
+            NotificationKind::Created => self.created,
         }
     }
 }
@@ -1290,6 +1293,7 @@ impl Default for AlertKinds {
             commented: true,
             status_changed: true,
             updated: true,
+            created: true,
         }
     }
 }
@@ -1338,6 +1342,8 @@ pub enum NotificationKind {
     Unassigned,
     /// A comment or the description mentions the signed-in user.
     Mentioned,
+    /// Someone else created the issue.
+    Created,
     /// Someone commented.
     Commented,
     /// The status changed.
@@ -1348,10 +1354,11 @@ pub enum NotificationKind {
 
 impl NotificationKind {
     /// Every kind, in panel order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Assigned,
         Self::Unassigned,
         Self::Mentioned,
+        Self::Created,
         Self::Commented,
         Self::StatusChanged,
         Self::Updated,
@@ -1363,6 +1370,7 @@ impl NotificationKind {
             Self::Assigned => "Assigned to you",
             Self::Unassigned => "Unassigned from you",
             Self::Mentioned => "Mentioned you",
+            Self::Created => "Created",
             Self::Commented => "Commented",
             Self::StatusChanged => "Status changed",
             Self::Updated => "Updated",
@@ -2606,7 +2614,7 @@ mod tests {
         assert!(on.desktop_alerts_on());
     }
 
-    /// The five kind options cover the six kinds: "assigned" takes in being unassigned too.
+    /// The six kind options cover the seven kinds: "assigned" takes in being unassigned too.
     #[test]
     fn the_assigned_option_covers_unassigned_too() {
         let kinds = AlertKinds {
@@ -2622,6 +2630,7 @@ mod tests {
             commented: true,
             status_changed: false,
             updated: false,
+            created: false,
         };
         let allowed: Vec<_> = NotificationKind::ALL
             .into_iter()
@@ -2687,6 +2696,28 @@ mod tests {
             ]
         );
         assert_eq!(NotificationKind::StatusChanged.label(), "Status changed");
+    }
+
+    /// New issues have their own kind, listed after mentions and before comments, and their
+    /// own alert option.
+    #[test]
+    fn created_alerts_follow_their_own_setting() {
+        assert_eq!(NotificationKind::Created.label(), "Created");
+        assert_eq!(
+            NotificationKind::ALL[2..4],
+            [NotificationKind::Mentioned, NotificationKind::Created]
+        );
+        assert!(NotificationKind::Mentioned < NotificationKind::Created);
+        assert!(NotificationKind::Created < NotificationKind::Commented);
+        assert!(AlertKinds::default().created);
+        let off = AlertKinds {
+            created: false,
+            ..AlertKinds::default()
+        };
+        assert!(!off.allows(NotificationKind::Created));
+        assert!(off.allows(NotificationKind::Assigned));
+        let old: AlertKinds = serde_json::from_str(r#"{"assigned":false}"#).expect("old");
+        assert!(old.created && !old.assigned);
     }
 
     fn view_source(id: &str) -> NotificationSource {

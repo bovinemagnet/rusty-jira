@@ -151,7 +151,12 @@ impl WorkspaceService {
                         {
                             let kinds = detected.kinds.clone();
                             found.push(NewActivity {
-                                notification: merge(prior, issue, detected),
+                                notification: merge(
+                                    prior,
+                                    issue,
+                                    detected,
+                                    &rusty_jira_domain::for_you_only(),
+                                ),
                                 kinds,
                             });
                         }
