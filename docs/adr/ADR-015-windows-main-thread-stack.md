@@ -7,7 +7,7 @@
 
 GPUI draws on the process's main thread. In a debug build each builder call on a `Div` leaves a `Div`-sized temporary in the caller's frame, so a long render function needs far more stack than in a release build ([#151](https://github.com/bovinemagnet/rusty-jira/issues/151)). The main thread gets 8 MiB of stack on macOS and Linux, but Windows reserves only what the executable's PE header asks for, 1 MiB by default ([#153](https://github.com/bovinemagnet/rusty-jira/issues/153)).
 
-The UI tests stand in for drawing: they run on libtest's threads, whose stack `RUST_MIN_STACK` sets, not on a main thread. On a 1 MiB stack, 36 of the 827 UI tests overflow in a debug build on aarch64 macOS, nearly all of them on the Releases screens. The other 791 pass. The Windows CI run of the same measurement is recorded on #153. `stack_headroom_tests.rs` keeps every UI test within 1.5 MiB on all platforms.
+The UI tests stand in for drawing: they run on libtest's threads, whose stack `RUST_MIN_STACK` sets, not on a main thread. On a 1 MiB stack, 36 of the 827 UI tests overflow in a debug build on aarch64 macOS, nearly all of them on the Releases screens. The other 791 pass. The same measurement could not finish on Windows CI: each run of the UI tests takes about three minutes there, and the job has an hour. `stack_headroom_tests.rs` keeps every UI test within 1.5 MiB on all platforms.
 
 Two ways were open:
 

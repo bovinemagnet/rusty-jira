@@ -18649,6 +18649,8 @@ mod tests {
     #[gpui::test]
     fn the_menu_names_render_in_light_and_dark(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
+        // The load applies the stored theme, so a theme chosen before it finishes is undone.
+        wait_for_workspace_loaded(&mut demo);
         for (action, dark) in [
             (Box::new(UseLightTheme) as Box<dyn gpui::Action>, false),
             (Box::new(UseDarkTheme), true),

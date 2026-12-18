@@ -52,35 +52,6 @@ jobs:
             libwayland-dev libvulkan-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libssl-dev
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
-      # Temporary (#153): lists every UI test that overflows a 1 MiB stack, Windows' default for
-      # the main thread. An overflow aborts the whole binary, so each one found is skipped and
-      # the rest run again.
-      - name: Measure the UI tests on a 1 MiB stack
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          # Built first and run directly: RUST_MIN_STACK would also shrink rustc's own threads.
-          exe="$(cargo test -p rusty-jira-ui --lib --locked --no-run --message-format=json \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1 | sed 's#\\\\#/#g')"
-          echo "Test binary: $exe"
-          skips=(--skip stack_headroom_tests::every_ui_test_fits_in_three_quarters_of_the_test_stack)
-          overflowed=()
-          for attempt in $(seq 1 80); do
-            if out="$(RUST_MIN_STACK=1048576 "$exe" -q --exact "${skips[@]}" 2>&1)"; then
-              echo "The rest pass on a 1 MiB stack."
-              break
-            fi
-            name="$(printf '%s\n' "$out" | sed -n "s/.*thread '\([^']*\)'.* has overflowed its stack.*/\1/p" | head -1)"
-            if [ -z "$name" ] || [[ " ${overflowed[*]} " == *" $name "* ]]; then
-              printf '%s\n' "$out" | tail -40
-              break
-            fi
-            overflowed+=("$name")
-            skips+=(--skip "$name")
-          done
-          echo "Overflowed on a 1 MiB stack: ${#overflowed[@]}"
-          printf '  %s\n' "${overflowed[@]}"
 
   # Formatting, lints, dependency policy and the packaging tests do not depend on the platform,
   # so they run once.
