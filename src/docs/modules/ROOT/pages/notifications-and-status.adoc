@@ -14,9 +14,48 @@ Inside the panel:
 
 * Notifications are listed newest first, one entry per issue.
   Unread items are marked *New*, or *Updated* if new activity arrived after you had already read them.
-* Filter chips narrow the list by kind: *Assigned*, *Unassigned*, *Mentioned*, *Commented*, *Status changed* and *Updated*.
-* Press kbd:[Up] and kbd:[Down] to move through items, kbd:[Enter] to open the issue and mark it read, and kbd:[R] to toggle read/unread.
+* Filter chips narrow the list by kind: *Assigned*, *Unassigned*, *Mentioned*, *Created*, *Commented*, *Status changed* and *Updated*.
+  *Created* marks an issue someone else created.
+* Press kbd:[Up] and kbd:[Down] to move through items (and section headers, see <<notification-sections>>), kbd:[Enter] to open the issue and mark it read, and kbd:[R] to toggle read/unread.
 * *Mark all as read* (or *Go › Mark all notifications read*) clears the badge.
+
+[[notification-sections]]
+=== Sections
+
+When more than one source has notifications, the panel groups them into sections: *For you* first, then one section per favourite project, then one per saved search.
+Each section is collapsible: click its header, or select it with kbd:[Up] / kbd:[Down] and press kbd:[Enter].
+Within a section, unread notifications come first.
+An issue that matches several sources appears once, in the first section in that order.
+Headers appear only when more than one section has notifications, so with no sources turned on the panel looks as it always has.
+Which sections are collapsed is remembered only for the session.
+
+If Jira refuses the search of a saved search (typically because its JQL is no longer valid), that source is skipped for the check and the panel's status line names it, for example _Jira could not search the saved search "Open bugs"; check its JQL._
+
+[[notification-sources]]
+=== Notifying about saved searches and favourite projects
+
+Besides issues that involve you ("For you"), you can be notified of changes to the issues in a saved search or a favourite project, such as `ARCH` or `CORE`.
+Each of these is a _notification source_.
+
+To turn a source on or off:
+
+* Click the bell at the end of the favourite project's or saved search's row in the sidebar.
+  A lit bell means notifications are on; a struck-through bell means off.
+* Open the project's context menu and choose *Notify me about this project* or *Stop notifying me about this project* (favourite projects only).
+* Open a saved search or favourite project and choose *Go › Toggle notifications for this view*, or run *Toggle notifications for this view* from the command palette.
+  It has no default shortcut.
+
+At most *10* sources can be on at once.
+Turning on an eleventh is refused with a message; turn another off first.
+*Settings › Notifications* lists every source under *SOURCES · n OF 10*, each with a *Desktop alerts* checkbox (off by default) and a *Turn off* button; see xref:settings.adoc#notifications[Settings].
+A source whose saved search was deleted, or whose project is no longer a favourite, shows as *(no longer available)*, is not searched, and still counts towards the 10 until you turn it off.
+
+How sources are checked:
+
+* Each check sends one extra small search per source, reporting up to *20* changed issues per source per check.
+  With every source off, checks cost what they did before.
+* Changes you make yourself are not reported.
+* Issues someone else creates in a source raise a *Created* notification.
 
 === How background polling works
 
@@ -41,8 +80,9 @@ Desktop notifications are off by default.
 The first time a live Jira site loads, a bar below the title bar asks once whether you want to enable them.
 You can change that and tune the details at any time in *Settings › Notifications*:
 
-* *Notify me about:* pick which event kinds (*Assigned*, *Mentions*, *Comments*, *Status changes*, *Other updates*) raise an OS notification.
+* *Notify me about:* pick which event kinds (*Assigned*, *Mentions*, *New issues*, *Comments*, *Status changes*, *Other updates*) raise an OS notification.
   The in-app panel always records every kind regardless of this filter.
+  Desktop alerts for a saved search or favourite project are controlled separately, by that source's *Desktop alerts* checkbox.
 * *Show in notifications:* choose *Issue key only*, *Key and summary* (default) or *Key, summary and who*.
   Because desktop alerts can appear on a locked screen, this lets you limit how much issue text is shown.
 * *Pause notifications:* pause for *1 hour*, *Until 08:00* (local time) or *Until resumed*.
