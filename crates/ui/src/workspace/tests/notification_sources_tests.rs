@@ -290,43 +290,99 @@ fn settings_name_a_source_no_longer_available(cx: &mut TestAppContext) {
     );
 }
 
+/// Lets the check loop run its next check, and returns the sources that check sent.
+fn next_check_sources(demo: &mut DemoWorkspace) -> Vec<NotificationSource> {
+    let sent = demo.read(|view| view.notification_sources_sent.len());
+    let interval = demo.read(|view| view.notification_settings.check_interval());
+    demo.cx.executor().advance_clock(interval);
+    demo.run_until("the next check", |view| {
+        view.notification_sources_sent.len() > sent
+    });
+    demo.read(|view| view.notification_sources_sent.last().cloned())
+        .unwrap_or_default()
+}
+
 #[gpui::test]
 fn the_check_loop_sends_the_enabled_sources(cx: &mut TestAppContext) {
     let mut demo = DemoWorkspace::open(cx);
-    wait_for_workspace_loaded(&mut demo);
+    wait_for_notifications(&mut demo);
     let saved = store_saved_view(&mut demo);
     let source = view_source(&saved);
-    assert!(demo.read(|view| view.notification_source_queries().is_empty()));
+    assert!(next_check_sources(&mut demo).is_empty());
 
     demo.update_in(|view, window, cx| {
         view.set_notification_source(source.clone(), true, window, cx)
     });
 
+    assert_eq!(next_check_sources(&mut demo), vec![source]);
     let queries = demo.read(|view| view.notification_source_queries());
-    assert_eq!(queries.len(), 1);
-    assert_eq!(queries[0].source, source);
     assert_eq!(queries[0].filter, "project = PLAT");
 }
 
 #[gpui::test]
 fn turning_a_source_off_stops_its_checks(cx: &mut TestAppContext) {
     let mut demo = DemoWorkspace::open(cx);
-    wait_for_workspace_loaded(&mut demo);
+    wait_for_notifications(&mut demo);
     let saved = store_saved_view(&mut demo);
     let source = view_source(&saved);
     demo.update_in(|view, window, cx| {
         view.set_notification_source(source.clone(), true, window, cx)
     });
-    assert_eq!(
-        demo.read(|view| view.notification_source_queries().len()),
-        1
-    );
+    assert_eq!(next_check_sources(&mut demo), vec![source.clone()]);
 
     demo.update_in(|view, window, cx| {
         view.set_notification_source(source.clone(), false, window, cx)
     });
 
-    assert!(demo.read(|view| view.notification_source_queries().is_empty()));
+    assert!(next_check_sources(&mut demo).is_empty());
+}
+
+/// New activity a check found through PLAT alone, as the check loop would apply it.
+fn activity_in_plat(demo: &mut DemoWorkspace) -> NewActivity {
+    let mut found = demo_activity(demo, "ARCH-124");
+    found.sources = [project_source("PLAT")].into();
+    found.notification.sources = found.sources.clone();
+    found
+}
+
+#[gpui::test]
+fn a_source_with_alerts_on_raises_a_desktop_alert(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open(cx);
+    wait_for_notifications(&mut demo);
+    set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+    demo.update(|view| {
+        view.desktop_alerts_available = true;
+        view.notification_sources
+            .enable(project_source("PLAT"))
+            .expect("under the cap");
+        view.notification_sources
+            .set_alerts(&project_source("PLAT"), true);
+    });
+    let found = activity_in_plat(&mut demo);
+
+    apply_found(&mut demo, vec![found]);
+
+    let shown = demo.cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].tag.as_ref(), "ARCH-124");
+}
+
+#[gpui::test]
+fn a_source_with_alerts_off_raises_none(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open(cx);
+    wait_for_notifications(&mut demo);
+    set_notification_settings(&mut demo, |s| s.desktop_alerts = Some(true));
+    demo.update(|view| {
+        view.desktop_alerts_available = true;
+        view.notification_sources
+            .enable(project_source("PLAT"))
+            .expect("under the cap");
+    });
+    let found = activity_in_plat(&mut demo);
+
+    apply_found(&mut demo, vec![found]);
+
+    assert!(demo.cx.shown_system_notifications().is_empty());
 }
 
 #[gpui::test]

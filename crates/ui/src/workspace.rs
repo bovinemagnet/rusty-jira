@@ -714,6 +714,9 @@ pub struct WorkspaceView {
     /// How many notification checks have been sent.
     #[cfg(test)]
     notification_checks_sent: usize,
+    /// The sources each notification check was sent with, oldest first.
+    #[cfg(test)]
+    notification_sources_sent: Vec<Vec<NotificationSource>>,
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
@@ -1133,6 +1136,8 @@ impl WorkspaceView {
             #[cfg(test)]
             notification_checks_sent: 0,
             #[cfg(test)]
+            notification_sources_sent: Vec::new(),
+            #[cfg(test)]
             stale_restores_dropped: 0,
             #[cfg(test)]
             project_screen_gate: None,
@@ -1297,6 +1302,9 @@ impl WorkspaceView {
                     // Read together, so the sources belong to the session they are sent with.
                     let (session, sources) =
                         (this.service_session, this.notification_source_queries());
+                    #[cfg(test)]
+                    this.notification_sources_sent
+                        .push(sources.iter().map(|q| q.source.clone()).collect());
                     Ok(this.run_tokio(async move {
                         let checked = svc.check_notifications_with(session, sources).await;
                         let listed = svc.notifications().await;
