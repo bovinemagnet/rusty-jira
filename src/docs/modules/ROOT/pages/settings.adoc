@@ -156,6 +156,7 @@ Each source shows:
 
 A source whose saved search was deleted, or whose project is no longer a favourite, shows as *(no longer available)*.
 It is not searched but still counts towards the 10 until you turn it off.
+A saved search whose JQL cannot be searched, for example because of unbalanced quotes or brackets or only an `ORDER BY` clause, shows as _name_ *(cannot be searched)*.
 With no sources on, the group says to turn on the bell on a saved search or favourite project.
 
 == Cache Policy
