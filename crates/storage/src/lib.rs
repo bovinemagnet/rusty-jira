@@ -1459,7 +1459,8 @@ impl SqliteStorage {
     }
 
     /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
-    /// [`NOTIFICATIONS_KEPT`], in one transaction.
+    /// [`NOTIFICATIONS_KEPT`] "For you" ones and the newest [`SOURCE_NOTIFICATIONS_KEPT`] that
+    /// only a source brought in, in one transaction.
     pub async fn upsert_notifications(
         &self,
         tenant: TenantKey,
@@ -2135,7 +2136,8 @@ fn read_project_index_counts(
 }
 
 /// Stores `notifications`, replacing each issue's earlier one, and keeps only the newest
-/// [`NOTIFICATIONS_KEPT`].
+/// [`NOTIFICATIONS_KEPT`] "For you" ones and the newest [`SOURCE_NOTIFICATIONS_KEPT`] that only
+/// a source brought in.
 fn write_notifications(
     conn: &Connection,
     tenant: &TenantKey,
@@ -2148,17 +2150,23 @@ fn write_notifications(
     for n in notifications {
         write_notification(conn, tenant, n)?;
     }
-    conn.execute(
-        "DELETE FROM notifications WHERE account_id = ?1 AND site_id = ?2 AND issue_key NOT IN (
-             SELECT issue_key FROM notifications WHERE account_id = ?1 AND site_id = ?2
-             ORDER BY for_you DESC, changed_at DESC LIMIT ?3)",
-        params![
-            tenant.account_id.as_str(),
-            tenant.site_id.as_str(),
-            NOTIFICATIONS_KEPT as i64
-        ],
-    )
-    .map_err(|e| JiraError::Storage(e.to_string()))?;
+    // Each to its own limit, so a busy source cannot push out the user's own, nor they it.
+    for (for_you, kept) in [(1, NOTIFICATIONS_KEPT), (0, SOURCE_NOTIFICATIONS_KEPT)] {
+        conn.execute(
+            "DELETE FROM notifications WHERE account_id = ?1 AND site_id = ?2 AND for_you = ?3
+               AND issue_key NOT IN (
+                 SELECT issue_key FROM notifications
+                 WHERE account_id = ?1 AND site_id = ?2 AND for_you = ?3
+                 ORDER BY changed_at DESC LIMIT ?4)",
+            params![
+                tenant.account_id.as_str(),
+                tenant.site_id.as_str(),
+                for_you,
+                kept as i64
+            ],
+        )
+        .map_err(|e| JiraError::Storage(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -2267,8 +2275,12 @@ fn read_mcp_settings(conn: &Connection, tenant: &TenantKey) -> Result<Option<Str
     .map_err(|e| JiraError::Storage(e.to_string()))
 }
 
-/// How many notifications a tenant keeps; older ones are dropped.
+/// How many "For you" notifications a tenant keeps; older ones are dropped.
 pub const NOTIFICATIONS_KEPT: usize = 200;
+
+/// How many notifications only a source brought in (#149) a tenant keeps, apart from its
+/// "For you" ones; older ones are dropped.
+pub const SOURCE_NOTIFICATIONS_KEPT: usize = 100;
 
 fn write_notification(
     conn: &Connection,

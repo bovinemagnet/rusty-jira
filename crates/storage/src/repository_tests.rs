@@ -6327,40 +6327,104 @@ async fn a_notification_row_written_before_sources_reads_as_for_you() {
     assert_eq!(listed[0].sources, for_you_only());
 }
 
-/// Past the limit a busy source cannot push out the user's own notifications: the ones only a
-/// source brought in go first, however new (#149).
+/// A notification only a source brought in, `minutes` after midnight on 1 December.
+fn source_only(key: &str, minutes: i64) -> IssueNotification {
+    let mut stored = notification(key, 0);
+    stored.changed_at = ts("2026-12-01T00:00:00Z") + chrono::Duration::minutes(minutes);
+    stored.sources =
+        std::collections::BTreeSet::from([NotificationSource::Project(ProjectKey::new("ARCH"))]);
+    stored
+}
+
+/// A "For you" notification, `minutes` after midnight on 1 December.
+fn for_you_at(key: &str, minutes: i64) -> IssueNotification {
+    let mut stored = notification(key, 0);
+    stored.changed_at = ts("2026-12-01T00:00:00Z") + chrono::Duration::minutes(minutes);
+    stored
+}
+
+/// "For you" and source-only notifications are kept to separate limits, so a new source-only
+/// notification is kept however many of the user's own there are (#149).
 #[tokio::test]
-async fn source_only_notifications_are_trimmed_first() {
+async fn a_source_only_notification_is_kept_beside_a_full_for_you_list() {
     let storage = SqliteStorage::open_in_memory().expect("db");
     let t = tenant(&storage, "acc-1", "site-1").await;
-    let for_you: Vec<_> = (0..NOTIFICATIONS_KEPT as u32)
-        .map(|n| {
-            let mut stored = notification(&format!("CORE-{n}"), 0);
-            stored.changed_at =
-                ts("2026-12-01T00:00:00Z") + chrono::Duration::minutes(i64::from(n));
-            stored
-        })
+    let for_you: Vec<_> = (0..NOTIFICATIONS_KEPT as i64)
+        .map(|n| for_you_at(&format!("CORE-{n}"), n))
         .collect();
     storage
         .upsert_notifications(t.clone(), for_you)
         .await
         .expect("store");
-    let mut newer = notification("ARCH-1", 0);
-    newer.changed_at = ts("2026-12-02T00:00:00Z");
-    newer.sources =
-        std::collections::BTreeSet::from([NotificationSource::Project(ProjectKey::new("ARCH"))]);
     storage
-        .upsert_notifications(t.clone(), vec![newer])
+        .upsert_notifications(t.clone(), vec![source_only("ARCH-1", 0)])
         .await
         .expect("store the source-only one");
 
     let listed = storage.notifications(t).await.expect("list");
-    assert_eq!(listed.len(), NOTIFICATIONS_KEPT);
-    assert!(listed.iter().all(|n| n.issue_key.as_str() != "ARCH-1"));
+    assert_eq!(listed.len(), NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "ARCH-1"));
     assert!(listed.iter().any(|n| n.issue_key.as_str() == "CORE-0"));
 }
 
-/// One matched by "For you" as well as a source is the user's own and is kept.
+/// Past their own limit the oldest source-only notifications go, and none of the user's own
+/// does, however old (#149).
+#[tokio::test]
+async fn source_only_notifications_are_trimmed_to_their_own_limit() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    storage
+        .upsert_notifications(t.clone(), vec![for_you_at("CORE-1", -10_000)])
+        .await
+        .expect("an old one of the user's own");
+    let busy: Vec<_> = (0..=SOURCE_NOTIFICATIONS_KEPT as i64)
+        .map(|n| source_only(&format!("ARCH-{n}"), n))
+        .collect();
+    storage
+        .upsert_notifications(t.clone(), busy)
+        .await
+        .expect("store");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), SOURCE_NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "CORE-1"));
+    assert!(
+        listed.iter().all(|n| n.issue_key.as_str() != "ARCH-0"),
+        "the oldest source-only one is dropped"
+    );
+}
+
+/// The user's own notifications are still kept to the newest [`NOTIFICATIONS_KEPT`], and
+/// trimming them leaves the source-only ones alone (#149).
+#[tokio::test]
+async fn for_you_notifications_are_trimmed_to_their_own_limit() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    storage
+        .upsert_notifications(t.clone(), vec![source_only("ARCH-1", -10_000)])
+        .await
+        .expect("an old source-only one");
+    let many: Vec<_> = (0..(NOTIFICATIONS_KEPT as i64 + 5))
+        .map(|n| for_you_at(&format!("CORE-{n}"), n))
+        .collect();
+    storage
+        .upsert_notifications(t.clone(), many)
+        .await
+        .expect("store");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "ARCH-1"));
+    assert!(
+        (0..5).all(|n| listed
+            .iter()
+            .all(|kept| kept.issue_key.as_str() != format!("CORE-{n}"))),
+        "the oldest five of the user's own are dropped"
+    );
+}
+
+/// One matched by "For you" as well as a source is the user's own, kept to its limit, not to
+/// the source-only one.
 #[tokio::test]
 async fn a_notification_with_for_you_among_its_sources_is_kept() {
     let storage = SqliteStorage::open_in_memory().expect("db");
@@ -6372,27 +6436,16 @@ async fn a_notification_with_for_you_among_its_sources_is_kept() {
         NotificationSource::Project(ProjectKey::new("ARCH")),
     ]);
     let mut batch = vec![both];
-    batch.extend((0..NOTIFICATIONS_KEPT as u32 - 1).map(|n| {
-        let mut other = notification(&format!("CORE-{n}"), 0);
-        other.sources = std::collections::BTreeSet::from([NotificationSource::Project(
-            ProjectKey::new("CORE"),
-        )]);
-        other
-    }));
+    batch.extend(
+        (0..=SOURCE_NOTIFICATIONS_KEPT as i64).map(|n| source_only(&format!("ARCH-{}", n + 2), n)),
+    );
     storage
         .upsert_notifications(t.clone(), batch)
         .await
         .expect("store");
-    let mut extra = notification("CORE-999", 30);
-    extra.sources =
-        std::collections::BTreeSet::from([NotificationSource::Project(ProjectKey::new("CORE"))]);
-    storage
-        .upsert_notifications(t.clone(), vec![extra])
-        .await
-        .expect("one more");
 
     let listed = storage.notifications(t).await.expect("list");
-    assert_eq!(listed.len(), NOTIFICATIONS_KEPT);
+    assert_eq!(listed.len(), SOURCE_NOTIFICATIONS_KEPT + 1);
     assert!(listed.iter().any(|n| n.issue_key.as_str() == "ARCH-1"));
 }
 
