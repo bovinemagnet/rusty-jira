@@ -290,14 +290,22 @@ fn settings_name_a_source_no_longer_available(cx: &mut TestAppContext) {
     );
 }
 
-/// Lets the check loop run its next check, and returns the sources that check sent.
+/// Lets the check loop run its next check, and returns the sources that check sent. The clock
+/// is moved on again until a check is sent, as the loop waits for the previous check, on the
+/// Tokio runtime, before it sets its next timer.
 fn next_check_sources(demo: &mut DemoWorkspace) -> Vec<NotificationSource> {
     let sent = demo.read(|view| view.notification_sources_sent.len());
     let interval = demo.read(|view| view.notification_settings.check_interval());
-    demo.cx.executor().advance_clock(interval);
-    demo.run_until("the next check", |view| {
-        view.notification_sources_sent.len() > sent
-    });
+    let deadline = std::time::Instant::now() + DemoWorkspace::WAIT_LIMIT;
+    while demo.read(|view| view.notification_sources_sent.len()) == sent {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the next check"
+        );
+        demo.cx.executor().advance_clock(interval);
+        demo.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     demo.read(|view| view.notification_sources_sent.last().cloned())
         .unwrap_or_default()
 }
@@ -463,4 +471,20 @@ fn a_failed_check_says_why_and_not_which_source_was_skipped(cx: &mut TestAppCont
         .expect("a status");
     assert!(status.starts_with("Checks are delayed."), "{status}");
     assert!(!status.contains("Platform work"), "{status}");
+}
+
+/// The check loop sends its sources with the view's `service_session`, and the service
+/// searches them only while that is its session: on a restored live site the two agree, so
+/// the sources are searched.
+#[gpui::test]
+fn a_restored_site_sends_its_sources_with_the_services_session(cx: &mut TestAppContext) {
+    let (mut demo, _jira) = restart_with_saved_site(
+        cx,
+        Some(live_myself()),
+        Arc::new(InMemoryCredentialStore::new()),
+    );
+    wait_for_live_site(&mut demo);
+    let service = demo.read(|view| view.service.clone());
+    let session = demo.runtime.block_on(service.connection_snapshot()).session;
+    assert_eq!(demo.read(|view| view.service_session), session);
 }
