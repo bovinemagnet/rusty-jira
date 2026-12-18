@@ -7,7 +7,7 @@
 
 [#32](https://github.com/bovinemagnet/rusty-jira/issues/32) asks Rusty Jira to tell the signed-in user when someone else changes an issue they care about: an assignment, a mention, a comment, a status change or another edit. Jira Cloud has no push channel a desktop client can use. Webhooks need a public HTTPS endpoint registered by an app or an administrator, which a desktop client cannot provide. Jira's own notification feed has no public REST API. So the client has to ask Jira what changed, at an interval, without exceeding the site's rate limits or keeping more on disk than the cache policy allows ([ADR-004](ADR-004-sqlite-fts5-and-cache-policy.md)).
 
-The first pull request covers issues the user is assigned to, reported or watches. Desktop alerts, more Settings, the first-connect prompt, saved-view and favourite-project sources, and an app-icon badge follow in later pull requests.
+The first pull request covers issues the user is assigned to, reported or watches. Desktop alerts, more Settings, the first-connect prompt and an app-icon badge followed in later pull requests; saved-view and favourite-project sources are covered by the decision update of 2026-12-18.
 
 ## Decision
 
@@ -56,6 +56,21 @@ The endpoints, `nextPageToken` paging, the changelog's oldest-first order with `
 [#33](https://github.com/bovinemagnet/rusty-jira/issues/33) decided that an issue is *updated* only by a meaningful change, and that this means the same for notifications as for highlights in lists. The rule above, that any other field is *Updated*, is replaced by one list, `UPDATE_FIELDS`: status, assignee, priority, summary, description, resolution, fix versions and due date. Comments, mentions and assignments are reported as before. A change to anything else, such as rank, labels, components, watchers, logged work or a custom field, is neither reported nor taken as an issue's newest change. Fields are matched by the changelog's `fieldId`, because the names it shows differ (`Fix Version` for `fixVersions`).
 
 What a check reads about an issue the user has opened is also recorded for the lists ([ADR-004](ADR-004-sqlite-fts5-and-cache-policy.md)), which then need not read it again.
+
+## Decision update: saved searches and favourite projects (2026-12-18)
+
+[#149](https://github.com/bovinemagnet/rusty-jira/issues/149) lets the user turn the bell on for a saved search or a favourite project, so the panel also reports what others change there, not only on issues the user is assigned to, reported or watches.
+
+- **Sources and their search.** Each enabled source adds one search to a check: `(filter) AND updated >= -Nm ORDER BY updated DESC`, where `N` is the minutes since the last complete check, as for "For you". A saved search's filter is its JQL alone, with its own trailing `ORDER BY` removed, which matches what the view shows when opened. A favourite project's filter is `project = "KEY"`. The issues found are read for their changes as "For you" issues are.
+- **One page of 20 per source.** A source's search asks for one page of 20 issues, newest first. Further matches in the window are not reported, and the check still counts as complete, so a busy project cannot hold back the checkpoint for "For you". This trades coverage of a very busy source for a bounded cost.
+- **A cap of 10 sources.** At most 10 sources can be on at once. The worst case is 10 × (1 search + 20 issues × 2 reads) = 410 requests per check more than today's; a quiet source costs one search.
+- **A source Jira refuses.** A search answered with a validation error or a 400, typically a saved search whose JQL is no longer valid, is skipped for that check. The check goes on and stays complete, and the panel's status line names the source. Any other error stops the check as before.
+- **A source that no longer exists** (the saved search was deleted, or the project is no longer a favourite) is not searched. It stays in Settings, marked as no longer available, until turned off, and still counts towards the cap. Unfavouriting a project in the app also turns its source off.
+- **One notification per issue.** An issue matched by several sources is stored and shown once, in the first section in panel order: For you, favourite projects (by key), then saved searches. Within a section, unread notifications come first. Section headers show only when the panel holds more than one section, and collapsing one lasts for the session. Sources accumulate while a notification is unread; new activity on a read one starts again from that check's sources.
+- **New issues.** An issue someone else creates is reported by "For you" only if it is assigned to the user, and a new issue has no changelog or comments, so a source would never report it. A new kind, `Created`, covers an issue created after the cutoff by someone other than the user. It applies to "For you" too, so an issue created assigned to the user gets both `Assigned` and `Created`. Settings › Notifications offers it as `New issues`, on by default. Other changes that bring an issue into a saved search, such as a label, are not reported, as for "For you" ([#33](https://github.com/bovinemagnet/rusty-jira/issues/33)).
+- **Desktop alerts per source.** Alerts for a saved search or a favourite project are off by default and chosen per source; a source raises an alert only when its own switch is on. The kinds and detail settings above apply to them unchanged.
+- **The 200 kept.** Source-only notifications are trimmed before those that are also "For you", so a busy source cannot push out the user's own. Migration `0006_notification_sources.sql` adds `notifications.for_you` (default 1), and the trim keeps the newest 200 ordered by `for_you DESC, changed_at DESC`. Notifications stored before this change have no sources and load as "For you".
+- **Nothing changes with every source off.** A check then sends exactly the requests it sent before.
 
 ## Consequences
 

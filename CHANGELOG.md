@@ -9,6 +9,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Notifications for saved searches and favourite projects** ([#149](https://github.com/bovinemagnet/rusty-jira/issues/149)):
+  the bell can be turned on for a saved search or a favourite project, from its sidebar row, the
+  project menu or the Toggle notifications action, and in Settings › Notifications. The panel
+  groups notifications into sections (For you, favourite projects, saved searches), and an issue
+  found by several sources is listed once. Each source checks one page of its 20 newest changed
+  issues, and at most 10 sources can be on. A source Jira refuses is skipped and named in the
+  panel. Desktop alerts are off by default for each source. A new `Created` kind, with a
+  `New issues` alert option, reports issues others create. Notifications that come only from a
+  source are dropped first when the 200 kept are full. With every source off, checks are
+  unchanged.
 - **The cache is encrypted** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)):
   the local cache, its search index and its `-wal` file are encrypted with SQLCipher. The key is
   32 random bytes kept in the operating system's credential store, never in the cache folder.
