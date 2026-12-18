@@ -194,6 +194,19 @@ pub fn replace_order_by(jql: &str, field: SortField, dir: SortDirection) -> Opti
     })
 }
 
+/// `jql` without its trailing `ORDER BY` clause, trimmed (#149). `ORDER BY` inside quoted text
+/// or brackets is left alone. `None` when the query cannot be read safely, as for
+/// [`replace_order_by`].
+pub fn without_order_by(jql: &str) -> Option<&str> {
+    Some(
+        match trailing_order_by(jql)? {
+            Some(start) => &jql[..start],
+            None => jql,
+        }
+        .trim(),
+    )
+}
+
 /// Where `jql`'s last `ORDER BY` outside quotes and brackets starts, if it has one; `None`
 /// when a quote is left open or the brackets do not balance. Offsets are found in `jql`
 /// itself, as lower-casing a copy can change its length.
@@ -551,6 +564,20 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use rusty_jira_adf::AdfDocument;
+
+    #[test]
+    fn without_order_by_drops_only_the_trailing_clause() {
+        assert_eq!(
+            without_order_by("project = ARCH ORDER BY rank"),
+            Some("project = ARCH")
+        );
+        assert_eq!(
+            without_order_by("summary ~ \"order by\""),
+            Some("summary ~ \"order by\"")
+        );
+        assert_eq!(without_order_by("summary ~ \"open"), None);
+        assert_eq!(without_order_by("ORDER BY created"), Some(""));
+    }
 
     #[test]
     fn jql_escaping_and_builder() {

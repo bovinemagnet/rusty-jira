@@ -83,7 +83,7 @@ impl WorkspaceView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let joined = handle.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.left_site_since(session) {
                     return;
                 }
@@ -92,6 +92,8 @@ impl WorkspaceView {
                         if let Some(listed) = this.projects.iter_mut().find(|p| p.key == project) {
                             listed.is_favourite = favourite;
                         }
+                        // A project no longer under Favourites stops notifying (#149).
+                        this.drop_unlisted_project_source(&project, window, cx);
                     }
                     Some(Ok(false)) => this.record_error(format!(
                         "{project} is not stored on this device, so it cannot be kept as a \

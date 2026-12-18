@@ -113,6 +113,7 @@ Turning this off immediately reopens any collapsed pane or column.
 |Controls whether clicking a column heading rewrites the trailing `ORDER BY` of a saved view or custom JQL query, or leaves it unchanged.
 |===
 
+[[notifications]]
 == Notifications
 
 [cols="2,2,4"]
@@ -128,7 +129,7 @@ Turning this off immediately reopens any collapsed pane or column.
 |Raises an OS alert alongside the title-bar warning banner when Jira rate-limits or refuses requests, or cannot be reached. Shown only where desktop notifications are available.
 
 |Notify me about
-|Assigned, Mentions, Comments, Status changes, Other updates
+|Assigned, Mentions, New issues, Comments, Status changes, Other updates
 |Chooses which kinds of activity trigger a desktop notification. The in-app Notifications panel lists all kinds regardless.
 
 |Show in notifications
@@ -143,6 +144,20 @@ Turning this off immediately reopens any collapsed pane or column.
 |30 s, 1 min (default), 2 min, 5 min
 |How often Rusty Jira polls Jira Cloud for new activity.
 |===
+
+=== Sources
+
+The *SOURCES · n OF 10* group lists the saved searches and favourite projects you have turned notifications on for (see xref:notifications-and-status.adoc#notification-sources[Notifying about saved searches and favourite projects]).
+At most 10 can be on at once.
+Each source shows:
+
+* *Desktop alerts*: a checkbox, off by default, that raises an OS notification for that source's changes.
+* *Turn off*: stops notifying you about the source.
+
+A source whose saved search was deleted, or whose project is no longer a favourite, shows as *(no longer available)*.
+It is not searched but still counts towards the 10 until you turn it off.
+A saved search whose JQL cannot be searched, for example because of unbalanced quotes or brackets or only an `ORDER BY` clause, shows as _name_ *(cannot be searched)*.
+With no sources on, the group says to turn on the bell on a saved search or favourite project.
 
 == Cache Policy
 

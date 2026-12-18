@@ -7,7 +7,8 @@ use chrono::{DateTime, Duration, Utc};
 use rusty_jira_adf::AdfDocument;
 use rusty_jira_domain::{
     Comment, HistoryEntry, HistoryItem, Issue, IssueActivity, IssueNotification,
-    NotificationCheckpoint, NotificationKind, OpenedIssue, UNKNOWN_TIME, UserAccountId, UserRef,
+    NotificationCheckpoint, NotificationKind, NotificationSource, NotificationSources, OpenedIssue,
+    Project, SavedView, UNKNOWN_TIME, UserAccountId, UserRef,
 };
 use std::collections::BTreeSet;
 
@@ -25,6 +26,59 @@ pub fn watch_jql(minutes: i64) -> String {
         "(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser()) \
          AND updated >= -{minutes}m ORDER BY updated DESC"
     )
+}
+
+/// The search for one notification source (#149): its `filter`, in brackets so an `OR` in it
+/// cannot reach past the window, changed in the last `minutes` minutes, newest first.
+pub fn source_jql(filter: &str, minutes: i64) -> String {
+    format!("({filter}) AND updated >= -{minutes}m ORDER BY updated DESC")
+}
+
+/// What to search for one enabled notification source: JQL without an `ORDER BY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceQuery {
+    pub source: NotificationSource,
+    pub filter: String,
+}
+
+/// The searches for the enabled `sources` that still exist, in the order enabled and at most
+/// [`NotificationSources::MAX_ENABLED`] of them. A project counts while it is a listed
+/// favourite; a saved view while it exists and its JQL can be read and is not empty.
+pub fn source_queries(
+    sources: &NotificationSources,
+    projects: &[Project],
+    views: &[SavedView],
+) -> Vec<SourceQuery> {
+    sources
+        .enabled
+        .iter()
+        .take(NotificationSources::MAX_ENABLED)
+        .filter_map(|enabled| {
+            let filter = match &enabled.source {
+                NotificationSource::ForYou => return None,
+                NotificationSource::Project(key) => projects
+                    .iter()
+                    .find(|p| &p.key == key && p.is_listed_favourite())
+                    .map(|p| format!("project = \"{}\"", p.key.as_str()))?,
+                NotificationSource::SavedView(id) => {
+                    saved_view_filter(views.iter().find(|v| &v.id == id)?)?
+                }
+            };
+            Some(SourceQuery {
+                source: enabled.source.clone(),
+                filter,
+            })
+        })
+        .collect()
+}
+
+/// The filter a check searches for the saved `view`: its JQL without its trailing `ORDER BY`.
+/// `None` when the JQL cannot be read safely or holds nothing but an `ORDER BY`, so the view
+/// cannot be searched as a source.
+pub fn saved_view_filter(view: &SavedView) -> Option<String> {
+    rusty_jira_search::without_order_by(&view.jql)
+        .filter(|jql| !jql.is_empty())
+        .map(str::to_owned)
 }
 
 /// The search window, in minutes, for a check at `now` after the last complete check at
@@ -198,10 +252,13 @@ pub fn detect(
         note(comment.created_at, Some(&comment.author));
     }
 
-    // Jira records no changelog entry for an assignee set when the issue is created.
-    if issue.created_at > after && by_me(issue.assignee.as_ref()) && !by_me(issue.reporter.as_ref())
-    {
-        kinds.insert(NotificationKind::Assigned);
+    // An issue someone else created is news in itself. Jira records no changelog entry for an
+    // assignee set when the issue is created, so that is read from the issue.
+    if issue.created_at > after && !by_me(issue.reporter.as_ref()) {
+        if by_me(issue.assignee.as_ref()) {
+            kinds.insert(NotificationKind::Assigned);
+        }
+        kinds.insert(NotificationKind::Created);
         note(issue.created_at, issue.reporter.as_ref());
     }
 
@@ -228,11 +285,13 @@ fn mentions_in_text(text: Option<&str>, me: &UserAccountId) -> bool {
 }
 
 /// `issue`'s notification once `detected` is added: new and unread; added to an unread one;
-/// or, when the user had read it, started again unread and marked as updated.
+/// or, when the user had read it, started again unread and marked as updated. `sources` are
+/// the sources this check matched it through; they accumulate as the kinds do.
 pub fn merge(
     existing: Option<&IssueNotification>,
     issue: &Issue,
     detected: Detected,
+    sources: &BTreeSet<NotificationSource>,
 ) -> IssueNotification {
     let fresh = |kinds, updated_since_read| IssueNotification {
         issue_key: issue.key.clone(),
@@ -244,6 +303,7 @@ pub fn merge(
         changed_at: detected.changed_at,
         read_at: None,
         updated_since_read,
+        sources: sources.clone(),
     };
     match existing {
         None => fresh(detected.kinds.clone(), false),
@@ -251,11 +311,17 @@ pub fn merge(
         Some(unread) => {
             let mut kinds = unread.kinds.clone();
             kinds.extend(detected.kinds.iter().copied());
+            let mut matched = unread.sources.clone();
+            matched.extend(sources.iter().cloned());
             if detected.changed_at >= unread.changed_at {
-                fresh(kinds, unread.updated_since_read)
+                IssueNotification {
+                    sources: matched,
+                    ..fresh(kinds, unread.updated_since_read)
+                }
             } else {
                 IssueNotification {
                     kinds,
+                    sources: matched,
                     summary: issue.summary.clone(),
                     ..unread.clone()
                 }
@@ -372,6 +438,197 @@ mod tests {
 
     fn kinds(list: &[NotificationKind]) -> BTreeSet<NotificationKind> {
         list.iter().copied().collect()
+    }
+
+    fn project(key: &str, favourite: bool) -> Project {
+        Project {
+            id: ProjectId::new(format!("id-{key}")),
+            key: ProjectKey::new(key),
+            name: key.into(),
+            project_type_key: None,
+            style: None,
+            avatar_url: None,
+            is_favourite: favourite,
+            starred_in_jira: false,
+        }
+    }
+
+    fn view(id: &str, jql: &str) -> SavedView {
+        SavedView {
+            id: SavedViewId::new(id),
+            name: id.into(),
+            jql: jql.into(),
+            project_key: None,
+            columns: Vec::new(),
+            group_by: None,
+            created_at: at(0),
+        }
+    }
+
+    fn enabled(sources: &[NotificationSource]) -> NotificationSources {
+        let mut all = NotificationSources::default();
+        for source in sources {
+            all.enable(source.clone()).expect("room for the source");
+        }
+        all
+    }
+
+    fn project_source(key: &str) -> NotificationSource {
+        NotificationSource::Project(ProjectKey::new(key))
+    }
+
+    fn view_source(id: &str) -> NotificationSource {
+        NotificationSource::SavedView(SavedViewId::new(id))
+    }
+
+    /// A source's filter is bracketed, so an `OR` in it cannot reach past the window.
+    #[test]
+    fn a_source_search_brackets_its_filter() {
+        assert_eq!(
+            source_jql("assignee = empty OR priority = High", 6),
+            "(assignee = empty OR priority = High) AND updated >= -6m ORDER BY updated DESC"
+        );
+    }
+
+    /// Only enabled sources that still exist are searched, in the order enabled.
+    #[test]
+    fn source_queries_cover_enabled_sources_that_still_exist() {
+        let sources = enabled(&[
+            project_source("ARCH"),
+            project_source("CORE"),
+            view_source("v1"),
+            view_source("gone"),
+            view_source("bad"),
+        ]);
+        let projects = [project("ARCH", true), project("CORE", false)];
+        let views = [
+            view("v1", "status = Open ORDER BY rank"),
+            view("bad", "summary ~ \"open"),
+            view("unused", "status = Done"),
+        ];
+        let queries = source_queries(&sources, &projects, &views);
+        assert_eq!(
+            queries,
+            vec![
+                SourceQuery {
+                    source: project_source("ARCH"),
+                    filter: "project = \"ARCH\"".into()
+                },
+                SourceQuery {
+                    source: view_source("v1"),
+                    filter: "status = Open".into()
+                },
+            ]
+        );
+    }
+
+    /// A saved view's filter is its JQL without its `ORDER BY`; there is none when the JQL
+    /// cannot be read safely or holds nothing but an `ORDER BY`.
+    #[test]
+    fn a_saved_views_filter_is_its_jql_without_order_by() {
+        assert_eq!(
+            saved_view_filter(&view("v1", "status = Open ORDER BY rank")).as_deref(),
+            Some("status = Open")
+        );
+        assert_eq!(saved_view_filter(&view("bad", "summary ~ \"open")), None);
+        assert_eq!(saved_view_filter(&view("sorted", "ORDER BY created")), None);
+    }
+
+    /// A view with nothing but an `ORDER BY` has no filter, so it is not searched.
+    #[test]
+    fn a_view_with_no_filter_is_not_searched() {
+        let sources = enabled(&[view_source("v1")]);
+        let views = [view("v1", "ORDER BY created")];
+        assert!(source_queries(&sources, &[], &views).is_empty());
+    }
+
+    /// Stored preferences holding more than the cap are searched only up to it.
+    #[test]
+    fn source_queries_stop_at_the_cap() {
+        let sources = NotificationSources {
+            enabled: (0..NotificationSources::MAX_ENABLED + 3)
+                .map(|n| EnabledSource {
+                    source: view_source(&format!("v{n:02}")),
+                    desktop_alerts: false,
+                })
+                .collect(),
+        };
+        let views: Vec<_> = (0..NotificationSources::MAX_ENABLED + 3)
+            .map(|n| view(&format!("v{n:02}"), "status = Open"))
+            .collect();
+        let queries = source_queries(&sources, &[], &views);
+        assert_eq!(queries.len(), NotificationSources::MAX_ENABLED);
+        assert_eq!(queries[0].source, view_source("v00"));
+    }
+
+    /// Sources accumulate while the notification is unread and start again once it was read.
+    #[test]
+    fn sources_accumulate_while_unread_and_restart_after_reading() {
+        let this_check: BTreeSet<_> = [project_source("ARCH")].into_iter().collect();
+        let unread = merge(
+            None,
+            &issue(-100),
+            detected(1, &[NotificationKind::Commented]),
+            &for_you_only(),
+        );
+        let more = merge(
+            Some(&unread),
+            &issue(-100),
+            detected(2, &[NotificationKind::Updated]),
+            &this_check,
+        );
+        assert_eq!(
+            more.sources,
+            [NotificationSource::ForYou, project_source("ARCH")]
+                .into_iter()
+                .collect()
+        );
+
+        let read = IssueNotification {
+            read_at: Some(at(3)),
+            ..more
+        };
+        let again = merge(
+            Some(&read),
+            &issue(-100),
+            detected(4, &[NotificationKind::Updated]),
+            &[view_source("v1")].into_iter().collect(),
+        );
+        assert_eq!(again.sources, [view_source("v1")].into_iter().collect());
+    }
+
+    fn created_by(reporter: &str, assignee: Option<&str>) -> Issue {
+        Issue {
+            reporter: Some(user(reporter)),
+            assignee: assignee.map(user),
+            ..issue(10)
+        }
+    }
+
+    /// An issue someone else created is a notification of its own, though nothing else has
+    /// happened to it yet.
+    #[test]
+    fn an_issue_someone_else_created_is_reported_as_created() {
+        let found = detect(&created_by("ada", None), &[], &[], &me(), at(0)).expect("created");
+        assert_eq!(found.kinds, kinds(&[NotificationKind::Created]));
+        assert_eq!(found.actor, Some(user("ada")));
+        assert_eq!(found.changed_at, at(10));
+        assert!(detect(&created_by("ada", None), &[], &[], &me(), at(10)).is_none());
+    }
+
+    #[test]
+    fn an_issue_the_user_created_is_not_reported() {
+        assert!(detect(&created_by("me", None), &[], &[], &me(), at(0)).is_none());
+    }
+
+    #[test]
+    fn an_issue_created_assigned_to_the_user_is_assigned_and_created() {
+        let found =
+            detect(&created_by("ada", Some("me")), &[], &[], &me(), at(0)).expect("created");
+        assert_eq!(
+            found.kinds,
+            kinds(&[NotificationKind::Assigned, NotificationKind::Created])
+        );
     }
 
     /// The search finds issues the user is assigned to, reported or watches, changed within
@@ -513,13 +770,16 @@ mod tests {
     }
 
     /// An issue created by someone else already assigned to the user has no changelog entry
-    /// for the assignment, so its creation counts as assigning it.
+    /// for the assignment, so its creation counts as assigning it, as well as creating it.
     #[test]
     fn an_issue_created_already_assigned_to_the_user_is_an_assignment() {
         let mut created = issue(3);
         created.assignee = Some(user("me"));
         let found = detect(&created, &[], &[], &me(), at(0)).expect("activity");
-        assert_eq!(found.kinds, kinds(&[NotificationKind::Assigned]));
+        assert_eq!(
+            found.kinds,
+            kinds(&[NotificationKind::Assigned, NotificationKind::Created])
+        );
         assert_eq!(
             found.actor.map(|a| a.account_id),
             Some(UserAccountId::new("ada"))
@@ -722,6 +982,7 @@ mod tests {
             None,
             &issue(-100),
             detected(1, &[NotificationKind::Commented]),
+            &for_you_only(),
         );
         assert!(first.is_unread() && !first.updated_since_read);
         assert_eq!(first.issue_key, IssueKey::new("ARCH-1"));
@@ -731,6 +992,7 @@ mod tests {
             Some(&first),
             &issue(-100),
             detected(2, &[NotificationKind::StatusChanged]),
+            &for_you_only(),
         );
         assert_eq!(
             more.kinds,
@@ -747,6 +1009,7 @@ mod tests {
             Some(&read),
             &issue(-100),
             detected(4, &[NotificationKind::Updated]),
+            &for_you_only(),
         );
         assert_eq!(again.kinds, kinds(&[NotificationKind::Updated]));
         assert!(again.is_unread() && again.updated_since_read);
@@ -765,12 +1028,14 @@ mod tests {
             None,
             &issue(-100),
             detected(58, &[NotificationKind::Updated]),
+            &for_you_only(),
         );
         assert_eq!(cutoff(&checkpoint, Some(&recorded)), at(58));
         let older = merge(
             None,
             &issue(-100),
             detected(10, &[NotificationKind::Updated]),
+            &for_you_only(),
         );
         assert_eq!(cutoff(&checkpoint, Some(&older)), at(60 - OVERLAP_MINUTES));
     }

@@ -237,6 +237,10 @@ Type any words from a menu or command name (such as `new issue` or `sort priorit
 |kbd:[Enter]
 |kbd:[Enter]
 
+|Collapse or expand the selected section header
+|kbd:[Enter]
+|kbd:[Enter]
+
 |Mark selected notification read or unread
 |kbd:[R]
 |kbd:[R]
@@ -249,5 +253,5 @@ These commands are available in the application menus and by name in the command
 * *File:* *Connect to Jira…*, *Verify connection*, *Use Demo Workspace*, *Sign out…*.
 * *Edit:* *Remove favourites Jira no longer has*.
 * *View:* *Widen sidebar*, *Narrow sidebar*, *Widen/Narrow key column*, *Widen/Narrow status column*, *Widen/Narrow updated column*, *Reset layout*, *Light theme*, *Dark theme*, *Follow system appearance*, *Sort by key / type / summary / status / priority / assignee / updated*, *Sort by own order*, *Assigned to me*, *Unassigned issues*, *Mark all as seen*, *Show today on timeline*.
-* *Go:* *Tabs*, *Mark all notifications read*, *Open in Hierarchy*.
+* *Go:* *Tabs*, *Mark all notifications read*, *Toggle notifications for this view* (turns notifications on or off for the open saved search or favourite project), *Open in Hierarchy*.
 * *Help:* *Keyboard shortcuts*, *About Rusty Jira*.

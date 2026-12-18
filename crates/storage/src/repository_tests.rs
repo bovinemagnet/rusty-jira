@@ -328,7 +328,7 @@ async fn reopening_file_database_reapplies_migration_idempotently() {
         (versions, mode, fk)
     })
     .await;
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
     assert_eq!(mode.to_ascii_lowercase(), "wal");
     assert_eq!(fk, 1);
 }
@@ -478,7 +478,7 @@ async fn opening_a_version_1_database_drops_only_the_issue_capabilities_column()
             .expect("rows")
     })
     .await;
-    assert_eq!(versions, [1, 2, 3, 4, 5]);
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
 }
 
 #[tokio::test]
@@ -2471,7 +2471,7 @@ async fn opening_a_cache_with_a_shared_index_gives_each_tenant_its_own() {
             )
         })
         .await;
-        assert_eq!(versions, ["1", "2", "3", "4", "5"], "{opening}");
+        assert_eq!(versions, ["1", "2", "3", "4", "5", "6"], "{opening}");
         // Numbers are never used again, so the first two show the indexes were made only once.
         let indexes = on_writer(&storage, fts_tables).await;
         assert_eq!(indexes, ["search_fts_1", "search_fts_2"], "{opening}");
@@ -4070,6 +4070,12 @@ async fn preferences_default_until_saved() {
             },
             alert_content: rusty_jira_domain::AlertContent::KeyOnly,
             pause: rusty_jira_domain::NotificationPause::UntilResumed,
+        },
+        notification_sources: NotificationSources {
+            enabled: vec![EnabledSource {
+                source: NotificationSource::SavedView(SavedViewId::new("sv-1")),
+                desktop_alerts: true,
+            }],
         },
         last_view: Some(rusty_jira_domain::LastView::Project {
             key: ProjectKey::new("ARCH"),
@@ -6282,7 +6288,165 @@ fn notification(key: &str, minute: u32) -> IssueNotification {
         changed_at: ts(&format!("2026-12-01T09:{minute:02}:00Z")),
         read_at: None,
         updated_since_read: false,
+        sources: for_you_only(),
     }
+}
+
+/// A notification stored before sources existed has no `sources` in its JSON and reads as
+/// "For you" (#149).
+#[tokio::test]
+async fn a_notification_row_written_before_sources_reads_as_for_you() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    let mut value = serde_json::to_value(notification("ARCH-1", 1)).expect("serialise");
+    value
+        .as_object_mut()
+        .expect("an object")
+        .remove("sources")
+        .expect("the field was written");
+    let json = value.to_string();
+    let (account, site) = (
+        t.account_id.as_str().to_owned(),
+        t.site_id.as_str().to_owned(),
+    );
+    storage
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO notifications (account_id, site_id, issue_key, notification_json, changed_at)
+                 VALUES (?1, ?2, 'ARCH-1', ?3, '2026-12-01T09:01:00+00:00')",
+                params![account, site, json],
+            )
+            .map_err(|e| JiraError::Storage(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .expect("an old row");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].sources, for_you_only());
+}
+
+/// A notification only a source brought in, `minutes` after midnight on 1 December.
+fn source_only(key: &str, minutes: i64) -> IssueNotification {
+    let mut stored = notification(key, 0);
+    stored.changed_at = ts("2026-12-01T00:00:00Z") + chrono::Duration::minutes(minutes);
+    stored.sources =
+        std::collections::BTreeSet::from([NotificationSource::Project(ProjectKey::new("ARCH"))]);
+    stored
+}
+
+/// A "For you" notification, `minutes` after midnight on 1 December.
+fn for_you_at(key: &str, minutes: i64) -> IssueNotification {
+    let mut stored = notification(key, 0);
+    stored.changed_at = ts("2026-12-01T00:00:00Z") + chrono::Duration::minutes(minutes);
+    stored
+}
+
+/// "For you" and source-only notifications are kept to separate limits, so a new source-only
+/// notification is kept however many of the user's own there are (#149).
+#[tokio::test]
+async fn a_source_only_notification_is_kept_beside_a_full_for_you_list() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    let for_you: Vec<_> = (0..NOTIFICATIONS_KEPT as i64)
+        .map(|n| for_you_at(&format!("CORE-{n}"), n))
+        .collect();
+    storage
+        .upsert_notifications(t.clone(), for_you)
+        .await
+        .expect("store");
+    storage
+        .upsert_notifications(t.clone(), vec![source_only("ARCH-1", 0)])
+        .await
+        .expect("store the source-only one");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "ARCH-1"));
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "CORE-0"));
+}
+
+/// Past their own limit the oldest source-only notifications go, and none of the user's own
+/// does, however old (#149).
+#[tokio::test]
+async fn source_only_notifications_are_trimmed_to_their_own_limit() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    storage
+        .upsert_notifications(t.clone(), vec![for_you_at("CORE-1", -10_000)])
+        .await
+        .expect("an old one of the user's own");
+    let busy: Vec<_> = (0..=SOURCE_NOTIFICATIONS_KEPT as i64)
+        .map(|n| source_only(&format!("ARCH-{n}"), n))
+        .collect();
+    storage
+        .upsert_notifications(t.clone(), busy)
+        .await
+        .expect("store");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), SOURCE_NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "CORE-1"));
+    assert!(
+        listed.iter().all(|n| n.issue_key.as_str() != "ARCH-0"),
+        "the oldest source-only one is dropped"
+    );
+}
+
+/// The user's own notifications are still kept to the newest [`NOTIFICATIONS_KEPT`], and
+/// trimming them leaves the source-only ones alone (#149).
+#[tokio::test]
+async fn for_you_notifications_are_trimmed_to_their_own_limit() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    storage
+        .upsert_notifications(t.clone(), vec![source_only("ARCH-1", -10_000)])
+        .await
+        .expect("an old source-only one");
+    let many: Vec<_> = (0..(NOTIFICATIONS_KEPT as i64 + 5))
+        .map(|n| for_you_at(&format!("CORE-{n}"), n))
+        .collect();
+    storage
+        .upsert_notifications(t.clone(), many)
+        .await
+        .expect("store");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "ARCH-1"));
+    assert!(
+        (0..5).all(|n| listed
+            .iter()
+            .all(|kept| kept.issue_key.as_str() != format!("CORE-{n}"))),
+        "the oldest five of the user's own are dropped"
+    );
+}
+
+/// One matched by "For you" as well as a source is the user's own, kept to its limit, not to
+/// the source-only one.
+#[tokio::test]
+async fn a_notification_with_for_you_among_its_sources_is_kept() {
+    let storage = SqliteStorage::open_in_memory().expect("db");
+    let t = tenant(&storage, "acc-1", "site-1").await;
+    let mut both = notification("ARCH-1", 0);
+    both.changed_at = ts("2020-01-01T00:00:00Z");
+    both.sources = std::collections::BTreeSet::from([
+        NotificationSource::ForYou,
+        NotificationSource::Project(ProjectKey::new("ARCH")),
+    ]);
+    let mut batch = vec![both];
+    batch.extend(
+        (0..=SOURCE_NOTIFICATIONS_KEPT as i64).map(|n| source_only(&format!("ARCH-{}", n + 2), n)),
+    );
+    storage
+        .upsert_notifications(t.clone(), batch)
+        .await
+        .expect("store");
+
+    let listed = storage.notifications(t).await.expect("list");
+    assert_eq!(listed.len(), SOURCE_NOTIFICATIONS_KEPT + 1);
+    assert!(listed.iter().any(|n| n.issue_key.as_str() == "ARCH-1"));
 }
 
 /// Notifications are stored one per issue, listed newest first, and replaced when the issue

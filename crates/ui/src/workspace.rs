@@ -19,6 +19,7 @@ use crate::list_sort::{ListSort, SortColumn};
 use crate::menus::AppMenu;
 use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
 use crate::notification_schedule::{CheckOutcome, CheckSchedule};
+use crate::notification_sections::{self, PanelEntry};
 use crate::pane_layout::{self, Pane, Row, Screen};
 use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
 use crate::timeline_zoom::TimelineZoom;
@@ -69,6 +70,7 @@ mod link_issue_dialog;
 mod list_columns;
 mod list_headings;
 mod new_issue_dialog;
+mod notification_sources;
 mod sidebar_projects;
 mod status_bar;
 mod tabs;
@@ -396,14 +398,19 @@ pub struct WorkspaceView {
     layout: LayoutSettings,
     /// The signed-in user's notifications, newest first (#32).
     notifications: Vec<IssueNotification>,
-    /// The notification selected in the panel, among those its filter shows.
+    /// The panel entry selected: a section's header or a notification, among those its
+    /// filter shows.
     notification_selected: usize,
+    /// The panel's sections collapsed to their header, for this session (#149).
+    collapsed_sections: HashSet<NotificationSource>,
     /// The kind the panel shows; every kind when `None`.
     notification_filter: Option<NotificationKind>,
     /// Focus for the notifications panel, which has no text field, so its keys reach it.
     notifications_focus: FocusHandle,
     /// The Settings › Notifications options.
     notification_settings: NotificationSettings,
+    /// The sources besides "For you" that raise notifications, for the site open (#149).
+    notification_sources: NotificationSources,
     /// When the next notification check runs.
     notification_schedule: CheckSchedule,
     /// Why checks are running late, shown in the panel; `None` while they succeed.
@@ -707,6 +714,9 @@ pub struct WorkspaceView {
     /// How many notification checks have been sent.
     #[cfg(test)]
     notification_checks_sent: usize,
+    /// The sources each notification check was sent with, oldest first.
+    #[cfg(test)]
+    notification_sources_sent: Vec<Vec<NotificationSource>>,
     /// Startup restores whose result arrived after the user had changed site.
     #[cfg(test)]
     stale_restores_dropped: usize,
@@ -941,9 +951,11 @@ impl WorkspaceView {
             layout: LayoutSettings::default(),
             notifications: Vec::new(),
             notification_selected: 0,
+            collapsed_sections: HashSet::new(),
             notification_filter: None,
             notifications_focus: cx.focus_handle(),
             notification_settings: NotificationSettings::default(),
+            notification_sources: NotificationSources::default(),
             notification_schedule: CheckSchedule::default(),
             notification_status: None,
             notification_loop: None,
@@ -1124,6 +1136,8 @@ impl WorkspaceView {
             #[cfg(test)]
             notification_checks_sent: 0,
             #[cfg(test)]
+            notification_sources_sent: Vec::new(),
+            #[cfg(test)]
             stale_restores_dropped: 0,
             #[cfg(test)]
             project_screen_gate: None,
@@ -1285,8 +1299,14 @@ impl WorkspaceView {
                     {
                         this.notification_checks_sent += 1;
                     }
+                    // Read together, so the sources belong to the session they are sent with.
+                    let (session, sources) =
+                        (this.service_session, this.notification_source_queries());
+                    #[cfg(test)]
+                    this.notification_sources_sent
+                        .push(sources.iter().map(|q| q.source.clone()).collect());
                     Ok(this.run_tokio(async move {
-                        let checked = svc.check_notifications().await;
+                        let checked = svc.check_notifications_with(session, sources).await;
                         let listed = svc.notifications().await;
                         (checked, listed)
                     }))
@@ -1354,14 +1374,18 @@ impl WorkspaceView {
             Err(_) => CheckOutcome::Failed,
         };
         let delay = self.notification_schedule.next_delay(outcome, interval);
-        self.notification_status = checked.err().map(|error| {
-            tracing::warn!(%error, "notification check failed");
-            format!(
-                "Checks are delayed. {} Next check in {}.",
-                error.actionable_message(),
-                format_wait(delay)
-            )
-        });
+        self.notification_status = match checked {
+            // A source Jira refused was skipped; the check itself went on.
+            Ok(_) => self.skipped_sources_message(&report.skipped_sources),
+            Err(error) => {
+                tracing::warn!(%error, "notification check failed");
+                Some(format!(
+                    "Checks are delayed. {} Next check in {}.",
+                    error.actionable_message(),
+                    format_wait(delay)
+                ))
+            }
+        };
         delay
     }
 
@@ -1371,7 +1395,12 @@ impl WorkspaceView {
         if !self.desktop_alerts_available {
             return;
         }
-        for alert in desktop_alerts(found, &self.notification_settings, Utc::now()) {
+        for alert in desktop_alerts(
+            found,
+            &self.notification_settings,
+            &self.notification_sources,
+            Utc::now(),
+        ) {
             self.alerted_tags.insert(alert.tag.clone());
             cx.show_system_notification(gpui::SystemNotification {
                 tag: alert.tag.into(),
@@ -1448,9 +1477,28 @@ impl WorkspaceView {
             .collect()
     }
 
+    /// The panel's lines in keyboard order: section headers, when there is more than one
+    /// section, and the notifications of the sections not collapsed.
+    fn notification_entries(&self) -> Vec<PanelEntry<'_>> {
+        let shown = self.visible_notifications();
+        notification_sections::entries(
+            &notification_sections::sections(&shown),
+            &self.collapsed_sections,
+        )
+    }
+
     fn clamp_notification_selection(&mut self) {
-        let shown = self.visible_notifications().len();
+        let shown = self.notification_entries().len();
         self.notification_selected = self.notification_selected.min(shown.saturating_sub(1));
+    }
+
+    /// Collapses the panel's section for `source` to its header, or expands it.
+    fn toggle_notification_section(&mut self, source: NotificationSource, cx: &mut Context<Self>) {
+        if !self.collapsed_sections.remove(&source) {
+            self.collapsed_sections.insert(source);
+        }
+        self.clamp_notification_selection();
+        cx.notify();
     }
 
     fn on_open_notifications(
@@ -1460,7 +1508,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.overlay = ActiveOverlay::Notifications;
-        self.notification_selected = 0;
+        // The first notification, not the header above it, so Enter opens the newest unread.
+        self.notification_selected = self
+            .notification_entries()
+            .iter()
+            .position(|entry| matches!(entry, PanelEntry::Row(_)))
+            .unwrap_or(0);
         window.focus(&self.notifications_focus, cx);
         cx.notify();
     }
@@ -1471,7 +1524,7 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.visible_notifications().len();
+        let shown = self.notification_entries().len();
         if self.notification_selected + 1 < shown {
             self.notification_selected += 1;
             cx.notify();
@@ -1490,11 +1543,20 @@ impl WorkspaceView {
         }
     }
 
-    /// The issue key and summary of the selected notification.
+    /// The issue key and summary of the selected notification; `None` on a section header.
     fn selected_notification(&self) -> Option<(IssueKey, String)> {
-        self.visible_notifications()
-            .get(self.notification_selected)
-            .map(|n| (n.issue_key.clone(), n.summary.clone()))
+        match self.notification_entries().get(self.notification_selected) {
+            Some(PanelEntry::Row(n)) => Some((n.issue_key.clone(), n.summary.clone())),
+            _ => None,
+        }
+    }
+
+    /// The source of the selected section header; `None` on a notification.
+    fn selected_notification_section(&self) -> Option<NotificationSource> {
+        match self.notification_entries().get(self.notification_selected) {
+            Some(PanelEntry::Header(source)) => Some(source.clone()),
+            _ => None,
+        }
     }
 
     fn on_open_selected_notification(
@@ -1503,7 +1565,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((key, summary)) = self.selected_notification() {
+        if let Some(source) = self.selected_notification_section() {
+            self.toggle_notification_section(source, cx);
+        } else if let Some((key, summary)) = self.selected_notification() {
             self.open_notification(key, summary, window, cx);
         }
     }
@@ -1535,6 +1599,14 @@ impl WorkspaceView {
             .iter()
             .any(|n| n.issue_key == key && n.is_unread());
         self.set_notification_read(&key, unread, window, cx);
+        // Read notifications sort below unread ones; the selection stays on this one.
+        if let Some(idx) = self
+            .notification_entries()
+            .iter()
+            .position(|e| matches!(e, PanelEntry::Row(n) if n.issue_key == key))
+        {
+            self.notification_selected = idx;
+        }
     }
 
     /// Marks the notification for `key` read or unread, here at once and in storage.
@@ -1913,6 +1985,7 @@ impl WorkspaceView {
         self.desktop_alert_prompt = false;
         self.notifications.clear();
         self.notification_selected = 0;
+        self.collapsed_sections.clear();
         self.notification_filter = None;
         self.notification_schedule = CheckSchedule::default();
         self.notification_status = None;
@@ -1934,6 +2007,7 @@ impl WorkspaceView {
         self.projects_source = None;
         self.projects_error = None;
         self.saved_views.clear();
+        self.notification_sources = NotificationSources::default();
         self.recent_issues.clear();
         self.favourite_keys.clear();
         self.unavailable_favourites.clear();
@@ -2077,6 +2151,7 @@ impl WorkspaceView {
                 this.remembered_sorts = prefs.list_sorts.clone();
                 this.sorted_view = None;
                 this.notification_settings = prefs.notifications;
+                this.notification_sources = prefs.notification_sources.clone();
                 this.start_notification_checks(window, cx);
                 this.ask_about_desktop_alerts(window, cx);
                 (this.pane_widths, this.column_widths) = if prefs.layout.remember_pane_widths {
@@ -6508,7 +6583,12 @@ impl WorkspaceView {
                                 .text_size(px(11.0))
                                 .text_color(pal.text_caption)
                                 .child(proj.key.as_str().to_owned()),
-                        ),
+                        )
+                        .child(self.render_source_bell(
+                            NotificationSource::Project(proj.key.clone()),
+                            pal,
+                            cx,
+                        )),
                 );
             }
             sidebar = sidebar.child(fav_col);
@@ -6750,7 +6830,9 @@ impl WorkspaceView {
             let saved = view.clone();
             let active =
                 matches!(&self.active_view, ActiveView::SavedView { id, .. } if id == &view.id);
-            views_col = views_col.child(sidebar_nav_row(
+            let bell =
+                self.render_source_bell(NotificationSource::SavedView(view.id.clone()), pal, cx);
+            views_col = views_col.child(sidebar_nav_row_with(
                 SharedString::from(format!("sv-{}", view.id)),
                 Some(StrokeIcon::Filter),
                 &view.name,
@@ -6760,6 +6842,7 @@ impl WorkspaceView {
                 cx.listener(move |this, _, window, cx| {
                     this.open_saved_view(&saved, window, cx);
                 }),
+                Some(bell),
             ));
         }
         sidebar = sidebar.child(views_col);
@@ -10649,6 +10732,13 @@ impl WorkspaceView {
                 cx,
             ))
             .child(chip(
+                "toggle-alert-created",
+                "New issues",
+                kinds.created,
+                |s| s.alert_kinds.created = !s.alert_kinds.created,
+                cx,
+            ))
+            .child(chip(
                 "toggle-alert-commented",
                 "Comments",
                 kinds.commented,
@@ -10772,6 +10862,7 @@ impl WorkspaceView {
             .child(show)
             .child(pausing)
             .child(every)
+            .child(self.render_notification_sources(pal, cx))
             .into_any_element()
     }
 
@@ -10840,12 +10931,14 @@ impl WorkspaceView {
         )
     }
 
-    /// The notifications panel: what others changed on the user's issues, newest first, with
-    /// the unread marked by a dot and a word as well as colour.
+    /// The notifications panel: what others changed on the user's issues, in a section per
+    /// source when there is more than one, unread then newest first, with the unread marked by
+    /// a dot and a word as well as colour.
     fn render_notifications_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = mono_font(cx);
         let now = Utc::now();
         let shown = self.visible_notifications();
+        let sections = notification_sections::sections(&shown);
 
         let mut filters = div().flex().flex_row().flex_wrap().gap(px(6.0)).child(
             div()
@@ -10904,11 +10997,25 @@ impl WorkspaceView {
                     .text_color(pal.text_muted)
                     .child(
                         "No notifications. Changes others make to issues you are assigned to, \
-                         reported or watch show here.",
+                         reported or watch, and to saved searches and favourite projects whose \
+                         bell is on, show here.",
                     ),
             );
         }
-        for (idx, n) in shown.iter().enumerate() {
+        let entries = notification_sections::entries(&sections, &self.collapsed_sections);
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let n = match entry {
+                PanelEntry::Header(source) => {
+                    let selected = idx == self.notification_selected;
+                    if let Some(section) = sections.iter().find(|s| s.source == source) {
+                        list = list.child(
+                            self.render_notification_section_header(section, selected, pal, cx),
+                        );
+                    }
+                    continue;
+                }
+                PanelEntry::Row(n) => n,
+            };
             let key = n.issue_key.clone();
             let summary = n.summary.clone();
             let row_id = format!("notification-{}", n.issue_key);
@@ -12109,6 +12216,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_selected_notification))
             .on_action(cx.listener(Self::on_toggle_notification_read))
             .on_action(cx.listener(Self::on_mark_all_notifications_read))
+            .on_action(cx.listener(Self::on_toggle_view_notifications))
             .child(self.render_title_bar(&pal, cx))
             .children(self.render_desktop_alert_prompt(&pal, cx))
             .children(self.render_status_alert(&pal, cx))
@@ -12607,6 +12715,21 @@ fn sidebar_nav_row(
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    sidebar_nav_row_with(id, icon, label, count, active, pal, on_click, None)
+}
+
+/// [`sidebar_nav_row`] with `trailing`, such as a saved search's bell, at the end of the row.
+#[allow(clippy::too_many_arguments)]
+fn sidebar_nav_row_with(
+    id: impl Into<SharedString>,
+    icon: Option<StrokeIcon>,
+    label: &str,
+    count: Option<&str>,
+    active: bool,
+    pal: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    trailing: Option<AnyElement>,
+) -> AnyElement {
     let id: SharedString = id.into();
     div()
         .id(id.clone())
@@ -12654,6 +12777,7 @@ fn sidebar_nav_row(
                     .child(c.to_owned()),
             )
         })
+        .children(trailing)
         .into_any_element()
 }
 
@@ -12842,6 +12966,10 @@ mod tests {
     mod highlight_tests;
     // Opening Jira's pages in the browser (#29).
     mod jira_links_tests;
+    // Notifications from saved searches and favourite projects (#149).
+    mod notification_sources_tests;
+    // The notifications panel's sections by source (#149).
+    mod notification_sections_tests;
     // The status bar's activity and connection lights (#46).
     mod status_light_tests;
     mod tab_menu_tests;
@@ -23537,7 +23665,14 @@ mod tests {
         result: Result<NotificationCheck, JiraError>,
         activity: Vec<NewActivity>,
     ) -> CheckedNotifications {
-        (CheckReport { activity, result }, Ok(Vec::new()))
+        (
+            CheckReport {
+                activity,
+                result,
+                skipped_sources: Vec::new(),
+            },
+            Ok(Vec::new()),
+        )
     }
 
     fn rate_limited() -> Result<NotificationCheck, JiraError> {
@@ -23558,6 +23693,7 @@ mod tests {
             .expect("a demo notification");
         NewActivity {
             kinds: notification.kinds.clone(),
+            sources: for_you_only(),
             notification,
         }
     }
@@ -23569,6 +23705,7 @@ mod tests {
         let report = CheckReport {
             activity,
             result: Ok(NotificationCheck::Checked { complete: true }),
+            skipped_sources: Vec::new(),
         };
         demo.update_in(|view, _, cx| view.apply_notification_check(Ok((report, Ok(listed))), cx));
     }
@@ -23739,6 +23876,24 @@ mod tests {
         });
     }
 
+    /// Settings › Notifications offers `New issues` beside the other kinds, and clicking it
+    /// stores the change.
+    #[gpui::test]
+    fn the_new_issues_alert_option_is_stored(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-,");
+        assert!(demo.cx.debug_bounds("toggle-alert-created").is_some());
+        click(&mut demo, "toggle-alert-created".to_owned());
+        let prefs = stored_preferences_when(&mut demo, "new issues off", |prefs| {
+            !prefs.notifications.alert_kinds.created
+        });
+        assert!(
+            prefs.notifications.alert_kinds.mentioned,
+            "only the one kind"
+        );
+    }
+
     /// Where desktop alerts cannot be shown, as on macOS outside an app bundle, none is
     /// posted and Settings says why.
     #[gpui::test]
@@ -23878,6 +24033,21 @@ mod tests {
             .map(|tag| tag.to_string())
             .collect();
         assert_eq!(dismissed, vec!["ARCH-124"]);
+    }
+
+    /// Leaving a site forgets its notification sources, so they never reach the next site's
+    /// first check.
+    #[gpui::test]
+    fn leaving_a_site_forgets_its_notification_sources(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.update(|view| {
+            view.notification_sources
+                .enable(NotificationSource::Project(ProjectKey::new("ARCH")))
+                .expect("room for a source");
+        });
+        demo.update_in(|view, window, cx| view.leave_site(window, cx));
+        demo.read(|view| assert_eq!(view.notification_sources, NotificationSources::default()));
     }
 
     /// Closing the bar leaves desktop alerts off, as Not now does.

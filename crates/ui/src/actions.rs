@@ -63,6 +63,7 @@ actions!(
         OpenSelectedNotification,
         ToggleNotificationRead,
         MarkAllNotificationsRead,
+        ToggleViewNotifications,
         NewIssue,
         SubmitNewIssue,
         NextNewIssueType,

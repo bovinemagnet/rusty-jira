@@ -4,9 +4,11 @@
 
 use super::*;
 use crate::demo::demo_notifications;
-use crate::notifications::{cutoff, detect, merge, watch_jql, window_minutes};
+use crate::notifications::{
+    SourceQuery, cutoff, detect, merge, source_jql, watch_jql, window_minutes,
+};
 use chrono::DateTime;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How one notification check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,9 @@ pub struct CheckReport {
     /// The activity the check kept, one per issue.
     pub activity: Vec<NewActivity>,
     pub result: Result<NotificationCheck, JiraError>,
+    /// The sources whose search Jira refused this check, in the order they were given, for
+    /// example a saved view whose JQL is no longer valid. The check went on without them.
+    pub skipped_sources: Vec<NotificationSource>,
 }
 
 /// New activity on one issue, found by one check.
@@ -35,12 +40,17 @@ pub struct NewActivity {
     pub notification: IssueNotification,
     /// The kinds this check found, for saying what is new.
     pub kinds: BTreeSet<NotificationKind>,
+    /// The sources this check matched the issue by.
+    pub sources: BTreeSet<NotificationSource>,
 }
 
 /// Issues per page of the watch search.
 const WATCH_PAGE_SIZE: u32 = 50;
 /// Pages of the watch search one check reads at most.
 const MAX_WATCH_PAGES: usize = 4;
+/// Issues in the one page of a source's search. Further matches are not reported, and do not
+/// hold the check back (ADR-012).
+const SOURCE_PAGE_SIZE: u32 = 20;
 /// The newest comments read per changed issue.
 const COMMENTS_PER_ISSUE: u32 = 20;
 /// The fields the watch search asks for: enough to recognise an issue and its changes.
@@ -73,15 +83,41 @@ impl WorkspaceService {
     /// workspace or while another check runs. A rate limit or failure stops the check: what
     /// was found is kept and reported with the error, and the next check covers the same window.
     pub async fn check_notifications(&self) -> CheckReport {
-        let mut activity = Vec::new();
-        let result = self.run_notification_check(&mut activity).await;
-        CheckReport { activity, result }
+        let session = self.notification_parts().await.session;
+        self.check_notifications_with(session, Vec::new()).await
     }
 
-    /// Runs a check, setting `kept` to the activity it stored.
+    /// As [`Self::check_notifications`], also searching each of `sources` (one page each, over
+    /// the same window) for changes by others. An issue found by several searches is read and
+    /// kept once. A source Jira refuses is skipped and named in the report; any other failure
+    /// stops the check. `sources` were worked out under `session`
+    /// ([`ConnectionSnapshot::session`]); if the session has changed since, they may belong to
+    /// another site, so none is searched and only the "For you" check runs.
+    pub async fn check_notifications_with(
+        &self,
+        session: Generation,
+        sources: Vec<SourceQuery>,
+    ) -> CheckReport {
+        let mut activity = Vec::new();
+        let mut skipped_sources = Vec::new();
+        let result = self
+            .run_notification_check(session, &sources, &mut activity, &mut skipped_sources)
+            .await;
+        CheckReport {
+            activity,
+            result,
+            skipped_sources,
+        }
+    }
+
+    /// Runs a check, setting `kept` to the activity it stored and `skipped` to the sources
+    /// Jira refused.
     async fn run_notification_check(
         &self,
+        session: Generation,
+        sources: &[SourceQuery],
         kept: &mut Vec<NewActivity>,
+        skipped: &mut Vec<NotificationSource>,
     ) -> Result<NotificationCheck, JiraError> {
         let Ok(_running) = self.notification_check.try_lock() else {
             return Ok(NotificationCheck::Skipped);
@@ -90,6 +126,12 @@ impl WorkspaceService {
         if parts.is_demo || parts.offline {
             return Ok(NotificationCheck::Skipped);
         }
+        // Sources worked out for another session may name another site's projects and views.
+        let sources = if parts.session == session {
+            sources
+        } else {
+            &[]
+        };
         let now = Utc::now();
         let Some(checkpoint) = self.stored_checkpoint(&parts).await? else {
             let start = NotificationCheckpoint {
@@ -106,18 +148,27 @@ impl WorkspaceService {
             .map(|n| (n.issue_key.clone(), n))
             .collect();
 
+        let window = window_minutes(checkpoint.checked_at, now);
         let mut query = IssueQuery {
-            jql: watch_jql(window_minutes(checkpoint.checked_at, now)),
+            jql: watch_jql(window),
             next_page_token: None,
             max_results: WATCH_PAGE_SIZE,
             fields: WATCH_FIELDS.iter().map(|f| (*f).to_owned()).collect(),
             reconcile_issues: Vec::new(),
         };
-        let mut issues = Vec::new();
+        // Each changed issue once, with the searches that found it.
+        let mut matched: BTreeMap<IssueKey, (Issue, BTreeSet<NotificationSource>)> =
+            BTreeMap::new();
         let mut complete = false;
         for _ in 0..MAX_WATCH_PAGES {
             let page = parts.gateway.search(query.clone()).await?;
-            issues.extend(page.issues);
+            for issue in page.issues {
+                matched
+                    .entry(issue.key.clone())
+                    .or_insert_with(|| (issue, BTreeSet::new()))
+                    .1
+                    .insert(NotificationSource::ForYou);
+            }
             match page.next_page_token {
                 Some(token) if !page.is_last => query.next_page_token = Some(token),
                 _ => {
@@ -126,12 +177,38 @@ impl WorkspaceService {
                 }
             }
         }
+        for source in sources {
+            let search = IssueQuery {
+                jql: source_jql(&source.filter, window),
+                next_page_token: None,
+                max_results: SOURCE_PAGE_SIZE,
+                fields: WATCH_FIELDS.iter().map(|f| (*f).to_owned()).collect(),
+                reconcile_issues: Vec::new(),
+            };
+            match parts.gateway.search(search).await {
+                Ok(page) => {
+                    for issue in page.issues {
+                        matched
+                            .entry(issue.key.clone())
+                            .or_insert_with(|| (issue, BTreeSet::new()))
+                            .1
+                            .insert(source.source.clone());
+                    }
+                }
+                Err(JiraError::Validation { .. } | JiraError::ClientError { status: 400, .. }) => {
+                    // Not the source's name or JQL: either may be private.
+                    warn!("a notification source's search was refused and is skipped");
+                    skipped.push(source.source.clone());
+                }
+                Err(error) => return Err(error),
+            }
+        }
 
         let mut found = Vec::new();
         let mut read = Vec::new();
         let mut seen_through: DateTime<Utc> = checkpoint.seen_through;
         let mut failure = None;
-        for issue in &issues {
+        for (issue, found_by) in matched.values() {
             let prior = existing.get(&issue.key);
             let after = cutoff(&checkpoint, prior);
             if issue.updated_at > after {
@@ -151,8 +228,9 @@ impl WorkspaceService {
                         {
                             let kinds = detected.kinds.clone();
                             found.push(NewActivity {
-                                notification: merge(prior, issue, detected),
+                                notification: merge(prior, issue, detected, found_by),
                                 kinds,
+                                sources: found_by.clone(),
                             });
                         }
                         read.push(IssueActivity {

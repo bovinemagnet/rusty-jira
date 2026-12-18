@@ -2676,7 +2676,9 @@ mod tests {
     // Helpers
     // ---------------------------------------------------------------------
 
+    use crate::notifications::SourceQuery;
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
     use std::time::Duration;
     use wiremock::matchers::{body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -10419,6 +10421,7 @@ mod tests {
             },
             layout: rusty_jira_domain::LayoutSettings::default(),
             notifications: rusty_jira_domain::NotificationSettings::default(),
+            notification_sources: rusty_jira_domain::NotificationSources::default(),
             last_view: Some(rusty_jira_domain::LastView::MyWork),
             list_sort: rusty_jira_domain::ListSortSettings {
                 remember: rusty_jira_domain::RememberListSort::OneForAllLists,
@@ -11712,6 +11715,347 @@ mod tests {
             storage.notification_checkpoint(tenant).await.expect("cp"),
             before
         );
+    }
+
+    // -- Notification sources (#149) ---------------------------------------
+
+    /// Matches a search whose JQL contains `fragment`.
+    fn search_with(fragment: &'static str) -> impl wiremock::Match {
+        move |request: &wiremock::Request| {
+            serde_json::from_slice::<Value>(&request.body)
+                .ok()
+                .and_then(|body| body["jql"].as_str().map(|jql| jql.contains(fragment)))
+                .unwrap_or(false)
+        }
+    }
+
+    /// Answers the searches whose JQL contains `fragment` with `keys`, changed `when`, and with
+    /// `page`'s fields added to the answer.
+    async fn mount_source_search(
+        server: &MockServer,
+        fragment: &'static str,
+        keys: &[&str],
+        when: chrono::DateTime<Utc>,
+        page: Value,
+    ) {
+        let issues: Vec<Value> = keys.iter().map(|k| watched_issue_json(k, when)).collect();
+        let mut body = json!({ "issues": issues, "isLast": true });
+        if let (Some(extra), Some(map)) = (page.as_object(), body.as_object_mut()) {
+            map.extend(extra.clone());
+        }
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(search_with(fragment))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Answers `key`'s changelog with a status change by `by` and its comments with none,
+    /// each read `reads` times at most.
+    async fn mount_status_change(
+        server: &MockServer,
+        key: &str,
+        by: &str,
+        when: chrono::DateTime<Utc>,
+        reads: u64,
+    ) {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}/changelog")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "values": [{
+                    "id": "1",
+                    "author": { "accountId": by, "displayName": "Someone" },
+                    "created": jira_time(when),
+                    "items": [{ "field": "status", "from": "1", "to": "3",
+                                "fromString": "To Do", "toString": "Done" }]
+                }],
+                "startAt": 0, "maxResults": 100, "total": 1, "isLast": true
+            })))
+            .expect(reads)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/api/3/issue/{key}/comment")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "comments": [], "startAt": 0, "total": 0, "maxResults": 20
+            })))
+            .expect(reads)
+            .mount(server)
+            .await;
+    }
+
+    fn arch_source() -> SourceQuery {
+        SourceQuery {
+            source: NotificationSource::Project(ProjectKey::new("ARCH")),
+            filter: "project = \"ARCH\"".into(),
+        }
+    }
+
+    fn view_source() -> SourceQuery {
+        SourceQuery {
+            source: NotificationSource::SavedView(SavedViewId::new("v1")),
+            filter: "status = Done".into(),
+        }
+    }
+
+    /// Searches sent to Jira among `requests`.
+    fn searches_in(requests: &[wiremock::Request]) -> usize {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/rest/api/3/search/jql")
+            .count()
+    }
+
+    /// Sources worked out under a session that has since changed, as when the user connects
+    /// again while a check is on its way, may belong to another site: none is searched, and the
+    /// "For you" check runs as usual.
+    #[tokio::test]
+    async fn sources_from_an_earlier_session_are_not_searched() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let earlier = session(&svc).await;
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            Some(CachePolicy::default()),
+        )
+        .await
+        .expect("connect again");
+        assert_ne!(session(&svc).await, earlier, "a new session");
+        let before = searches_in(&server.received_requests().await.unwrap_or_default());
+        mount_watch_search(&server, &[], Utc::now()).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(search_with("(project = \"ARCH\") AND updated >="))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "isLast": true })),
+            )
+            .expect(0)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let report = svc
+            .check_notifications_with(earlier, vec![arch_source()])
+            .await;
+        assert_eq!(
+            report.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        let after = searches_in(&server.received_requests().await.unwrap_or_default());
+        assert_eq!(after - before, 1, "only the watch search");
+        server.verify().await;
+    }
+
+    /// With no sources a check sends what it always did: the one watch search.
+    #[tokio::test]
+    async fn with_no_sources_a_check_sends_what_it_did_before() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let searches = |requests: &[wiremock::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/rest/api/3/search/jql")
+                .count()
+        };
+        let before = searches(&server.received_requests().await.unwrap_or_default());
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(search_with("watcher = currentUser()"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "isLast": true })),
+            )
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, Vec::new())
+            .await;
+        assert_eq!(
+            report.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert!(report.skipped_sources.is_empty());
+        // The handshake answers any search, so count them: exactly the one watch search.
+        let after = searches(&server.received_requests().await.unwrap_or_default());
+        assert_eq!(after - before, 1, "searches sent by the check");
+        server.verify().await;
+    }
+
+    /// A change in a favourite project is notified under that source.
+    #[tokio::test]
+    async fn a_favourite_projects_change_is_notified_under_its_source() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let now = Utc::now();
+        mount_watch_search(&server, &[], now).await;
+        mount_source_search(
+            &server,
+            "(project = \"ARCH\") AND updated >=",
+            &["ARCH-7"],
+            now,
+            json!({}),
+        )
+        .await;
+        mount_status_change(&server, "ARCH-7", "bo", now, 1).await;
+
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
+        report.result.expect("check");
+        let project: BTreeSet<NotificationSource> =
+            [NotificationSource::Project(ProjectKey::new("ARCH"))].into();
+        assert_eq!(report.activity.len(), 1);
+        assert_eq!(report.activity[0].sources, project);
+        let stored = svc.notifications().await.expect("listed");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].sources, project);
+        server.verify().await;
+    }
+
+    /// An issue two searches find is read once and notified once, under both sources.
+    #[tokio::test]
+    async fn an_issue_found_by_two_searches_is_notified_once() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let now = Utc::now();
+        mount_watch_search(&server, &["ARCH-7"], now).await;
+        mount_source_search(
+            &server,
+            "(project = \"ARCH\") AND updated >=",
+            &["ARCH-7"],
+            now,
+            json!({}),
+        )
+        .await;
+        mount_status_change(&server, "ARCH-7", "bo", now, 1).await;
+
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
+        report.result.expect("check");
+        let both: BTreeSet<NotificationSource> = [
+            NotificationSource::ForYou,
+            NotificationSource::Project(ProjectKey::new("ARCH")),
+        ]
+        .into();
+        let stored = svc.notifications().await.expect("listed");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].sources, both);
+        assert_eq!(report.activity.len(), 1);
+        assert_eq!(report.activity[0].sources, both);
+        server.verify().await;
+    }
+
+    /// The user's own change in a source is not notified.
+    #[tokio::test]
+    async fn the_users_own_change_in_a_source_is_not_notified() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let now = Utc::now();
+        mount_watch_search(&server, &[], now).await;
+        mount_source_search(
+            &server,
+            "(project = \"ARCH\") AND updated >=",
+            &["ARCH-7"],
+            now,
+            json!({}),
+        )
+        .await;
+        mount_status_change(&server, "ARCH-7", LIVE_ACCOUNT, now, 1).await;
+
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
+        report.result.expect("check");
+        assert!(report.activity.is_empty());
+        assert!(svc.notifications().await.expect("listed").is_empty());
+    }
+
+    /// A source Jira refuses is skipped: the check completes and the checkpoint moves on.
+    #[tokio::test]
+    async fn a_source_jira_refuses_is_skipped_and_the_check_completes() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, storage, _, tenant) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let before = storage
+            .notification_checkpoint(tenant.clone())
+            .await
+            .expect("cp")
+            .expect("a checkpoint");
+        mount_watch_search(&server, &[], Utc::now()).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(search_with("(status = Done) AND updated >="))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessages": ["Error in the JQL Query"], "errors": {}
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![view_source()])
+            .await;
+        assert_eq!(
+            report.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        assert_eq!(
+            report.skipped_sources,
+            vec![NotificationSource::SavedView(SavedViewId::new("v1"))]
+        );
+        let after = storage
+            .notification_checkpoint(tenant)
+            .await
+            .expect("cp")
+            .expect("a checkpoint");
+        assert!(after.checked_at > before.checked_at);
+    }
+
+    /// A source with more matches than one page does not hold the checkpoint back.
+    #[tokio::test]
+    async fn a_busy_source_does_not_hold_back_the_checkpoint() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let now = Utc::now();
+        mount_watch_search(&server, &[], now).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(search_with("(project = \"ARCH\") AND updated >="))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [], "isLast": false, "nextPageToken": "more"
+            })))
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
+        assert_eq!(
+            report.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        server.verify().await;
     }
 
     /// With the cache policy `Disabled`, notifications are kept in memory only.

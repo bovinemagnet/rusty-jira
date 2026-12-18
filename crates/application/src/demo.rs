@@ -2204,6 +2204,7 @@ pub fn demo_notifications(now: chrono::DateTime<Utc>) -> Vec<IssueNotification> 
         changed_at: now - chrono::Duration::minutes(minutes_ago),
         read_at: None,
         updated_since_read: false,
+        sources: for_you_only(),
     };
     vec![
         notification(

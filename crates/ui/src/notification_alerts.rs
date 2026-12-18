@@ -4,7 +4,9 @@
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use rusty_jira_application::NewActivity;
-use rusty_jira_domain::{AlertContent, NotificationKind, NotificationSettings};
+use rusty_jira_domain::{
+    AlertContent, NotificationKind, NotificationSettings, NotificationSource, NotificationSources,
+};
 use std::path::Path;
 
 /// A desktop alert to post: `tag` is the issue key, so a later alert for the same issue
@@ -18,10 +20,12 @@ pub struct DesktopAlert {
 
 /// The alerts `found` raises at `now`: none unless desktop alerts are on and not paused, and
 /// one per issue whose new kinds include one ticked in Settings, naming only those kinds and
-/// showing as much of the issue as `settings.alert_content` allows.
+/// showing as much of the issue as `settings.alert_content` allows. An issue found only by
+/// sources raises one only if one of them has alerts on (#149); "For you" always can.
 pub fn desktop_alerts(
     found: &[NewActivity],
     settings: &NotificationSettings,
+    sources: &NotificationSources,
     now: DateTime<Utc>,
 ) -> Vec<DesktopAlert> {
     if !settings.desktop_alerts_on() || settings.pause.is_paused(now) {
@@ -29,8 +33,16 @@ pub fn desktop_alerts(
     }
     found
         .iter()
+        .filter(|activity| asks_for_alert(activity, sources))
         .filter_map(|activity| alert(activity, settings))
         .collect()
+}
+
+fn asks_for_alert(activity: &NewActivity, sources: &NotificationSources) -> bool {
+    activity
+        .sources
+        .iter()
+        .any(|source| *source == NotificationSource::ForYou || sources.alerts_on(source))
 }
 
 fn alert(activity: &NewActivity, settings: &NotificationSettings) -> Option<DesktopAlert> {
@@ -121,8 +133,10 @@ mod tests {
                 changed_at: Utc::now(),
                 read_at: None,
                 updated_since_read: false,
+                sources: for_you_only(),
             },
             kinds: kinds.iter().copied().collect(),
+            sources: for_you_only(),
         }
     }
 
@@ -142,7 +156,12 @@ mod tests {
             NotificationKind::StatusChanged,
             NotificationKind::Commented,
         ])];
-        let alerts = desktop_alerts(&found, &on(AlertContent::KeyAndSummary), Utc::now());
+        let alerts = desktop_alerts(
+            &found,
+            &on(AlertContent::KeyAndSummary),
+            &NotificationSources::default(),
+            Utc::now(),
+        );
         assert_eq!(
             alerts,
             vec![DesktopAlert {
@@ -158,7 +177,12 @@ mod tests {
     #[test]
     fn key_only_shows_the_key_and_the_kinds_alone() {
         let found = [activity(&[NotificationKind::StatusChanged])];
-        let alerts = desktop_alerts(&found, &on(AlertContent::KeyOnly), Utc::now());
+        let alerts = desktop_alerts(
+            &found,
+            &on(AlertContent::KeyOnly),
+            &NotificationSources::default(),
+            Utc::now(),
+        );
         assert_eq!(alerts[0].title, "ARCH-7");
         assert_eq!(alerts[0].body, "Status changed");
     }
@@ -167,7 +191,12 @@ mod tests {
     #[test]
     fn the_fullest_content_names_the_actor() {
         let found = [activity(&[NotificationKind::Assigned])];
-        let alerts = desktop_alerts(&found, &on(AlertContent::KeySummaryAndActor), Utc::now());
+        let alerts = desktop_alerts(
+            &found,
+            &on(AlertContent::KeySummaryAndActor),
+            &NotificationSources::default(),
+            Utc::now(),
+        );
         assert_eq!(alerts[0].title, "ARCH-7: Outbox relay deadlock");
         assert_eq!(
             alerts[0].body,
@@ -185,7 +214,12 @@ mod tests {
             NotificationKind::StatusChanged,
             NotificationKind::Commented,
         ])];
-        let alerts = desktop_alerts(&found, &settings, Utc::now());
+        let alerts = desktop_alerts(
+            &found,
+            &settings,
+            &NotificationSources::default(),
+            Utc::now(),
+        );
         assert_eq!(alerts[0].body, "Commented");
     }
 
@@ -198,7 +232,12 @@ mod tests {
             activity(&[NotificationKind::Commented]),
             activity(&[NotificationKind::Commented, NotificationKind::Mentioned]),
         ];
-        let alerts = desktop_alerts(&found, &settings, Utc::now());
+        let alerts = desktop_alerts(
+            &found,
+            &settings,
+            &NotificationSources::default(),
+            Utc::now(),
+        );
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].body, "Mentioned you");
     }
@@ -209,22 +248,99 @@ mod tests {
     fn no_alerts_until_turned_on_or_while_paused() {
         let found = [activity(&[NotificationKind::Assigned])];
         let now = Utc::now();
-        assert!(desktop_alerts(&found, &NotificationSettings::default(), now).is_empty());
+        assert!(
+            desktop_alerts(
+                &found,
+                &NotificationSettings::default(),
+                &NotificationSources::default(),
+                now
+            )
+            .is_empty()
+        );
         let off = NotificationSettings {
             desktop_alerts: Some(false),
             ..NotificationSettings::default()
         };
-        assert!(desktop_alerts(&found, &off, now).is_empty());
+        assert!(desktop_alerts(&found, &off, &NotificationSources::default(), now).is_empty());
         let paused = NotificationSettings {
             pause: NotificationPause::UntilResumed,
             ..on(AlertContent::KeyOnly)
         };
-        assert!(desktop_alerts(&found, &paused, now).is_empty());
+        assert!(desktop_alerts(&found, &paused, &NotificationSources::default(), now).is_empty());
         let resumed = NotificationSettings {
             pause: NotificationPause::Until(now),
             ..paused
         };
-        assert_eq!(desktop_alerts(&found, &resumed, now).len(), 1);
+        assert_eq!(
+            desktop_alerts(&found, &resumed, &NotificationSources::default(), now).len(),
+            1
+        );
+    }
+
+    fn from_sources(sources: &[NotificationSource]) -> NewActivity {
+        let mut found = activity(&[NotificationKind::Commented]);
+        found.sources = sources.iter().cloned().collect();
+        found.notification.sources = found.sources.clone();
+        found
+    }
+
+    fn arch() -> NotificationSource {
+        NotificationSource::Project(ProjectKey::new("ARCH"))
+    }
+
+    fn with_arch(alerts: bool) -> NotificationSources {
+        let mut sources = NotificationSources::default();
+        sources.enable(arch()).expect("room for a source");
+        sources.set_alerts(&arch(), alerts);
+        sources
+    }
+
+    /// A source is enabled with its alerts off until the user turns them on.
+    #[test]
+    fn a_source_with_alerts_off_raises_no_alert() {
+        let found = [from_sources(&[arch()])];
+        let alerts = desktop_alerts(
+            &found,
+            &on(AlertContent::KeyOnly),
+            &with_arch(false),
+            Utc::now(),
+        );
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn a_source_with_alerts_on_raises_one() {
+        let found = [from_sources(&[arch()])];
+        let alerts = desktop_alerts(
+            &found,
+            &on(AlertContent::KeyOnly),
+            &with_arch(true),
+            Utc::now(),
+        );
+        assert_eq!(alerts.len(), 1);
+    }
+
+    /// An issue that is for the user alerts as before, whatever its other sources say.
+    #[test]
+    fn an_issue_for_you_alerts_whatever_its_other_sources_say() {
+        let found = [from_sources(&[NotificationSource::ForYou, arch()])];
+        let alerts = desktop_alerts(
+            &found,
+            &on(AlertContent::KeyOnly),
+            &with_arch(false),
+            Utc::now(),
+        );
+        assert_eq!(alerts.len(), 1);
+    }
+
+    #[test]
+    fn a_source_alert_obeys_the_global_switch() {
+        let found = [from_sources(&[arch()])];
+        let off = NotificationSettings {
+            desktop_alerts: Some(false),
+            ..NotificationSettings::default()
+        };
+        assert!(desktop_alerts(&found, &off, &with_arch(true), Utc::now()).is_empty());
     }
 
     /// "Until 08:00" pauses until the next 08:00, local time: the next day's in the evening,

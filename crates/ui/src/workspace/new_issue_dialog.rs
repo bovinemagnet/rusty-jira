@@ -143,10 +143,21 @@ impl WorkspaceView {
                 crate::favourites::project_favourite_items(p),
             )
         });
+        // Only a project listed under Favourites can notify (#149).
+        let notify = self
+            .projects
+            .iter()
+            .any(|p| p.key == project && p.is_listed_favourite())
+            .then(|| {
+                self.notification_sources
+                    .is_enabled(&NotificationSource::Project(project.clone()))
+            });
         let for_item = project.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let (new_view, favourite_view) = (view.clone(), view.clone());
+            let (new_view, favourite_view, notify_view) =
+                (view.clone(), view.clone(), view.clone());
             let (project, favourite_project) = (for_item.clone(), for_item.clone());
+            let notify_source = NotificationSource::Project(for_item.clone());
             let menu = menu.action_context(return_focus).item(
                 PopupMenuItem::new(label)
                     .disabled(!enabled)
@@ -170,10 +181,26 @@ impl WorkspaceView {
                         });
                     }),
                 );
-            match jira_note {
+            let menu = match jira_note {
                 Some(note) => menu.item(PopupMenuItem::new(note).disabled(true)),
                 None => menu,
-            }
+            };
+            let Some(notifying) = notify else {
+                return menu;
+            };
+            let notify_label = if notifying {
+                "Stop notifying me about this project"
+            } else {
+                "Notify me about this project"
+            };
+            menu.item(
+                PopupMenuItem::new(notify_label).on_click(move |_, window, cx| {
+                    let source = notify_source.clone();
+                    let _ = notify_view.update(cx, |this, cx| {
+                        this.set_notification_source(source, !notifying, window, cx);
+                    });
+                }),
+            )
         });
         let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.project_menu = None;
