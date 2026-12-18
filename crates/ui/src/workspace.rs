@@ -404,6 +404,8 @@ pub struct WorkspaceView {
     notifications_focus: FocusHandle,
     /// The Settings › Notifications options.
     notification_settings: NotificationSettings,
+    /// The sources besides "For you" that raise notifications, for the site open (#149).
+    notification_sources: NotificationSources,
     /// When the next notification check runs.
     notification_schedule: CheckSchedule,
     /// Why checks are running late, shown in the panel; `None` while they succeed.
@@ -944,6 +946,7 @@ impl WorkspaceView {
             notification_filter: None,
             notifications_focus: cx.focus_handle(),
             notification_settings: NotificationSettings::default(),
+            notification_sources: NotificationSources::default(),
             notification_schedule: CheckSchedule::default(),
             notification_status: None,
             notification_loop: None,
@@ -1371,7 +1374,12 @@ impl WorkspaceView {
         if !self.desktop_alerts_available {
             return;
         }
-        for alert in desktop_alerts(found, &self.notification_settings, Utc::now()) {
+        for alert in desktop_alerts(
+            found,
+            &self.notification_settings,
+            &self.notification_sources,
+            Utc::now(),
+        ) {
             self.alerted_tags.insert(alert.tag.clone());
             cx.show_system_notification(gpui::SystemNotification {
                 tag: alert.tag.into(),
@@ -1934,6 +1942,7 @@ impl WorkspaceView {
         self.projects_source = None;
         self.projects_error = None;
         self.saved_views.clear();
+        self.notification_sources = NotificationSources::default();
         self.recent_issues.clear();
         self.favourite_keys.clear();
         self.unavailable_favourites.clear();
@@ -2077,6 +2086,7 @@ impl WorkspaceView {
                 this.remembered_sorts = prefs.list_sorts.clone();
                 this.sorted_view = None;
                 this.notification_settings = prefs.notifications;
+                this.notification_sources = prefs.notification_sources.clone();
                 this.start_notification_checks(window, cx);
                 this.ask_about_desktop_alerts(window, cx);
                 (this.pane_widths, this.column_widths) = if prefs.layout.remember_pane_widths {
@@ -23912,6 +23922,21 @@ mod tests {
             .map(|tag| tag.to_string())
             .collect();
         assert_eq!(dismissed, vec!["ARCH-124"]);
+    }
+
+    /// Leaving a site forgets its notification sources, so they never reach the next site's
+    /// first check.
+    #[gpui::test]
+    fn leaving_a_site_forgets_its_notification_sources(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.update(|view| {
+            view.notification_sources
+                .enable(NotificationSource::Project(ProjectKey::new("ARCH")))
+                .expect("room for a source");
+        });
+        demo.update_in(|view, window, cx| view.leave_site(window, cx));
+        demo.read(|view| assert_eq!(view.notification_sources, NotificationSources::default()));
     }
 
     /// Closing the bar leaves desktop alerts off, as Not now does.
