@@ -413,6 +413,7 @@ MVP acceptance: a user can authenticate to the approved Jira site, browse projec
 - [ADR-012 · Notifications by polling Jira](../adr/ADR-012-notifications-by-polling.md)
 - [ADR-013 · Creating issues](../adr/ADR-013-creating-issues.md)
 - [ADR-014 · Command palette](../adr/ADR-014-command-palette.md)
+- [ADR-015 · Windows main-thread stack](../adr/ADR-015-windows-main-thread-stack.md)
 
 ## 18. Research references
 

@@ -52,6 +52,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Settings › Notifications to stop them.
 - **Unread notifications first**: the notifications panel, including the single "For you" list,
   now shows unread notifications first, then the newest.
+- **Windows main-thread stack** ([#153](https://github.com/bovinemagnet/rusty-jira/issues/153),
+  ADR-015): the Windows executable reserves 8 MiB of stack for its main thread, where GPUI draws,
+  as macOS and Linux give it, in place of Windows' 1 MiB, which a debug build's drawing outgrows.
 
 ## [0.1.0] - 2026-12-17
 

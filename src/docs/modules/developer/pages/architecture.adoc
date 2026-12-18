@@ -60,7 +60,7 @@ include::example$crate-layers.mmd[]
 
 |Presentation
 |xref:crates:rusty-jira-desktop.adoc[`rusty-jira-desktop`]
-|Binary entry point (`rusty-jira`), Tokio multi-threaded runtime setup, local data directory check, single-instance lock notice window, GPUI wiring and Windows icon embedding (`build.rs`).
+|Binary entry point (`rusty-jira`), Tokio multi-threaded runtime setup, local data directory check, single-instance lock notice window, GPUI wiring and Windows icon embedding and the 8 MiB main-thread stack (`build.rs`, ADR-015).
 |===
 
 == Planned boundaries vs current state
@@ -150,4 +150,9 @@ Every substantive design choice is recorded under `docs/adr/`.
 |Command Palette
 |Accepted
 |Build the command palette directly from `menus()` and `default_bindings()` (excluding itself) with word-based filtering and focus restoration.
+
+|ADR-015
+|Windows Main-Thread Stack
+|Accepted
+|The `rusty-jira` binary asks the MSVC linker for an 8 MiB main-thread stack (`/STACK`), as macOS and Linux give, since a debug build's drawing outgrows Windows' 1 MiB; a PE-header test keeps it.
 |===

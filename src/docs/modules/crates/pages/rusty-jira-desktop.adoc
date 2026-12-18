@@ -15,7 +15,7 @@ It contains no business logic or UI views of its own; it wires the Tokio runtime
   ** Opens `SqliteStorage::open_file(&db_path)`. On `JiraError::AlreadyRunning`, displays the non-resizable 480 × 200 `AlreadyRunningNotice` window (when a display is present) and exits with status `2` without touching the cache, keyring or Jira.
   ** Bootstraps `WorkspaceService` locally with `OsKeyringStore`, reads saved theme preferences before the first frame, and starts GPUI (`QuitMode::LastWindowClosed`) with `set_app_identity`, `register_keybindings`, `set_app_menus`, `install_themes` and a 1440 × 900 `WorkspaceView` window.
   ** Exits with status `1` if the window fails to open or if Linux GPUI started headless without `WAYLAND_DISPLAY` / `DISPLAY`.
-* `build.rs`: embeds `packaging/icons/rusty-jira.ico` as Windows icon resource `1` via `embed-resource`.
+* `build.rs`: embeds `packaging/icons/rusty-jira.ico` as Windows icon resource `1` via `embed-resource`. It also sets the Windows main-thread stack to 8 MiB (ADR-015).
 
 == Cargo features
 
