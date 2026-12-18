@@ -11,7 +11,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Notifications for saved searches and favourite projects** ([#149](https://github.com/bovinemagnet/rusty-jira/issues/149)):
   the bell can be turned on for a saved search or a favourite project, from its sidebar row, the
-  project menu or the Toggle notifications action, and in Settings › Notifications. The panel
+  project menu or Toggle notifications for this view, and in Settings › Notifications. The panel
   groups notifications into sections (For you, favourite projects, saved searches), and an issue
   found by several sources is listed once. Each source checks one page of its 20 newest changed
   issues, and at most 10 sources can be on. A source Jira refuses is skipped and named in the
