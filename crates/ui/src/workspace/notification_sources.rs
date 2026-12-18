@@ -4,6 +4,7 @@
 //! most [`NotificationSources::MAX_ENABLED`] can be on at once.
 
 use super::*;
+use crate::notification_sections::Section;
 use gpui_component::checkbox::Checkbox;
 use rusty_jira_application::notifications::{SourceQuery, source_queries};
 
@@ -160,6 +161,84 @@ impl WorkspaceView {
                 .map(|v| v.name.clone())
                 .unwrap_or_else(|| format!("{id} (no longer available)")),
         }
+    }
+
+    /// The title of a section's header in the notifications panel: the source's name, and
+    /// how many of its notifications are unread when any are.
+    pub(super) fn notification_section_title(&self, section: &Section<'_>) -> String {
+        let name = match &section.source {
+            NotificationSource::ForYou => "For you".to_owned(),
+            NotificationSource::Project(key) => self
+                .projects
+                .iter()
+                .find(|p| &p.key == key)
+                .map_or_else(|| key.to_string(), |p| p.name.clone()),
+            NotificationSource::SavedView(id) => self
+                .saved_views
+                .iter()
+                .find(|v| &v.id == id)
+                .map_or_else(|| "Deleted saved search".to_owned(), |v| v.name.clone()),
+        };
+        match section.items.iter().filter(|n| n.is_unread()).count() {
+            0 => name,
+            unread => format!("{name} · {unread} new"),
+        }
+    }
+
+    /// A section's header in the notifications panel. A click, or `Enter` while it is
+    /// selected, collapses the section to its header or expands it again; the chevron shows
+    /// which.
+    pub(super) fn render_notification_section_header(
+        &self,
+        section: &Section<'_>,
+        selected: bool,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_sections.contains(&section.source);
+        let selector = format!("notifications-section-{}", source_selector(&section.source));
+        let title = self.notification_section_title(section);
+        let label = if collapsed {
+            format!("{title}, collapsed")
+        } else {
+            format!("{title}, expanded")
+        };
+        let source = section.source.clone();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(pal.bg_selected))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .child(stroke_icon(
+                if collapsed {
+                    StrokeIcon::ChevronRight
+                } else {
+                    StrokeIcon::ChevronDown
+                },
+                11.0,
+                pal.text_muted,
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_secondary)
+                    .child(title),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_notification_section(source.clone(), cx);
+            }))
+            .into_any_element()
     }
 
     /// The caption of Settings › Notifications' Sources group, counting the sources on.

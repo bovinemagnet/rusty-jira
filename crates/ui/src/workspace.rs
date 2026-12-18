@@ -19,6 +19,7 @@ use crate::list_sort::{ListSort, SortColumn};
 use crate::menus::AppMenu;
 use crate::notification_alerts::{desktop_alerts, desktop_alerts_available, next_morning};
 use crate::notification_schedule::{CheckOutcome, CheckSchedule};
+use crate::notification_sections::{self, PanelEntry};
 use crate::pane_layout::{self, Pane, Row, Screen};
 use crate::releases_view::{ReleasesState, TimelineCommand, local_today, render_releases_panes};
 use crate::timeline_zoom::TimelineZoom;
@@ -397,8 +398,11 @@ pub struct WorkspaceView {
     layout: LayoutSettings,
     /// The signed-in user's notifications, newest first (#32).
     notifications: Vec<IssueNotification>,
-    /// The notification selected in the panel, among those its filter shows.
+    /// The panel entry selected: a section's header or a notification, among those its
+    /// filter shows.
     notification_selected: usize,
+    /// The panel's sections collapsed to their header, for this session (#149).
+    collapsed_sections: HashSet<NotificationSource>,
     /// The kind the panel shows; every kind when `None`.
     notification_filter: Option<NotificationKind>,
     /// Focus for the notifications panel, which has no text field, so its keys reach it.
@@ -944,6 +948,7 @@ impl WorkspaceView {
             layout: LayoutSettings::default(),
             notifications: Vec::new(),
             notification_selected: 0,
+            collapsed_sections: HashSet::new(),
             notification_filter: None,
             notifications_focus: cx.focus_handle(),
             notification_settings: NotificationSettings::default(),
@@ -1462,9 +1467,28 @@ impl WorkspaceView {
             .collect()
     }
 
+    /// The panel's lines in keyboard order: section headers, when there is more than one
+    /// section, and the notifications of the sections not collapsed.
+    fn notification_entries(&self) -> Vec<PanelEntry<'_>> {
+        let shown = self.visible_notifications();
+        notification_sections::entries(
+            &notification_sections::sections(&shown),
+            &self.collapsed_sections,
+        )
+    }
+
     fn clamp_notification_selection(&mut self) {
-        let shown = self.visible_notifications().len();
+        let shown = self.notification_entries().len();
         self.notification_selected = self.notification_selected.min(shown.saturating_sub(1));
+    }
+
+    /// Collapses the panel's section for `source` to its header, or expands it.
+    fn toggle_notification_section(&mut self, source: NotificationSource, cx: &mut Context<Self>) {
+        if !self.collapsed_sections.remove(&source) {
+            self.collapsed_sections.insert(source);
+        }
+        self.clamp_notification_selection();
+        cx.notify();
     }
 
     fn on_open_notifications(
@@ -1485,7 +1509,7 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.visible_notifications().len();
+        let shown = self.notification_entries().len();
         if self.notification_selected + 1 < shown {
             self.notification_selected += 1;
             cx.notify();
@@ -1504,11 +1528,20 @@ impl WorkspaceView {
         }
     }
 
-    /// The issue key and summary of the selected notification.
+    /// The issue key and summary of the selected notification; `None` on a section header.
     fn selected_notification(&self) -> Option<(IssueKey, String)> {
-        self.visible_notifications()
-            .get(self.notification_selected)
-            .map(|n| (n.issue_key.clone(), n.summary.clone()))
+        match self.notification_entries().get(self.notification_selected) {
+            Some(PanelEntry::Row(n)) => Some((n.issue_key.clone(), n.summary.clone())),
+            _ => None,
+        }
+    }
+
+    /// The source of the selected section header; `None` on a notification.
+    fn selected_notification_section(&self) -> Option<NotificationSource> {
+        match self.notification_entries().get(self.notification_selected) {
+            Some(PanelEntry::Header(source)) => Some(source.clone()),
+            _ => None,
+        }
     }
 
     fn on_open_selected_notification(
@@ -1517,7 +1550,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((key, summary)) = self.selected_notification() {
+        if let Some(source) = self.selected_notification_section() {
+            self.toggle_notification_section(source, cx);
+        } else if let Some((key, summary)) = self.selected_notification() {
             self.open_notification(key, summary, window, cx);
         }
     }
@@ -1549,6 +1584,14 @@ impl WorkspaceView {
             .iter()
             .any(|n| n.issue_key == key && n.is_unread());
         self.set_notification_read(&key, unread, window, cx);
+        // Read notifications sort below unread ones; the selection stays on this one.
+        if let Some(idx) = self
+            .notification_entries()
+            .iter()
+            .position(|e| matches!(e, PanelEntry::Row(n) if n.issue_key == key))
+        {
+            self.notification_selected = idx;
+        }
     }
 
     /// Marks the notification for `key` read or unread, here at once and in storage.
@@ -1927,6 +1970,7 @@ impl WorkspaceView {
         self.desktop_alert_prompt = false;
         self.notifications.clear();
         self.notification_selected = 0;
+        self.collapsed_sections.clear();
         self.notification_filter = None;
         self.notification_schedule = CheckSchedule::default();
         self.notification_status = None;
@@ -10872,12 +10916,14 @@ impl WorkspaceView {
         )
     }
 
-    /// The notifications panel: what others changed on the user's issues, newest first, with
-    /// the unread marked by a dot and a word as well as colour.
+    /// The notifications panel: what others changed on the user's issues, in a section per
+    /// source when there is more than one, unread then newest first, with the unread marked by
+    /// a dot and a word as well as colour.
     fn render_notifications_overlay(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = mono_font(cx);
         let now = Utc::now();
         let shown = self.visible_notifications();
+        let sections = notification_sections::sections(&shown);
 
         let mut filters = div().flex().flex_row().flex_wrap().gap(px(6.0)).child(
             div()
@@ -10936,11 +10982,25 @@ impl WorkspaceView {
                     .text_color(pal.text_muted)
                     .child(
                         "No notifications. Changes others make to issues you are assigned to, \
-                         reported or watch show here.",
+                         reported or watch, and to saved searches and favourite projects whose \
+                         bell is on, show here.",
                     ),
             );
         }
-        for (idx, n) in shown.iter().enumerate() {
+        let entries = notification_sections::entries(&sections, &self.collapsed_sections);
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let n = match entry {
+                PanelEntry::Header(source) => {
+                    let selected = idx == self.notification_selected;
+                    if let Some(section) = sections.iter().find(|s| s.source == source) {
+                        list = list.child(
+                            self.render_notification_section_header(section, selected, pal, cx),
+                        );
+                    }
+                    continue;
+                }
+                PanelEntry::Row(n) => n,
+            };
             let key = n.issue_key.clone();
             let summary = n.summary.clone();
             let row_id = format!("notification-{}", n.issue_key);
@@ -12893,6 +12953,8 @@ mod tests {
     mod jira_links_tests;
     // Notifications from saved searches and favourite projects (#149).
     mod notification_sources_tests;
+    // The notifications panel's sections by source (#149).
+    mod notification_sections_tests;
     // The status bar's activity and connection lights (#46).
     mod status_light_tests;
     mod tab_menu_tests;
