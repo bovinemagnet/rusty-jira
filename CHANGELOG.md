@@ -17,8 +17,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   issues, and at most 10 sources can be on. A source Jira refuses is skipped and named in the
   panel. Desktop alerts are off by default for each source. A new `Created` kind, with a
   `New issues` alert option, reports issues others create. The newest 200 "For you" notifications
-  are kept as before and, separately, the newest 100 that come only from a source. With every source off, checks are
-  unchanged.
+  are kept as before and, separately, the newest 100 that come only from a source. With every
+  source off, checks are unchanged.
 - **The cache is encrypted** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)):
   the local cache, its search index and its `-wal` file are encrypted with SQLCipher. The key is
   32 random bytes kept in the operating system's credential store, never in the cache folder.
@@ -42,6 +42,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Continuous integration**: on every pull request, the tests run on macOS, Linux and Windows,
   and formatting, clippy, a check with every feature, `cargo deny` and the packaging tests run on
   Ubuntu.
+
+### Changed
+
+- **New issues raise desktop alerts** ([#149](https://github.com/bovinemagnet/rusty-jira/issues/149)):
+  the new `Created` kind is reported for "For you" too, and its `New issues` alert option is on by
+  default, even where you had limited the kinds that raise alerts. You may therefore see alerts
+  for issues others create, such as one created assigned to you. Turn `New issues` off in
+  Settings › Notifications to stop them.
+- **Unread notifications first**: the notifications panel, including the single "For you" list,
+  now shows unread notifications first, then the newest.
 
 ## [0.1.0] - 2026-12-17
 
