@@ -124,6 +124,7 @@ mod tests {
                 sources: for_you_only(),
             },
             kinds: kinds.iter().copied().collect(),
+            sources: for_you_only(),
         }
     }
 

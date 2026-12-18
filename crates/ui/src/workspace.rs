@@ -23544,7 +23544,14 @@ mod tests {
         result: Result<NotificationCheck, JiraError>,
         activity: Vec<NewActivity>,
     ) -> CheckedNotifications {
-        (CheckReport { activity, result }, Ok(Vec::new()))
+        (
+            CheckReport {
+                activity,
+                result,
+                skipped_sources: Vec::new(),
+            },
+            Ok(Vec::new()),
+        )
     }
 
     fn rate_limited() -> Result<NotificationCheck, JiraError> {
@@ -23565,6 +23572,7 @@ mod tests {
             .expect("a demo notification");
         NewActivity {
             kinds: notification.kinds.clone(),
+            sources: for_you_only(),
             notification,
         }
     }
@@ -23576,6 +23584,7 @@ mod tests {
         let report = CheckReport {
             activity,
             result: Ok(NotificationCheck::Checked { complete: true }),
+            skipped_sources: Vec::new(),
         };
         demo.update_in(|view, _, cx| view.apply_notification_check(Ok((report, Ok(listed))), cx));
     }
