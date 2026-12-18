@@ -140,6 +140,9 @@ const MENUS: &[(&str, &[Entry])] = &[
             Item("Mark all notifications read", || {
                 Box::new(MarkAllNotificationsRead)
             }),
+            Item("Toggle notifications for this view", || {
+                Box::new(ToggleViewNotifications)
+            }),
             Separator,
             Item("Open selected issue", || Box::new(OpenSelectedIssue)),
             Item("Open in Hierarchy", || Box::new(OpenInHierarchy)),
@@ -609,6 +612,7 @@ mod tests {
                 "Tabs",
                 "Notifications",
                 "Mark all notifications read",
+                "Toggle notifications for this view",
                 "-",
                 "Open selected issue",
                 "Open in Hierarchy",

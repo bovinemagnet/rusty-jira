@@ -69,6 +69,7 @@ mod link_issue_dialog;
 mod list_columns;
 mod list_headings;
 mod new_issue_dialog;
+mod notification_sources;
 mod sidebar_projects;
 mod status_bar;
 mod tabs;
@@ -1288,8 +1289,9 @@ impl WorkspaceView {
                     {
                         this.notification_checks_sent += 1;
                     }
+                    let sources = this.notification_source_queries();
                     Ok(this.run_tokio(async move {
-                        let checked = svc.check_notifications().await;
+                        let checked = svc.check_notifications_with(sources).await;
                         let listed = svc.notifications().await;
                         (checked, listed)
                     }))
@@ -1357,14 +1359,18 @@ impl WorkspaceView {
             Err(_) => CheckOutcome::Failed,
         };
         let delay = self.notification_schedule.next_delay(outcome, interval);
-        self.notification_status = checked.err().map(|error| {
-            tracing::warn!(%error, "notification check failed");
-            format!(
-                "Checks are delayed. {} Next check in {}.",
-                error.actionable_message(),
-                format_wait(delay)
-            )
-        });
+        self.notification_status = match checked {
+            // A source Jira refused was skipped; the check itself went on.
+            Ok(_) => self.skipped_sources_message(&report.skipped_sources),
+            Err(error) => {
+                tracing::warn!(%error, "notification check failed");
+                Some(format!(
+                    "Checks are delayed. {} Next check in {}.",
+                    error.actionable_message(),
+                    format_wait(delay)
+                ))
+            }
+        };
         delay
     }
 
@@ -6518,7 +6524,12 @@ impl WorkspaceView {
                                 .text_size(px(11.0))
                                 .text_color(pal.text_caption)
                                 .child(proj.key.as_str().to_owned()),
-                        ),
+                        )
+                        .child(self.render_source_bell(
+                            NotificationSource::Project(proj.key.clone()),
+                            pal,
+                            cx,
+                        )),
                 );
             }
             sidebar = sidebar.child(fav_col);
@@ -6760,7 +6771,9 @@ impl WorkspaceView {
             let saved = view.clone();
             let active =
                 matches!(&self.active_view, ActiveView::SavedView { id, .. } if id == &view.id);
-            views_col = views_col.child(sidebar_nav_row(
+            let bell =
+                self.render_source_bell(NotificationSource::SavedView(view.id.clone()), pal, cx);
+            views_col = views_col.child(sidebar_nav_row_with(
                 SharedString::from(format!("sv-{}", view.id)),
                 Some(StrokeIcon::Filter),
                 &view.name,
@@ -6770,6 +6783,7 @@ impl WorkspaceView {
                 cx.listener(move |this, _, window, cx| {
                     this.open_saved_view(&saved, window, cx);
                 }),
+                Some(bell),
             ));
         }
         sidebar = sidebar.child(views_col);
@@ -10789,6 +10803,7 @@ impl WorkspaceView {
             .child(show)
             .child(pausing)
             .child(every)
+            .child(self.render_notification_sources(pal, cx))
             .into_any_element()
     }
 
@@ -12126,6 +12141,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_selected_notification))
             .on_action(cx.listener(Self::on_toggle_notification_read))
             .on_action(cx.listener(Self::on_mark_all_notifications_read))
+            .on_action(cx.listener(Self::on_toggle_view_notifications))
             .child(self.render_title_bar(&pal, cx))
             .children(self.render_desktop_alert_prompt(&pal, cx))
             .children(self.render_status_alert(&pal, cx))
@@ -12624,6 +12640,21 @@ fn sidebar_nav_row(
     pal: &Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    sidebar_nav_row_with(id, icon, label, count, active, pal, on_click, None)
+}
+
+/// [`sidebar_nav_row`] with `trailing`, such as a saved search's bell, at the end of the row.
+#[allow(clippy::too_many_arguments)]
+fn sidebar_nav_row_with(
+    id: impl Into<SharedString>,
+    icon: Option<StrokeIcon>,
+    label: &str,
+    count: Option<&str>,
+    active: bool,
+    pal: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    trailing: Option<AnyElement>,
+) -> AnyElement {
     let id: SharedString = id.into();
     div()
         .id(id.clone())
@@ -12671,6 +12702,7 @@ fn sidebar_nav_row(
                     .child(c.to_owned()),
             )
         })
+        .children(trailing)
         .into_any_element()
 }
 
@@ -12859,6 +12891,8 @@ mod tests {
     mod highlight_tests;
     // Opening Jira's pages in the browser (#29).
     mod jira_links_tests;
+    // Notifications from saved searches and favourite projects (#149).
+    mod notification_sources_tests;
     // The status bar's activity and connection lights (#46).
     mod status_light_tests;
     mod tab_menu_tests;
