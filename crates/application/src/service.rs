@@ -11806,6 +11806,13 @@ mod tests {
         mount_live_handshake(&server).await;
         let (svc, _, _, _) = connect_live(&server).await;
         svc.check_notifications().await.result.expect("baseline");
+        let searches = |requests: &[wiremock::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/rest/api/3/search/jql")
+                .count()
+        };
+        let before = searches(&server.received_requests().await.unwrap_or_default());
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
             .and(search_with("watcher = currentUser()"))
@@ -11822,6 +11829,9 @@ mod tests {
             NotificationCheck::Checked { complete: true }
         );
         assert!(report.skipped_sources.is_empty());
+        // The handshake answers any search, so count them: exactly the one watch search.
+        let after = searches(&server.received_requests().await.unwrap_or_default());
+        assert_eq!(after - before, 1, "searches sent by the check");
         server.verify().await;
     }
 
