@@ -11729,7 +11729,8 @@ mod tests {
         }
     }
 
-    /// Answers the search for the favourite project ARCH with `keys`, changed `when`.
+    /// Answers the searches whose JQL contains `fragment` with `keys`, changed `when`, and with
+    /// `page`'s fields added to the answer.
     async fn mount_source_search(
         server: &MockServer,
         fragment: &'static str,

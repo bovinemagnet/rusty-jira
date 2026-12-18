@@ -1439,7 +1439,9 @@ pub fn for_you_only() -> BTreeSet<NotificationSource> {
 /// desktop alerts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnabledSource {
+    /// The saved view or favourite project; never "For you", which is always on.
     pub source: NotificationSource,
+    /// Whether what this source finds raises desktop alerts; off until the user turns it on.
     pub desktop_alerts: bool,
 }
 
@@ -1463,6 +1465,7 @@ impl NotificationSources {
         self.enabled.iter().find(|e| &e.source == source)
     }
 
+    /// Whether `source` is on. "For you" is never stored, so it reads as off here.
     pub fn is_enabled(&self, source: &NotificationSource) -> bool {
         self.find(source).is_some()
     }
@@ -1488,6 +1491,7 @@ impl NotificationSources {
         Ok(())
     }
 
+    /// Turns `source` off, with its desktop alerts; does nothing if it is off already.
     pub fn disable(&mut self, source: &NotificationSource) {
         self.enabled.retain(|e| &e.source != source);
     }
