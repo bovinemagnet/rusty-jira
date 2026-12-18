@@ -116,6 +116,15 @@ fn unfavouriting_a_project_turns_its_notifications_off(cx: &mut TestAppContext) 
     wait_for_workspace_loaded(&mut demo);
     let plat = project_source("PLAT");
     let arch = project_source("ARCH");
+    // ARCH is starred in Jira; made the app's favourite too, unfavouriting it leaves it listed.
+    demo.update_in(|view, window, cx| {
+        view.set_project_favourite(ProjectKey::new("ARCH"), true, window, cx);
+    });
+    demo.run_until("ARCH to be the app's favourite", |view| {
+        view.projects
+            .iter()
+            .any(|p| p.key.as_str() == "ARCH" && p.is_favourite)
+    });
     demo.update_in(|view, window, cx| {
         view.set_notification_source(plat.clone(), true, window, cx);
         view.set_notification_source(arch.clone(), true, window, cx);
@@ -124,7 +133,6 @@ fn unfavouriting_a_project_turns_its_notifications_off(cx: &mut TestAppContext) 
 
     demo.update_in(|view, window, cx| {
         view.set_project_favourite(ProjectKey::new("PLAT"), false, window, cx);
-        // ARCH is starred in Jira, so it stays listed under Favourites.
         view.set_project_favourite(ProjectKey::new("ARCH"), false, window, cx);
     });
     demo.run_until("PLAT to be a favourite no longer", |view| {
