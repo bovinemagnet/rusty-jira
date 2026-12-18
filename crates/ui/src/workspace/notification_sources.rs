@@ -6,7 +6,7 @@
 use super::*;
 use crate::notification_sections::Section;
 use gpui_component::checkbox::Checkbox;
-use rusty_jira_application::notifications::{SourceQuery, source_queries};
+use rusty_jira_application::notifications::{SourceQuery, saved_view_filter, source_queries};
 
 /// What the status bar says when Go › Toggle notifications for this view has nothing to act on.
 const NOT_A_SOURCE: &str =
@@ -146,7 +146,8 @@ impl WorkspaceView {
     }
 
     /// How Settings and the panel name `source`: the project's or saved search's name, or its
-    /// key or id when it is no longer available, and so not searched.
+    /// key or id when it is no longer available, and so not searched. A saved search whose JQL
+    /// cannot be searched, by the rule the checks use, says so too.
     pub(super) fn notification_source_name(&self, source: &NotificationSource) -> String {
         match source {
             NotificationSource::ForYou => "For you".to_owned(),
@@ -158,7 +159,10 @@ impl WorkspaceView {
                 .saved_views
                 .iter()
                 .find(|v| &v.id == id)
-                .map(|v| v.name.clone())
+                .map(|v| match saved_view_filter(v) {
+                    Some(_) => v.name.clone(),
+                    None => format!("{} (cannot be searched)", v.name),
+                })
                 .unwrap_or_else(|| format!("{id} (no longer available)")),
         }
     }

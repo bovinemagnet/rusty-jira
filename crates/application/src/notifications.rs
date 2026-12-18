@@ -61,10 +61,7 @@ pub fn source_queries(
                     .find(|p| &p.key == key && p.is_listed_favourite())
                     .map(|p| format!("project = \"{}\"", p.key.as_str()))?,
                 NotificationSource::SavedView(id) => {
-                    let view = views.iter().find(|v| &v.id == id)?;
-                    rusty_jira_search::without_order_by(&view.jql)
-                        .filter(|jql| !jql.is_empty())?
-                        .to_owned()
+                    saved_view_filter(views.iter().find(|v| &v.id == id)?)?
                 }
             };
             Some(SourceQuery {
@@ -73,6 +70,15 @@ pub fn source_queries(
             })
         })
         .collect()
+}
+
+/// The filter a check searches for the saved `view`: its JQL without its trailing `ORDER BY`.
+/// `None` when the JQL cannot be read safely or holds nothing but an `ORDER BY`, so the view
+/// cannot be searched as a source.
+pub fn saved_view_filter(view: &SavedView) -> Option<String> {
+    rusty_jira_search::without_order_by(&view.jql)
+        .filter(|jql| !jql.is_empty())
+        .map(str::to_owned)
 }
 
 /// The search window, in minutes, for a check at `now` after the last complete check at
@@ -514,6 +520,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A saved view's filter is its JQL without its `ORDER BY`; there is none when the JQL
+    /// cannot be read safely or holds nothing but an `ORDER BY`.
+    #[test]
+    fn a_saved_views_filter_is_its_jql_without_order_by() {
+        assert_eq!(
+            saved_view_filter(&view("v1", "status = Open ORDER BY rank")).as_deref(),
+            Some("status = Open")
+        );
+        assert_eq!(saved_view_filter(&view("bad", "summary ~ \"open")), None);
+        assert_eq!(saved_view_filter(&view("sorted", "ORDER BY created")), None);
     }
 
     /// A view with nothing but an `ORDER BY` has no filter, so it is not searched.

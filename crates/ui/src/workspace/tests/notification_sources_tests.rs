@@ -302,6 +302,39 @@ fn next_check_sources(demo: &mut DemoWorkspace) -> Vec<NotificationSource> {
         .unwrap_or_default()
 }
 
+/// A saved search whose JQL cannot be searched, as it cannot be read safely or holds only an
+/// `ORDER BY`, is never searched, and Settings says so.
+#[gpui::test]
+fn settings_name_a_saved_search_that_cannot_be_searched(cx: &mut TestAppContext) {
+    let mut demo = DemoWorkspace::open(cx);
+    wait_for_workspace_loaded(&mut demo);
+    let saved = store_saved_view(&mut demo);
+    let source = view_source(&saved);
+    let set_jql = |demo: &mut DemoWorkspace, jql: &'static str| {
+        demo.update(|view| {
+            for listed in view.saved_views.iter_mut().filter(|v| v.id == saved.id) {
+                listed.jql = jql.to_owned();
+            }
+        });
+    };
+
+    set_jql(&mut demo, "summary ~ \"open");
+    assert_eq!(
+        demo.read(|view| view.notification_source_name(&source)),
+        "Platform work (cannot be searched)"
+    );
+    set_jql(&mut demo, "ORDER BY created");
+    assert_eq!(
+        demo.read(|view| view.notification_source_name(&source)),
+        "Platform work (cannot be searched)"
+    );
+    set_jql(&mut demo, "project = PLAT ORDER BY created");
+    assert_eq!(
+        demo.read(|view| view.notification_source_name(&source)),
+        "Platform work"
+    );
+}
+
 #[gpui::test]
 fn the_check_loop_sends_the_enabled_sources(cx: &mut TestAppContext) {
     let mut demo = DemoWorkspace::open(cx);
