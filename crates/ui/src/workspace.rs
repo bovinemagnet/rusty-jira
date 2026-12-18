@@ -1294,9 +1294,11 @@ impl WorkspaceView {
                     {
                         this.notification_checks_sent += 1;
                     }
-                    let sources = this.notification_source_queries();
+                    // Read together, so the sources belong to the session they are sent with.
+                    let (session, sources) =
+                        (this.service_session, this.notification_source_queries());
                     Ok(this.run_tokio(async move {
-                        let checked = svc.check_notifications_with(sources).await;
+                        let checked = svc.check_notifications_with(session, sources).await;
                         let listed = svc.notifications().await;
                         (checked, listed)
                     }))

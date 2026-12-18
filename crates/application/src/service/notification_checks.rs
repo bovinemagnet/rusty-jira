@@ -83,18 +83,25 @@ impl WorkspaceService {
     /// workspace or while another check runs. A rate limit or failure stops the check: what
     /// was found is kept and reported with the error, and the next check covers the same window.
     pub async fn check_notifications(&self) -> CheckReport {
-        self.check_notifications_with(Vec::new()).await
+        let session = self.notification_parts().await.session;
+        self.check_notifications_with(session, Vec::new()).await
     }
 
     /// As [`Self::check_notifications`], also searching each of `sources` (one page each, over
     /// the same window) for changes by others. An issue found by several searches is read and
     /// kept once. A source Jira refuses is skipped and named in the report; any other failure
-    /// stops the check.
-    pub async fn check_notifications_with(&self, sources: Vec<SourceQuery>) -> CheckReport {
+    /// stops the check. `sources` were worked out under `session`
+    /// ([`ConnectionSnapshot::session`]); if the session has changed since, they may belong to
+    /// another site, so none is searched and only the "For you" check runs.
+    pub async fn check_notifications_with(
+        &self,
+        session: Generation,
+        sources: Vec<SourceQuery>,
+    ) -> CheckReport {
         let mut activity = Vec::new();
         let mut skipped_sources = Vec::new();
         let result = self
-            .run_notification_check(&sources, &mut activity, &mut skipped_sources)
+            .run_notification_check(session, &sources, &mut activity, &mut skipped_sources)
             .await;
         CheckReport {
             activity,
@@ -107,6 +114,7 @@ impl WorkspaceService {
     /// Jira refused.
     async fn run_notification_check(
         &self,
+        session: Generation,
         sources: &[SourceQuery],
         kept: &mut Vec<NewActivity>,
         skipped: &mut Vec<NotificationSource>,
@@ -118,6 +126,12 @@ impl WorkspaceService {
         if parts.is_demo || parts.offline {
             return Ok(NotificationCheck::Skipped);
         }
+        // Sources worked out for another session may name another site's projects and views.
+        let sources = if parts.session == session {
+            sources
+        } else {
+            &[]
+        };
         let now = Utc::now();
         let Some(checkpoint) = self.stored_checkpoint(&parts).await? else {
             let start = NotificationCheckpoint {

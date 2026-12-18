@@ -11799,6 +11799,58 @@ mod tests {
         }
     }
 
+    /// Searches sent to Jira among `requests`.
+    fn searches_in(requests: &[wiremock::Request]) -> usize {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/rest/api/3/search/jql")
+            .count()
+    }
+
+    /// Sources worked out under a session that has since changed, as when the user connects
+    /// again while a check is on its way, may belong to another site: none is searched, and the
+    /// "For you" check runs as usual.
+    #[tokio::test]
+    async fn sources_from_an_earlier_session_are_not_searched() {
+        let server = MockServer::start().await;
+        mount_live_handshake(&server).await;
+        let (svc, _, _, _) = connect_live(&server).await;
+        svc.check_notifications().await.result.expect("baseline");
+        let earlier = session(&svc).await;
+        svc.connect_personal_token(
+            &server.uri(),
+            "dev@example.com",
+            SecretToken::new("test-token"),
+            Some(CachePolicy::default()),
+        )
+        .await
+        .expect("connect again");
+        assert_ne!(session(&svc).await, earlier, "a new session");
+        let before = searches_in(&server.received_requests().await.unwrap_or_default());
+        mount_watch_search(&server, &[], Utc::now()).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(search_with("(project = \"ARCH\") AND updated >="))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "issues": [], "isLast": true })),
+            )
+            .expect(0)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let report = svc
+            .check_notifications_with(earlier, vec![arch_source()])
+            .await;
+        assert_eq!(
+            report.result.expect("check"),
+            NotificationCheck::Checked { complete: true }
+        );
+        let after = searches_in(&server.received_requests().await.unwrap_or_default());
+        assert_eq!(after - before, 1, "only the watch search");
+        server.verify().await;
+    }
+
     /// With no sources a check sends what it always did: the one watch search.
     #[tokio::test]
     async fn with_no_sources_a_check_sends_what_it_did_before() {
@@ -11823,7 +11875,9 @@ mod tests {
             .with_priority(1)
             .mount(&server)
             .await;
-        let report = svc.check_notifications_with(Vec::new()).await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, Vec::new())
+            .await;
         assert_eq!(
             report.result.expect("check"),
             NotificationCheck::Checked { complete: true }
@@ -11854,7 +11908,9 @@ mod tests {
         .await;
         mount_status_change(&server, "ARCH-7", "bo", now, 1).await;
 
-        let report = svc.check_notifications_with(vec![arch_source()]).await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
         report.result.expect("check");
         let project: BTreeSet<NotificationSource> =
             [NotificationSource::Project(ProjectKey::new("ARCH"))].into();
@@ -11885,7 +11941,9 @@ mod tests {
         .await;
         mount_status_change(&server, "ARCH-7", "bo", now, 1).await;
 
-        let report = svc.check_notifications_with(vec![arch_source()]).await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
         report.result.expect("check");
         let both: BTreeSet<NotificationSource> = [
             NotificationSource::ForYou,
@@ -11919,7 +11977,9 @@ mod tests {
         .await;
         mount_status_change(&server, "ARCH-7", LIVE_ACCOUNT, now, 1).await;
 
-        let report = svc.check_notifications_with(vec![arch_source()]).await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
         report.result.expect("check");
         assert!(report.activity.is_empty());
         assert!(svc.notifications().await.expect("listed").is_empty());
@@ -11948,7 +12008,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let report = svc.check_notifications_with(vec![view_source()]).await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![view_source()])
+            .await;
         assert_eq!(
             report.result.expect("check"),
             NotificationCheck::Checked { complete: true }
@@ -11985,7 +12047,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let report = svc.check_notifications_with(vec![arch_source()]).await;
+        let report = svc
+            .check_notifications_with(session(&svc).await, vec![arch_source()])
+            .await;
         assert_eq!(
             report.result.expect("check"),
             NotificationCheck::Checked { complete: true }
