@@ -56,6 +56,11 @@ class Bundle(unittest.TestCase):
         self.assertTrue(os.access(executable, os.X_OK))
         self.assertEqual(self.info()["CFBundleExecutable"], "rusty-jira")
 
+    def test_the_app_carries_the_licence_notices(self):
+        resources = self.app / "Contents" / "Resources"
+        self.assertTrue((resources / "LICENSE").is_file())
+        self.assertTrue((resources / "THIRD-PARTY-LICENSES.txt").is_file())
+
     def test_the_property_list_carries_the_version(self):
         info = self.info()
         self.assertEqual(info["CFBundleShortVersionString"], "1.2.3")

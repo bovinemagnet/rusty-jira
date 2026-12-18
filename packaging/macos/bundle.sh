@@ -25,6 +25,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/rusty-jira"
 chmod +x "$app/Contents/MacOS/rusty-jira"
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
+# The app's licence and the third-party licence notices, which the About dialog also shows.
+cp "$here/../../LICENSE" "$here/../../THIRD-PARTY-LICENSES.txt" "$app/Contents/Resources/"
 
 # An .icns from the 1024-pixel icon, at every size macOS asks for.
 master="$here/../icons/rusty-jira.png"

@@ -154,6 +154,8 @@ const MENUS: &[(&str, &[Entry])] = &[
         &[
             Item("Connecting to Jira", || Box::new(OpenHelp)),
             Item("Keyboard shortcuts", || Box::new(ShowKeyboardShortcuts)),
+            Separator,
+            Item("About Rusty Jira", || Box::new(OpenAbout)),
         ],
     ),
 ];
@@ -268,17 +270,24 @@ fn native_menus() -> Vec<gpui::Menu> {
 /// menu bar, and this does nothing there.
 pub fn set_app_menus(cx: &mut App) {
     if cfg!(target_os = "macos") {
-        use gpui::{MenuItem, SystemMenuType};
-        let mut bar = vec![gpui::Menu::new("Rusty Jira").items([
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action(quit_title(), Quit),
-        ])];
+        let mut bar = vec![app_menu()];
         bar.extend(native_menus());
         cx.set_menus(bar);
     }
+}
+
+/// macOS's app menu: About, Settings, Services and Quit, as macOS apps order them.
+fn app_menu() -> gpui::Menu {
+    use gpui::{MenuItem, SystemMenuType};
+    gpui::Menu::new("Rusty Jira").items([
+        MenuItem::action("About Rusty Jira", OpenAbout),
+        MenuItem::separator(),
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action(quit_title(), Quit),
+    ])
 }
 
 /// The menu button, and the menus it opens into.
@@ -609,7 +618,29 @@ mod tests {
                 "Close tab",
             ]
         );
-        assert_eq!(menu("Help"), ["Connecting to Jira", "Keyboard shortcuts"]);
+        assert_eq!(
+            menu("Help"),
+            [
+                "Connecting to Jira",
+                "Keyboard shortcuts",
+                "-",
+                "About Rusty Jira"
+            ]
+        );
+    }
+
+    /// macOS puts About first in the app menu, named for the app.
+    #[test]
+    fn the_mac_app_menu_starts_with_about() {
+        let menu = app_menu();
+        assert_eq!(menu.name.as_ref(), "Rusty Jira");
+        match menu.items.first() {
+            Some(gpui::MenuItem::Action { name, action, .. }) => {
+                assert_eq!(name.as_ref(), "About Rusty Jira");
+                assert!(action.partial_eq(&OpenAbout));
+            }
+            _ => panic!("the app menu should start with About"),
+        }
     }
 
     #[test]

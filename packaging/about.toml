@@ -1,0 +1,89 @@
+# cargo-about configuration for THIRD-PARTY-LICENSES.txt, the licence notices the app's About
+# dialog shows and every release ships. Regenerate the file after any dependency change (the
+# packaging tests fail until it is):
+#
+#   cargo about generate --frozen -c packaging/about.toml -m crates/desktop/Cargo.toml \
+#     packaging/about.hbs | tr -d '\r' > THIRD-PARTY-LICENSES.txt
+#
+# Some licence files upstream have Windows line endings; `tr` removes the carriage returns, so a
+# regeneration on any machine gives the same file.
+#
+# cargo-about is pinned to 0.9.3: `cargo install cargo-about --locked --features cli --version 0.9.3`.
+#
+# cargo-about 0.9.3 leaves out security-framework and security-framework-sys, which the macOS
+# build uses through keyring; keyring declares two optional dependencies of that name, one for
+# macOS and one for iOS, which is the likely cause. The template lists the two crates by hand;
+# the packaging tests fail when their versions change, so update about.hbs with them.
+
+# The licences deny.toml allows, including the per-crate exceptions.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "OpenSSL",
+    "0BSD",
+    "blessing",
+    "WTFPL",
+    "CDLA-Permissive-2.0",
+]
+
+# Every target release.yml builds, so the notices cover what each platform ships: OpenSSL is in
+# the Linux and Windows builds only.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+
+# Dev-dependencies are not shipped. Build dependencies stay: sqlcipher-src and openssl-src are
+# build dependencies whose C code is compiled into the binary.
+ignore-dev-dependencies = true
+
+# The workspace's own crates are Rusty Jira, under its own licence, not third-party software.
+private = { ignore = true }
+
+# Licence texts that crate metadata does not point to, so cargo-about would otherwise leave
+# them out. A checksum changes when an upgrade changes the file: check the licence still holds,
+# then update it (`shasum -a 256 <file>` in the crate's source).
+
+# SQLCipher, with the SQLite and libtomcrypt code it includes, compiled into the cache.
+[sqlcipher-src.clarify]
+license = "MIT AND BSD-3-Clause AND blessing AND WTFPL"
+
+[[sqlcipher-src.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "413f82e0f4f8191a8624a7b7b2c9809466f7f3d930ad52a74ad29f2dd907881d"
+
+[[sqlcipher-src.clarify.files]]
+path = "sqlcipher/LICENSE-sqlcipher"
+license = "BSD-3-Clause"
+checksum = "2a2826f6acf46fa650730cf42cbb22a642be33a7ef119c9c4f4bf6daf3bef48e"
+
+[[sqlcipher-src.clarify.files]]
+path = "sqlcipher/LICENSE-libtomcrypt"
+license = "WTFPL"
+checksum = "8f196cb13afd271f5e267fd29543fc454596382ad580e7592709492843996ac8"
+
+# OpenSSL, compiled into the Linux and Windows builds, is under the Apache License 2.0 whichever
+# licence is chosen for the crate's own build scripts.
+[openssl-src.clarify]
+license = "Apache-2.0"
+
+[[openssl-src.clarify.files]]
+path = "openssl/LICENSE.txt"
+license = "Apache-2.0"
+checksum = "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+
+# The Lucide icons the component library embeds.
+[gpui-kit-assets.clarify]
+license = "Apache-2.0 AND ISC"
+
+[[gpui-kit-assets.clarify.files]]
+path = "LICENSE-LUCIDE"
+license = "ISC"
+checksum = "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"

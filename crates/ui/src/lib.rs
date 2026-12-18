@@ -1,3 +1,4 @@
+mod about;
 pub mod actions;
 pub mod adf_view;
 pub mod already_running;

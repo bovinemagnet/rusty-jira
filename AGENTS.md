@@ -124,7 +124,7 @@ cargo test --workspace --locked
 python3 -m unittest discover -s packaging -p 'test_*.py'
 ```
 
-The packaging tests validate the release and docs workflow definitions and bundle scripts; run them whenever `.github/workflows/` or `packaging/` changes. When touching `src/docs/`, verify the site builds with `./gradlew antora`.
+The packaging tests validate the release and docs workflow definitions and bundle scripts; run them whenever `.github/workflows/` or `packaging/` changes. They also check that `THIRD-PARTY-LICENSES.txt`, the licence notices the About dialog shows and every release ships, lists every shipped dependency: after a change to `Cargo.lock`, regenerate it with cargo-about as `packaging/about.toml` describes. When touching `src/docs/`, verify the site builds with `./gradlew antora`.
 
 Test optional features separately when they are mutually exclusive. Document GPUI platform prerequisites and test UI-independent crates headlessly.
 

@@ -4,7 +4,7 @@ db-path = "~/.cargo/advisory-dbs"
 yanked = "warn"
 ignore = [
     # chrono is flagged unmaintained (informational, no known vulnerability). It is used widely
-    # across the workspace; replacing it is future work.
+    # across the workspace and by the GPUI crates; replacing it is tracked in #184.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but has no known vulnerability; replacing it is future work" },
 ]
 

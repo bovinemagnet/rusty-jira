@@ -344,6 +344,54 @@ fn each_close_action_closes_its_tabs_and_keeps_a_sensible_one_active(cx: &mut Te
     stored_tabs(&mut demo, &[], None);
 }
 
+/// An issue still loading when every tab closes is not shown when it arrives: the inspector
+/// stays empty, as on a slow machine where `CloseAllTabs` comes before the load finishes.
+#[gpui::test]
+fn closing_every_tab_drops_an_issue_still_loading(cx: &mut TestAppContext) {
+    let mut demo = four_tabs(cx);
+    demo.update_in(|view, window, cx| {
+        // Closing the active tab makes ARCH-124 active, which starts loading it.
+        view.close_tabs(
+            CloseScope::ToTheLeft,
+            Some(IssueKey::new("ARCH-124")),
+            window,
+            cx,
+        );
+        assert!(view.detail_task.is_some(), "ARCH-124 should be loading");
+        view.close_tabs(CloseScope::All, None, window, cx);
+    });
+    demo.run_until("the load to finish or stop", |view| {
+        view.detail_task
+            .as_ref()
+            .is_none_or(tokio::task::AbortHandle::is_finished)
+    });
+    demo.cx.run_until_parked();
+
+    demo.read(|view| {
+        assert!(view.open_tabs.is_empty());
+        assert!(
+            view.active_detail.is_none(),
+            "the closed tab's issue is shown"
+        );
+        assert_eq!(view.busy_label, None);
+    });
+}
+
+/// Closing every tab leaves another operation's busy label alone: only the label of the load
+/// it stops goes.
+#[gpui::test]
+fn closing_every_tab_keeps_another_operations_busy_label(cx: &mut TestAppContext) {
+    let mut demo = four_tabs(cx);
+    demo.update_in(|view, window, cx| {
+        view.busy_label = Some("Saving ARCH-131…".into());
+        view.close_tabs(CloseScope::All, None, window, cx);
+    });
+    assert_eq!(
+        demo.read(|view| view.busy_label.clone()),
+        Some("Saving ARCH-131…".to_owned())
+    );
+}
+
 /// One confirmation covers every tab with unsaved edits, and its three answers do as they say.
 #[gpui::test]
 fn one_confirmation_covers_every_unsaved_tab(cx: &mut TestAppContext) {

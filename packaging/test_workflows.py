@@ -110,6 +110,19 @@ def needs(lines):
     return []
 
 
+class ReleaseBuild(unittest.TestCase):
+    def test_the_build_uses_the_runners_default_shell(self):
+        """On Windows the vendored OpenSSL is configured with Perl. Git Bash's Perl lacks
+        modules OpenSSL's Configure needs; the default shell, PowerShell, finds Strawberry Perl,
+        as the CI test job does."""
+        build = step("build", "Build")
+        self.assertNotIn("shell:", build)
+        self.assertIn(
+            "cargo build --release --locked -p rusty-jira-desktop --target ${{ matrix.target }}",
+            build,
+        )
+
+
 class DocsWorkflow(unittest.TestCase):
     """docs.yml builds the Antora site on pull requests and deploys it to Pages from main."""
 

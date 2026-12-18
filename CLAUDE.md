@@ -20,6 +20,8 @@ cargo check --workspace --all-features               # include optional `mcp` fe
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny check                                     # licence/advisory policy in deny.toml
+# after any Cargo.lock change: regenerate the licence notices (cargo-about 0.9.3, see packaging/about.toml)
+cargo about generate --frozen -c packaging/about.toml -m crates/desktop/Cargo.toml packaging/about.hbs | tr -d '\r' > THIRD-PARTY-LICENSES.txt
 ```
 
 Workspace lints: `unsafe_code = "forbid"`; clippy `unwrap_used`/`expect_used` warn (so they fail under `-D warnings`). UI-independent crates (`domain`, `adf`, `storage`, `search`, `sync`, `jira-cloud`, `credentials`) can be built and tested without GPUI; `ui` and `desktop` pull in the pinned `gpui-pre`/`gpui-component` stack, which needs the Linux system packages listed in ADR-001's AdocFoundry reference.

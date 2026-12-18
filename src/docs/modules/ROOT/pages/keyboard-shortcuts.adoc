@@ -250,4 +250,4 @@ These commands are available in the application menus and by name in the command
 * *Edit:* *Remove favourites Jira no longer has*.
 * *View:* *Widen sidebar*, *Narrow sidebar*, *Widen/Narrow key column*, *Widen/Narrow status column*, *Widen/Narrow updated column*, *Reset layout*, *Light theme*, *Dark theme*, *Follow system appearance*, *Sort by key / type / summary / status / priority / assignee / updated*, *Sort by own order*, *Assigned to me*, *Unassigned issues*, *Mark all as seen*, *Show today on timeline*.
 * *Go:* *Tabs*, *Mark all notifications read*, *Open in Hierarchy*.
-* *Help:* *Keyboard shortcuts*.
+* *Help:* *Keyboard shortcuts*, *About Rusty Jira*.

@@ -265,8 +265,21 @@ impl WorkspaceView {
         self.store_open_tabs();
     }
 
-    /// Leaves no tab active and the inspector empty.
+    /// Leaves no tab active and the inspector empty. An issue still loading is superseded, so
+    /// it is not shown when it arrives, and its loading label goes with it; another
+    /// operation's label stays.
     fn clear_active_tab(&mut self) {
+        self.detail_generation.bump();
+        if let Some(task) = self.detail_task.take() {
+            task.abort();
+        }
+        let loading = self
+            .active_tab_key
+            .as_ref()
+            .map(|key| format!("Loading {key}…"));
+        if loading.is_some() && self.busy_label == loading {
+            self.busy_label = None;
+        }
         self.active_tab_key = None;
         self.active_detail = None;
         self.inputs_issue = None;
