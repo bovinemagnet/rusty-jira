@@ -72,6 +72,14 @@ What a check reads about an issue the user has opened is also recorded for the l
 - **The notifications kept.** "For you" notifications and those only a source brought in are kept to separate limits: the newest 200 of the first (`NOTIFICATIONS_KEPT`, as before) and, apart from them, the newest 100 of the second (`SOURCE_NOTIFICATIONS_KEPT`). A busy source cannot push out the user's own, and a full "For you" list cannot stop a source's new notifications from being kept. A notification matched by "For you" and a source counts as "For you". Migration `0006_notification_sources.sql` adds `notifications.for_you` (default 1), and each write trims both groups in the same transaction. Notifications stored before this change have no sources and load as "For you".
 - **Nothing changes with every source off.** A check then sends exactly the requests it sent before.
 
+## Decision update: the unread count on the app icon (2026-12-19)
+
+[#150](https://github.com/bovinemagnet/rusty-jira/issues/150) shows the bell's unread count on the app's dock or taskbar icon, with a setting that is on by default. GPUI 0.3.11 has no API for it.
+
+- **Where it lives.** `ui` decides the count and passes each change to an `AppBadge` trait; `desktop` implements the trait for each platform (`crates/desktop/src/app_badge.rs`). The count is brought up to date whenever the workspace's state changes rather than when it is drawn, as a minimised window may not be drawn.
+- **No `unsafe` code.** macOS uses `NSDockTile` through `objc2-app-kit`, whose calls for this are safe. Linux sends the Unity `LauncherEntry` signal through `zbus`, from its own thread so that a slow session bus cannot hold up the window. GPUI already depends on both crates.
+- **Windows shows nothing for now.** The taskbar overlay (`ITaskbarList3::SetOverlayIcon`) is an `unsafe` COM call, which the workspace lint forbids. The WinRT badge API needs none, but whether Windows shows its badge for an app without package identity has to be tried on Windows first.
+
 ## Consequences
 
 - Notifications arrive within one interval of the change while checks succeed, not at once.

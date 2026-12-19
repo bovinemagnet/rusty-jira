@@ -29,6 +29,14 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The unread count on the app's icon (#150); gpui already uses both.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+
 [build-dependencies]
 embed-resource = "=3.0.12"
 
