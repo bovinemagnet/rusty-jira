@@ -39,8 +39,8 @@ The guiding ideas are:
 |`docs/prd/rusty-jira-prd.md`
 |Product requirements, functional scope and proposed performance targets.
 
-|`docs/adr/ADR-001` .. `ADR-014`
-|Architecture decision records (ADR-001 through ADR-014; ADR-009 is currently Proposed, the rest Accepted).
+|`docs/adr/ADR-001` .. `ADR-015`
+|Architecture decision records (ADR-001 through ADR-015; ADR-009 is currently Proposed, the rest Accepted).
 
 |`docs/design/`
 |Workspace UI design specification and design references.
