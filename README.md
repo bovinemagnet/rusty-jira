@@ -2,6 +2,8 @@
 
 A fast, keyboard-first native Rust desktop Jira Cloud client built with Zed's **GPUI**, **Jira Cloud REST API v3**, **SQLite FTS5**, and optional **Atlassian Rovo MCP** support.
 
+The user and developer guides are at [bovinemagnet.github.io/rusty-jira](https://bovinemagnet.github.io/rusty-jira/).
+
 ## Installing
 
 - **macOS with Homebrew** (Apple silicon, macOS 13 or later; from release 0.1.0, the first with the DMG the cask needs, [#176](https://github.com/bovinemagnet/rusty-jira/issues/176)): `brew install --cask bovinemagnet/tap/rusty-jira` installs `Rusty Jira.app` into `/Applications` from the release's DMG, using [the tap](https://github.com/bovinemagnet/homebrew-tap). `brew upgrade --cask rusty-jira` updates it once the tap has the new release, and `brew uninstall --cask rusty-jira` removes it; adding `--zap` also removes the local cache, but not the API token, which stays in the keychain until you sign out.
@@ -21,7 +23,7 @@ Modular Cargo workspace implementing [docs/prd/rusty-jira-prd.md](docs/prd/rusty
 - `crates/adf`: Lossless Atlassian Document Format parser, safe rendering model, URL sanitizer, and plain-text extractor.
 - `crates/credentials`: OS keyring credential storage abstraction (`keyring` + `secrecy`/`zeroize`), failing closed if unavailable.
 - `crates/mcp-client`: Optional feature-gated (`--features mcp`) Atlassian Rovo MCP trust boundary (read-only default, tool allowlist, prompt-injection framing, explicit write confirmation gate).
-- `docs/adr/`: ADR-001 through ADR-011.
+- `docs/adr/`: The architecture decision records.
 
 ## Running & Testing
 
