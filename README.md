@@ -251,6 +251,14 @@ The bell can also watch a **saved search** or a **favourite project**. Turn it o
 
 On macOS, desktop notifications only work when Rusty Jira runs from an app bundle (`Rusty Jira.app`, as the release's DMG and the Homebrew cask install it); a bare binary, such as one run with `cargo run`, cannot show them, and Settings says so.
 
+The **app's icon** shows the bell's unread count too, and clears at zero. Settings › Notifications › **Show unread count on the app icon** turns it off; it is on at first. Pausing notifications does not hide it.
+
+| Platform | Count on the app icon |
+| --- | --- |
+| macOS | On the Dock icon, `99+` over 99, from the app bundle or a bare binary |
+| Linux | On docks that follow the Unity `LauncherEntry` API, such as Ubuntu's dock, Dash to Dock and KDE Plasma's task manager, once the app's desktop entry is installed; nothing elsewhere |
+| Windows | Not yet |
+
 ### Activity and connection lights
 
 Two lights at the left of the status bar, each with its state beside it, show how Rusty Jira is getting on with Jira.

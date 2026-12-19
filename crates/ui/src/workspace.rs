@@ -8,6 +8,7 @@
 
 use crate::actions::*;
 use crate::adf_view::render_adf_value;
+use crate::app_badge::AppBadge;
 use crate::appearance::{apply_theme_preference, mono_font};
 use crate::help::{HELP_SECTIONS, HelpLine, help_text};
 use crate::hierarchy_view::{
@@ -420,6 +421,10 @@ pub struct WorkspaceView {
     /// Whether the platform can show desktop alerts at all (not on macOS outside an app
     /// bundle).
     desktop_alerts_available: bool,
+    /// Shows the unread count on the app's icon; `None` where the platform cannot (#150).
+    app_badge: Option<Box<dyn AppBadge>>,
+    /// The count `app_badge` last showed; zero while it is clear.
+    app_badge_shown: usize,
     /// The tags (issue keys) of the desktop alerts posted for this site, withdrawn on leaving
     /// it.
     alerted_tags: HashSet<String>,
@@ -963,6 +968,8 @@ impl WorkspaceView {
                 cfg!(target_os = "macos"),
                 std::env::current_exe().ok().as_deref(),
             ),
+            app_badge: None,
+            app_badge_shown: 0,
             alerted_tags: HashSet::new(),
             desktop_alert_prompt: false,
             pane_drag_active: false,
@@ -1152,6 +1159,11 @@ impl WorkspaceView {
             #[cfg(test)]
             local_saves_fail: false,
         };
+
+        // Every change of the count or the setting notifies, and unlike drawing, this also runs
+        // while the window is minimised, when the app icon's count matters most (#150).
+        view._subscriptions
+            .push(cx.observe_self(|this, _| this.update_app_badge()));
 
         // Clicking a desktop alert opens its issue and brings the window forward.
         let weak = cx.entity().downgrade();
@@ -1423,6 +1435,29 @@ impl WorkspaceView {
             return;
         };
         self.open_notification(key, summary, window, cx);
+    }
+
+    /// Shows the unread count on the app's icon with `badge`, the platform's way of doing so.
+    pub fn with_app_badge(mut self, badge: Option<Box<dyn AppBadge>>) -> Self {
+        self.app_badge = badge;
+        self
+    }
+
+    /// Brings the count on the app's icon up to date if it has changed: the unread count, or
+    /// zero with the setting off.
+    fn update_app_badge(&mut self) {
+        let Some(badge) = &self.app_badge else {
+            return;
+        };
+        let count = if self.notification_settings.badge_app_icon {
+            self.unread_notifications()
+        } else {
+            0
+        };
+        if count != self.app_badge_shown {
+            badge.show(count);
+            self.app_badge_shown = count;
+        }
     }
 
     /// Whether checks and desktop alerts are paused now.
@@ -10715,6 +10750,32 @@ impl WorkspaceView {
             )
         };
 
+        let app_icon = if self.app_badge.is_some() {
+            row("Show unread count on the app icon")
+                .child(chip(
+                    "set-app-badge-on",
+                    "On",
+                    settings.badge_app_icon,
+                    |s| s.badge_app_icon = true,
+                    cx,
+                ))
+                .child(chip(
+                    "set-app-badge-off",
+                    "Off",
+                    !settings.badge_app_icon,
+                    |s| s.badge_app_icon = false,
+                    cx,
+                ))
+        } else {
+            row("Show unread count on the app icon").child(
+                div()
+                    .debug_selector(|| "app-badge-unavailable".to_owned())
+                    .text_size(px(12.0))
+                    .text_color(pal.text_muted)
+                    .child("Not available on this platform."),
+            )
+        };
+
         let kinds = settings.alert_kinds;
         let about = row("Notify me about")
             .child(chip(
@@ -10862,6 +10923,7 @@ impl WorkspaceView {
             .child(show)
             .child(pausing)
             .child(every)
+            .child(app_icon)
             .child(self.render_notification_sources(pal, cx))
             .into_any_element()
     }
@@ -23894,6 +23956,114 @@ mod tests {
             prefs.notifications.alert_kinds.mentioned,
             "only the one kind"
         );
+    }
+
+    /// An [`AppBadge`] that records each count it is given.
+    struct RecordedBadge(Rc<RefCell<Vec<usize>>>);
+
+    impl AppBadge for RecordedBadge {
+        fn show(&self, count: usize) {
+            self.0.borrow_mut().push(count);
+        }
+    }
+
+    /// Gives the workspace an app icon that records the counts it shows, from now on.
+    fn record_app_badge(demo: &mut DemoWorkspace) -> Rc<RefCell<Vec<usize>>> {
+        let counts = Rc::new(RefCell::new(Vec::new()));
+        let badge = RecordedBadge(counts.clone());
+        demo.update_in(|view, _, cx| {
+            view.app_badge = Some(Box::new(badge));
+            cx.notify();
+        });
+        counts
+    }
+
+    /// The app icon shows the bell's count, once for each change, and clears at zero (#150).
+    #[gpui::test]
+    fn the_app_icon_follows_the_unread_count(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let shown = record_app_badge(&mut demo);
+        assert_eq!(*shown.borrow(), vec![3]);
+
+        demo.press("secondary-shift-n");
+        demo.press("r");
+        assert_eq!(*shown.borrow(), vec![3, 2]);
+        demo.press("down");
+        assert_eq!(*shown.borrow(), vec![3, 2], "the count did not change");
+        click(&mut demo, "notifications-mark-all".to_owned());
+        assert_eq!(*shown.borrow(), vec![3, 2, 0]);
+    }
+
+    /// Turning the setting off clears the icon, which then stays clear as the count changes;
+    /// turning it on again shows the count as it is by then. Both are stored.
+    #[gpui::test]
+    fn the_app_icon_stays_clear_with_the_setting_off(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let shown = record_app_badge(&mut demo);
+        demo.press("secondary-,");
+        click(&mut demo, "set-app-badge-off".to_owned());
+        assert_eq!(*shown.borrow(), vec![3, 0]);
+        stored_preferences_when(&mut demo, "the app icon count off", |prefs| {
+            !prefs.notifications.badge_app_icon
+        });
+
+        demo.press("escape");
+        demo.press("secondary-shift-n");
+        demo.press("r");
+        assert_eq!(unread_keys(&mut demo).len(), 2);
+        assert_eq!(*shown.borrow(), vec![3, 0], "the setting is off");
+
+        demo.press("escape");
+        demo.press("secondary-,");
+        click(&mut demo, "set-app-badge-on".to_owned());
+        assert_eq!(*shown.borrow(), vec![3, 0, 2]);
+        stored_preferences_when(&mut demo, "the app icon count on", |prefs| {
+            prefs.notifications.badge_app_icon
+        });
+    }
+
+    /// A background check that finds the count changed updates the app icon by itself.
+    #[gpui::test]
+    fn a_background_check_updates_the_app_icon(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let shown = record_app_badge(&mut demo);
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.mark_all_notifications_read())
+            .expect("read elsewhere");
+        demo.cx.executor().advance_clock(Duration::from_secs(60));
+        demo.run_until("the next check", |view| view.unread_notifications() == 0);
+        assert_eq!(*shown.borrow(), vec![3, 0]);
+    }
+
+    /// Signing out clears the app icon at once, before the next site's notifications load.
+    #[gpui::test]
+    fn signing_out_clears_the_app_icon(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let shown = record_app_badge(&mut demo);
+        demo.cx.dispatch_action(SignOut);
+        demo.cx.run_until_parked();
+        demo.cx.simulate_prompt_answer("Sign Out & Purge");
+        demo.run_until("the icon to clear", |_| shown.borrow().len() >= 2);
+        assert_eq!(shown.borrow()[..2], [3, 0]);
+    }
+
+    /// Where the platform has no badge, Settings says so and offers no choice.
+    #[gpui::test]
+    fn settings_say_when_the_app_icon_cannot_show_a_count(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        demo.press("secondary-,");
+        assert!(demo.cx.debug_bounds("app-badge-unavailable").is_some());
+        assert!(demo.cx.debug_bounds("set-app-badge-on").is_none());
+
+        record_app_badge(&mut demo);
+        assert!(demo.cx.debug_bounds("app-badge-unavailable").is_none());
+        assert!(demo.cx.debug_bounds("set-app-badge-on").is_some());
     }
 
     /// Where desktop alerts cannot be shown, as on macOS outside an app bundle, none is

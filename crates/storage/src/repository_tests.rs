@@ -4070,6 +4070,7 @@ async fn preferences_default_until_saved() {
             },
             alert_content: rusty_jira_domain::AlertContent::KeyOnly,
             pause: rusty_jira_domain::NotificationPause::UntilResumed,
+            badge_app_icon: false,
         },
         notification_sources: NotificationSources {
             enabled: vec![EnabledSource {

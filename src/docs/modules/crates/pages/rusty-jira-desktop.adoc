@@ -16,6 +16,7 @@ It contains no business logic or UI views of its own; it wires the Tokio runtime
   ** Bootstraps `WorkspaceService` locally with `OsKeyringStore`, reads saved theme preferences before the first frame, and starts GPUI (`QuitMode::LastWindowClosed`) with `set_app_identity`, `register_keybindings`, `set_app_menus`, `install_themes` and a 1440 × 900 `WorkspaceView` window.
   ** Exits with status `1` if the window fails to open or if Linux GPUI started headless without `WAYLAND_DISPLAY` / `DISPLAY`.
 * `build.rs`: embeds `packaging/icons/rusty-jira.ico` as Windows icon resource `1` via `embed-resource`. It also sets the Windows main-thread stack to 8 MiB (ADR-015).
+* `src/app_badge.rs`: implements the `AppBadge` trait from `rusty-jira-ui` to show the bell's unread count on the app icon. On macOS it sets the Dock badge through `objc2-app-kit` (`99+` over 99); on Linux it sends Unity LauncherEntry updates through `zbus` on its own thread. It contains no `unsafe` code.
 
 == Cargo features
 
@@ -33,7 +34,7 @@ Top-level binary crate depending on `gpui`, `gpui_platform`, `gpui-component`, `
 cargo test -p rusty-jira-desktop
 ----
 
-14 unit tests in `crates/desktop/src/main.rs` check window options (`APP_ID`, native titlebar), exit codes `1` and `2`, `cache_db_path`, desktop entry parity, AppStream `<release>` version matching `Cargo.toml`, and PNG/ICO header invariants.
+14 unit tests in `crates/desktop/src/main.rs` check window options (`APP_ID`, native titlebar), exit codes `1` and `2`, `cache_db_path`, desktop entry parity, AppStream `<release>` version matching `Cargo.toml`, and PNG/ICO header invariants. `app_badge.rs` has its own unit tests.
 
 == Related
 

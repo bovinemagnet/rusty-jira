@@ -143,6 +143,10 @@ Turning this off immediately reopens any collapsed pane or column.
 |Check every
 |30 s, 1 min (default), 2 min, 5 min
 |How often Rusty Jira polls Jira Cloud for new activity.
+
+|Show unread count on the app icon
+|On (default) / Off
+|Shows the bell's unread count on the Dock or taskbar icon and clears it at zero. With it off the icon stays clear. Settings says "Not available on this platform." where the icon cannot show a count (currently Windows).
 |===
 
 === Sources

@@ -94,6 +94,18 @@ You can change that and tune the details at any time in *Settings › Notificati
 Clicking a desktop notification opens that issue in Rusty Jira.
 On macOS, desktop notifications work only when running `Rusty Jira.app` (from the DMG or Homebrew cask); a bare `cargo run` binary cannot deliver them, and Settings notes this.
 
+=== Unread count on the app icon
+
+The Dock or taskbar icon shows the bell's unread count and clears when it reaches zero.
+Turn it off with *Settings › Notifications › Show unread count on the app icon* (on by default); the icon then stays clear.
+Pausing notifications does not hide the count.
+
+* *macOS:* the Dock icon shows the count, as *99+* above 99.
+  Unlike desktop notifications, it works from a bare binary as well as from `Rusty Jira.app`.
+* *Linux:* docks that follow the Unity LauncherEntry API show the count, such as Ubuntu's dock, Dash to Dock and KDE Plasma's task manager.
+  This needs the app's desktop entry (`io.github.bovinemagnet.RustyJira.desktop`) to be installed; on other desktops nothing is shown.
+* *Windows:* not available yet, and Settings says *Not available on this platform.*
+
 == Activity and connection lights
 
 Two indicator lights at the left end of the status bar show how Rusty Jira is communicating with Jira.

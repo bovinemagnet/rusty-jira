@@ -1221,6 +1221,8 @@ pub struct NotificationSettings {
     pub alert_content: AlertContent,
     /// Whether checks and desktop alerts are paused.
     pub pause: NotificationPause,
+    /// Whether the app's dock or taskbar icon shows the unread count, where it can (#150).
+    pub badge_app_icon: bool,
 }
 
 impl NotificationSettings {
@@ -1251,6 +1253,7 @@ impl Default for NotificationSettings {
             alert_kinds: AlertKinds::default(),
             alert_content: AlertContent::default(),
             pause: NotificationPause::default(),
+            badge_app_icon: true,
         }
     }
 }
@@ -2610,6 +2613,7 @@ mod tests {
         let loaded: NotificationSettings = serde_json::from_str(old).expect("old settings");
         assert_eq!(loaded.check_interval_secs, 120);
         assert_eq!(loaded.desktop_alerts, None);
+        assert!(loaded.badge_app_icon, "the app icon badge is on by default");
 
         let on = NotificationSettings {
             desktop_alerts: Some(true),

@@ -19,6 +19,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `New issues` alert option, reports issues others create. The newest 200 "For you" notifications
   are kept as before and, separately, the newest 100 that come only from a source. With every
   source off, checks are unchanged.
+- **Unread count on the app icon** ([#150](https://github.com/bovinemagnet/rusty-jira/issues/150)):
+  the Dock icon on macOS, and the app's icon on Linux docks that follow the Unity `LauncherEntry`
+  API, show how many notifications are unread and clear at zero. Settings › Notifications › Show
+  unread count on the app icon turns it off. Windows does not show it yet.
 - **The cache is encrypted** ([#35](https://github.com/bovinemagnet/rusty-jira/issues/35)):
   the local cache, its search index and its `-wal` file are encrypted with SQLCipher. The key is
   32 random bytes kept in the operating system's credential store, never in the cache folder.

@@ -1,5 +1,7 @@
 //! Rusty Jira Desktop composition root (PRD Section 10 & ADR-001/ADR-006).
 
+mod app_badge;
+
 use gpui::{
     AppContext, Bounds, Pixels, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -243,7 +245,10 @@ fn main() {
         // The workspace opens on the demo and restores the saved site in the background, so
         // the window never waits on Jira (#23).
         let opened = cx.open_window(options, move |window, cx| {
-            let workspace = cx.new(|cx| WorkspaceView::new(svc, handle, window, cx));
+            let workspace = cx.new(|cx| {
+                WorkspaceView::new(svc, handle, window, cx)
+                    .with_app_badge(app_badge::platform_badge())
+            });
             cx.new(|cx| Root::new(workspace, window, cx))
         });
         if let Some(code) = exit_code_if_window_failed(opened, on_display(cx)) {

@@ -36,7 +36,7 @@ include::example$ui-workspace-flow.mmd[]
 |`hierarchy_view.rs` + `hierarchy_view/connection_graph.rs` (3-level tree, GPUI canvas epic & connection graphs), `releases_view.rs` + `timeline_zoom.rs` (zoomable timeline & Markdown release notes), `adf_view.rs` (lossless ADF view with placeholders), `icons.rs` (24 × 24 vector stroke icons).
 
 |Pure UI state & layout rules
-|`pane_layout.rs`, `column_layout.rs`, `open_tabs.rs` (max 20 saved tabs, pinning, bulk close), `list_sort.rs`, `favourites.rs`, `new_issue.rs`, `link_issue.rs`, `transition_prompt.rs`, `status_lights.rs`, `notification_alerts.rs`, `notification_schedule.rs`.
+|`pane_layout.rs`, `column_layout.rs`, `open_tabs.rs` (max 20 saved tabs, pinning, bulk close), `list_sort.rs`, `favourites.rs`, `new_issue.rs`, `link_issue.rs`, `transition_prompt.rs`, `status_lights.rs`, `notification_alerts.rs`, `notification_schedule.rs`, `app_badge.rs` (the `AppBadge` trait that `desktop` implements to show the unread count on the app icon).
 
 |Theming
 |`appearance.rs`, `tokens.rs` (`Palette::light()` / `Palette::dark()`), `themes/rusty-jira.json` ("Rusty Jira Light" and "Rusty Jira Dark").
