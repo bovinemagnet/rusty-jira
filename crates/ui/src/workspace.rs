@@ -24024,17 +24024,32 @@ mod tests {
         });
     }
 
-    /// Leaving a site clears the app icon, as its notifications are no longer listed.
+    /// A background check that finds the count changed updates the app icon by itself.
     #[gpui::test]
-    fn leaving_a_site_clears_the_app_icon(cx: &mut TestAppContext) {
+    fn a_background_check_updates_the_app_icon(cx: &mut TestAppContext) {
         let mut demo = DemoWorkspace::open(cx);
         wait_for_notifications(&mut demo);
         let shown = record_app_badge(&mut demo);
-        demo.update_in(|view, window, cx| {
-            view.leave_site(window, cx);
-            cx.notify();
-        });
+        let service = demo.read(|view| view.service.clone());
+        demo.runtime
+            .block_on(service.mark_all_notifications_read())
+            .expect("read elsewhere");
+        demo.cx.executor().advance_clock(Duration::from_secs(60));
+        demo.run_until("the next check", |view| view.unread_notifications() == 0);
         assert_eq!(*shown.borrow(), vec![3, 0]);
+    }
+
+    /// Signing out clears the app icon at once, before the next site's notifications load.
+    #[gpui::test]
+    fn signing_out_clears_the_app_icon(cx: &mut TestAppContext) {
+        let mut demo = DemoWorkspace::open(cx);
+        wait_for_notifications(&mut demo);
+        let shown = record_app_badge(&mut demo);
+        demo.cx.dispatch_action(SignOut);
+        demo.cx.run_until_parked();
+        demo.cx.simulate_prompt_answer("Sign Out & Purge");
+        demo.run_until("the icon to clear", |_| shown.borrow().len() >= 2);
+        assert_eq!(shown.borrow()[..2], [3, 0]);
     }
 
     /// Where the platform has no badge, Settings says so and offers no choice.

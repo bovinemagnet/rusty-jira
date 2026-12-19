@@ -102,8 +102,8 @@ mod linux {
         }
     }
 
-    /// Announces each count on the session bus until the app closes. Docks drop the count when
-    /// the connection ends, so it is kept open throughout.
+    /// Announces each count on the session bus until the app closes. One connection is kept
+    /// open throughout, so a dock can tell from it when the app has gone.
     fn send_updates(counts: &Receiver<usize>) -> zbus::Result<()> {
         let bus = Connection::session()?;
         for count in counts {
