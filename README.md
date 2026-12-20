@@ -1,5 +1,14 @@
 # Rusty Jira
 
+[![CI](https://github.com/bovinemagnet/rusty-jira/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bovinemagnet/rusty-jira/actions/workflows/ci.yml)
+[![Docs](https://github.com/bovinemagnet/rusty-jira/actions/workflows/docs.yml/badge.svg?branch=main)](https://bovinemagnet.github.io/rusty-jira/)
+[![Release](https://img.shields.io/github/v/release/bovinemagnet/rusty-jira?color=2f81f7)](https://github.com/bovinemagnet/rusty-jira/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-1.100%20%C2%B7%202024-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
+[![GPUI](https://img.shields.io/badge/UI-GPUI-c4642d)](https://www.gpui.rs/)
+[![Jira Cloud](https://img.shields.io/badge/Jira-Cloud-0052cc)](https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-3b3b3b)](#installing)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2ea043)](LICENSE)
+
 A fast, keyboard-first native Rust desktop Jira Cloud client built with Zed's **GPUI**, **Jira Cloud REST API v3**, **SQLite FTS5**, and optional **Atlassian Rovo MCP** support.
 
 The user and developer guides are at [bovinemagnet.github.io/rusty-jira](https://bovinemagnet.github.io/rusty-jira/).
