@@ -7,6 +7,7 @@
 [![GPUI](https://img.shields.io/badge/UI-GPUI-c4642d)](https://www.gpui.rs/)
 [![Jira Cloud](https://img.shields.io/badge/Jira-Cloud-0052cc)](https://developer.atlassian.com/cloud/jira/platform/rest/v3/intro/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-3b3b3b)](#installing)
+[![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-2ea043)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2ea043)](LICENSE)
 
 A fast, keyboard-first native Rust desktop Jira Cloud client built with Zed's **GPUI**, **Jira Cloud REST API v3**, **SQLite FTS5**, and optional **Atlassian Rovo MCP** support.
