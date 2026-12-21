@@ -221,14 +221,13 @@ fn the_demo_opens_nothing_and_says_why(cx: &mut TestAppContext) {
     secondary_click(&mut demo, "issue-row-ARCH-131");
     assert_eq!(toast(&mut demo), reason);
 
-    // The disabled item is passed over: the menu's last item is the one before it.
+    // The disabled item is passed over: the menu's last item is the one before it. The
+    // favourite shows once storage confirms it, which runs on Tokio, so wait for it.
     right_click_row(&mut demo, "ARCH-131");
     demo.press("up right enter");
-    demo.cx.run_until_parked();
-    assert!(
-        demo.read(|view| view.is_favourite_issue(&IssueKey::new("ARCH-131"))),
-        "Add to favourites was chosen"
-    );
+    demo.run_until("Add to favourites to be chosen and stored", |view| {
+        view.is_favourite_issue(&IssueKey::new("ARCH-131"))
+    });
 
     click_with(&mut demo, "insp-open-jira", gpui::MouseButton::Right, false);
     assert_eq!(row_menu_issue(&mut demo), None, "no menu of pages");
