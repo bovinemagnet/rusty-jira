@@ -7,6 +7,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 
 - **Notifications for saved searches and favourite projects** ([#149](https://github.com/bovinemagnet/rusty-jira/issues/149)):
@@ -43,6 +45,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `THIRD-PARTY-LICENSES.txt`, ship in the Linux and Windows archives and in the macOS app. They
   are generated with cargo-about from `packaging/about.toml`, and the packaging tests fail when
   a dependency change leaves them out of date.
+- **Documentation site**: the user and developer guides are at
+  <https://bovinemagnet.github.io/rusty-jira/>.
 - **Continuous integration**: on every pull request, the tests run on macOS, Linux and Windows,
   and formatting, clippy, a check with every feature, `cargo deny` and the packaging tests run on
   Ubuntu.
@@ -871,5 +875,6 @@ The first release: a native, keyboard-first desktop client for Jira Cloud built 
     `rustls-pemfile`, `rustybuzz`, `ttf-parser`, `zbus_names`, `zvariant`, `zvariant_derive`);
   - wildcard bans on the workspace's own path dependencies, which declare no version.
 
+[0.2.0]: https://github.com/bovinemagnet/rusty-jira/releases/tag/v0.2.0
 [0.1.0]: https://github.com/bovinemagnet/rusty-jira/releases/tag/v0.1.0
 [0.0.1]: https://github.com/bovinemagnet/rusty-jira/releases/tag/v0.0.1

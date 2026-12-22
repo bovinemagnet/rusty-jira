@@ -44,7 +44,7 @@ NOTE: On macOS, desktop notifications work only when Rusty Jira runs from `Rusty
 === Linux
 
 Download `rusty-jira-<version>-linux-x86_64.tar.gz` and unpack it.
-The archive holds the `rusty-jira` binary, `LICENSE`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files.
+The archive holds the `rusty-jira` binary, `LICENSE`, `THIRD-PARTY-LICENSES.txt`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files.
 
 To add Rusty Jira to your application launcher and give its window the right icon on Wayland and X11, install the desktop entry and 256 px icon for your user:
 
@@ -61,7 +61,7 @@ Credential storage uses the freedesktop Secret Service over D-Bus, so a running 
 === Windows
 
 Download `rusty-jira-<version>-windows-x86_64.zip` and unpack it.
-The archive holds `rusty-jira.exe` (with the app icon embedded), `LICENSE`, `README.md` and `CHANGELOG.md`.
+The archive holds `rusty-jira.exe` (with the app icon embedded), `LICENSE`, `THIRD-PARTY-LICENSES.txt`, `README.md` and `CHANGELOG.md`.
 Credentials are stored in Windows Credential Manager.
 
 The Windows executable is not signed, so Windows SmartScreen may warn before the first run.
