@@ -87,20 +87,21 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which:
 
 | Package | Contents |
 | --- | --- |
-| `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` | `rusty-jira`, `LICENSE`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files described under Packaging |
+| `rusty-jira-X.Y.Z-linux-x86_64.tar.gz` | `rusty-jira`, `LICENSE`, `THIRD-PARTY-LICENSES.txt`, `README.md`, `CHANGELOG.md`, and the `linux/` and `icons/` files described under Packaging |
 | `rusty-jira-X.Y.Z-macos-aarch64.dmg` | `Rusty Jira.app`, for Apple silicon, made by `packaging/macos/bundle.sh` |
-| `rusty-jira-X.Y.Z-windows-x86_64.zip` | `rusty-jira.exe` (with its icon embedded), `LICENSE`, `README.md`, `CHANGELOG.md` |
+| `rusty-jira-X.Y.Z-windows-x86_64.zip` | `rusty-jira.exe` (with its icon embedded), `LICENSE`, `THIRD-PARTY-LICENSES.txt`, `README.md`, `CHANGELOG.md` |
 
 The macOS app is signed with a Developer ID, notarised and stapled when the repository has the `APPLE_CERTIFICATE` (a base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` secrets; the run's summary says which. Without them the app is signed ad hoc, and macOS blocks it once downloaded until the quarantine is cleared with `xattr -dr com.apple.quarantine "/Applications/Rusty Jira.app"`. The Linux and Windows binaries are not signed; Windows SmartScreen may warn before the first run.
 
 A pull request that changes the workflow builds all three packages without publishing anything, so the workflow is tested before a tag relies on it.
 
 ```bash
-# 1. Run the quality gates (see CHANGELOG.md for the known `cargo deny check` findings)
+# 1. Run the quality gates
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo deny check
 
 # 2. Tag the release on main and push the tag; the workflow does the rest
 git switch main && git pull --ff-only

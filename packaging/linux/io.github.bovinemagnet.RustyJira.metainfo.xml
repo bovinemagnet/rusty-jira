@@ -40,6 +40,13 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-23">
+      <description>
+        <p>An encrypted local cache, notifications from saved searches and favourite projects, the
+          unread count on the app icon, and the third-party licence notices in About Rusty
+          Jira.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-17">
       <description>
         <p>Creating and linking issues, a command palette, favourite projects and issues, sortable
